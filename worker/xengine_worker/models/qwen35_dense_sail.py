@@ -42,6 +42,8 @@ from xengine_worker.kernels_sail.ppu_collectives import (
 from xengine_worker.kernels_sail.qwen35_dense_ops import (
     add_zero_centered_rmsnorm,
     fused_swiglu_bf16,
+    qwen35_attn_prologue_multi_kv,
+    qwen35_paged_gqa_decode_multi_kv_gated,
 )
 from xengine_worker.kernels_sail.qwen4_exp_ops import (
     group_zero_centered_rmsnorm,
@@ -652,19 +654,29 @@ class Qwen35DenseSailStepRunner:
             self._apc_restore_dst_cpu = torch.zeros(max_s, dtype=torch.int32, pin_memory=True)
             self._apc_restore_dst_gpu = torch.zeros(max_s, dtype=torch.int32, device=dev)
 
-        # Scratch workspaces (refresh-in-place for CUDA Graphs)
+        # Scratch workspaces (refresh-in-place for CUDA Graphs & zero-alloc GEMMs)
         self.hidden_buf = torch.empty((max_t, h), dtype=torch.bfloat16, device=dev)
         self.normed_buf = torch.empty((max_t, h), dtype=torch.bfloat16, device=dev)
         self.ar_out_buf = torch.empty((max_t, h), dtype=torch.bfloat16, device=dev)
+        self.sub_out_buf = torch.empty((max_t, h), dtype=torch.bfloat16, device=dev)
+        self.mlp_out_buf = torch.empty((max_t, h), dtype=torch.bfloat16, device=dev)
+        qkvzba_dim = self.gdn_conv_dim_local + self.gdn_v_dim_local + 2 * self.n_v_heads_local
+        self.qkvzba_buf = torch.empty((max_t, qkvzba_dim), dtype=torch.bfloat16, device=dev)
+        self.qkv_all_buf = torch.empty(
+            (max_t, self.n_kv_heads_local * self.qkv_group_dim), dtype=torch.bfloat16, device=dev
+        )
+        self.mlp_gate_up_buf = torch.empty(
+            (max_t, 2 * self.inter_local), dtype=torch.bfloat16, device=dev
+        )
         self.qkv_conv_buf = torch.empty((max_t, self.gdn_conv_dim_local), dtype=torch.bfloat16, device=dev)
         self.lin_raw_buf = torch.empty((max_t, self.gdn_v_dim_local), dtype=torch.bfloat16, device=dev)
         self.lin_normed_buf = torch.empty((max_t, self.gdn_v_dim_local), dtype=torch.bfloat16, device=dev)
-        self.q_buf = torch.empty((max_t, self.n_q_per_kv, 256), dtype=torch.bfloat16, device=dev)
-        self.gate_buf = torch.empty((max_t, self.n_q_per_kv, 256), dtype=torch.bfloat16, device=dev)
+        self.q_buf = torch.empty((max_t, self.n_q_heads_local, 256), dtype=torch.bfloat16, device=dev)
+        self.gate_buf = torch.empty((max_t, self.n_q_heads_local, 256), dtype=torch.bfloat16, device=dev)
         self.gqa_group_out_buf = torch.empty((max_t, self.n_q_per_kv * 256), dtype=torch.bfloat16, device=dev)
         self.attn_out_buf = torch.empty((max_t, self.q_out_local_dim), dtype=torch.bfloat16, device=dev)
-        self.gqa_partial_out = torch.empty((max_t, self.n_q_per_kv, 8, 256), dtype=torch.float32, device=dev)
-        self.gqa_partial_lse = torch.empty((max_t, self.n_q_per_kv, 8), dtype=torch.float32, device=dev)
+        self.gqa_partial_out = torch.empty((max_t, self.n_q_heads_local, 8, 256), dtype=torch.float32, device=dev)
+        self.gqa_partial_lse = torch.empty((max_t, self.n_q_heads_local, 8), dtype=torch.float32, device=dev)
         self.mlp_act_buf = torch.empty((max_t, self.inter_local), dtype=torch.bfloat16, device=dev)
         max_gdn_chunk_slots = (max_t + 63) // 64 + max_s + 1
         n_vh = self.n_v_heads_local
@@ -786,7 +798,7 @@ class Qwen35DenseSailStepRunner:
 
         for idx, layer in enumerate(self.layers):
             if isinstance(layer, _LinearLayerWeights):
-                qkvzba = F.linear(normed, layer.w_qkvzba)
+                qkvzba = torch.mm(normed, layer.w_qkvzba.T, out=self.qkvzba_buf[:rows])
                 if is_decode:
                     attn_normed = qwen4_linear_attn_decode(
                         qkvzba,
@@ -842,70 +854,74 @@ class Qwen35DenseSailStepRunner:
                         save_chunk_aligned=save_chunk_aligned,
                         gate_silu=self.gdn_gate_silu,
                     )
-                sub_out = F.linear(attn_normed, layer.w_out_proj)
+                sub_out = torch.mm(attn_normed, layer.w_out_proj.T, out=self.sub_out_buf[:rows])
             else:
-                qkv_all = F.linear(normed, layer.w_qkv).view(rows, self.n_kv_heads_local, self.qkv_group_dim)
+                qkv_all = torch.mm(normed, layer.w_qkv.T, out=self.qkv_all_buf[:rows]).view(
+                    rows, self.n_kv_heads_local, self.qkv_group_dim
+                )
                 use_row_cs = (not is_decode) and (mm_cos_row is not None and mm_sin_row is not None)
                 eff_cos = mm_cos_row if use_row_cs else self.cos_gpu
                 eff_sin = mm_sin_row if use_row_cs else self.sin_gpu
                 assert eff_cos is not None and eff_sin is not None
                 prologue_pos = self._row_idx_i32_gpu[:rows] if use_row_cs else rope_positions
 
-                for kv_h in range(self.n_kv_heads_local):
-                    qkv_g = qkv_all[:, kv_h, :]
-                    q, gate = qwen4_attn_prologue(
-                        qkv_g,
-                        layer.q_norm_w,
-                        layer.k_norm_w,
-                        eff_cos,
-                        eff_sin,
-                        prologue_pos,
-                        slot_mapping,
-                        self.k_cache[layer.kv_idx, kv_h],
-                        self.v_cache[layer.kv_idx, kv_h],
+                q_all, gate_all = qwen35_attn_prologue_multi_kv(
+                    qkv_all,
+                    layer.q_norm_w,
+                    layer.k_norm_w,
+                    eff_cos,
+                    eff_sin,
+                    prologue_pos,
+                    slot_mapping,
+                    self.k_cache[layer.kv_idx],
+                    self.v_cache[layer.kv_idx],
+                    num_active_rows=num_active_rows,
+                    q_out=self.q_buf,
+                    gate_out=self.gate_buf,
+                    n_kv_heads=self.n_kv_heads_local,
+                    n_q_per_kv=self.n_q_per_kv,
+                    page_size=self.page_block_tokens,
+                    eps=self.cfg.rms_norm_eps,
+                )
+                if is_decode:
+                    qwen35_paged_gqa_decode_multi_kv_gated(
+                        q_all,
+                        gate_all,
+                        self.k_cache[layer.kv_idx],
+                        self.v_cache[layer.kv_idx],
+                        self.block_table_gpu[:rows],
+                        self.seq_lens_gpu[:rows],
                         num_active_rows=num_active_rows,
-                        q_out=self.q_buf,
-                        gate_out=self.gate_buf,
+                        partial_out_buf=self.gqa_partial_out,
+                        partial_lse_buf=self.gqa_partial_lse,
+                        out_buf=self.attn_out_buf,
+                        n_q_heads=self.n_q_heads_local,
+                        n_q_per_kv=self.n_q_per_kv,
                         page_size=self.page_block_tokens,
-                        eps=self.cfg.rms_norm_eps,
-                        n_q_heads=self.n_q_per_kv,
                     )
-                    out_slice = self.attn_out_buf[:rows, kv_h * q_g_dim : (kv_h + 1) * q_g_dim]
-                    if is_decode:
-                        g_out = qwen4_paged_gqa_decode_gated(
-                            q,
-                            gate,
-                            self.k_cache[layer.kv_idx, kv_h],
-                            self.v_cache[layer.kv_idx, kv_h],
-                            self.block_table_gpu[:rows],
-                            self.seq_lens_gpu[:rows],
-                            num_active_rows=num_active_rows,
-                            partial_out_buf=self.gqa_partial_out,
-                            partial_lse_buf=self.gqa_partial_lse,
-                            out_buf=self.gqa_group_out_buf,
-                            page_size=self.page_block_tokens,
-                            n_q_heads=self.n_q_per_kv,
-                        )
-                    else:
+                else:
+                    for kv_h in range(self.n_kv_heads_local):
+                        q_g = q_all[:, kv_h * self.n_q_per_kv : (kv_h + 1) * self.n_q_per_kv, :].contiguous()
+                        gate_g = gate_all[:, kv_h * self.n_q_per_kv : (kv_h + 1) * self.n_q_per_kv, :].contiguous()
                         g_out = qwen4_paged_gqa_prefill_varlen_gated(
-                            q,
-                            gate,
+                            q_g,
+                            gate_g,
                             self.k_cache[layer.kv_idx, kv_h],
                             self.v_cache[layer.kv_idx, kv_h],
                             self.block_table_gpu[:num_seqs],
                             self.row_seq_ids_gpu[:rows],
                             positions,
                             out_buf=self.gqa_group_out_buf,
-                            partial_out_buf=self.gqa_partial_out,
-                            partial_lse_buf=self.gqa_partial_lse,
+                            partial_out_buf=self.gqa_partial_out[:, : self.n_q_per_kv],
+                            partial_lse_buf=self.gqa_partial_lse[:, : self.n_q_per_kv],
                             page_size=self.page_block_tokens,
                             query_start_loc=self.query_start_loc_gpu,
                             num_seqs=num_seqs,
                             max_seq_len=max_seq_len,
                             n_q_heads=self.n_q_per_kv,
                         )
-                    out_slice.copy_(g_out)
-                sub_out = F.linear(self.attn_out_buf[:rows], layer.w_o_proj)
+                        self.attn_out_buf[:rows, kv_h * q_g_dim : (kv_h + 1) * q_g_dim].copy_(g_out)
+                sub_out = torch.mm(self.attn_out_buf[:rows], layer.w_o_proj.T, out=self.sub_out_buf[:rows])
 
             sub_out = self._all_reduce(sub_out, skip_collectives=skip_collectives)
 
@@ -920,10 +936,10 @@ class Qwen35DenseSailStepRunner:
                     hidden, layer.post_attn_norm_w, group_size=self.cfg.hidden_size, eps=self.cfg.rms_norm_eps, out=normed
                 )
 
-            # Dense SwiGLU MLP
-            gate_up = F.linear(normed, layer.mlp.w_gate_up)
+            # Dense SwiGLU MLP (zero-alloc preallocated GEMM buffers)
+            gate_up = torch.mm(normed, layer.mlp.w_gate_up.T, out=self.mlp_gate_up_buf[:rows])
             act = fused_swiglu_bf16(gate_up, out=self.mlp_act_buf, backend=self.mlp_swiglu_backend)
-            mlp_out = F.linear(act, layer.mlp.w_down)
+            mlp_out = torch.mm(act, layer.mlp.w_down.T, out=self.mlp_out_buf[:rows])
             mlp_out = self._all_reduce(mlp_out, skip_collectives=skip_collectives)
 
             # Residual add + next layer input_layernorm (or final_norm)
@@ -1231,7 +1247,7 @@ class Qwen35DenseSailStepRunner:
 
         bucket = (
             select_decode_bucket(num_seqs, min(self.max_seqs, 128))
-            if (is_decode and self.decode_graph_enabled and not need_stochastic)
+            if (is_decode and self.decode_graph_enabled)
             else 0
         )
         use_graph = bucket > 0 and bucket in self.decode_graphs
@@ -1348,6 +1364,18 @@ class Qwen35DenseSailStepRunner:
         # Execute forward pass
         if use_graph:
             self.decode_graphs[bucket].replay()
+            if need_stochastic:
+                sample_slots_arr = np.asarray(
+                    [int(slot_np[int(r_i)]) for r_i in sample_rows_np], dtype=np.int32
+                )
+                self._apply_stochastic_sampling(
+                    plan=plan,
+                    local_logits=self.local_logits_buf[:num_sample],
+                    num_sample=num_sample,
+                    use_penalty=is_penalty,
+                    use_logit_mask=is_logit_mask,
+                    sample_slots_np=sample_slots_arr,
+                )
         else:
             save_gpu: torch.Tensor | None = None
             save_aligned = False
