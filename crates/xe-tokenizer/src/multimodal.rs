@@ -122,7 +122,12 @@ impl MultimodalConfig {
                 VisionArchitecture::DeepSeekV41
             } else if matches!(
                 vision_model_type.as_str(),
-                "qwen4_moe_vision" | "qwen4_exp_vision" | "qwen4_vision" | "qwen3_vl" | "qwen3_5"
+                "qwen4_moe_vision"
+                | "qwen4_exp_vision"
+                | "qwen4_vision"
+                | "qwen3_vl"
+                | "qwen3_5"
+                | "qwen3_5_vision"
             ) || matches!(
                 top_model_type,
                 "qwen4_moe" | "qwen4_exp" | "qwen4" | "qwen3_5_moe" | "qwen3_5"

@@ -862,6 +862,7 @@ def _qwen4_rmsnorm_gated_sigmoid_kernel(
     num_active_rows,
     CONV_DIM: tl.constexpr = 1280,
     V_DIM: tl.constexpr = 768,
+    USE_SILU: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     v_head = tl.program_id(1).to(tl.int64)
@@ -876,10 +877,9 @@ def _qwen4_rmsnorm_gated_sigmoid_kernel(
     w = tl.load(w_ptr + d).to(tl.float32)
 
     inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) * (1.0 / 128.0) + eps)
-    # Exact match to Qwen4ExpTextRMSNormGated(activation="sigmoid"):
-    # hidden = self.weight * (x * inv_rms).to(bf16) * sigmoid(z.float())
+    # Exact match to Qwen4 (sigmoid) and Qwen3.5 (swish/silu):
     normed = (x * inv_rms).to(tl.bfloat16).to(tl.float32) * w
-    gate = tl.sigmoid(z)
+    gate = z * tl.sigmoid(z) if USE_SILU else tl.sigmoid(z)
     tl.store(out_ptr + row * V_DIM + v_head * 128 + d, (normed * gate).to(tl.bfloat16))
 
 
@@ -901,6 +901,7 @@ def qwen4_linear_attn_decode(
     eps: float = 1e-6,
     n_k_heads: int = 2,
     n_v_heads: int = 6,
+    gate_silu: bool = False,
 ) -> torch.Tensor:
     rows = qkvzba.shape[0]
     v_dim = n_v_heads * 128
@@ -947,6 +948,7 @@ def qwen4_linear_attn_decode(
         num_active_rows,
         CONV_DIM=conv_dim,
         V_DIM=v_dim,
+        USE_SILU=gate_silu,
         num_warps=2,
     )
     return attn_normed_buf[:rows]
@@ -2106,6 +2108,7 @@ def qwen4_linear_attn_prefill_varlen(
     aux_save_chunk_aligned: bool = False,
     mixed_split: tuple[int, int, int, int] | None = None,
     save_short_only: bool = False,
+    gate_silu: bool = False,
 ) -> torch.Tensor:
     rows = qkvzba.shape[0]
     eff_max_len = max_seq_len if max_seq_len > 0 else rows
@@ -2600,6 +2603,7 @@ def qwen4_linear_attn_prefill_varlen(
         rows,
         CONV_DIM=conv_dim,
         V_DIM=v_dim,
+        USE_SILU=gate_silu,
         num_warps=2,
     )
     return attn_normed_buf[:rows]
