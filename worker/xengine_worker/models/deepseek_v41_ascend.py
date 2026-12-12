@@ -267,6 +267,18 @@ class DeepSeekV41AscendStepRunner:
                 self.tp_size = 8
                 self.ep_size = 2
                 self.moe_ep_size = 16
+        elif self.world_size == 8:
+            req_dp = int(self.ascend_cfg.dp_size)
+            if self.ascend_cfg.enable_dp_attn and req_dp == 2:
+                self.dp_size = 2
+                self.tp_size = 4
+                self.ep_size = 2
+                self.moe_ep_size = 8
+            else:
+                self.dp_size = 1
+                self.tp_size = 8
+                self.ep_size = 1
+                self.moe_ep_size = 8
         else:
             self.tp_size = self.world_size
             self.ep_size = 1
@@ -1492,7 +1504,11 @@ class DeepSeekV41AscendStepRunner:
                 keep_w2_p: torch.Tensor | None = w2_p
                 keep_w2_s: torch.Tensor | None = w2_s
                 if self.moe_ep_size >= 2:
-                    ext = ascend_ops.get_ascend_ops_extension()
+                    ext = (
+                        ascend_ops.get_ascend_ops_extension()
+                        if self.ascend_cfg.enable_ascendc_ops
+                        else None
+                    )
                     n_loc = self.local_num_experts
                     if self._cube_moe_enabled:
                         if self._cube_w4a8_enabled:
@@ -1738,10 +1754,14 @@ class DeepSeekV41AscendStepRunner:
                     shared_w2 = torch.empty((0,), dtype=torch.bfloat16, device=self.device)
                 else:
                     sh_w1 = _load_linear_bf16(
-                        f"{p}.ffn.shared_experts.w1", row_slice=(r * ipr, (r + 1) * ipr)
+                        f"{p}.ffn.shared_experts.w1",
+                        row_slice=(r * ipr, (r + 1) * ipr),
+                        use_nz=False,
                     )
                     sh_w3 = _load_linear_bf16(
-                        f"{p}.ffn.shared_experts.w3", row_slice=(r * ipr, (r + 1) * ipr)
+                        f"{p}.ffn.shared_experts.w3",
+                        row_slice=(r * ipr, (r + 1) * ipr),
+                        use_nz=False,
                     )
                     shared_w13 = ascend_ops.cast_weight_nz(
                         torch.cat((sh_w1, sh_w3), dim=0).t().contiguous(), enable=nz
@@ -2318,10 +2338,14 @@ class DeepSeekV41AscendStepRunner:
                         m_sh_w2 = torch.empty((0,), dtype=torch.bfloat16, device=self.device)
                     else:
                         m_sh_w1 = _load_linear_bf16(
-                            f"{mp}.ffn.shared_experts.w1", row_slice=(r * ipr, (r + 1) * ipr)
+                            f"{mp}.ffn.shared_experts.w1",
+                            row_slice=(r * ipr, (r + 1) * ipr),
+                            use_nz=False,
                         )
                         m_sh_w3 = _load_linear_bf16(
-                            f"{mp}.ffn.shared_experts.w3", row_slice=(r * ipr, (r + 1) * ipr)
+                            f"{mp}.ffn.shared_experts.w3",
+                            row_slice=(r * ipr, (r + 1) * ipr),
+                            use_nz=False,
                         )
                         m_sh_w13 = ascend_ops.cast_weight_nz(
                             torch.cat((m_sh_w1, m_sh_w3), dim=0).t().contiguous(), enable=nz
@@ -2625,7 +2649,7 @@ class DeepSeekV41AscendStepRunner:
                     self.mtp_wkv_fused_bf16 = ascend_ops.cast_weight_nz(
                         torch.cat(
                             [
-                                _load_linear_bf16(f"mtp.{s}.attn.wkv")
+                                _load_linear_bf16(f"mtp.{s}.attn.wkv", use_nz=False)
                                 for s in range(len(self.mtp_layers))
                             ],
                             dim=0,

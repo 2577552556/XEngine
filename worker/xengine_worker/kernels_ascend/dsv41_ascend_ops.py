@@ -5089,11 +5089,13 @@ def dsv41_moe_forward(
             else:
                 zero_row = torch.zeros((1, hidden), dtype=y_sorted.dtype, device=y_sorted.device)
                 y_pad = torch.cat((y_sorted, zero_row), dim=0)
+            # On Ascend 950PR (`dav_3510`), `npu_moe_token_unpermute` produces NaN
+            # when multiple `-1` sentinels alias the appended zero row `n_act`.
+            # Use exact `index_select + mul + sum` (100% NPUGraph-safe and zero-NaN).
             safe_eri = torch.where(expanded_row_idx >= 0, expanded_row_idx, n_act)
-            y_routed = torch_npu.npu_moe_token_unpermute(
-                y_pad,
-                safe_eri,
-                probs=local_topk_w.to(x_norm.dtype),
+            y_sel = y_pad.index_select(0, safe_eri.to(torch.int64)).view(rows, top_k, hidden)
+            y_routed = (
+                (y_sel.float() * local_topk_w.float().unsqueeze(-1)).sum(dim=1).to(x_norm.dtype)
             )
             if run_shared:
                 torch.add(acc.to(x_norm.dtype), y_routed, out=out)
