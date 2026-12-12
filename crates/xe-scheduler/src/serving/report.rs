@@ -310,8 +310,33 @@ impl BenchmarkProvenance {
             "--format=csv,noheader,nounits",
         ];
         let gpu_output = match Command::new("nvidia-smi").args(query_args).output() {
-            Ok(output) => output,
-            Err(_) => Command::new("ppu-smi").args(query_args).output()?,
+            Ok(output) => Some(output),
+            Err(_) => match Command::new("ppu-smi").args(query_args).output() {
+                Ok(output) => Some(output),
+                Err(_) => None,
+            },
+        };
+        let Some(gpu_output) = gpu_output else {
+            let npu_out = Command::new("npu-smi").arg("info").output()?;
+            let npu_txt = String::from_utf8_lossy(&npu_out.stdout);
+            let driver_version = npu_txt
+                .lines()
+                .find_map(|line| line.split("npu-smi").nth(1))
+                .and_then(|rest| rest.split_whitespace().next())
+                .map(|ver| format!("npu-smi-{ver}"))
+                .unwrap_or_else(|| "ascend-npu".to_owned());
+            return Ok(Self {
+                git_commit,
+                nvidia_driver_version: driver_version,
+                gpu_graphics_clocks_mhz: Vec::new(),
+                gpu_mem_clocks_mhz: Vec::new(),
+                seed,
+                repeats,
+                warmup_prompts,
+                max_step_tokens,
+                max_prefill_chunk,
+                env_overrides: collect_xengine_env_overrides(std::env::vars()),
+            });
         };
         if !gpu_output.status.success() {
             return Err(EngineError::Protocol(
