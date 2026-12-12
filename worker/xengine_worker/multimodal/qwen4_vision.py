@@ -13,8 +13,10 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from xengine_worker.multimodal.cache import VisionFeatureCache, make_vision_cache_key
 from xengine_worker.multimodal.payload import (
     MultimodalManifest,
+    MultimodalManifestItem,
     SlotMultimodalState,
     compute_qwen4_mrope_positions,
     preprocess_qwen4_image,
@@ -329,6 +331,7 @@ class Qwen4VisionTower:
         self._rot_cos_table = freqs.cos().to(device=device, dtype=torch.float32).contiguous()
         self._rot_sin_table = freqs.sin().to(device=device, dtype=torch.float32).contiguous()
         self._rot_pos_cache: dict[tuple[int, int], torch.Tensor] = {}
+        self._feature_cache: VisionFeatureCache = VisionFeatureCache.from_env()
 
     @classmethod
     def load_from_model_dir(
@@ -606,52 +609,124 @@ class Qwen4VisionTower:
                 mrope_positions_gpu=mrope_pos_gpu,
             )
 
-        patch_list: list[np.ndarray] = []
-        grid_list: list[tuple[int, int, int]] = []
-        for item in sorted(manifest.items, key=lambda it: it.span_start):
-            if item.modality == "image":
-                patches = preprocess_qwen4_image(
-                    item.frames[0],
-                    patch_size=self.cfg.patch_size,
-                    spatial_merge_size=self.cfg.spatial_merge_size,
-                    temporal_patch_size=self.cfg.temporal_patch_size,
-                    grid_thw=item.grid_thw,
-                    image_mean=self.cfg.image_mean,
-                    image_std=self.cfg.image_std,
-                )
-            elif item.modality == "video":
-                patches = preprocess_qwen4_video(
-                    item.frames,
-                    patch_size=self.cfg.patch_size,
-                    spatial_merge_size=self.cfg.spatial_merge_size,
-                    temporal_patch_size=self.cfg.temporal_patch_size,
-                    grid_thw=item.grid_thw,
-                    image_mean=self.cfg.image_mean,
-                    image_std=self.cfg.image_std,
-                )
-            else:
-                raise ValueError(f"unsupported Qwen4 multimodal modality: {item.modality!r}")
-            patch_list.append(patches)
-            grid_list.append(item.grid_thw)
-
-        patches_cpu = torch.from_numpy(np.concatenate(patch_list, axis=0))
-        with torch.inference_mode():
-            vision_embeds, ds_list = self.forward(patches_cpu, grid_list)
-
-        if vision_embeds.shape[0] != flat_indices_np.shape[0]:
+        sorted_items = sorted(manifest.items, key=lambda it: it.span_start)
+        total_expected = sum(it.num_vision_tokens for it in sorted_items)
+        if total_expected != int(flat_indices_np.shape[0]):
             raise RuntimeError(
-                f"Qwen4 vision token count mismatch: encoder emitted {vision_embeds.shape[0]} "
-                f"rows, prompt allocated {flat_indices_np.shape[0]} placeholders"
+                f"Qwen4 vision token count mismatch: manifest items sum to {total_expected} "
+                f"rows, mRoPE planner allocated {flat_indices_np.shape[0]} placeholders"
             )
-        token_pos_gpu = torch.from_numpy(np.ascontiguousarray(flat_indices_np, dtype=np.int64)).to(
-            device=self.device, non_blocking=True
+
+        feature_cache = getattr(self, "_feature_cache", None)
+        resolved: list[tuple[np.ndarray, torch.Tensor | None, torch.Tensor | None] | None] = []
+        miss_slots: list[tuple[int, MultimodalManifestItem, tuple[object, ...]]] = []
+        pos_cursor = 0
+        for item in sorted_items:
+            item_pos = flat_indices_np[pos_cursor : pos_cursor + item.num_vision_tokens]
+            pos_cursor += item.num_vision_tokens
+            if item.span_end <= cached_prefix_tokens:
+                continue
+            cache_key = make_vision_cache_key("qwen4_vl", item)
+            cached = (
+                feature_cache.get(cache_key, device=self.device)
+                if feature_cache is not None
+                else None
+            )
+            if cached is not None:
+                c_emb, c_ds = cached
+                if int(c_emb.shape[0]) == item.num_vision_tokens:
+                    resolved.append((item_pos, c_emb, c_ds))
+                    continue
+            slot_idx = len(resolved)
+            resolved.append((item_pos, None, None))
+            miss_slots.append((slot_idx, item, cache_key))
+
+        if miss_slots:
+            patch_list: list[np.ndarray] = []
+            grid_list: list[tuple[int, int, int]] = []
+            for _, item, _ in miss_slots:
+                if item.modality == "image":
+                    patches = preprocess_qwen4_image(
+                        item.frames[0],
+                        patch_size=self.cfg.patch_size,
+                        spatial_merge_size=self.cfg.spatial_merge_size,
+                        temporal_patch_size=self.cfg.temporal_patch_size,
+                        grid_thw=item.grid_thw,
+                        image_mean=self.cfg.image_mean,
+                        image_std=self.cfg.image_std,
+                    )
+                elif item.modality == "video":
+                    patches = preprocess_qwen4_video(
+                        item.frames,
+                        patch_size=self.cfg.patch_size,
+                        spatial_merge_size=self.cfg.spatial_merge_size,
+                        temporal_patch_size=self.cfg.temporal_patch_size,
+                        grid_thw=item.grid_thw,
+                        image_mean=self.cfg.image_mean,
+                        image_std=self.cfg.image_std,
+                    )
+                else:
+                    raise ValueError(f"unsupported Qwen4 multimodal modality: {item.modality!r}")
+                patch_list.append(patches)
+                grid_list.append(item.grid_thw)
+
+            patches_cpu = torch.from_numpy(np.concatenate(patch_list, axis=0))
+            with torch.inference_mode():
+                miss_embeds, miss_ds_list = self.forward(patches_cpu, grid_list)
+
+            miss_expected = sum(it.num_vision_tokens for _, it, _ in miss_slots)
+            if int(miss_embeds.shape[0]) != miss_expected:
+                raise RuntimeError(
+                    f"Qwen4 vision token count mismatch: encoder emitted {miss_embeds.shape[0]} "
+                    f"rows, prompt allocated {miss_expected} placeholders"
+                )
+            miss_ds_stacked = torch.stack(miss_ds_list, dim=0).contiguous() if miss_ds_list else None
+            row_off = 0
+            for slot_idx, item, cache_key in miss_slots:
+                row_end = row_off + item.num_vision_tokens
+                item_emb = miss_embeds[row_off:row_end].contiguous()
+                item_ds = (
+                    miss_ds_stacked[:, row_off:row_end, :].contiguous()
+                    if miss_ds_stacked is not None
+                    else None
+                )
+                row_off = row_end
+                if feature_cache is not None:
+                    feature_cache.put(cache_key, item_emb, item_ds)
+                prev = resolved[slot_idx]
+                assert prev is not None
+                resolved[slot_idx] = (prev[0], item_emb, item_ds)
+
+        if not resolved:
+            return SlotMultimodalState(
+                prompt_len=manifest.prompt_len,
+                mrope_position_delta=delta,
+                token_positions_gpu=None,
+                vision_embeds_gpu=None,
+                deepstack_embeds_gpu=None,
+                mrope_positions_gpu=mrope_pos_gpu,
+            )
+
+        pos_parts = [r[0] for r in resolved if r is not None]
+        emb_parts = [r[1] for r in resolved if r is not None and r[1] is not None]
+        ds_parts = [r[2] for r in resolved if r is not None and r[2] is not None]
+
+        vision_embeds = (
+            emb_parts[0] if len(emb_parts) == 1 else torch.cat(emb_parts, dim=0)
+        ).contiguous()
+        ds_gpu = (
+            (ds_parts[0] if len(ds_parts) == 1 else torch.cat(ds_parts, dim=1)).contiguous()
+            if len(ds_parts) == len(emb_parts) and ds_parts
+            else None
         )
-        ds_gpu = torch.stack(ds_list, dim=0).contiguous() if ds_list else None
+        token_pos_gpu = torch.from_numpy(
+            np.ascontiguousarray(np.concatenate(pos_parts, axis=0), dtype=np.int64)
+        ).to(device=self.device, non_blocking=True)
         return SlotMultimodalState(
             prompt_len=manifest.prompt_len,
             mrope_position_delta=delta,
             token_positions_gpu=token_pos_gpu,
-            vision_embeds_gpu=vision_embeds.contiguous(),
+            vision_embeds_gpu=vision_embeds,
             deepstack_embeds_gpu=ds_gpu,
             mrope_positions_gpu=mrope_pos_gpu,
         )

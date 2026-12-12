@@ -413,3 +413,205 @@ def test_ascend_qsa_prologue_multimodal_and_dsv41_vl_routing_cpu() -> None:
         is_image_mask=img_mask,
     )
     assert topk_ids.tolist() == [[0], [3]]
+
+
+def _make_solid_png_bytes(width: int, height: int) -> bytes:
+    import struct
+    import zlib
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw_rows = b"".join(b"\x00" + (b"\x40\x80\xc0" * width) for _ in range(height))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw_rows))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def test_vision_feature_cache_lru_eviction_and_cross_request_reuse() -> None:
+    torch = pytest.importorskip("torch")
+    from xengine_worker.multimodal.cache import VisionFeatureCache, make_vision_cache_key
+    from xengine_worker.multimodal.deepseek_v41_vision import DeepSeekV41VisionConfig, DeepSeekV41VisionTower
+    from xengine_worker.multimodal.payload import MultimodalManifest, MultimodalManifestItem
+    from xengine_worker.multimodal.qwen4_vision import Qwen4VisionConfig, Qwen4VisionTower
+
+    # 1. Pure LRU cache byte-budget eviction + disabled mode.
+    disabled = VisionFeatureCache(max_bytes=0)
+    k0 = ("qwen4_vl", "image", 111, (1, 2, 2), (1, 1))
+    assert not disabled.put(k0, torch.zeros((2, 4), dtype=torch.bfloat16))
+    assert disabled.get(k0, device=torch.device("cpu")) is None
+
+    # Each (4, 8) bf16 tensor is 64 bytes -> cap 128 bytes fits 2 entries, 3rd evicts LRU.
+    cache = VisionFeatureCache(max_bytes=128)
+    k1 = ("qwen4_vl", "image", 1, (1, 2, 2), (1, 1))
+    k2 = ("qwen4_vl", "image", 2, (1, 2, 2), (1, 1))
+    k3 = ("qwen4_vl", "image", 3, (1, 2, 2), (1, 1))
+    t1 = torch.full((4, 8), 1.0, dtype=torch.bfloat16)
+    t2 = torch.full((4, 8), 2.0, dtype=torch.bfloat16)
+    t3 = torch.full((4, 8), 3.0, dtype=torch.bfloat16)
+    assert cache.put(k1, t1)
+    assert cache.put(k2, t2)
+    # Touch k1 so k2 becomes LRU.
+    hit1 = cache.get(k1, device=torch.device("cpu"))
+    assert hit1 is not None and torch.equal(hit1[0], t1)
+    assert cache.put(k3, t3)
+    assert cache.evictions == 1
+    assert cache.get(k2, device=torch.device("cpu")) is None
+    assert cache.get(k1, device=torch.device("cpu")) is not None
+    assert cache.get(k3, device=torch.device("cpu")) is not None
+
+    # 2. Cross-request reuse on DeepSeekV41VisionTower (same image, different prompt offset).
+    pytest.importorskip("PIL")
+    png_bytes = _make_solid_png_bytes(28, 28)
+    item_a = MultimodalManifestItem(
+        modality="image",
+        token_offset=4,
+        num_vision_tokens=4,
+        span_start=4,
+        span_end=8,
+        grid_thw=(1, 2, 2),
+        llm_grid_hw=(1, 1),
+        timestamps=(),
+        frames=(png_bytes,),
+        content_hash=0xABCD1234,
+    )
+    item_b = MultimodalManifestItem(
+        modality="image",
+        token_offset=12,
+        num_vision_tokens=4,
+        span_start=12,
+        span_end=16,
+        grid_thw=(1, 2, 2),
+        llm_grid_hw=(1, 1),
+        timestamps=(),
+        frames=(png_bytes,),
+        content_hash=0xABCD1234,
+    )
+    assert make_vision_cache_key("deepseek_v41", item_a) == make_vision_cache_key("deepseek_v41", item_b)
+
+    ds_tower = DeepSeekV41VisionTower.__new__(DeepSeekV41VisionTower)
+    ds_tower.cfg = DeepSeekV41VisionConfig(
+        vision_dim=16,
+        vision_n_layers=1,
+        vision_n_heads=2,
+        vision_inter_dim=32,
+        vision_patch_size=14,
+        vision_rope_theta=10000.0,
+        vision_downsample_ratio=2,
+        hidden_size=16,
+        image_token_id=129264,
+        max_wh_ratio=None,
+    )
+    ds_tower.device = torch.device("cpu")
+    ds_tower._feature_cache = VisionFeatureCache(max_bytes=1024 * 1024)
+    ds_calls = 0
+
+    def _fake_ds_forward(patches: object, vit_h: int, vit_w: int, token_types: object) -> object:
+        nonlocal ds_calls
+        del patches, vit_h, vit_w, token_types
+        ds_calls += 1
+        return torch.arange(4 * 16, dtype=torch.bfloat16).view(4, 16)
+
+    ds_tower.forward_single_image = _fake_ds_forward
+    st_a = ds_tower.encode_manifest(
+        MultimodalManifest("deepseek_v41", prompt_len=10, mrope_position_delta=0, items=(item_a,)),
+        cached_prefix_tokens=0,
+    )
+    st_b = ds_tower.encode_manifest(
+        MultimodalManifest("deepseek_v41", prompt_len=20, mrope_position_delta=0, items=(item_b,)),
+        cached_prefix_tokens=0,
+    )
+    assert ds_calls == 1
+    assert ds_tower._feature_cache.hits == 1
+    assert st_a.vision_embeds_gpu is not None and st_b.vision_embeds_gpu is not None
+    assert torch.equal(st_a.vision_embeds_gpu, st_b.vision_embeds_gpu)
+    assert st_b.token_positions_gpu is not None
+    assert st_b.token_positions_gpu.tolist() == [12, 13, 14, 15]
+
+    # 3. Cross-request reuse on Qwen4VisionTower (with deepstack features preserved bit-exact).
+    q4_tower = Qwen4VisionTower.__new__(Qwen4VisionTower)
+    q4_tower.cfg = Qwen4VisionConfig(
+        hidden_size=16,
+        out_hidden_size=16,
+        depth=1,
+        num_heads=2,
+        intermediate_size=32,
+        patch_size=14,
+        spatial_merge_size=2,
+        temporal_patch_size=2,
+        in_channels=3,
+        num_position_embeddings=16,
+        hidden_act="gelu_pytorch_tanh",
+        norm_eps=1e-6,
+        deepstack_visual_indexes=(0,),
+        mrope_section=(11, 11, 10),
+        mrope_interleaved=True,
+        image_token_id=3,
+        video_token_id=4,
+        vision_start_token_id=1,
+        vision_end_token_id=2,
+        image_mean=(0.5, 0.5, 0.5),
+        image_std=(0.5, 0.5, 0.5),
+    )
+    q4_tower.device = torch.device("cpu")
+    q4_tower._feature_cache = VisionFeatureCache(max_bytes=1024 * 1024)
+    q4_calls = 0
+
+    def _fake_q4_forward(patches_cpu: object, grid_list: list[tuple[int, int, int]]) -> tuple[object, list[object]]:
+        nonlocal q4_calls
+        del patches_cpu, grid_list
+        q4_calls += 1
+        emb = torch.arange(4 * 16, dtype=torch.bfloat16).view(4, 16)
+        ds = [torch.full((4, 16), 7.0, dtype=torch.bfloat16)]
+        return emb, ds
+
+    q4_tower.forward = _fake_q4_forward
+    q4_item_a = MultimodalManifestItem(
+        modality="image",
+        token_offset=2,
+        num_vision_tokens=4,
+        span_start=1,
+        span_end=7,
+        grid_thw=(1, 4, 4),
+        llm_grid_hw=(2, 2),
+        timestamps=(),
+        frames=(png_bytes,),
+        content_hash=0x99887766,
+    )
+    q4_item_b = MultimodalManifestItem(
+        modality="image",
+        token_offset=6,
+        num_vision_tokens=4,
+        span_start=5,
+        span_end=11,
+        grid_thw=(1, 4, 4),
+        llm_grid_hw=(2, 2),
+        timestamps=(),
+        frames=(png_bytes,),
+        content_hash=0x99887766,
+    )
+    q4_a = q4_tower.encode_manifest(
+        MultimodalManifest("qwen4_vl", prompt_len=9, mrope_position_delta=-2, items=(q4_item_a,)),
+        cached_prefix_tokens=0,
+    )
+    q4_b = q4_tower.encode_manifest(
+        MultimodalManifest("qwen4_vl", prompt_len=13, mrope_position_delta=-2, items=(q4_item_b,)),
+        cached_prefix_tokens=0,
+    )
+    assert q4_calls == 1
+    assert q4_tower._feature_cache.hits == 1
+    assert q4_a.vision_embeds_gpu is not None and q4_b.vision_embeds_gpu is not None
+    assert torch.equal(q4_a.vision_embeds_gpu, q4_b.vision_embeds_gpu)
+    assert q4_a.deepstack_embeds_gpu is not None and q4_b.deepstack_embeds_gpu is not None
+    assert torch.equal(q4_a.deepstack_embeds_gpu, q4_b.deepstack_embeds_gpu)
+    assert q4_b.token_positions_gpu is not None
+    assert q4_b.token_positions_gpu.tolist() == [6, 7, 8, 9]

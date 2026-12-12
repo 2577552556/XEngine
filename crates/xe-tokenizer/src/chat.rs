@@ -771,7 +771,10 @@ fn render_deepseek_message(
             if inject_tools {
                 prompt.push_str(tools_prompt);
             }
-            let thinking_part = if thinking && (last_user_index.is_some_and(|last| index > last)) {
+            let keep_thinking = options.preserve_thinking.unwrap_or(!options.drop_thinking);
+            let thinking_part = if thinking
+                && (keep_thinking || last_user_index.is_some_and(|last| index > last))
+            {
                 format!(
                     "{}{}",
                     message.reasoning_content.as_deref().unwrap_or(""),
@@ -809,7 +812,8 @@ fn render_deepseek_message(
     if message.role == "user" || (message.role == "system" && index > 0) || is_last_in_tool_run {
         prompt.push_str(ASSISTANT_TOKEN);
         let last_user = last_user_index.unwrap_or(usize::MAX);
-        if thinking && (!options.drop_thinking || index >= last_user) {
+        let keep_thinking = options.preserve_thinking.unwrap_or(!options.drop_thinking);
+        if thinking && (keep_thinking || index >= last_user) {
             prompt.push_str(THINK_START_TOKEN);
         } else {
             prompt.push_str(THINK_END_TOKEN);
@@ -1880,7 +1884,8 @@ pub fn render_deepseek_segments_with_mm(
     };
     note_single_tool(&mut tools_prompt, options.parallel_tool_calls);
 
-    let effective = if options.thinking_mode == ThinkingMode::Thinking && options.drop_thinking {
+    let keep_thinking = options.preserve_thinking.unwrap_or(!options.drop_thinking);
+    let effective = if options.thinking_mode == ThinkingMode::Thinking && !keep_thinking {
         drop_thinking_messages(messages)
     } else {
         messages.to_vec()
@@ -1962,7 +1967,7 @@ pub fn render_deepseek_segments_with_mm(
                 if inject_tools {
                     buf.push_str(&tools_prompt);
                 }
-                if thinking && (last_user_index.is_some_and(|last| index > last)) {
+                if thinking && (keep_thinking || last_user_index.is_some_and(|last| index > last)) {
                     buf.push_str(message.reasoning_content.as_deref().unwrap_or(""));
                     buf.push_str(THINK_END_TOKEN);
                 }
@@ -1994,7 +1999,7 @@ pub fn render_deepseek_segments_with_mm(
         {
             buf.push_str(ASSISTANT_TOKEN);
             let last_user = last_user_index.unwrap_or(usize::MAX);
-            if thinking && (!options.drop_thinking || index >= last_user) {
+            if thinking && (keep_thinking || index >= last_user) {
                 buf.push_str(THINK_START_TOKEN);
             } else {
                 buf.push_str(THINK_END_TOKEN);
@@ -2051,7 +2056,8 @@ pub fn render_chat(messages: &[ChatMessage], options: &ChatTemplateOptions) -> R
     };
     note_single_tool(&mut tools_prompt, options.parallel_tool_calls);
 
-    let effective = if options.thinking_mode == ThinkingMode::Thinking && options.drop_thinking {
+    let keep_thinking = options.preserve_thinking.unwrap_or(!options.drop_thinking);
+    let effective = if options.thinking_mode == ThinkingMode::Thinking && !keep_thinking {
         drop_thinking_messages(messages)
     } else {
         messages.to_vec()
@@ -2446,5 +2452,52 @@ mod tests {
         assert_eq!(parsed.tool_calls.len(), 1);
         assert_eq!(parsed.tool_calls[0].function.name, "calc");
         assert_eq!(parsed.tool_calls[0].function.arguments, "{\"x\":99}");
+    }
+
+    #[test]
+    fn multiturn_preserve_thinking_keeps_apc_prefix_invariant_for_deepseek_and_qwen4() {
+        let mut turn1_assistant = ChatMessage::assistant("The sum is 42.");
+        turn1_assistant.reasoning_content = Some("Compute 6*7=42.".to_owned());
+
+        let turn1_msgs = vec![ChatMessage::user("What is 6*7?")];
+        let turn2_msgs = vec![
+            ChatMessage::user("What is 6*7?"),
+            turn1_assistant.clone(),
+            ChatMessage::user("Multiply that by 2."),
+        ];
+
+        // 1. DeepSeek-V4.1 with preserve_thinking=true must close historical </think> and make
+        // turn 2 a strict prefix extension of turn 1 + generated reasoning/answer + EOS.
+        let mut ds_opts = ChatTemplateOptions::thinking(None);
+        ds_opts.preserve_thinking = Some(true);
+        let ds_t1 = render_chat(&turn1_msgs, &ds_opts).expect("ds turn1");
+        let ds_t2 = render_chat(&turn2_msgs, &ds_opts).expect("ds turn2");
+        assert!(
+            ds_t2.starts_with(&ds_t1),
+            "DeepSeek preserve_thinking turn2 must strictly extend turn1 for APC prefix reuse"
+        );
+        assert!(
+            ds_t2.contains("Compute 6*7=42.</think>The sum is 42."),
+            "DeepSeek preserve_thinking must close historical </think> before content"
+        );
+        let ds_t2_segs =
+            render_deepseek_segments_with_mm(&turn2_msgs, &ds_opts, None).expect("ds segs");
+        let ds_t2_joined: String = ds_t2_segs
+            .into_iter()
+            .filter_map(|s| match s.kind {
+                EncodeSegmentKind::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ds_t2_joined, ds_t2);
+
+        // 2. Qwen4 defaults to preserve_thinking=true and maintains strict multi-turn APC prefix.
+        let q4_opts = ChatTemplateOptions::for_format(ChatTemplateFormat::Qwen4);
+        let q4_t1 = render_chat(&turn1_msgs, &q4_opts).expect("q4 turn1");
+        let q4_t2 = render_chat(&turn2_msgs, &q4_opts).expect("q4 turn2");
+        assert!(
+            q4_t2.starts_with(&q4_t1),
+            "Qwen4 default preserve_thinking turn2 must strictly extend turn1 for APC prefix reuse"
+        );
     }
 }

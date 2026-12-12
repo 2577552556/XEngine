@@ -3,6 +3,11 @@
 
 """Standalone multimodal vision encoding, preprocessing, and mRoPE helpers for `xengine_worker`."""
 
+from xengine_worker.multimodal.cache import (
+    VisionFeatureCache,
+    compute_item_content_hash,
+    make_vision_cache_key,
+)
 from xengine_worker.multimodal.deepseek_v41_vision import (
     DeepSeekV41VisionConfig,
     DeepSeekV41VisionTower,
@@ -44,10 +49,13 @@ __all__ = [
     "Qwen4VisionConfig",
     "Qwen4VisionTower",
     "SlotMultimodalState",
+    "VisionFeatureCache",
     "build_deepseek_v41_token_types",
     "build_qwen4_mrope_cos_sin_for_rows",
+    "compute_item_content_hash",
     "compute_qwen4_mrope_positions",
     "load_staged_manifest",
+    "make_vision_cache_key",
     "merge_deepseek_multimodal_prefill",
     "merge_qwen4_multimodal_prefill",
     "preprocess_deepseek_v41_image",

@@ -1732,14 +1732,14 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "xe-kv"
-version = "1.6.13"
+version = "1.6.14"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "xe-scheduler"
-version = "1.6.13"
+version = "1.6.14"
 dependencies = [
  "libc",
  "xe-kv",
@@ -1749,7 +1749,7 @@ dependencies = [
 
 [[package]]
 name = "xe-server"
-version = "1.6.13"
+version = "1.6.14"
 dependencies = [
  "axum",
  "futures-util",
@@ -1766,7 +1766,7 @@ dependencies = [
 
 [[package]]
 name = "xe-shm"
-version = "1.6.13"
+version = "1.6.14"
 dependencies = [
  "libc",
  "xe-wire",
@@ -1774,7 +1774,7 @@ dependencies = [
 
 [[package]]
 name = "xe-tokenizer"
-version = "1.6.13"
+version = "1.6.14"
 dependencies = [
  "serde",
  "serde_json",
@@ -1784,4 +1784,4 @@ dependencies = [
 
 [[package]]
 name = "xe-wire"
-version = "1.6.13"
+version = "1.6.14"
