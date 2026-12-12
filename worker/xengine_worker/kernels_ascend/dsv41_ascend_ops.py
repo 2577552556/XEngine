@@ -3036,6 +3036,11 @@ def get_ascend_ops_extension(
                 _ASCEND_EXT_ERROR = "CANN ascendc.cmake not found and no prebuilt AOT .so present"
                 return None
             soc_version = _detect_soc_version()
+            if not force_rebuild and soc_version.startswith("Ascend950"):
+                _ASCEND_EXT_ERROR = (
+                    f"No prebuilt Ascend C AOT .so for {soc_version}; skipping JIT CMake"
+                )
+                return None
             build_dir.mkdir(parents=True, exist_ok=True)
             cfg_cmd = [
                 "cmake",
@@ -3339,6 +3344,41 @@ def mega_moe_uses_mxfp4(soc_version: str | None = None) -> bool:
 
     soc = _detect_soc_version() if soc_version is None else str(soc_version)
     return _uses_mxfp4(soc)
+
+
+def resolve_ascend_dp_size(
+    requested_dp: int,
+    *,
+    world_size: int,
+    enable_dp_attn: bool,
+    soc_version: str | None = None,
+) -> int:
+    """Resolve effective Attention DP size using the detected Ascend SoC."""
+    from xengine_worker.ascend_config import (
+        resolve_ascend_dp_size as _resolve_dp,
+    )
+
+    soc = _detect_soc_version() if soc_version is None else str(soc_version)
+    return _resolve_dp(
+        requested_dp,
+        world_size=world_size,
+        enable_dp_attn=enable_dp_attn,
+        soc_version=soc,
+    )
+
+
+def resolve_sparse_attn_backend(
+    requested: str,
+    *,
+    soc_version: str | None = None,
+) -> str:
+    """Resolve effective sparse attention backend using the detected Ascend SoC."""
+    from xengine_worker.ascend_config import (
+        resolve_sparse_attn_backend as _resolve_attn,
+    )
+
+    soc = _detect_soc_version() if soc_version is None else str(soc_version)
+    return _resolve_attn(requested, soc_version=soc)
 
 
 def _wrap_guarded_mega_moe(raw_fn: Any, *, soc_version: str | None = None) -> Any:

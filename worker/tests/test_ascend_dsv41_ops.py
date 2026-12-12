@@ -199,6 +199,38 @@ def test_mega_moe_uses_mxfp4_soc_detection() -> None:
     assert mega_moe_uses_mxfp4("Ascend950PR_957c") is True
 
 
+def test_ascend_950_dp_size_and_sparse_attn_defaults() -> None:
+    """Verify 8x Ascend 950 auto-selects UB-island DP=2xTP=4 and safe eager_bf16 attention."""
+    from xengine_worker.ascend_config import (
+        resolve_ascend_dp_size,
+        resolve_sparse_attn_backend,
+    )
+
+    assert (
+        resolve_ascend_dp_size(0, world_size=8, enable_dp_attn=True, soc_version="Ascend950PR_957c")
+        == 2
+    )
+    assert (
+        resolve_ascend_dp_size(1, world_size=8, enable_dp_attn=True, soc_version="Ascend950PR_957c")
+        == 1
+    )
+    assert (
+        resolve_ascend_dp_size(0, world_size=8, enable_dp_attn=False, soc_version="Ascend950PR_957c")
+        == 1
+    )
+    assert (
+        resolve_ascend_dp_size(0, world_size=8, enable_dp_attn=True, soc_version="Ascend910_9392")
+        == 1
+    )
+    assert (
+        resolve_ascend_dp_size(2, world_size=8, enable_dp_attn=True, soc_version="Ascend910_9392")
+        == 2
+    )
+    assert resolve_sparse_attn_backend("auto", soc_version="Ascend950PR_957c") == "eager_bf16"
+    assert resolve_sparse_attn_backend("fia", soc_version="Ascend950PR_957c") == "fia"
+    assert resolve_sparse_attn_backend("auto", soc_version="Ascend910_9392") == "auto"
+
+
 def test_ascend_backend_resolution_and_capability_matrix() -> None:
     cfg_ascend = WorkerRuntimeConfig.from_env({"XENGINE_BACKEND": "ascend"})
     assert cfg_ascend.is_ascend_backend() is True

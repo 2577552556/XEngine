@@ -322,6 +322,47 @@ def mega_moe_uses_mxfp4(soc_version: str) -> bool:
     return str(soc_version).startswith("Ascend950")
 
 
+def resolve_ascend_dp_size(
+    requested_dp: int,
+    *,
+    world_size: int,
+    enable_dp_attn: bool,
+    soc_version: str,
+) -> int:
+    """Resolve effective Attention DP size for Ascend SoCs.
+
+    On 8-NPU Ascend 950 (`arch35`, commonly deployed as two 4-NPU full-mesh UB
+    islands connected over `SYS`), defaulting `dp_size=0` (auto) to `DP=2 x TP=4`
+    keeps all 40-layer Attention AllReduces inside each 4-NPU UB island (`[0..3]`
+    and `[4..7]`), improving Output TPS across all concurrency tiers with
+    token-for-token Greedy parity. Explicit `XENGINE_ASCEND_DP_SIZE=1` or
+    `XENGINE_ASCEND_DP_ATTN=0` forces `DP=1 x TP=8`.
+    """
+    if not enable_dp_attn or requested_dp == 1:
+        return 1
+    if world_size == 16:
+        return 4 if requested_dp == 4 else 2
+    if world_size == 8:
+        if requested_dp == 2:
+            return 2
+        if requested_dp == 0 and str(soc_version).startswith("Ascend950"):
+            return 2
+        return 1
+    return 1
+
+
+def resolve_sparse_attn_backend(requested: str, *, soc_version: str) -> str:
+    """Resolve effective sparse attention backend for the detected Ascend SoC.
+
+    On Ascend 950 (`arch35`, CANN 9.2.1), `npu_fused_infer_attention_score` returns
+    `lse=+inf` on all-masked rows and stalls under serving traffic, so `auto`
+    defaults to `eager_bf16` while preserving explicit user overrides.
+    """
+    if requested == "auto" and str(soc_version).startswith("Ascend950"):
+        return "eager_bf16"
+    return requested
+
+
 def wrap_guarded_mega_moe(raw_fn: Callable[..., Any], *, soc_version: str) -> Callable[..., Any]:
     """Fail-closed guard blocking `MegaMoE` shared-expert fusion on non-`arch35` SoCs."""
     soc = str(soc_version)

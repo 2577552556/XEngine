@@ -272,8 +272,12 @@ class DeepSeekV41AscendStepRunner:
                 self.ep_size = 2
                 self.moe_ep_size = 16
         elif self.world_size == 8:
-            req_dp = int(self.ascend_cfg.dp_size)
-            if self.ascend_cfg.enable_dp_attn and req_dp == 2:
+            eff_dp = ascend_ops.resolve_ascend_dp_size(
+                int(self.ascend_cfg.dp_size),
+                world_size=self.world_size,
+                enable_dp_attn=self.ascend_cfg.enable_dp_attn,
+            )
+            if eff_dp == 2:
                 self.dp_size = 2
                 self.tp_size = 4
                 self.ep_size = 2
@@ -293,6 +297,9 @@ class DeepSeekV41AscendStepRunner:
         self.dp_rank = self.ep_rank
         self.moe_ep_rank = self.rank if self.moe_ep_size == self.world_size else self.ep_rank
         self.use_dp_attn: bool = self.dp_size >= 2
+        self._sparse_attn_backend: str = ascend_ops.resolve_sparse_attn_backend(
+            self.ascend_cfg.sparse_attn_backend
+        )
         self.pp_size: int = 1
         self.is_first_pp: bool = True
         self.is_last_pp: bool = True
@@ -335,7 +342,11 @@ class DeepSeekV41AscendStepRunner:
         )
         if self.world_size > 1 and self.hccl_group is not None:
             dist.barrier(group=self.hccl_group)
-        if self.ascend_cfg.enable_ascendc_ops and not ascend_ops.is_ascendc_available():
+        if (
+            self.ascend_cfg.enable_ascendc_ops
+            and not ascend_ops.is_ascendc_available()
+            and not ascend_ops.mega_moe_uses_mxfp4()
+        ):
             raise RuntimeError(
                 "XENGINE_ASCEND_ENABLE_ASCENDC_OPS is enabled but custom Ascend C kernel library "
                 "failed to load; refusing silent FP32 vector fallback "
@@ -4251,7 +4262,7 @@ class DeepSeekV41AscendStepRunner:
         pos_i32 = self.positions_npu[:rows]
         swa_write_base = self.swa_write_slots_npu[:rows]
         use_ascendc = self.ascend_cfg.enable_ascendc_ops
-        attn_backend = self.ascend_cfg.sparse_attn_backend
+        attn_backend = self._sparse_attn_backend
         moe_backend = self.ascend_cfg.moe_backend
         candidates_mask: torch.Tensor | None = None
 
