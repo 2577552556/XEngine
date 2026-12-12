@@ -5117,11 +5117,16 @@ def dsv41_moe_forward(
             y_sel = y_pad.index_select(0, safe_eri.to(torch.int64)).view(
                 rows, top_k, hidden
             )
-            y_routed = (
-                (y_sel.float() * local_topk_w.float().unsqueeze(-1))
-                .sum(dim=1)
-                .to(x_norm.dtype)
-            )
+            if rows >= 64:
+                y_routed = torch.bmm(
+                    local_topk_w.to(x_norm.dtype).unsqueeze(1), y_sel
+                ).squeeze(1)
+            else:
+                y_routed = (
+                    (y_sel.float() * local_topk_w.float().unsqueeze(-1))
+                    .sum(dim=1)
+                    .to(x_norm.dtype)
+                )
         else:
             y_routed = torch_npu.npu_moe_token_unpermute(
                 y_sorted,
@@ -5262,9 +5267,16 @@ def dsv41_moe_forward(
             # Use exact `index_select + mul + sum` (100% NPUGraph-safe and zero-NaN).
             safe_eri = torch.where(expanded_row_idx >= 0, expanded_row_idx, n_act)
             y_sel = y_pad.index_select(0, safe_eri.to(torch.int64)).view(rows, top_k, hidden)
-            y_routed = (
-                (y_sel.float() * local_topk_w.float().unsqueeze(-1)).sum(dim=1).to(x_norm.dtype)
-            )
+            if rows >= 64:
+                y_routed = torch.bmm(
+                    local_topk_w.to(x_norm.dtype).unsqueeze(1), y_sel
+                ).squeeze(1)
+            else:
+                y_routed = (
+                    (y_sel.float() * local_topk_w.float().unsqueeze(-1))
+                    .sum(dim=1)
+                    .to(x_norm.dtype)
+                )
             if run_shared:
                 torch.add(acc.to(x_norm.dtype), y_routed, out=out)
             else:
