@@ -1266,9 +1266,14 @@ class DeepSeekV41AscendDSparkDrafter:
                     run_shared=(runner.ep_rank == 0),
                 )
                 moe_red_all = runner.moe_red_all_buf[:tot_moe_rows]
-                runner.comm.all_reduce_bf16(moe_local_all, output=moe_red_all)
-                lo = runner.dp_rank * rows
-                moe_red = moe_red_all[lo : lo + rows]
+                if runner._gmm_mxfp4_enabled and runner.dp_size == 2 and rows <= 48:
+                    runner.tp_comm.all_reduce_bf16(moe_local_all, output=moe_red_all)
+                    moe_red = runner.sub_red_buf[:rows]
+                    runner.dp_comm.reduce_scatter_bf16(moe_red_all, output=moe_red)
+                else:
+                    runner.comm.all_reduce_bf16(moe_local_all, output=moe_red_all)
+                    lo = runner.dp_rank * rows
+                    moe_red = moe_red_all[lo : lo + rows]
             else:
                 moe_local = runner.sub_local_buf[:rows]
                 ascend_ops.dsv41_moe_forward(

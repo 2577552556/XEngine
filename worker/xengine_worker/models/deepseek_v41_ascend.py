@@ -6213,8 +6213,13 @@ class DeepSeekV41AscendStepRunner:
                 dp_lo = self.dp_rank * rows
                 moe_local_all[dp_lo : dp_lo + rows].add_(sh_out)
                 moe_red_all = self.moe_red_all_buf[:tot_moe_rows]
-                self.comm.all_reduce_bf16(moe_local_all, output=moe_red_all)
-                moe_red = moe_red_all[dp_lo : dp_lo + rows]
+                if self._gmm_mxfp4_enabled and self.dp_size == 2 and rows <= 48:
+                    self.tp_comm.all_reduce_bf16(moe_local_all, output=moe_red_all)
+                    moe_red = self.sub_red_buf[:rows]
+                    self.dp_comm.reduce_scatter_bf16(moe_red_all, output=moe_red)
+                else:
+                    self.comm.all_reduce_bf16(moe_local_all, output=moe_red_all)
+                    moe_red = moe_red_all[dp_lo : dp_lo + rows]
             else:
                 moe_local = self.sub_local_buf[:rows]
                 ascend_ops.dsv41_moe_forward(
