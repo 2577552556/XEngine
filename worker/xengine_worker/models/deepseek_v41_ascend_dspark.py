@@ -1047,7 +1047,12 @@ class DeepSeekV41AscendDSparkDrafter:
                 if can_aux_overlap_ffn:
                     assert runner._aux_ev_done is not None
                     torch.npu.current_stream(runner.device).wait_event(runner._aux_ev_done)
-                wt_mm = None if stage.mega_moe_b13_list is not None else 258
+                wt_mm = (
+                    296
+                    if runner._mega_mxfp4_enabled
+                    else (None if stage.mega_moe_b13_list is not None else 258)
+                )
+                mm_active_mask = None if runner._mega_mxfp4_enabled else sp_active_mask_i8
                 moe_slice, _ = runner._mega_moe_op(
                     x_norm_sp,
                     topk_ids_s,
@@ -1059,7 +1064,7 @@ class DeepSeekV41AscendDSparkDrafter:
                     l2_weights_sf=stage.mega_moe_w2_sc_i64_list,
                     l1_bias=stage.mega_moe_b13_list,
                     l2_bias=stage.mega_moe_b2_list,
-                    x_active_mask=sp_active_mask_i8,
+                    x_active_mask=mm_active_mask,
                     weight1_type=wt_mm,
                     weight2_type=wt_mm,
                     activation="swiglu",
@@ -1247,6 +1252,10 @@ class DeepSeekV41AscendDSparkDrafter:
                     experts_w2_i8=stage.experts_w2_i8,
                     experts_w2_i8_scale=stage.experts_w2_i8_scale,
                     experts_w2_i8_offset=stage.experts_w2_i8_offset,
+                    experts_w13_mxfp4_nz=stage.experts_w13_mxfp4_nz,
+                    experts_w13_mxfp4_sf=stage.experts_w13_mxfp4_sf,
+                    experts_w2_mxfp4_nz=stage.experts_w2_mxfp4_nz,
+                    experts_w2_mxfp4_sf=stage.experts_w2_mxfp4_sf,
                     top_k=stage.top_k,
                     route_scale=runner.routed_scaling_factor,
                     swiglu_limit=runner.swiglu_limit,
@@ -1281,6 +1290,10 @@ class DeepSeekV41AscendDSparkDrafter:
                     experts_w2_i8=stage.experts_w2_i8,
                     experts_w2_i8_scale=stage.experts_w2_i8_scale,
                     experts_w2_i8_offset=stage.experts_w2_i8_offset,
+                    experts_w13_mxfp4_nz=stage.experts_w13_mxfp4_nz,
+                    experts_w13_mxfp4_sf=stage.experts_w13_mxfp4_sf,
+                    experts_w2_mxfp4_nz=stage.experts_w2_mxfp4_nz,
+                    experts_w2_mxfp4_sf=stage.experts_w2_mxfp4_sf,
                     top_k=stage.top_k,
                     route_scale=runner.routed_scaling_factor,
                     swiglu_limit=runner.swiglu_limit,

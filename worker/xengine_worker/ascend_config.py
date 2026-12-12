@@ -311,6 +311,17 @@ def mega_moe_supports_shared_fusion(soc_version: str) -> bool:
     return str(soc_version).startswith("Ascend950")
 
 
+def mega_moe_uses_mxfp4(soc_version: str) -> bool:
+    """Return True on Ascend 950 (`arch35`) where `aclnnMegaMoe` runs native W4A8-MXFP4.
+
+    On Ascend 950 (`dav_3510`), CANN `MegaMoe` only supports `dispatch_quant_mode=4`
+    (MXFP) with FP8 E4M3 activations (`torch.float8_e4m3fn`), packed FP4 E2M1 weights
+    (`weight_type=296`, `FRACTAL_NZ`), E8M0 paired scales (`torch.float8_e8m0fnu`), and
+    `x_active_mask=None`.
+    """
+    return str(soc_version).startswith("Ascend950")
+
+
 def wrap_guarded_mega_moe(raw_fn: Callable[..., Any], *, soc_version: str) -> Callable[..., Any]:
     """Fail-closed guard blocking `MegaMoE` shared-expert fusion on non-`arch35` SoCs."""
     soc = str(soc_version)

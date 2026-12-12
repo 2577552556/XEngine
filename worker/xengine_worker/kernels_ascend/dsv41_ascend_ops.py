@@ -3331,6 +3331,16 @@ def mega_moe_supports_shared_fusion(soc_version: str | None = None) -> bool:
     return _supports_shared(soc)
 
 
+def mega_moe_uses_mxfp4(soc_version: str | None = None) -> bool:
+    """Return True on Ascend 950 (`arch35`) where `aclnnMegaMoe` uses native W4A8-MXFP4."""
+    from xengine_worker.ascend_config import (
+        mega_moe_uses_mxfp4 as _uses_mxfp4,
+    )
+
+    soc = _detect_soc_version() if soc_version is None else str(soc_version)
+    return _uses_mxfp4(soc)
+
+
 def _wrap_guarded_mega_moe(raw_fn: Any, *, soc_version: str | None = None) -> Any:
     from xengine_worker.ascend_config import wrap_guarded_mega_moe
 
@@ -4909,6 +4919,10 @@ def dsv41_moe_forward(
     experts_w2_i8: torch.Tensor | None = None,
     experts_w2_i8_scale: torch.Tensor | None = None,
     experts_w2_i8_offset: torch.Tensor | None = None,
+    experts_w13_mxfp4_nz: torch.Tensor | None = None,
+    experts_w13_mxfp4_sf: torch.Tensor | None = None,
+    experts_w2_mxfp4_nz: torch.Tensor | None = None,
+    experts_w2_mxfp4_sf: torch.Tensor | None = None,
     top_k: int,
     route_scale: float,
     swiglu_limit: float = 10.0,
@@ -4965,6 +4979,106 @@ def dsv41_moe_forward(
         local_mask = None
         local_topk_ids = topk_ids
         local_topk_w = topk_w
+
+    # Fast path -1: Native Ascend 950 W4A8-MXFP4 Hardware Cube npu_grouped_matmul.
+    # Keeps checkpoint MXFP4 weights directly in FRACTAL_NZ (~2x less HBM & bandwidth vs W8A8)
+    # and runs on any multi-NPU interconnect topology (including dual-socket 2x4 UB + SYS).
+    if (
+        experts_w13_mxfp4_nz is not None
+        and experts_w13_mxfp4_sf is not None
+        and experts_w2_mxfp4_nz is not None
+        and experts_w2_mxfp4_sf is not None
+        and x_norm.device.type == "npu"
+    ):
+        import torch_npu
+
+        n_total_exp = int(gate_bias_f32.shape[0])
+        ep_lo = int(expert_start_id) if use_ep_slice else 0
+        ep_hi = int(expert_end_id) if use_ep_slice else n_total_exp
+        expanded_x, expanded_row_idx, group_list, _ = torch_npu.npu_moe_init_routing_v2(
+            x_norm,
+            topk_ids,
+            active_num=rows * top_k,
+            expert_capacity=0,
+            expert_num=n_total_exp,
+            drop_pad_mode=0,
+            expert_tokens_num_type=1,
+            expert_tokens_num_flag=True,
+            active_expert_range=[ep_lo, ep_hi],
+            quant_mode=-1,
+            row_idx_type=0,
+        )
+        x_fp8, x_sf = torch_npu.npu_dynamic_mx_quant(
+            expanded_x, dst_type=torch.float8_e4m3fn
+        )
+        gu = torch_npu.npu_grouped_matmul(
+            x=[x_fp8],
+            weight=[experts_w13_mxfp4_nz],
+            scale=None,
+            antiquant_scale=[experts_w13_mxfp4_sf],
+            scale_dtype=None,
+            per_token_scale=[x_sf],
+            per_token_scale_dtype=torch_npu.float8_e8m0fnu,
+            split_item=2,
+            group_type=0,
+            group_list=group_list,
+            group_list_type=1,
+            x_dtype=torch.float8_e4m3fn,
+            weight_dtype=torch_npu.float4_e2m1fn_x2,
+            output_dtype=x_norm.dtype,
+        )[0]
+        inter = dsv41_swiglu_limited(gu, swiglu_limit=swiglu_limit)
+        inter_fp8, inter_sf = torch_npu.npu_dynamic_mx_quant(
+            inter, dst_type=torch.float8_e4m3fn
+        )
+        y_sorted = torch_npu.npu_grouped_matmul(
+            x=[inter_fp8],
+            weight=[experts_w2_mxfp4_nz],
+            scale=None,
+            antiquant_scale=[experts_w2_mxfp4_sf],
+            scale_dtype=None,
+            per_token_scale=[inter_sf],
+            per_token_scale_dtype=torch_npu.float8_e8m0fnu,
+            split_item=2,
+            group_type=0,
+            group_list=group_list,
+            group_list_type=1,
+            x_dtype=torch.float8_e4m3fn,
+            weight_dtype=torch_npu.float4_e2m1fn_x2,
+            output_dtype=x_norm.dtype,
+        )[0]
+        if use_ep_slice:
+            assert local_mask is not None
+            n_act = rows * top_k
+            if y_pad_buf is not None and int(y_pad_buf.shape[0]) >= n_act + 1:
+                y_pad = y_pad_buf[: n_act + 1]
+                y_pad[:n_act].copy_(y_sorted)
+                y_pad[n_act:].zero_()
+            else:
+                zero_row = torch.zeros(
+                    (1, hidden), dtype=y_sorted.dtype, device=y_sorted.device
+                )
+                y_pad = torch.cat((y_sorted, zero_row), dim=0)
+            safe_eri = torch.where(expanded_row_idx >= 0, expanded_row_idx, n_act)
+            y_sel = y_pad.index_select(0, safe_eri.to(torch.int64)).view(
+                rows, top_k, hidden
+            )
+            y_routed = (
+                (y_sel.float() * local_topk_w.float().unsqueeze(-1))
+                .sum(dim=1)
+                .to(x_norm.dtype)
+            )
+        else:
+            y_routed = torch_npu.npu_moe_token_unpermute(
+                y_sorted,
+                expanded_row_idx,
+                probs=topk_w.to(x_norm.dtype),
+            )
+        if run_shared:
+            torch.add(acc.to(x_norm.dtype), y_routed, out=out)
+        else:
+            out.copy_(y_routed)
+        return out
 
     # Fast path 0: Native CANN W8A16 Hardware Cube npu_grouped_matmul (16-die EP=16 / EP=2!)
     # Uses npu_moe_init_routing_v2(active_expert_range=[lo, hi]) + W8A16 Cube GMM + safe unpermute.
@@ -5348,3 +5462,64 @@ def pack_mega_moe_w4a8_expert(
     )
     sc_i64 = sc_f32.view(torch.int32).to(torch.int64).contiguous()
     return w_packed, sc_i64, bias_f32
+
+
+def pack_mega_moe_mxfp4_expert(
+    w_packed_u8: torch.Tensor, scale_u8: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack one `[N, K // 2]` MXFP4 weight + `[N, K // 32]` E8M0 scale for Ascend 950 `MegaMoe`.
+
+    Ascend 950 (`arch35`) `aclnnMegaMoe` (`dispatch_quant_mode=4`, `weight_type=296`)
+    consumes per-expert `FRACTAL_NZ` packed FP4 weights cast with
+    `customize_dtype=torch.float8_e4m3fn, input_dtype=torch_npu.float4_e2m1fn_x2` and
+    paired ND scales shaped `[N, K // 64, 2]` viewed as `torch.float8_e8m0fnu`.
+    """
+    import torch_npu
+
+    w_nz = torch_npu.npu_format_cast(
+        w_packed_u8.contiguous().clone(),
+        29,
+        customize_dtype=torch.float8_e4m3fn,
+        input_dtype=torch_npu.float4_e2m1fn_x2,
+    )
+    n_rows, k_groups = scale_u8.shape
+    if k_groups % 2 != 0:
+        scale_u8 = torch.nn.functional.pad(scale_u8, (0, 1), mode="constant", value=0)
+        k_groups += 1
+    sf_e8m0 = (
+        scale_u8.reshape(n_rows, k_groups // 2, 2)
+        .contiguous()
+        .clone()
+        .view(torch.float8_e8m0fnu)
+    )
+    return w_nz, sf_e8m0
+
+
+def pack_gmm_mxfp4_experts(
+    w_packed_u8: torch.Tensor, scale_u8: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack `[E, N, K // 2]` MXFP4 weights + `[E, N, K // 32]` E8M0 scales for Ascend 950 GMM.
+
+    Returns `(w_nz_t, sf_e8m0_t)` where `w_nz_t` is `FRACTAL_NZ` (`customize_dtype=fp8_e4m3fn`,
+    `input_dtype=float4_e2m1fn_x2`) transposed to `(E, K // 2, N)` and `sf_e8m0_t` is
+    paired `float8_e8m0fnu` transposed (non-contiguous view) to `(E, K // 64, N, 2)`.
+    """
+    import torch_npu
+
+    w_nz = torch_npu.npu_format_cast(
+        w_packed_u8.contiguous(),
+        29,
+        customize_dtype=torch.float8_e4m3fn,
+        input_dtype=torch_npu.float4_e2m1fn_x2,
+    ).transpose(1, 2)
+    e_cnt, n_rows, k_groups = scale_u8.shape
+    if k_groups % 2 != 0:
+        scale_u8 = torch.nn.functional.pad(scale_u8, (0, 1), mode="constant", value=0)
+        k_groups += 1
+    sf_e8m0 = (
+        scale_u8.reshape(e_cnt, n_rows, k_groups // 2, 2)
+        .contiguous()
+        .view(torch.float8_e8m0fnu)
+        .transpose(-3, -2)
+    )
+    return w_nz, sf_e8m0
