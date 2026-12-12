@@ -692,3 +692,31 @@ def test_live_op_dispatch_probe_and_no_aclnn_toggle_on_npu() -> None:
         assert d1.mega_moe is False
     finally:
         ops.set_ascend_no_aclnn_mode(prev)
+
+
+def test_detect_cann_version_and_aot_resolution_for_x86_ascend950pr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CANN version detection and AOT lookup work on x86_64 Ascend950PR hosts."""
+    from xengine_worker.kernels_ascend.aclrt_runtime import detect_cann_version
+
+    cann_root = tmp_path / "cann"
+    x86_dir = cann_root / "x86_64-linux"
+    x86_dir.mkdir(parents=True)
+    (x86_dir / "ascend_toolkit_install.info").write_text(
+        "package_name=Ascend-cann-toolkit\nversion=9.2.1\narch=x86_64\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(cann_root))
+    assert detect_cann_version() == "9.2.1"
+
+    prebuilt = tmp_path / "prebuilt"
+    prebuilt.mkdir()
+    so_950 = prebuilt / "libxengine_ascend_ops_Ascend950PR_957c_cann9.so"
+    so_950.write_bytes(b"elf")
+    resolved = resolve_aot_ops_library(
+        soc_version="Ascend950PR_957c",
+        cann_version="9.2.1",
+        prebuilt_dir=prebuilt,
+    )
+    assert resolved == so_950
