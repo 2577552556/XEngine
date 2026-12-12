@@ -2941,6 +2941,7 @@ def _find_cann_root() -> Path | None:
         os.environ.get("ASCEND_HOME_PATH", ""),
         "/usr/local/Ascend/cann",
         "/usr/local/Ascend/cann/aarch64-linux",
+        "/usr/local/Ascend/cann/x86_64-linux",
         "/usr/local/Ascend/ascend-toolkit/latest",
     ):
         if not cand:
@@ -2950,6 +2951,7 @@ def _find_cann_root() -> Path | None:
             (p / rel).is_file()
             for rel in (
                 "aarch64-linux/tikcpp/ascendc_kernel_cmake/ascendc.cmake",
+                "x86_64-linux/tikcpp/ascendc_kernel_cmake/ascendc.cmake",
                 "tikcpp/ascendc_kernel_cmake/ascendc.cmake",
                 "tools/tikcpp/ascendc_kernel_cmake/ascendc.cmake",
                 "compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake",

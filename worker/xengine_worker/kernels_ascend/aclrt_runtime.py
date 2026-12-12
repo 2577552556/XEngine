@@ -187,6 +187,9 @@ def detect_cann_version() -> str:
             "version.cfg",
             "aarch64-linux/ascend_toolkit_install.info",
             "aarch64-linux/ascend_cann_install.info",
+            "x86_64-linux/ascend_toolkit_install.info",
+            "x86_64-linux/ascend_cann_install.info",
+            "x86_64-linux/ascend_ops_install.info",
             "runtime/version.info",
         ):
             cfg = resolved / rel

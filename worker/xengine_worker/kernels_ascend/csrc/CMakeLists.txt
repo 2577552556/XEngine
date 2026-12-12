@@ -18,8 +18,12 @@ if(NOT ASCEND_CANN_PACKAGE_PATH)
     endif()
 endif()
 
-if(EXISTS "${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
+if(EXISTS "${ASCEND_CANN_PACKAGE_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
+    set(ASCENDC_CMAKE_DIR "${ASCEND_CANN_PACKAGE_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/tikcpp/ascendc_kernel_cmake")
+elseif(EXISTS "${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
     set(ASCENDC_CMAKE_DIR "${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/tikcpp/ascendc_kernel_cmake")
+elseif(EXISTS "${ASCEND_CANN_PACKAGE_PATH}/x86_64-linux/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
+    set(ASCENDC_CMAKE_DIR "${ASCEND_CANN_PACKAGE_PATH}/x86_64-linux/tikcpp/ascendc_kernel_cmake")
 elseif(EXISTS "${ASCEND_CANN_PACKAGE_PATH}/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
     set(ASCENDC_CMAKE_DIR "${ASCEND_CANN_PACKAGE_PATH}/tikcpp/ascendc_kernel_cmake")
 elseif(EXISTS "${ASCEND_CANN_PACKAGE_PATH}/tools/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
@@ -52,11 +56,15 @@ add_library(xengine_ascend_ops SHARED
 target_include_directories(xengine_ascend_ops PRIVATE
     ${CMAKE_BINARY_DIR}/include/xengine_dsv41_kernels
     ${ASCEND_CANN_PACKAGE_PATH}/include
+    ${ASCEND_CANN_PACKAGE_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/include
     ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/include
+    ${ASCEND_CANN_PACKAGE_PATH}/x86_64-linux/include
 )
 target_link_directories(xengine_ascend_ops PRIVATE
     ${ASCEND_CANN_PACKAGE_PATH}/lib64
+    ${ASCEND_CANN_PACKAGE_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/lib64
     ${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/lib64
+    ${ASCEND_CANN_PACKAGE_PATH}/x86_64-linux/lib64
 )
 target_link_libraries(xengine_ascend_ops PRIVATE
     xengine_dsv41_kernels
