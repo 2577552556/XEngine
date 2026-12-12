@@ -188,6 +188,17 @@ def test_mega_moe_shared_fusion_arch_guard() -> None:
     assert len(calls) == 2
 
 
+def test_mega_moe_uses_mxfp4_soc_detection() -> None:
+    """Verify native W4A8-MXFP4 MoE activates only on Ascend 950 (arch35) SoCs."""
+    from xengine_worker.ascend_config import mega_moe_uses_mxfp4
+
+    assert mega_moe_uses_mxfp4("Ascend910_9362") is False
+    assert mega_moe_uses_mxfp4("Ascend910_9392") is False
+    assert mega_moe_uses_mxfp4("Ascend910B4") is False
+    assert mega_moe_uses_mxfp4("Ascend950") is True
+    assert mega_moe_uses_mxfp4("Ascend950PR_957c") is True
+
+
 def test_ascend_backend_resolution_and_capability_matrix() -> None:
     cfg_ascend = WorkerRuntimeConfig.from_env({"XENGINE_BACKEND": "ascend"})
     assert cfg_ascend.is_ascend_backend() is True
