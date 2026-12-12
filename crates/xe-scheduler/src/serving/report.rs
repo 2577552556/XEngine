@@ -309,13 +309,11 @@ impl BenchmarkProvenance {
             "--query-gpu=driver_version,clocks.current.graphics,clocks.current.memory",
             "--format=csv,noheader,nounits",
         ];
-        let gpu_output = match Command::new("nvidia-smi").args(query_args).output() {
-            Ok(output) => Some(output),
-            Err(_) => match Command::new("ppu-smi").args(query_args).output() {
-                Ok(output) => Some(output),
-                Err(_) => None,
-            },
-        };
+        let gpu_output = Command::new("nvidia-smi")
+            .args(query_args)
+            .output()
+            .ok()
+            .or_else(|| Command::new("ppu-smi").args(query_args).output().ok());
         let Some(gpu_output) = gpu_output else {
             let npu_out = Command::new("npu-smi").arg("info").output()?;
             let npu_txt = String::from_utf8_lossy(&npu_out.stdout);
