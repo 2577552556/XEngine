@@ -453,7 +453,10 @@ def test_sm120_runtime_config_nebula_export_and_runner_dispatch(tmp_path) -> Non
         allow_calibrated_lossy=True,
     )
 
-    assert resolve_step_runner_spec("deepseek_v41", cfg) == ("sm120", "DeepSeekV41StepRunner")
+    assert resolve_step_runner_spec("deepseek_v41", cfg) == (
+        "sm120",
+        "DeepSeekV41Sm120StepRunner",
+    )
     assert resolve_step_runner_spec("qwen35_moe", cfg) == ("sm120", "Qwen35MoeStepRunner")
     sail_cfg = WorkerRuntimeConfig.from_env({"XENGINE_BACKEND": "sail"})
     assert resolve_step_runner_spec("deepseek_v41", sail_cfg) == (

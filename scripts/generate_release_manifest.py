@@ -8,7 +8,7 @@ Emits a deterministic `xengine.release_manifest.v1` JSON document binding:
   - Git provenance (commit SHA, dirty flag)
   - Rust workspace version, member crates, and `Cargo.lock` SHA256 + package count
   - Python `xengine-worker` version and declared dependencies (`worker/pyproject.toml`)
-  - Pinned vLLM compatibility version (`TESTED_VLLM_VERSION` from `vllm_compat.py`)
+  - Zero-vLLM runtime dependency declaration (`vllm_dependency`)
   - Container build files (`deploy/docker/Dockerfile.sm120`, `Dockerfile.sail`) SHA256
   - Supported capability matrix summary (`CAPABILITY_MATRIX` from `capabilities.py`)
   - Explicit third-party license & redistribution boundary registry
@@ -45,11 +45,6 @@ THIRD_PARTY_LICENSE_BOUNDARIES: tuple[dict[str, str], ...] = (
         "component": "Rust crates (Cargo.lock)",
         "license": "MIT / Apache-2.0 / BSD / ISC (per Cargo.lock)",
         "redistribution": "Audit transitive crate licenses via `cargo metadata` before binary release.",
-    },
-    {
-        "component": "vLLM (SM120 DeepSeek-V4.1 compat layer)",
-        "license": "Apache-2.0",
-        "redistribution": "Permitted under Apache-2.0; retain NOTICE and license files.",
     },
     {
         "component": "PyTorch / NumPy",
@@ -137,7 +132,6 @@ def generate_release_manifest(repo_root: Path) -> dict[str, Any]:
         sys.path.insert(0, worker_root)
 
     from xengine_worker.capabilities import CAPABILITY_MATRIX
-    from xengine_worker.vllm_compat import TESTED_VLLM_VERSION, VLLM_DEPENDENCY_INVENTORY
 
     dockerfiles: dict[str, str] = {}
     for rel in (
@@ -201,9 +195,11 @@ def generate_release_manifest(repo_root: Path) -> dict[str, Any]:
             "dependencies": worker_deps,
             "version_matches_rust_workspace": worker_version == ws_version,
         },
-        "vllm_compat": {
-            "tested_vllm_version": TESTED_VLLM_VERSION,
-            "inventory_symbol_count": len(VLLM_DEPENDENCY_INVENTORY),
+        "vllm_dependency": {
+            "requires_vllm": any(c.requires_vllm for c in CAPABILITY_MATRIX),
+            "runners_requiring_vllm": [
+                c.runner_class for c in CAPABILITY_MATRIX if c.requires_vllm
+            ],
         },
         "capability_matrix": [
             {
@@ -238,7 +234,7 @@ def verify_manifest_matches(repo_root: Path, expected_path: Path) -> list[str]:
     for section in (
         "rust_workspace",
         "python_worker",
-        "vllm_compat",
+        "vllm_dependency",
         "capability_matrix",
         "bundled_policies",
         "dockerfiles_sha256",

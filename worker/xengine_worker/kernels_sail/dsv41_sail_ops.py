@@ -31,10 +31,9 @@ def is_flash_mla_available() -> bool:
     global _HAS_FLASH_MLA
     if _HAS_FLASH_MLA is None:
         try:
-            import vllm
             from flash_mla import flash_mla_sparse_fwd
 
-            _HAS_FLASH_MLA = bool(vllm is not None and callable(flash_mla_sparse_fwd))
+            _HAS_FLASH_MLA = bool(callable(flash_mla_sparse_fwd))
         except BaseException:
             _HAS_FLASH_MLA = False
     return _HAS_FLASH_MLA

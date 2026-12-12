@@ -20,13 +20,6 @@ from xengine_worker.capabilities import (
 )
 from xengine_worker.env_config import WorkerRuntimeConfig
 from xengine_worker.models import SUPPORTED_MODEL_BACKENDS, resolve_step_runner_spec
-from xengine_worker.vllm_compat import (
-    TESTED_VLLM_VERSION,
-    VLLM_DEPENDENCY_INVENTORY,
-    VllmCompatError,
-    probe_vllm_runtime,
-    require_vllm_symbol,
-)
 
 
 def test_supported_model_backends_matches_capability_matrix() -> None:
@@ -36,7 +29,9 @@ def test_supported_model_backends_matches_capability_matrix() -> None:
         for mt in cap.model_types
     }
     assert SUPPORTED_MODEL_BACKENDS == expected
-    assert lookup_capability("sm120", "deepseek_v41").requires_vllm is True
+    assert all(not cap.requires_vllm for cap in CAPABILITY_MATRIX)
+    assert lookup_capability("sm120", "deepseek_v41").requires_vllm is False
+    assert lookup_capability("sm120", "deepseek_v41").runner_class == "DeepSeekV41Sm120StepRunner"
     assert lookup_capability("sm120", "qwen35_moe").requires_vllm is False
     assert lookup_capability("sm120", "qwen4_moe").requires_vllm is False
     assert lookup_capability("sm120", "qwen4_moe").runner_class == "Qwen4StepRunner"
@@ -167,18 +162,30 @@ def test_startup_diagnostics_validates_config_topology_and_vllm_requirement(
     assert not diag_bad_spec.ok
     assert any("spec_method='dspark'" in err for err in diag_bad_spec.errors)
 
-    # 4. DeepSeek-V4.1 SM120 requires vllm==0.31.0; when absent in CPU CI, preflight fails clearly.
+    # 4. DeepSeek-V4.1 SM120 is now standalone (requires_vllm=False): passes preflight
+    #    without vllm installed, and emits `vllm=not-required` without touching vllm.
     dsv_diag = run_startup_diagnostics(
         model_type="deepseek_v41",
         backend="sm120",
         world_size=8,
-        pp_size=2,
-        spec_method="dspark",
+        pp_size=1,
+        spec_method="none",
+        page_block_tokens=128,
     )
-    probe = probe_vllm_runtime()
-    if not probe.installed:
-        assert not dsv_diag.ok
-        assert any(f"vllm=={TESTED_VLLM_VERSION}" in err for err in dsv_diag.errors)
+    assert dsv_diag.ok, dsv_diag.format_report()
+    assert dsv_diag.runner_class == "DeepSeekV41Sm120StepRunner"
+    assert "vllm=not-required" in dsv_diag.format_report()
+
+    # Unsupported PP=2 on native zero-vLLM SM120 DeepSeek-V4.1 is explicitly rejected.
+    dsv_bad_pp = run_startup_diagnostics(
+        model_type="deepseek_v41",
+        backend="sm120",
+        world_size=8,
+        pp_size=2,
+        spec_method="none",
+    )
+    assert not dsv_bad_pp.ok
+    assert any("pp_size=2" in err for err in dsv_bad_pp.errors)
 
     # 5. CLI entrypoint returns 0 on valid standalone config and 1 on invalid combination.
     assert (
@@ -206,12 +213,6 @@ def test_startup_diagnostics_validates_config_topology_and_vllm_requirement(
         )
         == 1
     )
-
-
-def test_vllm_compat_inventory_and_missing_symbol_error() -> None:
-    assert len(VLLM_DEPENDENCY_INVENTORY) >= 5
-    with pytest.raises(VllmCompatError, match="vllm"):
-        require_vllm_symbol("vllm._nonexistent_module_for_test", "MissingSymbol")
 
 
 def test_support_matrix_doc_matches_capability_matrix_and_runners() -> None:
@@ -251,7 +252,7 @@ def test_support_matrix_doc_matches_capability_matrix_and_runners() -> None:
     assert q35.supported_world_sizes == (8,)
     assert q35.required_page_block_tokens == 16
 
-    # Guard DeepSeekV41StepRunner world_size parity with runner check `(4, 8)`.
+    # Guard DeepSeekV41Sm120StepRunner world_size parity with runner check `(4, 8)`.
     dsv = lookup_capability("sm120", "deepseek_v41")
     assert dsv.supported_world_sizes == (4, 8)
     assert dsv.required_page_block_tokens == 128

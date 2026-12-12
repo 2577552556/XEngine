@@ -359,7 +359,7 @@ def test_sm120_runners_wire_exec_auditor_lifecycle_and_routes():
     import ast
 
     models_dir = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
-    for filename in ("deepseek_v41.py", "qwen35_moe.py"):
+    for filename in ("deepseek_v41_sm120.py", "qwen35_moe.py"):
         src = (models_dir / filename).read_text(encoding="utf-8")
         tree = ast.parse(src, filename=filename)
         assert "ExecutionPathAuditor" in src, f"{filename} must initialize ExecutionPathAuditor"

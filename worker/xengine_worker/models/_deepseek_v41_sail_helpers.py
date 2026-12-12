@@ -207,6 +207,22 @@ class _SwaPagePool:
         safe = np.clip(mla_vbs, 0, len(self._fwd) - 1)
         return self._fwd[safe]
 
+    def invalidate_mla_pages(self, mla_vbs: list[int] | np.ndarray) -> None:
+        """Drop stale SWA mappings for MLA pages newly reloaded by SWA-skipped DRAM H2D."""
+        changed = False
+        for raw_vb in mla_vbs:
+            vb = int(raw_vb)
+            if 0 < vb < self.mla_dummy_vb:
+                phys = int(self._fwd[vb])
+                if phys > 0:
+                    self._fwd[vb] = 0
+                    self._rev[phys] = 0
+                    self._lru.pop(vb, None)
+                    self._free.append(phys)
+                    changed = True
+        if changed:
+            self.epoch += 1
+
     def map_active_windows(
         self,
         active_mla_pt: np.ndarray,

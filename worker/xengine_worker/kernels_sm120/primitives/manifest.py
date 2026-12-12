@@ -53,7 +53,7 @@ REGISTERED_PRIMITIVES: dict[str, dict[str, str]] = {
     },
     "hc4.mhc_sinkhorn": {
         "ring0_math_sha256": "35c61dedbda54ed23ec8ea08e92bca99b9ff8f74fe241de7c915b9d656ce5e05",
-        "entrypoint": "xengine_worker.kernels_sm120.b12x_dsv41:sm120_mhc_post_collapse_rmsnorm",
+        "entrypoint": "xengine_worker.kernels_sm120.dsv41_native_ops:mhc_mixes_sinkhorn_sm120",
     },
     "hc4.qwen_lowrank_gated": {
         "ring0_math_sha256": "3d48f3dc43ab12e66382a74919ef17293d40efc464e84b3bea82c9e477357d41",
