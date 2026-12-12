@@ -5067,10 +5067,24 @@ def dsv41_moe_forward(
             weight_dtype=torch_npu.float4_e2m1fn_x2,
             output_dtype=x_norm.dtype,
         )[0]
-        inter = dsv41_swiglu_limited(gu, swiglu_limit=swiglu_limit)
-        inter_fp8, inter_sf = torch_npu.npu_dynamic_mx_quant(
-            inter, dst_type=torch.float8_e4m3fn
-        )
+        if swiglu_limit > 0.0 and hasattr(torch_npu, "npu_swiglu_mx_quant"):
+            inter_fp8, inter_sf = torch_npu.npu_swiglu_mx_quant(
+                gu,
+                group_index=group_list,
+                group_mode=0,
+                activate_dim=-1,
+                activate_left=True,
+                swiglu_mode=2,
+                clamp_limit=float(swiglu_limit),
+                glu_alpha=1.0,
+                glu_bias=0.0,
+                dst_type=torch.float8_e4m3fn,
+            )
+        else:
+            inter = dsv41_swiglu_limited(gu, swiglu_limit=swiglu_limit)
+            inter_fp8, inter_sf = torch_npu.npu_dynamic_mx_quant(
+                inter, dst_type=torch.float8_e4m3fn
+            )
         y_sorted = torch_npu.npu_grouped_matmul(
             x=[inter_fp8],
             weight=[experts_w2_mxfp4_nz],
