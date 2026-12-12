@@ -349,7 +349,7 @@ class DeepSeekV41AscendDSparkDrafter:
 
         pos_i32 = self.draft_positions_npu[:rows]
         use_ascendc = runner.ascend_cfg.enable_ascendc_ops
-        attn_backend = runner.ascend_cfg.sparse_attn_backend
+        attn_backend = runner._sparse_attn_backend
         moe_backend = runner.ascend_cfg.moe_backend
         kv_2d = runner.kv_arena.view(-1, runner.head_dim)
         zero_i32 = torch.zeros((), dtype=torch.int32, device=runner.device)
