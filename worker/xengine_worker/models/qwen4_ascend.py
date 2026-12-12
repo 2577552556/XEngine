@@ -3746,6 +3746,48 @@ class Qwen4AscendStepRunner:
     def signal_abort(self) -> None:
         return None
 
+    def recapture_graphs(self) -> list[str]:
+        """Drop and recapture Ascend NPUGraphs with a fresh NPU graph pool handle."""
+        if not self.enable_npugraph:
+            return []
+        torch.npu.synchronize(self.device)
+        if dist.is_initialized():
+            dist.barrier()
+        self.decode_graphs.clear()
+        self.verify_graphs.clear()
+        self.longctx_decode_graphs.clear()
+        self.longctx_verify_graphs.clear()
+        self.decode_fia_tasks.clear()
+        self.verify_fia_tasks.clear()
+        self.longctx_decode_fia_tasks.clear()
+        self.longctx_verify_fia_tasks.clear()
+        if self.mtp_drafter is not None:
+            for attr in ("mtp_full_graphs", "longctx_mtp_full_graphs"):
+                gdict = getattr(self.mtp_drafter, attr, None)
+                if isinstance(gdict, dict):
+                    gdict.clear()
+        gc.collect()
+        torch.npu.empty_cache()
+        # Freeing all NPUGraphs drops the C++ pool refcount to 0; allocate a fresh pool handle
+        # before re-capturing to avoid NPUCachingAllocator `use_count > 0` assertions.
+        self.graph_pool = torch.npu.graph_pool_handle()
+        self._capture_decode_graphs()
+        if self.mtp_drafter is not None:
+            self._capture_verify_graphs()
+            self.mtp_drafter.capture_graphs()
+        if dist.is_initialized():
+            dist.barrier()
+        stages: list[str] = []
+        if self.decode_graphs:
+            stages.append("decode")
+        if self.longctx_decode_graphs:
+            stages.append("longctx_decode")
+        if self.verify_graphs:
+            stages.append("verify")
+        if self.mtp_drafter is not None:
+            stages.append("mtp")
+        return stages
+
     def close(self, *, abort: bool = False) -> None:
         if self._closed:
             return

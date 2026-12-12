@@ -244,7 +244,8 @@ pub struct OnlineMetrics {
 impl OnlineMetrics {
     pub fn record_step_roofline(&self, sample: StepRooflineSample) {
         let dur_us = (sample.step_ms.max(0.0) * 1_000.0) as u64;
-        self.step_duration_micros.fetch_add(dur_us, Ordering::Relaxed);
+        self.step_duration_micros
+            .fetch_add(dur_us, Ordering::Relaxed);
         if sample.is_decode {
             self.step_decode_count.fetch_add(1, Ordering::Relaxed);
             self.step_decode_tokens
@@ -330,6 +331,12 @@ struct OnlineState {
     harvest_scratch: Vec<HarvestedOutput>,
 }
 
+struct PendingHotReload {
+    manifest_path: String,
+    flush_prefix_cache: bool,
+    reply: SyncSender<std::result::Result<(), String>>,
+}
+
 enum LoopCommand {
     Submit(
         SubmitRequest,
@@ -338,6 +345,11 @@ enum LoopCommand {
     Cancel(u64),
     CompleteStop(u64),
     Drain,
+    HotReload {
+        manifest_path: String,
+        flush_prefix_cache: bool,
+        reply: SyncSender<std::result::Result<(), String>>,
+    },
     Shutdown,
 }
 
@@ -453,6 +465,38 @@ impl ServeLoopHandle {
         if let Ok(guard) = self.tx.lock() {
             let _ = guard.try_send(LoopCommand::Drain);
         }
+    }
+
+    /// Execute a weight-resident worker hot-reload manifest across all ranks once active
+    /// in-flight sequences have drained cleanly at a step boundary.
+    pub fn hot_reload(
+        &self,
+        manifest_path: String,
+        flush_prefix_cache: bool,
+    ) -> std::result::Result<(), String> {
+        let cur_state = self.state();
+        if cur_state != EngineState::Ready {
+            return Err(format!(
+                "engine is not ready for hot reload ({cur_state:?})"
+            ));
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        {
+            let guard = self
+                .tx
+                .lock()
+                .map_err(|_| "serve loop command channel poisoned".to_owned())?;
+            guard
+                .try_send(LoopCommand::HotReload {
+                    manifest_path,
+                    flush_prefix_cache,
+                    reply: reply_tx,
+                })
+                .map_err(|err| format!("failed to enqueue hot reload: {err}"))?;
+        }
+        reply_rx
+            .recv()
+            .unwrap_or_else(|_| Err("serve loop exited before completing hot reload".to_owned()))
     }
 
     /// Stop the loop thread (cancelling any remaining requests) and tear down the engine.
@@ -582,6 +626,8 @@ fn run_loop(
     let mut draining = EngineState::from_u8(state.load(Ordering::Acquire)) == EngineState::Draining;
     let mut shutting_down = false;
     let mut fault: Option<String> = None;
+    let mut pending_hot_reloads: VecDeque<PendingHotReload> = VecDeque::new();
+    let mut held_waiting: VecDeque<PendingRequest> = VecDeque::new();
 
     loop {
         loop {
@@ -634,6 +680,24 @@ fn run_loop(
                 Ok(LoopCommand::Drain) => {
                     draining = true;
                 }
+                Ok(LoopCommand::HotReload {
+                    manifest_path,
+                    flush_prefix_cache,
+                    reply,
+                }) => {
+                    if draining || shutting_down {
+                        let _ = reply.send(Err("engine is draining or shutting down".to_owned()));
+                    } else {
+                        pending_hot_reloads.push_back(PendingHotReload {
+                            manifest_path,
+                            flush_prefix_cache,
+                            reply,
+                        });
+                        while let Some(req) = online.waiting.pop_front() {
+                            held_waiting.push_back(req);
+                        }
+                    }
+                }
                 Ok(LoopCommand::Shutdown) => {
                     draining = true;
                     shutting_down = true;
@@ -648,6 +712,12 @@ fn run_loop(
         }
 
         if shutting_down {
+            while let Some(item) = pending_hot_reloads.pop_front() {
+                let _ = item.reply.send(Err("engine shutting down".to_owned()));
+            }
+            while let Some(req) = held_waiting.pop_front() {
+                online.waiting.push_back(req);
+            }
             // Drain deadline reached or process exiting: cancel all remaining queued/active work.
             for req in &online.waiting {
                 online.cancelled.insert(req.request_id as u64);
@@ -683,6 +753,45 @@ fn run_loop(
             && online.waiting.is_empty()
         {
             break;
+        }
+
+        if !pending_hot_reloads.is_empty() {
+            while let Some(req) = online.waiting.pop_front() {
+                held_waiting.push_back(req);
+            }
+            if online.published_ahead.is_none() && online.active.is_empty() {
+                online.pre_staged = None;
+                while let Some(item) = pending_hot_reloads.pop_front() {
+                    match engine
+                        .execute_reload_forward(&item.manifest_path, item.flush_prefix_cache)
+                    {
+                        Ok(()) => {
+                            let _ = item.reply.send(Ok(()));
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            let _ = item.reply.send(Err(msg.clone()));
+                            if engine.coordinator.check_workers_healthy().is_err() {
+                                fault = Some(msg);
+                                break;
+                            }
+                        }
+                    }
+                }
+                while let Some(req) = held_waiting.pop_back() {
+                    online.waiting.push_front(req);
+                }
+                if fault.is_some() {
+                    while let Some(item) = pending_hot_reloads.pop_front() {
+                        let _ = item
+                            .reply
+                            .send(Err("engine faulted during hot reload".to_owned()));
+                    }
+                    break;
+                }
+                update_gauges(&engine, &online, &metrics);
+                continue;
+            }
         }
 
         if online.published_ahead.is_none() && online.active.is_empty() && online.waiting.is_empty()
@@ -1446,7 +1555,9 @@ fn online_step(
         let mut decode_seqs = 0u32;
         for seq in &online.active {
             if seq.computed_prompt_tokens < seq.prefilled_tokens {
-                let delta = seq.prefilled_tokens.saturating_sub(seq.computed_prompt_tokens);
+                let delta = seq
+                    .prefilled_tokens
+                    .saturating_sub(seq.computed_prompt_tokens);
                 uncached_tokens = uncached_tokens.saturating_add(delta as u32);
                 cached_tokens = cached_tokens.saturating_add(seq.computed_prompt_tokens as u32);
             } else if seq.prefilled_tokens == seq.prompt_tokens.len() {
@@ -1805,6 +1916,34 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                         }
                         Ok(LoopCommand::Drain) => {
                             draining = true;
+                        }
+                        Ok(LoopCommand::HotReload {
+                            manifest_path,
+                            flush_prefix_cache: _,
+                            reply,
+                        }) => {
+                            if draining || shutting_down {
+                                let _ = reply.send(Err("mock engine is draining".to_owned()));
+                            } else {
+                                let res = std::fs::read_to_string(&manifest_path)
+                                    .map_err(|err| err.to_string())
+                                    .and_then(|raw| {
+                                        let marker = "\"status_path\":\"";
+                                        if let Some(pos) = raw.find(marker) {
+                                            let tail = &raw[pos + marker.len()..];
+                                            if let Some(end) = tail.find('"') {
+                                                let status_path = &tail[..end];
+                                                std::fs::write(
+                                                    status_path,
+                                                    r#"{"ok":true,"mock":true}"#,
+                                                )
+                                                .map_err(|err| err.to_string())?;
+                                            }
+                                        }
+                                        Ok(())
+                                    });
+                                let _ = reply.send(res);
+                            }
                         }
                         Ok(LoopCommand::Shutdown) => {
                             draining = true;

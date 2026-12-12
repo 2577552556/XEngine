@@ -63,6 +63,7 @@ fn test_state(phase: EngineState, handle: Option<ServeLoopHandle>) -> Arc<AppSta
         handle: Mutex::new(handle),
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
+        enable_hot_reload: false,
         allow_remote_metrics: true,
         tokenizer: test_tokenizer(),
         served_model_name: "xengine-test".to_owned(),
@@ -573,8 +574,9 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
     // Resident vision tower (non-SAIL generic default, e.g. Ascend/SM120 Qwen4): reserve 1/12
     // of the default KV pool so high-concurrency text traffic keeps text-only HBM headroom.
     // Calibrated on 8-die Ascend 910C Qwen3.8-Flash-Next TP=8 (49,152 OOM at c32, 45,056 fits).
-    let qwen4_vis_dir =
-        TempModelDir(std::env::temp_dir().join(format!("xengine_qwen4_vis_{}", std::process::id())));
+    let qwen4_vis_dir = TempModelDir(
+        std::env::temp_dir().join(format!("xengine_qwen4_vis_{}", std::process::id())),
+    );
     std::fs::create_dir_all(&qwen4_vis_dir.0).expect("qwen4 vision temp dir");
     std::fs::write(
         qwen4_vis_dir.0.join("config.json"),
@@ -752,6 +754,7 @@ async fn startup_publication_and_drain_during_starting_plus_early_stream_fault()
         handle: Mutex::new(None),
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
+        enable_hot_reload: false,
         allow_remote_metrics: true,
         tokenizer: test_tokenizer(),
         served_model_name: "xengine-test".to_owned(),
@@ -1103,6 +1106,7 @@ async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
         handle: Mutex::new(Some(handle.clone())),
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
+        enable_hot_reload: false,
         allow_remote_metrics: true,
         tokenizer: test_tokenizer(),
         served_model_name: "xengine-test".to_owned(),
@@ -1294,6 +1298,7 @@ fn metrics_exposes_spec_decode_three_state_contract() {
         handle: Mutex::new(Some(handle.clone())),
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
+        enable_hot_reload: false,
         allow_remote_metrics: true,
         tokenizer: test_tokenizer(),
         served_model_name: "xengine-test".to_owned(),
@@ -1453,6 +1458,7 @@ async fn bearer_auth_protects_v1_admin_and_metrics_while_keeping_probes_open() {
         handle: Mutex::new(Some(handle.clone())),
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: Some(SecretToken::new("sk-top-secret".to_owned())),
+        enable_hot_reload: false,
         allow_remote_metrics: false,
         tokenizer: test_tokenizer(),
         served_model_name: "xengine-test".to_owned(),
@@ -1603,6 +1609,7 @@ async fn separate_admin_port_and_remote_peer_guard_block_unauthenticated_lan_dra
         handle: Mutex::new(Some(handle.clone())),
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
+        enable_hot_reload: false,
         allow_remote_metrics: false,
         tokenizer: test_tokenizer(),
         served_model_name: "xengine-test".to_owned(),
@@ -1683,6 +1690,7 @@ async fn separate_admin_port_and_remote_peer_guard_block_unauthenticated_lan_dra
         handle: Mutex::new(Some(handle.clone())),
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: Some(SecretToken::new("sk-admin-key".to_owned())),
+        enable_hot_reload: false,
         allow_remote_metrics: true,
         tokenizer: test_tokenizer(),
         served_model_name: "xengine-test".to_owned(),
@@ -2075,6 +2083,7 @@ async fn tool_calling_non_streaming_and_streaming_deepseek_dsml() {
         handle: Mutex::new(Some(handle.clone())),
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
+        enable_hot_reload: false,
         allow_remote_metrics: true,
         tokenizer: tok,
         served_model_name: "xengine-test".to_owned(),
@@ -2234,6 +2243,7 @@ fn json_test_state(handle: ServeLoopHandle) -> Arc<AppState> {
         handle: Mutex::new(Some(handle)),
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
+        enable_hot_reload: false,
         allow_remote_metrics: true,
         tokenizer,
         served_model_name: "xengine-json-test".to_owned(),
@@ -3166,6 +3176,7 @@ fn vision_test_state(
         handle: Mutex::new(handle),
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
+        enable_hot_reload: false,
         allow_remote_metrics: true,
         tokenizer,
         served_model_name: "xengine-mm-test".to_owned(),
@@ -3442,11 +3453,10 @@ async fn admin_pd_role_monotonic_epoch_drain_and_metrics_work() {
 
     // 2. Switch mixed -> decode at epoch 1.
     let to_d = json!({"role": "decode", "epoch": 1}).to_string();
-    let (st1, _, b1) = tokio::task::spawn_blocking(move || {
-        http(addr, "POST", "/admin/pd-role", Some(&to_d), &[])
-    })
-    .await
-    .expect("join");
+    let (st1, _, b1) =
+        tokio::task::spawn_blocking(move || http(addr, "POST", "/admin/pd-role", Some(&to_d), &[]))
+            .await
+            .expect("join");
     assert_eq!(st1, 200, "decode switch failed: {b1}");
     let v1: Value = serde_json::from_str(&b1).expect("json");
     assert_eq!(v1["role"], "decode");
@@ -3456,11 +3466,10 @@ async fn admin_pd_role_monotonic_epoch_drain_and_metrics_work() {
 
     // 3. Switch decode -> prefill at epoch 2 enters non-destructive drain while staying Ready.
     let to_p = json!({"role": "prefill", "epoch": 2, "drain_timeout_secs": 30}).to_string();
-    let (st2, _, b2) = tokio::task::spawn_blocking(move || {
-        http(addr, "POST", "/admin/pd-role", Some(&to_p), &[])
-    })
-    .await
-    .expect("join");
+    let (st2, _, b2) =
+        tokio::task::spawn_blocking(move || http(addr, "POST", "/admin/pd-role", Some(&to_p), &[]))
+            .await
+            .expect("join");
     assert_eq!(st2, 200, "d->p switch failed: {b2}");
     let v2: Value = serde_json::from_str(&b2).expect("json");
     assert_eq!(v2["role"], "prefill");
@@ -3496,11 +3505,10 @@ async fn admin_pd_role_monotonic_epoch_drain_and_metrics_work() {
 
     // 5. Complete drain at epoch 2 clears draining_decode and updates /metrics.
     let fin = json!({"role": "prefill", "epoch": 2, "finish_drain": true}).to_string();
-    let (st4, _, b4) = tokio::task::spawn_blocking(move || {
-        http(addr, "POST", "/admin/pd-role", Some(&fin), &[])
-    })
-    .await
-    .expect("join");
+    let (st4, _, b4) =
+        tokio::task::spawn_blocking(move || http(addr, "POST", "/admin/pd-role", Some(&fin), &[]))
+            .await
+            .expect("join");
     assert_eq!(st4, 200, "finish_drain failed: {b4}");
     let v4: Value = serde_json::from_str(&b4).expect("json");
     assert_eq!(v4["draining_decode"], false);
@@ -3542,4 +3550,116 @@ fn cli_parses_node_scoped_ep_flags_and_rejects_invalid_scope() {
     ];
     assert!(ServeArgs::parse_with_env(&bad, None, None).is_err());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_hot_reload_defaults_false_and_parses_enable_flag() {
+    let dir = std::env::temp_dir().join(format!("xengine_hr_cli_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let base: Vec<String> = vec!["--model-dir".into(), dir.to_string_lossy().into_owned()];
+    let defaults = ServeArgs::parse_with_env(&base, None, None).expect("default args");
+    assert!(!defaults.enable_hot_reload);
+
+    let enabled_argv: Vec<String> = vec![
+        "--model-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--enable-hot-reload".into(),
+    ];
+    let enabled = ServeArgs::parse_with_env(&enabled_argv, None, None).expect("enabled args");
+    assert!(enabled.enable_hot_reload);
+
+    let disabled_argv: Vec<String> = vec![
+        "--model-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--enable-hot-reload".into(),
+        "--no-enable-hot-reload".into(),
+    ];
+    let disabled = ServeArgs::parse_with_env(&disabled_argv, None, None).expect("disabled args");
+    assert!(!disabled.enable_hot_reload);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_hot_reload_enforces_opt_in_validation_and_roundtrip() {
+    // 1) Disabled by default -> HTTP 403 hot_reload_disabled.
+    let disabled_handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+    let disabled_addr = spawn_server(test_state(
+        EngineState::Ready,
+        Some(disabled_handle.clone()),
+    ))
+    .await;
+    let (st_off, _, body_off) = tokio::task::spawn_blocking(move || {
+        http(
+            disabled_addr,
+            "POST",
+            "/admin/hot-reload",
+            Some(r#"{"action":"ping"}"#),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(st_off, 403, "expected 403 when disabled: {body_off}");
+    assert!(body_off.contains("hot_reload_disabled"), "{body_off}");
+    disabled_handle.shutdown();
+    let _ = disabled_handle.join(Duration::from_secs(2));
+
+    // 2) Enabled -> rejects invalid action (400) and succeeds on ping (200) via ServeLoop.
+    let enabled_handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+    enabled_handle.set_state(EngineState::Ready);
+    let state = Arc::new(AppState {
+        phase: enabled_handle.state_arc(),
+        handle: Mutex::new(Some(enabled_handle.clone())),
+        shutdown_requested: Arc::new(AtomicBool::new(false)),
+        api_key: None,
+        enable_hot_reload: true,
+        allow_remote_metrics: true,
+        tokenizer: test_tokenizer(),
+        served_model_name: "xengine-hr-test".to_owned(),
+        tokenizer_mode: "auto".to_owned(),
+        enable_prefix_caching: true,
+        speculative_enabled: false,
+        max_model_len: 4096,
+        page_block_tokens: 16,
+        max_pages_per_seq: 256,
+        num_kv_pages: 4096,
+        created_at: 0,
+        started: Instant::now(),
+        request_counter: AtomicU64::new(0),
+        kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        retention: KvRetentionTable::new_shared(),
+        pd_role: Mutex::new(PdRoleState::default()),
+    });
+    let enabled_addr = spawn_server(state).await;
+
+    let (st_bad, _, body_bad) = tokio::task::spawn_blocking(move || {
+        http(
+            enabled_addr,
+            "POST",
+            "/admin/hot-reload",
+            Some(r#"{"action":"drop_database"}"#),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(st_bad, 400, "invalid action must be 400: {body_bad}");
+    assert!(body_bad.contains("invalid_action"), "{body_bad}");
+
+    let (st_ok, _, body_ok) = tokio::task::spawn_blocking(move || {
+        http(
+            enabled_addr,
+            "POST",
+            "/admin/hot-reload",
+            Some(r#"{"action":"ping","flush_prefix_cache":true}"#),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(st_ok, 200, "ping hot reload must succeed: {body_ok}");
+    assert!(body_ok.contains("\"ok\":true"), "{body_ok}");
+
+    enabled_handle.shutdown();
+    let _ = enabled_handle.join(Duration::from_secs(2));
 }

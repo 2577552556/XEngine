@@ -8611,6 +8611,34 @@ class DeepSeekV41AscendStepRunner:
         )
         return completed_pages
 
+    def recapture_graphs(self) -> list[str]:
+        """Drop and recapture Ascend NPUGraphs in place without reloading model weights."""
+        if not self.enable_npugraph:
+            return []
+        torch.npu.synchronize(self.device)
+        if dist.is_initialized():
+            dist.barrier()
+        self.decode_graphs.clear()
+        self.decode_graphs_by_tier.clear()
+        self.verify_graphs_by_tier.clear()
+        self.prefill_graphs_by_spec.clear()
+        self.mixed_graphs_by_spec.clear()
+        if self.dspark_drafter is not None:
+            self.dspark_drafter.draft_graphs.clear()
+        gc.collect()
+        torch.npu.empty_cache()
+        self._capture_decode_graphs()
+        if dist.is_initialized():
+            dist.barrier()
+        stages: list[str] = []
+        if self.decode_graphs or self.decode_graphs_by_tier:
+            stages.append("decode")
+        if self.verify_graphs_by_tier:
+            stages.append("verify")
+        if self.dspark_drafter is not None and self.dspark_drafter.draft_graphs:
+            stages.append("dspark")
+        return stages
+
     def close(self, *, abort: bool = False) -> None:
         if self._closed:
             return

@@ -11,6 +11,7 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --port PORT                    Bind port (default: 43537)\n\
   --api-key TOKEN                Optional Bearer token for /v1/*, /admin/* & /metrics (or XENGINE_API_KEY)\n\
   --admin-port PORT              Optional loopback-only port (127.0.0.1:PORT) for /admin/* & /metrics\n\
+  --enable-hot-reload            Enable POST /admin/hot-reload weight-resident worker code reload (default: disabled)\n\
   --allow-remote-metrics         Allow unauthenticated non-loopback GET /metrics (default: enabled)\n\
   --no-allow-remote-metrics      Restrict unauthenticated GET /metrics to loopback (or XENGINE_ALLOW_REMOTE_METRICS=0)\n\
   --world-size N                 GPU TP workers, 1..=16 (default: 8)\n\
@@ -86,6 +87,7 @@ pub struct ServeArgs {
     pub port: u16,
     pub api_key: Option<SecretToken>,
     pub admin_port: Option<u16>,
+    pub enable_hot_reload: bool,
     pub allow_remote_metrics: bool,
     pub world_size: u32,
     pub gpu_memory_utilization: f64,
@@ -211,6 +213,8 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--spec-mixed-prefill",
         "--disable-vision",
         "--no-disable-vision",
+        "--enable-hot-reload",
+        "--no-enable-hot-reload",
     ];
     let mut values = BTreeMap::new();
     let mut index = 0;
@@ -258,6 +262,16 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         }
         if flag == "--no-disable-vision" {
             values.insert("--disable-vision".to_owned(), "false".to_owned());
+            index += 1;
+            continue;
+        }
+        if flag == "--enable-hot-reload" {
+            values.insert("--enable-hot-reload".to_owned(), "true".to_owned());
+            index += 1;
+            continue;
+        }
+        if flag == "--no-enable-hot-reload" {
+            values.insert("--enable-hot-reload".to_owned(), "false".to_owned());
             index += 1;
             continue;
         }
@@ -735,6 +749,19 @@ impl ServeArgs {
                 .filter(|v| !v.is_empty())
                 .map(|v| SecretToken::new(v.to_owned()))
         };
+        let enable_hot_reload = match values.get("--enable-hot-reload").map(String::as_str) {
+            Some("true") => true,
+            Some("false") => false,
+            _ => std::env::var("XENGINE_ENABLE_HOT_RELOAD")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .is_some_and(|v| {
+                    !matches!(
+                        v.trim(),
+                        "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
+                    )
+                }),
+        };
         let allow_remote_metrics = match values.get("--allow-remote-metrics").map(String::as_str) {
             Some("true") => true,
             Some("false") => false,
@@ -789,6 +816,7 @@ impl ServeArgs {
             port,
             api_key,
             admin_port,
+            enable_hot_reload,
             allow_remote_metrics,
             world_size,
             gpu_memory_utilization,

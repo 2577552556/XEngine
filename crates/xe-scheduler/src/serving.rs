@@ -2030,6 +2030,69 @@ impl ServingEngine {
         Ok(())
     }
 
+    /// Publish and await one [`StepOpcode::ReloadForward`] micro-step across all workers
+    /// to execute a weight-resident Python hot-reload / counter / rollback manifest.
+    ///
+    /// Callers must ensure all in-flight sequences have drained before invoking this method.
+    pub fn execute_reload_forward(
+        &mut self,
+        manifest_path: &str,
+        flush_prefix_cache: bool,
+    ) -> Result<()> {
+        let path_bytes = manifest_path.as_bytes();
+        if path_bytes.is_empty() || path_bytes.len() > MM_MANIFEST_PATH_BYTES {
+            return Err(EngineError::Protocol(format!(
+                "hot-reload manifest path length {} out of valid range 1..={}",
+                path_bytes.len(),
+                MM_MANIFEST_PATH_BYTES
+            )));
+        }
+        if flush_prefix_cache && let Some(tree) = self.prefix_tree.as_mut() {
+            let pages_per_node = tree.pages_per_node();
+            let victims = tree.evict_lru_victims(usize::MAX);
+            for victim in &victims {
+                for &pid in victim.lease.ids() {
+                    self.ledger.release_shared_ref(pid).map_err(ledger_err)?;
+                }
+            }
+            self.prefix_cache_evictions_pages += (victims.len() * pages_per_node) as u64;
+            drop(victims);
+        }
+        self.step_cursor += 1;
+        let reload_sid = self.step_cursor;
+        {
+            let mut plan = self.coordinator.plan_slot_mut(reload_sid)?;
+            let dst = plan.mm_manifest_path_mut()?;
+            dst[..path_bytes.len()].copy_from_slice(path_bytes);
+            if path_bytes.len() < dst.len() {
+                dst[path_bytes.len()..].fill(0);
+            }
+            *plan.header_mut()? = StepHeader {
+                step_id: AtomicU64::new(0),
+                opcode: StepOpcode::ReloadForward as u32,
+                num_seqs: 0,
+                num_encoder_tokens: path_bytes.len() as u32,
+                encoder_graph_bucket: 0,
+                num_decoder_rows: 0,
+                decoder_graph_bucket: 0,
+                num_sample_rows: 0,
+                is_dspark_verify: 0,
+                flags: 0,
+                _reserved: [0; 3],
+            };
+        }
+        let token = self.ledger.acquire_slot().map_err(ledger_err)?;
+        self.coordinator.publish_step(reload_sid)?;
+        if let Err(err) = self.coordinator.wait_step_completed(reload_sid) {
+            self.ledger
+                .quarantine_inflight_pages(QuarantineReason::HardwareFault);
+            return Err(err);
+        }
+        self.ledger.mark_gpu_done(token).map_err(ledger_err)?;
+        let _ = self.ledger.finish_slot(token).map_err(ledger_err)?;
+        Ok(())
+    }
+
     /// Admit admissible waiting multimodal requests and run [`Self::execute_encode_multimodal`]
     /// synchronously before allocating the next `NormalStep` `step_id`.
     #[expect(

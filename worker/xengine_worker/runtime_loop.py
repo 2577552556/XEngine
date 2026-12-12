@@ -42,6 +42,7 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 from xengine_worker.env_config import WorkerRuntimeConfig
+from xengine_worker.hot_reload import HotReloadManager
 from xengine_worker.numa_pin import (
     DeviceNumaTopology,
     pin_process_to_device_numa,
@@ -59,6 +60,7 @@ from xengine_worker.shm_bridge import (
 from xengine_worker.step_trace import StepTracer
 
 OPCODE_NORMAL_STEP = 1
+OPCODE_RELOAD_FORWARD = 3
 OPCODE_KV_TRANSFER = 4
 OPCODE_ENCODE_MULTIMODAL = 5
 OPCODE_SHUTDOWN = 99
@@ -547,6 +549,7 @@ class RuntimeLoop:
                 effective_config_line = self.runtime_config.format_log_line()
                 if args.rank == 0 and effective_config_line != logged_config_line:
                     print(effective_config_line, flush=True)
+                self._hot_reload = HotReloadManager()
                 self.runner = instantiate_step_runner(
                     model_type=self.model_type,
                     model_dir=Path(args.model_dir),
@@ -774,6 +777,26 @@ class RuntimeLoop:
                         )
                         os.eventfd_write(self.args.done_fd, 1)
                         break
+                    if header.opcode == OPCODE_RELOAD_FORWARD:
+                        if pending is not None:
+                            self._finish_pending(pending, watched_count)
+                            pending = None
+                        self._prefill_runahead.drain()
+                        manifest_path = plan.mm_manifest_path(int(header.num_encoder_tokens))
+                        hot_reload = getattr(self, "_hot_reload", None)
+                        if hot_reload is None:
+                            hot_reload = HotReloadManager()
+                            self._hot_reload = hot_reload
+                        gpu_exec_us = int(
+                            hot_reload.execute_manifest(
+                                manifest_path,
+                                runner=self.runner,
+                                rank=self.args.rank,
+                                world_size=self.bridge.superblock.geometry.world_size,
+                            )
+                        )
+                        self._complete_step(header.step_id, [], gpu_exec_us, watched_count)
+                        continue
                     if header.opcode == OPCODE_KV_TRANSFER:
                         if pending is not None:
                             self._finish_pending(pending, watched_count)

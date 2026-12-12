@@ -3842,6 +3842,32 @@ class DeepSeekV41SailStepRunner:
         if self.icn_comm is not None:
             self.icn_comm.signal_abort()
 
+    def recapture_graphs(self) -> list[str]:
+        """Drop and recapture SAIL DeepSeek-V4.1 CUDA Graphs in place without reloading weights."""
+        torch.cuda.synchronize(self.device)
+        if dist.is_initialized():
+            dist.barrier(group=self.exchange_group)
+        self.decode_graphs.clear()
+        self.decode_graphs_by_tier.clear()
+        self.verify_graphs.clear()
+        self.verify_graphs_by_tier.clear()
+        self.verify_graph_main_x.clear()
+        if self.dspark_drafter is not None:
+            self.dspark_drafter.draft_graphs.clear()
+        gc.collect()
+        torch.cuda.empty_cache()
+        self._capture_all_graphs()
+        if dist.is_initialized():
+            dist.barrier(group=self.exchange_group)
+        stages: list[str] = []
+        if self.decode_graphs or self.decode_graphs_by_tier:
+            stages.append("decode")
+        if self.verify_graphs or self.verify_graphs_by_tier:
+            stages.append("verify")
+        if self.dspark_drafter is not None and self.dspark_drafter.draft_graphs:
+            stages.append("dspark")
+        return stages
+
     def close(self, *, abort: bool = False) -> None:
         if self._closed:
             return
