@@ -20,8 +20,6 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from xengine_worker.vllm_compat import VllmRuntimeProbe, probe_vllm_runtime
-
 if TYPE_CHECKING:
     from xengine_worker.env_config import WorkerRuntimeConfig
 
@@ -58,21 +56,21 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
     BackendCapability(
         backend="sm120",
         model_types=("deepseek_v41",),
-        runner_class="DeepSeekV41StepRunner",
+        runner_class="DeepSeekV41Sm120StepRunner",
         hardware_target="NVIDIA SM120 (RTX 6000D, CC 12.0)",
         supported_precisions=("fp8", "mxfp4", "bf16"),
         supported_world_sizes=(4, 8),
-        supported_pp_sizes=(1, 2),
+        supported_pp_sizes=(1,),
         supports_cuda_graph=True,
         supports_apc=True,
-        supports_spec_methods=("none", "dspark", "ngram"),
+        supports_spec_methods=("none", "ngram"),
         supports_response_format=True,
         supports_tool_calling=True,
-        requires_vllm=True,
+        requires_vllm=False,
         required_page_block_tokens=128,
         supports_multimodal=("image",),
-        verified_evidence="8x RTX 6000D (`docs/17`, `#106` SM120 E2E @ `9ea5f3a`+`#120`)",
-        notes="Uses vllm_compat (tested vllm==0.31.0) for checkpoint load & SM120 page alignment.",
+        verified_evidence="8x RTX 6000D zero-vLLM native SM120 runner (`flashinfer` MXFP8 + `b12x` MXFP4 + Triton)",
+        notes="Standalone PyTorch/CUDA/FlashInfer/b12x/Triton SM120 runner with zero vLLM runtime dependency.",
     ),
     BackendCapability(
         backend="sm120",
@@ -208,8 +206,6 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
 
 def render_support_matrix_markdown() -> str:
     """Render the canonical Markdown support matrix table from `CAPABILITY_MATRIX`."""
-    from xengine_worker.vllm_compat import TESTED_VLLM_VERSION
-
     header = (
         "| Backend | Hardware Target | `model_type` (`config.json`) | Runner | Precisions "
         "| World / PP | Page Block | CUDA Graph | APC | Spec Decode | Multimodal | `response_format` "
@@ -233,7 +229,7 @@ def render_support_matrix_markdown() -> str:
         rf = "Yes" if cap.supports_response_format else "No"
         tc = "Yes" if cap.supports_tool_calling else "No"
         cg = "Yes" if cap.supports_cuda_graph else "No"
-        vllm_req = f"**Yes (`{TESTED_VLLM_VERSION}`)**" if cap.requires_vllm else "**No**"
+        vllm_req = "**Yes**" if cap.requires_vllm else "**No**"
         evidence = cap.verified_evidence or "unverified"
         rows.append(
             f"| `{cap.backend}` | {cap.hardware_target} | {models} | `{cap.runner_class}` "
@@ -331,7 +327,6 @@ class StartupDiagnostics:
     num_kv_pages: int | None
     max_pages_per_seq: int | None
     page_block_tokens: int | None
-    vllm_probe: VllmRuntimeProbe
     errors: tuple[str, ...]
     warnings: tuple[str, ...]
 
@@ -351,7 +346,7 @@ class StartupDiagnostics:
             f"model_type={self.model_type!r} runner={self.runner_class or 'NONE'} "
             f"precision={self.precision} topology=PP{self.pp_size}xTP{self.tp_size} "
             f"(world_size={self.world_size}) spec={self.spec_method} "
-            f"{self.vllm_probe.summary()}"
+            "vllm=not-required"
         ]
         if self.device_capability is not None:
             lines.append(
@@ -390,9 +385,8 @@ def run_startup_diagnostics(
     num_kv_pages: int | None = None,
     max_pages_per_seq: int | None = None,
     page_block_tokens: int | None = None,
-    verify_vllm_symbols: bool = False,
 ) -> StartupDiagnostics:
-    """Validate `(backend, model_type, precision, topology, spec, vllm)` before weight load."""
+    """Validate `(backend, model_type, precision, topology, spec)` before weight load."""
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -421,7 +415,6 @@ def run_startup_diagnostics(
     else:
         resolved_backend = "sm120"
 
-    vllm_probe = probe_vllm_runtime(verify_symbols=verify_vllm_symbols)
     runner_class: str | None = None
     cap: BackendCapability | None = None
     if not resolved_model_type:
@@ -476,19 +469,6 @@ def run_startup_diagnostics(
                 f"precision={resolved_precision!r} is outside verified set {cap.supported_precisions} "
                 f"for ({cap.backend}, {resolved_model_type})"
             )
-        if cap.requires_vllm:
-            if not vllm_probe.installed:
-                errors.append(
-                    f"{cap.runner_class} requires vllm=={vllm_probe.tested_version}, but vllm is not installed"
-                )
-            elif not vllm_probe.matches_tested:
-                warnings.append(
-                    f"installed vllm=={vllm_probe.version} differs from verified vllm=={vllm_probe.tested_version}"
-                )
-            if vllm_probe.missing_symbols:
-                errors.append(
-                    f"vLLM compatibility drift detected; missing symbols: {', '.join(vllm_probe.missing_symbols)}"
-                )
         if device_capability is not None:
             if cap.backend == "sm120" and device_capability[0] < 12:
                 warnings.append(
@@ -512,7 +492,6 @@ def run_startup_diagnostics(
         num_kv_pages=num_kv_pages,
         max_pages_per_seq=max_pages_per_seq,
         page_block_tokens=page_block_tokens,
-        vllm_probe=vllm_probe,
         errors=tuple(errors),
         warnings=tuple(warnings),
     )

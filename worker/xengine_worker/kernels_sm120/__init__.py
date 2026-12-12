@@ -37,9 +37,8 @@ SM120_OPERATOR_FAMILIES: tuple[str, ...] = (
 
 _SUBMODULES: frozenset[str] = frozenset(
     {
-        "b12x_dsv41",
-        "candidate_mqa",
         "certified_lm_head",
+        "dsv41_native_ops",
         "hy4_ops",
         "kv_rans_codec",
         "mla_prefill_patch",
@@ -58,9 +57,8 @@ _SUBMODULES: frozenset[str] = frozenset(
 
 __all__ = [
     "SM120_OPERATOR_FAMILIES",
-    "b12x_dsv41",
-    "candidate_mqa",
     "certified_lm_head",
+    "dsv41_native_ops",
     "hy4_ops",
     "kv_rans_codec",
     "mla_prefill_patch",

@@ -147,22 +147,19 @@ def test_pbt_verify_greedy_and_varlen_batch_invariants() -> None:
             assert r.next_draft_tokens == drafts.get(item.req_slot, [])
 
 
-def test_pbt_swa_page_pool_and_tbo_slices_when_torch_available() -> None:
+def test_pbt_swa_page_pool_when_torch_available() -> None:
     try:
-        from xengine_worker.models.deepseek_v41 import DeepSeekV41StepRunner, _SwaPagePool
+        from xengine_worker.models._deepseek_v41_sail_helpers import _SwaPagePool
     except ImportError as exc:
-        pytest.skip(f"torch-backed deepseek_v41 import skipped: {exc}")
+        pytest.skip(f"torch-backed _SwaPagePool import skipped: {exc}")
 
     rng = random.Random(20261204)
-    # 1. Randomized _SwaPagePool pinning & conservation checks.
+    # Randomized _SwaPagePool pinning, LRU eviction & invalidate_mla_pages conservation checks.
     for _ in range(50):
         num_seqs = rng.randint(1, 4)
-        # Guarantee enough capacity for active SWA windows (3 pages/seq) + headroom.
-        num_swa = num_seqs * 3 + rng.randint(1, 4)
         mla_dummy = 64
-        pool = _SwaPagePool(num_swa_pages=num_swa, mla_dummy_vb=mla_dummy)
         bt_w = 8
-        active_pt = np.full((num_seqs, bt_w), mla_dummy, dtype=np.int64)
+        active_pt = np.full((num_seqs, bt_w), mla_dummy, dtype=np.int32)
         next_page = 1
         for i in range(num_seqs):
             n_pages = rng.randint(1, 6)
@@ -174,10 +171,15 @@ def test_pbt_swa_page_pool_and_tbo_slices_when_torch_available() -> None:
             dtype=np.int64,
         )
         pos_min = np.array([rng.randint(0, int(pm)) for pm in pos_max], dtype=np.int64)
-        allow_from = np.zeros(num_seqs, dtype=np.int64)
+        needed_pages = sum(
+            int(min(bt_w - 1, int(pos_max[i]) // 128) - max(0, (int(pos_min[i]) - 127) // 128) + 1)
+            for i in range(num_seqs)
+        )
+        num_swa = needed_pages + rng.randint(1, 4)
+        pool = _SwaPagePool(num_swa_pages=num_swa, mla_dummy_vb=mla_dummy)
 
-        swa_pt, _ = pool.map_active_windows(active_pt, pos_min, pos_max, allow_from)
-        # Every active window page must map to a valid physical SWA page in 1..num_swa.
+        swa_pt = pool.map_active_windows(active_pt, pos_min, pos_max, window_tokens=128)
+        mapped_mla: list[int] = []
         for i in range(num_seqs):
             p_lo = max(0, (int(pos_min[i]) - 127) // 128)
             p_hi = min(bt_w - 1, int(pos_max[i]) // 128)
@@ -187,27 +189,16 @@ def test_pbt_swa_page_pool_and_tbo_slices_when_torch_available() -> None:
                     sp = int(swa_pt[i, col])
                     assert 1 <= sp <= num_swa
                     assert int(pool.lookup(np.array([mp]))[0]) == sp
+                    mapped_mla.append(mp)
         assert int(pool.lookup(np.array([mla_dummy]))[0]) == pool.swa_dummy_vb
 
-    # 2. Randomized _compute_tbo_microbatch_slices lossless partition invariant.
-    for _ in range(100):
-        num_seqs = rng.randint(1, 8)
-        lens = [rng.randint(2, 512) for _ in range(num_seqs)]
-        total_tokens = sum(lens)
-        qsl = np.zeros(num_seqs + 1, dtype=np.int64)
-        np.cumsum(lens, out=qsl[1:])
-        starts = [rng.randint(0, 200) for _ in lens]
-        pos = np.concatenate(
-            [np.arange(start, start + ln, dtype=np.int64) for ln, start in zip(lens, starts, strict=True)]
-        )
-        u0, u1 = DeepSeekV41StepRunner._compute_tbo_microbatch_slices(total_tokens, num_seqs, qsl, pos)
-        lo0, hi0, _, _, u0_qsl, _, _, _, _ = u0
-        lo1, hi1, _, _, u1_qsl, _, _, _, _ = u1
-        assert lo0 == 0 and hi0 == lo1 and hi1 == total_tokens
-        assert u0_qsl[0] == 0 and u0_qsl[-1] == hi0 - lo0
-        assert u1_qsl[0] == 0 and u1_qsl[-1] == hi1 - lo1
-        assert all(u0_qsl[k] < u0_qsl[k + 1] for k in range(len(u0_qsl) - 1))
-        assert all(u1_qsl[k] < u1_qsl[k + 1] for k in range(len(u1_qsl) - 1))
+        # Invalidate a subset (DRAM H2D reload) and assert exact page conservation.
+        if mapped_mla:
+            drop = mapped_mla[: max(1, len(mapped_mla) // 2)]
+            pool.invalidate_mla_pages(drop)
+            for mp in drop:
+                assert int(pool.lookup(np.array([mp]))[0]) == 0
+            assert len(pool._free) + len(pool._lru) == num_swa
 
 
 def _numpy_sample_reference(

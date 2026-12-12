@@ -300,7 +300,7 @@ def test_all_multimodal_capable_runners_define_encode_multimodal() -> None:
     runner_files = {
         "DeepSeekV41SailStepRunner": models_dir / "deepseek_v41_sail.py",
         "Qwen4ExpSailStepRunner": models_dir / "qwen4_exp_sail.py",
-        "DeepSeekV41StepRunner": models_dir / "deepseek_v41.py",
+        "DeepSeekV41Sm120StepRunner": models_dir / "deepseek_v41_sm120.py",
         "Qwen4StepRunner": models_dir / "qwen4_sm120.py",
         "DeepSeekV41AscendStepRunner": models_dir / "deepseek_v41_ascend.py",
         "Qwen4AscendStepRunner": models_dir / "qwen4_ascend.py",
@@ -342,7 +342,6 @@ def test_ascend_qsa_prologue_multimodal_and_dsv41_vl_routing_cpu() -> None:
         build_qwen4_neox_cos_sin_table,
         qwen4_qsa_prologue_multimodal,
     )
-    from xengine_worker.models.deepseek_v41 import DeepSeekV41StepRunner
 
     # 1. Pure-PyTorch Ascend QSA multimodal prologue: Q/K/V scatter + Block-4 idx_k compression.
     rows, n_q, n_kv = 4, 2, 1
@@ -414,18 +413,3 @@ def test_ascend_qsa_prologue_multimodal_and_dsv41_vl_routing_cpu() -> None:
         is_image_mask=img_mask,
     )
     assert topk_ids.tolist() == [[0], [3]]
-
-    # 3. SM120 DeepSeek-V4.1 image sentinel remapping maps 129264 -> sentinel_base when different.
-    toks = torch.tensor([10, 129264, 25], dtype=torch.int32)
-    mapped = DeepSeekV41StepRunner._remap_image_sentinel_ids(
-        toks,
-        image_token_id=129264,
-        sentinel_base_id=1000000,
-    )
-    assert mapped.tolist() == [10, 1000000, 25]
-    unmapped = DeepSeekV41StepRunner._remap_image_sentinel_ids(
-        toks,
-        image_token_id=129264,
-        sentinel_base_id=129264,
-    )
-    assert unmapped.tolist() == [10, 129264, 25]

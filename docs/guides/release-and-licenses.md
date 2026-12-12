@@ -10,7 +10,7 @@ This document defines how `xengine` produces reproducible release manifests and 
 
 ## 1. Reproducible Release Manifest (`xengine.release_manifest.v1`)
 
-Generate a deterministic manifest tying together the Rust workspace, `Cargo.lock`, `xengine-worker`, pinned `vLLM` compatibility version, container Dockerfiles, SHM wire layout golden fixture, and `CAPABILITY_MATRIX`:
+Generate a deterministic manifest tying together the Rust workspace, `Cargo.lock`, `xengine-worker`, zero-`vLLM` runtime dependency verification, container Dockerfiles, SHM wire layout golden fixture, and `CAPABILITY_MATRIX`:
 
 ```bash
 python3 scripts/generate_release_manifest.py --out dist/xengine_release_manifest.json
@@ -34,7 +34,6 @@ python3 scripts/generate_release_manifest.py --check dist/xengine_release_manife
 | :--- | :--- | :--- | :--- |
 | **`xengine` (Rust crates + `xengine-worker`)** | Control plane (`crates/*`) and worker (`worker/xengine_worker/*`) | **MIT** | Permitted with MIT copyright & permission notice. |
 | **Rust transitive crates (`Cargo.lock`)** | `axum`, `tokio`, `tokenizers`, `serde`, `zeromq`, etc. | **MIT / Apache-2.0 / BSD / ISC** | Pinned in `Cargo.lock`. Generate full crate notice bundle via `cargo metadata` when distributing standalone binaries. |
-| **`vLLM` (`0.31.0`)** | SM120 `DeepSeekV41StepRunner` compat layer (`vllm_compat.py`, `_deepseek_v41_vllm_patches.py`) | **Apache-2.0** | Confined to `ALLOWED_VLLM_IMPORT_FILES` (enforced by AST guard). Retain Apache-2.0 LICENSE and NOTICE files. |
 | **`PyTorch` & `NumPy`** | Worker tensor runtime & CPU staging | **BSD-3-Clause** | Retain BSD-3-Clause notices. |
 | **`FlashInfer` & `Triton`** | SM120 attention / GEMM / custom kernels | **Apache-2.0 / MIT** | Retain respective open-source license notices. |
 | **`b12x` / third-party SM120 overlays** | Optional SM120 DeepSeek-V4.1 MXFP4/MLA acceleration (`XENGINE_ENABLE_B12X`) | **Per upstream overlay license** | Mounted or installed in SM120 runtime image; audit upstream license before external container redistribution. |

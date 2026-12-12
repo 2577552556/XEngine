@@ -34,7 +34,10 @@ def test_generate_and_verify_release_manifest(tmp_path: Path):
     assert manifest["schema_version"] == mod.RELEASE_MANIFEST_SCHEMA_VERSION
     assert manifest["python_worker"]["version_matches_rust_workspace"] is True
     assert manifest["rust_workspace"]["cargo_lock_packages"] > 0
-    assert manifest["vllm_compat"]["tested_vllm_version"] == "0.31.0"
+    assert manifest["vllm_dependency"] == {
+        "requires_vllm": False,
+        "runners_requiring_vllm": [],
+    }
     assert "deploy/docker/Dockerfile.sm120" in manifest["dockerfiles_sha256"]
     assert "deploy/docker/Dockerfile.ascend" in manifest["dockerfiles_sha256"]
     assert "deploy/docker/Dockerfile.sail" in manifest["dockerfiles_sha256"]
@@ -47,10 +50,10 @@ def test_generate_and_verify_release_manifest(tmp_path: Path):
     assert mod.verify_manifest_matches(_REPO_ROOT, out) == []
 
     tampered = dict(manifest)
-    tampered["vllm_compat"] = {"tested_vllm_version": "0.0.0", "inventory_symbol_count": 0}
+    tampered["vllm_dependency"] = {"requires_vllm": True, "runners_requiring_vllm": ["Fake"]}
     out.write_text(json.dumps(tampered, indent=2, sort_keys=True), encoding="utf-8")
     diffs = mod.verify_manifest_matches(_REPO_ROOT, out)
-    assert any("vllm_compat" in d for d in diffs)
+    assert any("vllm_dependency" in d for d in diffs)
 
 
 def test_verify_openai_client_compat_against_mock_server():

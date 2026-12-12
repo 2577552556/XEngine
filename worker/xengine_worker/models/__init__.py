@@ -39,7 +39,7 @@ SUPPORTED_MODEL_BACKENDS: dict[tuple[str, str], str] = supported_model_backends_
 __all__ = [
     "DeepSeekV41AscendStepRunner",
     "DeepSeekV41SailStepRunner",
-    "DeepSeekV41StepRunner",
+    "DeepSeekV41Sm120StepRunner",
     "Hy4FlashStepRunner",
     "Qwen35MoeStepRunner",
     "Qwen4AscendStepRunner",
@@ -107,10 +107,10 @@ def __getattr__(name: str):
         from xengine_worker.models.deepseek_v41_ascend import DeepSeekV41AscendStepRunner
 
         return DeepSeekV41AscendStepRunner
-    if name == "DeepSeekV41StepRunner":
-        from xengine_worker.models.deepseek_v41 import DeepSeekV41StepRunner
+    if name == "DeepSeekV41Sm120StepRunner":
+        from xengine_worker.models.deepseek_v41_sm120 import DeepSeekV41Sm120StepRunner
 
-        return DeepSeekV41StepRunner
+        return DeepSeekV41Sm120StepRunner
     if name == "DeepSeekV41SailStepRunner":
         from xengine_worker.models.deepseek_v41_sail import DeepSeekV41SailStepRunner
 

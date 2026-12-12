@@ -116,7 +116,6 @@ class MicroStep:
         import torch
         import torch.distributed as dist
 
-        from xengine_worker.kernels_sm120.b12x_dsv41 import maybe_enable_b12x_for_dsv41
         from xengine_worker.kernels_sm120.moe_router import dsv41_sqrt_softplus_topk
         from xengine_worker.kernels_sm120.norm_quant import rmsnorm_quantize_mxfp8_group32
         from xengine_worker.kernels_sm120.shm_allreduce import HostMappedShmAllReduce
@@ -124,7 +123,6 @@ class MicroStep:
         self._dsv41_sqrt_softplus_topk = dsv41_sqrt_softplus_topk
         self._rmsnorm_quantize_mxfp8_group32 = rmsnorm_quantize_mxfp8_group32
 
-        maybe_enable_b12x_for_dsv41()
         from flashinfer.experimental.b12x.gemm import mxfp8_linear
 
         self.args = args

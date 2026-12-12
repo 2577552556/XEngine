@@ -5,8 +5,7 @@ support matrix for `xengine`, its vLLM compatibility boundary, and third-party l
 considerations (Issue `#106` P0-A).
 
 The single code-level source of truth lives in
-[`worker/xengine_worker/capabilities.py`](../../worker/xengine_worker/capabilities.py) and
-[`worker/xengine_worker/vllm_compat.py`](../../worker/xengine_worker/vllm_compat.py). Unverified
+[`worker/xengine_worker/capabilities.py`](../../worker/xengine_worker/capabilities.py). Unverified
 combinations are explicitly rejected at startup rather than silently falling back.
 
 ---
@@ -16,7 +15,7 @@ combinations are explicitly rejected at startup rather than silently falling bac
 <!-- BEGIN GENERATED SUPPORT MATRIX -->
 | Backend | Hardware Target | `model_type` (`config.json`) | Runner | Precisions | World / PP | Page Block | CUDA Graph | APC | Spec Decode | Multimodal | `response_format` | Tool Calling | Requires `vllm` | Verified Evidence |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `sm120` | NVIDIA SM120 (RTX 6000D, CC 12.0) | `deepseek_v41` | `DeepSeekV41StepRunner` | `fp8`, `mxfp4`, `bf16` | `4,8` / `PP=1,2` | `128` | Yes | Yes | `none`, `dspark`, `ngram` | `image` | Yes | Yes | **Yes (`0.31.0`)** | 8x RTX 6000D (`docs/17`, `#106` SM120 E2E @ `9ea5f3a`+`#120`) |
+| `sm120` | NVIDIA SM120 (RTX 6000D, CC 12.0) | `deepseek_v41` | `DeepSeekV41Sm120StepRunner` | `fp8`, `mxfp4`, `bf16` | `4,8` / `PP=1` | `128` | Yes | Yes | `none`, `ngram` | `image` | Yes | Yes | **No** | 8x RTX 6000D zero-vLLM native SM120 runner (`flashinfer` MXFP8 + `b12x` MXFP4 + Triton) |
 | `sm120` | NVIDIA SM120 (RTX 6000D, CC 12.0) | `qwen3_5_moe_text`, `qwen35_moe` | `Qwen35MoeStepRunner` | `fp8`, `bf16` | `8` / `PP=1` | `16` | Yes | Yes | `none`, `mtp`, `ngram` | text-only | Yes | Yes | **No** | 8x RTX 6000D TP8 (`docs/06`) |
 | `sm120` | NVIDIA SM120 (RTX 6000D / RTX 5090, CC 12.0) | `qwen4_moe`, `qwen4_moe_text` | `Qwen4StepRunner` | `bf16`, `fp8` | `1,2,4,8` / `PP=1` | `16` | Yes | Yes | `none`, `mtp`, `ngram` | `image`, `video` | Yes | Yes | **No** | 1x/2x/4x/8x SM120 RTX 6000D & RTX 5090 TP1/TP2/TP4/TP8 (`Qwen4-35B-A3B` BF16/FP8 + MTP) |
 | `sm120` | NVIDIA SM120 (RTX 6000D, CC 12.0) | `hy_v4_flash`, `hy_v4_flash_text`, `hy4_flash` | `Hy4FlashStepRunner` | `fp8`, `bf16` | `1,2,4,8` / `PP=1` | `128` | Yes | No (auto-disabled) | `none`, `dfly2`, `ngram` | text-only | Yes | Yes | **No** | 8x RTX 6000D TP8 (`Hy4-flash-FP8` Dual-Pool MLA + 4-stream iHC + UVA Engram) |
@@ -58,17 +57,15 @@ when an unsupported combination or missing required runtime dependency is detect
 
 ## 3. vLLM Compatibility & Dependency Boundary
 
-- **vLLM-free core**: Rust control plane (`xe-wire`, `xe-shm`, `xe-kv`, `xe-scheduler`,
-  `xe-tokenizer`, `xe-server`) and Python runtime modules (`shm_bridge`, `runtime_loop`,
-  `sampler`, `Qwen35MoeStepRunner`, `DeepSeekV41SailStepRunner`, `Qwen4ExpSailStepRunner`)
-  have **zero** `vllm` imports.
-- **Guarded allowlist**: `worker/tests/test_hotpath_ast_guards.py` statically enforces
-  `ALLOWED_VLLM_IMPORT_FILES` from `worker/xengine_worker/vllm_compat.py` so `vllm` coupling
-  cannot silently spread to other runners.
-- **Pinned boundary**: `DeepSeekV41StepRunner` (SM120) is verified against `vllm==0.31.0`
-  (model loading, `CUDAGraphMode`, `forward_context`, `workspace`, and SM120 64-token page
-  alignment patches in `models/_deepseek_v41_vllm_patches.py`). Version drift emits an
-  explicit preflight warning, and missing internal symbols fail with `VllmCompatError`.
+- **Zero `vllm` runtime dependency**: Both the Rust control plane (`xe-wire`, `xe-shm`,
+  `xe-kv`, `xe-scheduler`, `xe-tokenizer`, `xe-server`) and the entire Python `xengine_worker`
+  package (`DeepSeekV41Sm120StepRunner`, `Qwen35MoeStepRunner`, `Qwen4StepRunner`,
+  `Hy4FlashStepRunner`, `DeepSeekV41SailStepRunner`, `Qwen4ExpSailStepRunner`,
+  `DeepSeekV41AscendStepRunner`, `Qwen4AscendStepRunner`) have **zero** `vllm`
+  imports (`requires_vllm=False`).
+- **Global zero-`vllm` AST ratchet**: `worker/tests/test_hotpath_ast_guards.py`
+  (`test_zero_vllm_imports_across_entire_worker_package`) statically forbids any `vllm`
+  import anywhere in `worker/xengine_worker/`.
 
 ---
 
@@ -77,7 +74,6 @@ when an unsupported combination or missing required runtime dependency is detect
 `xengine` itself is licensed under **MIT** (`LICENSE`). Reproducible container images and
 offline deployments typically bundle third-party dependencies with their own licenses and
 redistribution terms, including:
-- **vLLM** (`Apache-2.0`, optional — required only by `DeepSeekV41StepRunner` on SM120)
 - **PyTorch / FlashInfer / Triton / HuggingFace `tokenizers`** (`BSD-3-Clause` / `Apache-2.0` / `MIT`)
 - **Vendor CUDA / SAIL runtime libraries** (governed by NVIDIA / T-Head EULAs)
 
