@@ -28,6 +28,7 @@ static MM_STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone)]
 pub struct StagedMmItemSpec {
     pub modality: &'static str,
+    pub content_hash: u64,
     pub token_offset: usize,
     pub num_vision_tokens: usize,
     pub span_start: usize,
@@ -116,8 +117,9 @@ fn render_manifest_json(spec: &StagedMmManifestSpec) -> String {
         }
         let _ = write!(
             out,
-            "{{\"modality\":\"{}\",\"token_offset\":{},\"num_vision_tokens\":{},\"span_start\":{},\"span_end\":{},\"grid_thw\":[{},{},{}],\"llm_grid_hw\":[{},{}],\"timestamps\":[",
+            "{{\"modality\":\"{}\",\"content_hash\":{},\"token_offset\":{},\"num_vision_tokens\":{},\"span_start\":{},\"span_end\":{},\"grid_thw\":[{},{},{}],\"llm_grid_hw\":[{},{}],\"timestamps\":[",
             item.modality,
+            item.content_hash,
             item.token_offset,
             item.num_vision_tokens,
             item.span_start,
@@ -224,6 +226,7 @@ mod tests {
             mrope_position_delta: -182,
             items: vec![StagedMmItemSpec {
                 modality: "image",
+                content_hash: 0x1234_5678_9ABC_DEF0,
                 token_offset: 10,
                 num_vision_tokens: 196,
                 span_start: 9,
@@ -244,6 +247,7 @@ mod tests {
         let jlen = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
         let json_str = std::str::from_utf8(&raw[12..12 + jlen]).expect("utf8 json");
         assert!(json_str.contains("\"architecture\":\"qwen4_vl\""));
+        assert!(json_str.contains("\"content_hash\":1311768467463790320"));
         assert!(json_str.contains("\"mrope_position_delta\":-182"));
         assert_eq!(&raw[12 + jlen..], &[1, 2, 3, 4]);
         assert!(payload.needs_worker_dispatch(0));

@@ -1902,6 +1902,7 @@ async fn chat_completions(
                         MediaModality::Image => "image",
                         MediaModality::Video => "video",
                     },
+                    content_hash: item.content_hash,
                     token_offset: item.token_offset,
                     num_vision_tokens: item.num_vision_tokens,
                     span_start: item.span_start,

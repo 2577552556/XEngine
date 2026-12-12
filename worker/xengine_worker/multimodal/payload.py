@@ -35,6 +35,7 @@ class MultimodalManifestItem:
     timestamps: tuple[float, ...]
     frames: tuple[bytes, ...]
     frame_token_offsets: tuple[int, ...] = ()
+    content_hash: int = 0
 
 
 @dataclass(frozen=True)
@@ -96,6 +97,7 @@ def load_staged_manifest(path: str) -> MultimodalManifest:
                 timestamps=tuple(float(t) for t in entry.get("timestamps", [])),
                 frames=tuple(frames),
                 frame_token_offsets=tuple(int(o) for o in entry.get("frame_token_offsets", [])),
+                content_hash=int(entry.get("content_hash", 0)),
             )
         )
     return MultimodalManifest(

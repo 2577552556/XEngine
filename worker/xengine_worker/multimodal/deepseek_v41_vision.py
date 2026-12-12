@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from xengine_worker.multimodal.cache import VisionFeatureCache, make_vision_cache_key
 from xengine_worker.multimodal.payload import (
     IMAGE_END,
     IMAGE_NEW_LINE,
@@ -192,6 +193,7 @@ class DeepSeekV41VisionTower:
         self.image_newline = image_newline
         self.image_end = image_end
         self._cos_sin_cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._feature_cache: VisionFeatureCache = VisionFeatureCache.from_env()
 
     @classmethod
     def load_from_model_dir(
@@ -388,6 +390,7 @@ class DeepSeekV41VisionTower:
 
         embed_parts: list[torch.Tensor] = []
         pos_parts: list[np.ndarray] = []
+        feature_cache = getattr(self, "_feature_cache", None)
         with torch.inference_mode():
             for item in sorted(manifest.items, key=lambda it: it.span_start):
                 if item.modality != "image":
@@ -396,24 +399,35 @@ class DeepSeekV41VisionTower:
                     )
                 if item.span_end <= cached_prefix_tokens:
                     continue
-                patches_np, types_np = preprocess_deepseek_v41_image(
-                    item.frames[0],
-                    patch_size=self.cfg.vision_patch_size,
-                    grid_thw=item.grid_thw,
-                    llm_grid_hw=item.llm_grid_hw,
-                    max_wh_ratio=self.cfg.max_wh_ratio,
+                cache_key = make_vision_cache_key("deepseek_v41", item)
+                cached = (
+                    feature_cache.get(cache_key, device=self.device)
+                    if feature_cache is not None
+                    else None
                 )
-                span_embeds = self.forward_single_image(
-                    torch.from_numpy(patches_np),
-                    item.grid_thw[1],
-                    item.grid_thw[2],
-                    torch.from_numpy(types_np),
-                )
-                if span_embeds.shape[0] != item.num_vision_tokens:
-                    raise RuntimeError(
-                        f"DeepSeek-V4.1 vision span length mismatch: encoder emitted "
-                        f"{span_embeds.shape[0]}, prompt allocated {item.num_vision_tokens}"
+                if cached is not None and int(cached[0].shape[0]) == item.num_vision_tokens:
+                    span_embeds = cached[0]
+                else:
+                    patches_np, types_np = preprocess_deepseek_v41_image(
+                        item.frames[0],
+                        patch_size=self.cfg.vision_patch_size,
+                        grid_thw=item.grid_thw,
+                        llm_grid_hw=item.llm_grid_hw,
+                        max_wh_ratio=self.cfg.max_wh_ratio,
                     )
+                    span_embeds = self.forward_single_image(
+                        torch.from_numpy(patches_np),
+                        item.grid_thw[1],
+                        item.grid_thw[2],
+                        torch.from_numpy(types_np),
+                    )
+                    if span_embeds.shape[0] != item.num_vision_tokens:
+                        raise RuntimeError(
+                            f"DeepSeek-V4.1 vision span length mismatch: encoder emitted "
+                            f"{span_embeds.shape[0]}, prompt allocated {item.num_vision_tokens}"
+                        )
+                    if feature_cache is not None:
+                        feature_cache.put(cache_key, span_embeds)
                 embed_parts.append(span_embeds)
                 pos_parts.append(
                     np.arange(

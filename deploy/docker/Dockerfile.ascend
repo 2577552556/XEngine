@@ -58,10 +58,12 @@ RUN if [ "${BUILD_AOT_OPS}" = "1" ] && { [ -d /usr/local/Ascend/cann ] || [ -d /
 # Layered read-only precompiled cache mount point alongside writable /tmp / /model caches.
 RUN mkdir -p /opt/xengine-jit-cache
 
+ARG TASK_QUEUE_ENABLE=2
+
 ENV XENGINE_BACKEND=ascend \
     XENGINE_WORKER_ROOT=/opt/xengine/worker \
     PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
-    TASK_QUEUE_ENABLE=1 \
+    TASK_QUEUE_ENABLE=${TASK_QUEUE_ENABLE} \
     HF_HOME=/model/.cache/huggingface \
     XDG_CACHE_HOME=/model/.cache \
     ASCEND_CACHE_PATH=/model/.cache/ascend \
