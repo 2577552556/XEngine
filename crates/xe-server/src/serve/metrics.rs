@@ -34,7 +34,9 @@ fn append_prefix_cache_counters(out: &mut String, queries: u64, hits: u64, evict
     out.push_str(
         "# HELP xengine:prefix_cache_evictions_total Cached KV pages evicted from Automatic Prefix Caching (APC)\n# TYPE xengine:prefix_cache_evictions_total counter\n",
     );
-    out.push_str(&format!("xengine:prefix_cache_evictions_total {evictions}\n"));
+    out.push_str(&format!(
+        "xengine:prefix_cache_evictions_total {evictions}\n"
+    ));
 }
 
 fn append_spec_decode_metrics(out: &mut String, metrics: &OnlineMetrics) {

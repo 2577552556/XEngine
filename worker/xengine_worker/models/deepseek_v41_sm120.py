@@ -2200,6 +2200,23 @@ class DeepSeekV41Sm120StepRunner:
         self.shm_ag.signal_abort()
         self.shm_ar.signal_abort()
 
+    @torch.inference_mode()
+    def recapture_graphs(self) -> list[str]:
+        """Drop and recapture SM120 CUDA Graphs in place without reloading model weights."""
+        torch.cuda.synchronize(self.device)
+        dist.barrier(group=self.exchange_group)
+        self.decode_graphs.clear()
+        self.long_decode_graphs.clear()
+        gc.collect()
+        torch.cuda.empty_cache()
+        self._capture_decode_graphs()
+        stages: list[str] = []
+        if self.decode_graphs:
+            stages.append("decode")
+        if self.long_decode_graphs:
+            stages.append("long_decode")
+        return stages
+
     def close(self, *, abort: bool = False) -> None:
         if self._closed:
             return

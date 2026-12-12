@@ -849,7 +849,10 @@ fn spawn_workers(
             );
         }
         if config.launch.swa_kv_pages > 0 {
-            command.env("XENGINE_SWA_KV_PAGES", config.launch.swa_kv_pages.to_string());
+            command.env(
+                "XENGINE_SWA_KV_PAGES",
+                config.launch.swa_kv_pages.to_string(),
+            );
         } else {
             command.env_remove("XENGINE_SWA_KV_PAGES");
         }

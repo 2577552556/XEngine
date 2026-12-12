@@ -117,6 +117,7 @@ struct AppState {
     handle: Mutex<Option<ServeLoopHandle>>,
     shutdown_requested: Arc<AtomicBool>,
     api_key: Option<SecretToken>,
+    enable_hot_reload: bool,
     allow_remote_metrics: bool,
     tokenizer: Tokenizer,
     served_model_name: String,
@@ -226,8 +227,12 @@ fn router_with_ops(state: Arc<AppState>, include_ops: bool) -> Router {
     if include_ops {
         base.route("/metrics", get(metrics))
             .route("/admin/drain", post(admin_drain))
+            .route("/admin/hot-reload", post(admin_hot_reload))
             .route("/admin/kv/retention", post(admin_kv_retention))
-            .route("/admin/pd-role", get(admin_pd_role_get).post(admin_pd_role_set))
+            .route(
+                "/admin/pd-role",
+                get(admin_pd_role_get).post(admin_pd_role_set),
+            )
             .route("/admin/step-stats", get(admin_step_stats))
             .with_state(state)
     } else {
@@ -242,8 +247,12 @@ fn admin_loopback_router(state: Arc<AppState>) -> Router {
         .route("/ready", get(ready))
         .route("/metrics", get(metrics))
         .route("/admin/drain", post(admin_drain))
+        .route("/admin/hot-reload", post(admin_hot_reload))
         .route("/admin/kv/retention", post(admin_kv_retention))
-        .route("/admin/pd-role", get(admin_pd_role_get).post(admin_pd_role_set))
+        .route(
+            "/admin/pd-role",
+            get(admin_pd_role_get).post(admin_pd_role_set),
+        )
         .route("/admin/step-stats", get(admin_step_stats))
         .with_state(state)
 }
@@ -354,6 +363,194 @@ async fn admin_drain(State(state): State<Arc<AppState>>, req: Request<Body>) -> 
     }
     request_drain(&state);
     (StatusCode::OK, Json(json!({"status": "draining"}))).into_response()
+}
+
+struct StagedHotReloadFiles {
+    manifest_path: PathBuf,
+    status_path: PathBuf,
+}
+
+impl Drop for StagedHotReloadFiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.manifest_path);
+        let _ = std::fs::remove_file(&self.status_path);
+    }
+}
+
+fn hot_reload_staging_dir() -> PathBuf {
+    let shm = Path::new("/dev/shm");
+    if shm.is_dir() {
+        shm.to_path_buf()
+    } else {
+        std::env::temp_dir()
+    }
+}
+
+async fn admin_hot_reload(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
+    if let Some(response) = authorize_ops_request(&req, &state, false) {
+        return response;
+    }
+    if !state.enable_hot_reload {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "hot_reload_disabled",
+            "POST /admin/hot-reload requires --enable-hot-reload (or XENGINE_ENABLE_HOT_RELOAD=1)",
+        );
+    }
+    if let Some(resp) = lifecycle_error(&state) {
+        return resp;
+    }
+    let Some(handle) = state.handle() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "engine_starting",
+            "xengine replica is not ready for hot reload",
+        );
+    };
+    let body = match axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_body",
+                &format!("failed to read hot-reload body: {err}"),
+            );
+        }
+    };
+    let mut payload: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_json",
+                &format!("invalid hot-reload JSON: {err}"),
+            );
+        }
+    };
+    let Some(obj) = payload.as_object_mut() else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_json",
+            "hot-reload request body must be a JSON object",
+        );
+    };
+    let action = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("ping")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(
+        action.as_str(),
+        "ping" | "apply" | "stats" | "disable_counters" | "rollback"
+    ) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_action",
+            &format!(
+                "unsupported hot-reload action {action:?} (expected ping, apply, stats, disable_counters, or rollback)"
+            ),
+        );
+    }
+    let flush_prefix_cache = obj
+        .get("flush_prefix_cache")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let seq = state.request_counter.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let dir = hot_reload_staging_dir();
+    let staged = StagedHotReloadFiles {
+        manifest_path: dir.join(format!("xengine_reload_{pid}_{seq}.json")),
+        status_path: dir.join(format!("xengine_reload_status_{pid}_{seq}.json")),
+    };
+    let manifest_str = staged.manifest_path.to_string_lossy().into_owned();
+    let status_str = staged.status_path.to_string_lossy().into_owned();
+    obj.insert("status_path".to_owned(), Value::String(status_str));
+
+    let serialized = match serde_json::to_vec(&payload) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "serialize_failed",
+                &format!("failed to serialize hot-reload manifest: {err}"),
+            );
+        }
+    };
+    if let Err(err) = std::fs::write(&staged.manifest_path, &serialized) {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "stage_failed",
+            &format!("failed to stage hot-reload manifest: {err}"),
+        );
+    }
+
+    let reload_result =
+        tokio::task::spawn_blocking(move || handle.hot_reload(manifest_str, flush_prefix_cache))
+            .await;
+    match reload_result {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "hot_reload_failed",
+                &err,
+            );
+        }
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "hot_reload_join_failed",
+                &format!("hot-reload task failed: {err}"),
+            );
+        }
+    }
+
+    match std::fs::read_to_string(&staged.status_path) {
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(status_json) => {
+                let ok = status_json
+                    .get("ok")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let code = if ok {
+                    StatusCode::OK
+                } else if status_json
+                    .get("dirty")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                } else {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                };
+                (code, Json(status_json)).into_response()
+            }
+            Err(err) => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "invalid_status_json",
+                &format!("worker wrote invalid hot-reload status JSON: {err}"),
+            ),
+        },
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "missing_status",
+            &format!("worker did not produce hot-reload status file: {err}"),
+        ),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2417,6 +2614,7 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         handle: Mutex::new(None),
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: args.api_key.clone(),
+        enable_hot_reload: args.enable_hot_reload,
         allow_remote_metrics: args.allow_remote_metrics,
         tokenizer,
         served_model_name: args.served_model_name.clone(),

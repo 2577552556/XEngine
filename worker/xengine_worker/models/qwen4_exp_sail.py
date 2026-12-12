@@ -4139,6 +4139,37 @@ class Qwen4ExpSailStepRunner:
         if self.icn_comm is not None:
             self.icn_comm.signal_abort()
 
+    def recapture_graphs(self) -> list[str]:
+        """Drop and recapture SAIL CUDA Graphs in place without reloading weights."""
+        import gc
+
+        torch.cuda.synchronize(self.device)
+        if dist.is_initialized():
+            dist.barrier()
+        self.decode_graphs.clear()
+        self.longctx_decode_graphs.clear()
+        self.verify_graphs.clear()
+        self.longctx_verify_graphs.clear()
+        if self.mtp_drafter is not None:
+            for attr in ("mtp_graphs", "longctx_mtp_graphs"):
+                gdict = getattr(self.mtp_drafter, attr, None)
+                if isinstance(gdict, dict):
+                    gdict.clear()
+        gc.collect()
+        torch.cuda.empty_cache()
+        self._capture_decode_graphs()
+        self._capture_verify_and_mtp_graphs()
+        if dist.is_initialized():
+            dist.barrier()
+        stages: list[str] = []
+        if self.decode_graphs:
+            stages.append("decode")
+        if self.longctx_decode_graphs:
+            stages.append("longctx_decode")
+        if self.verify_graphs:
+            stages.append("verify")
+        return stages
+
     def close(self, *, abort: bool = False) -> None:
         if self._closed:
             return

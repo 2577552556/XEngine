@@ -2691,7 +2691,7 @@ class Qwen4StepRunner:
         self.v_caches.zero_()
         self.idx_k_comp_caches.zero_()
 
-    def _warmup_and_capture_decode_graphs(self) -> None:
+    def _warmup_and_capture_decode_graphs(self, *, skip_prefill_warmup: bool = False) -> None:
         # Warm up all Triton integer-specialization buckets (`1`, `2`, `5`, `16`, `32`, `128`, `2048`)
         # across prefill varlen, FlashInfer GDN/CUTLASS MoE, HC GEMV, and parallel QSA prologue.
         self.page_table_gpu.fill_(self.dummy_page)
@@ -2701,34 +2701,35 @@ class Qwen4StepRunner:
             verify_w = self.num_spec_tokens + 1
             if verify_w <= self.max_step_tokens and verify_w not in warm_sizes:
                 warm_sizes.append(verify_w)
-        for warm_tokens in warm_sizes:
-            self.token_ids_gpu[:warm_tokens].zero_()
-            self.positions_gpu[:warm_tokens].copy_(
-                torch.arange(warm_tokens, dtype=torch.int32, device=self.device)
-            )
-            self.rope_positions_gpu[:warm_tokens].copy_(self.positions_gpu[:warm_tokens])
-            self.req_slot_ids_gpu[:warm_tokens].fill_(self.dummy_slot)
-            self.seq_lens_gpu[0] = warm_tokens
-            self.query_start_loc_gpu[0] = 0
-            self.query_start_loc_gpu[1] = warm_tokens
-            self.query_start_loc_i64_gpu[0] = 0
-            self.query_start_loc_i64_gpu[1] = warm_tokens
-            self.sample_rows_gpu[0] = warm_tokens - 1
-            if self.restore_slot_ids_gpu is not None:
-                self.restore_slot_ids_gpu[0] = -1
-            if self.save_slot_ids_gpu is not None:
-                self.save_slot_ids_gpu[:warm_tokens].fill_(-1)
-            self._run_prefill_varlen_forward(
-                total_tokens=warm_tokens,
-                num_seqs=1,
-                num_sample_rows=1,
-                max_q_len=warm_tokens,
-                max_kv_len=4097 if warm_tokens in (2, 5, 16) else warm_tokens,
-            )
-            torch.cuda.synchronize(self.device)
-            self._barrier()
+        if not skip_prefill_warmup:
+            for warm_tokens in warm_sizes:
+                self.token_ids_gpu[:warm_tokens].zero_()
+                self.positions_gpu[:warm_tokens].copy_(
+                    torch.arange(warm_tokens, dtype=torch.int32, device=self.device)
+                )
+                self.rope_positions_gpu[:warm_tokens].copy_(self.positions_gpu[:warm_tokens])
+                self.req_slot_ids_gpu[:warm_tokens].fill_(self.dummy_slot)
+                self.seq_lens_gpu[0] = warm_tokens
+                self.query_start_loc_gpu[0] = 0
+                self.query_start_loc_gpu[1] = warm_tokens
+                self.query_start_loc_i64_gpu[0] = 0
+                self.query_start_loc_i64_gpu[1] = warm_tokens
+                self.sample_rows_gpu[0] = warm_tokens - 1
+                if self.restore_slot_ids_gpu is not None:
+                    self.restore_slot_ids_gpu[0] = -1
+                if self.save_slot_ids_gpu is not None:
+                    self.save_slot_ids_gpu[:warm_tokens].fill_(-1)
+                self._run_prefill_varlen_forward(
+                    total_tokens=warm_tokens,
+                    num_seqs=1,
+                    num_sample_rows=1,
+                    max_q_len=warm_tokens,
+                    max_kv_len=4097 if warm_tokens in (2, 5, 16) else warm_tokens,
+                )
+                torch.cuda.synchronize(self.device)
+                self._barrier()
 
-        if self.max_seqs >= 2 and warm_cap >= 256:
+        if (not skip_prefill_warmup) and self.max_seqs >= 2 and warm_cap >= 256:
             # Pre-compile FlashInfer multi-sequence GDN CuTe-DSL kernel (`_FullyFusedDeltaRuleSm120`)
             # so the first concurrent prefill batch incurs zero runtime JIT latency.
             self.token_ids_gpu[:256].zero_()
@@ -3667,6 +3668,30 @@ class Qwen4StepRunner:
             fallback_reason="",
         )
         self.exec_auditor.set_captured_buckets(sorted(self.decode_graphs.keys()))
+
+    def recapture_graphs(self) -> list[str]:
+        """Drop and recapture CUDA Graphs in place without reloading model weights."""
+        import gc
+
+        torch.cuda.synchronize(self.device)
+        self._barrier()
+        self.decode_graphs.clear()
+        self.verify_graphs.clear()
+        if self.mtp_drafter is not None:
+            self.mtp_drafter.mtp_graphs.clear()
+            if hasattr(self.mtp_drafter, "mtp_tail_graph"):
+                self.mtp_drafter.mtp_tail_graph = None
+        gc.collect()
+        torch.cuda.empty_cache()
+        self._warmup_and_capture_decode_graphs(skip_prefill_warmup=True)
+        stages: list[str] = []
+        if self.decode_graphs:
+            stages.append("decode")
+        if self.verify_graphs:
+            stages.append("verify")
+        if self.mtp_drafter is not None and self.mtp_drafter.mtp_graphs:
+            stages.append("mtp")
+        return stages
 
     def close(self, *, abort: bool = False) -> None:
         if abort:
