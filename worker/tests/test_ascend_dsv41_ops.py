@@ -3376,6 +3376,9 @@ def test_ascend950_wo_a_mxfp8_groups_guard() -> None:
     ).read_text(encoding="utf-8")
     assert "wo_a_mxfp8_groups" in model_src
     assert "pack_mxfp8_dense_weight(wo_a_3d[g].contiguous())" in model_src
+    assert "wo_b_mxfp8" in model_src
+    assert "m_wq_kv_mxfp8" in model_src
+    assert "m_wq_b_mxfp8" in model_src
 
 
 

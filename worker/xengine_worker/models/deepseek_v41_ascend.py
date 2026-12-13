@@ -194,6 +194,8 @@ class _AscendLayerWeights:
     wq_b_mxfp8_sf: torch.Tensor | None = None
     wo_a_i8_groups: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None
     wo_a_mxfp8_groups: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None
+    wo_b_mxfp8: torch.Tensor | None = None
+    wo_b_mxfp8_sf: torch.Tensor | None = None
     wo_a_nz_groups: tuple[torch.Tensor, ...] | None = None
     hc_attn_fn_kn_nd: torch.Tensor | None = None
     hc_ffn_fn_kn_nd: torch.Tensor | None = None
@@ -1880,6 +1882,8 @@ class DeepSeekV41AscendStepRunner:
                 wo_a_nz_groups: tuple[torch.Tensor, ...] | None = None
                 wo_a_i8_groups: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None
                 wo_a_mxfp8_groups: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None
+                wo_b_mxfp8: torch.Tensor | None = None
+                wo_b_mxfp8_sf: torch.Tensor | None = None
                 if self.tp_size == self.o_groups:
                     if can_w8a8_wo_a:
                         wo_a_raw = _load_linear_bf16(
@@ -1921,7 +1925,7 @@ class DeepSeekV41AscendStepRunner:
                             full_cols=o_group_dim,
                             pre_transpose=True,
                         )
-                    wo_b_w = _load_linear_bf16(
+                    wo_b_raw = _load_linear_bf16(
                         f"{p}.attn.wo_b",
                         col_slice=(
                             r * (full_o_lora // self.tp_size),
@@ -1930,7 +1934,15 @@ class DeepSeekV41AscendStepRunner:
                         full_rows=self.hidden_size,
                         full_cols=full_o_lora,
                         use_nz=False,
-                    ).t()
+                    )
+                    if self._gmm_mxfp4_enabled and (wo_b_raw.shape[1] % 64) == 0:
+                        wo_b_mxfp8, wo_b_mxfp8_sf = ascend_ops.pack_mxfp8_dense_weight(
+                            wo_b_raw.contiguous()
+                        )
+                        wo_b_w = empty_bf16
+                    else:
+                        wo_b_w = wo_b_raw.t()
+                    del wo_b_raw
                 elif self.tp_size < self.o_groups:
                     local_og = self.o_groups // self.tp_size
                     wo_a_raw = _load_linear_bf16(
@@ -1979,7 +1991,7 @@ class DeepSeekV41AscendStepRunner:
                         )
                         wo_a_w = wo_a_nz_groups[0]
                     del wo_a_raw, wo_a_3d
-                    wo_b_w = _load_linear_bf16(
+                    wo_b_raw = _load_linear_bf16(
                         f"{p}.attn.wo_b",
                         col_slice=(
                             r * (full_o_lora // self.tp_size),
@@ -1988,7 +2000,15 @@ class DeepSeekV41AscendStepRunner:
                         full_rows=self.hidden_size,
                         full_cols=full_o_lora,
                         use_nz=False,
-                    ).t()
+                    )
+                    if self._gmm_mxfp4_enabled and (wo_b_raw.shape[1] % 64) == 0:
+                        wo_b_mxfp8, wo_b_mxfp8_sf = ascend_ops.pack_mxfp8_dense_weight(
+                            wo_b_raw.contiguous()
+                        )
+                        wo_b_w = empty_bf16
+                    else:
+                        wo_b_w = wo_b_raw.t()
+                    del wo_b_raw
                 else:
                     sub_per_group = self.tp_size // self.o_groups
                     og = r // sub_per_group
@@ -2196,6 +2216,8 @@ class DeepSeekV41AscendStepRunner:
                         wo_b_bf16=wo_b_w,
                         wo_a_i8_groups=wo_a_i8_groups,
                         wo_a_mxfp8_groups=wo_a_mxfp8_groups,
+                        wo_b_mxfp8=wo_b_mxfp8,
+                        wo_b_mxfp8_sf=wo_b_mxfp8_sf,
                         wo_a_nz_groups=wo_a_nz_groups,
                         gate_weight_f32=gate_w_nz,
                         gate_bias_f32=_get_tensor(f"{p}.ffn.gate.bias")
@@ -2539,6 +2561,9 @@ class DeepSeekV41AscendStepRunner:
                     del m_gate_raw
                     m_wo_a_nz_groups: tuple[torch.Tensor, ...] | None = None
                     m_wo_a_i8_groups: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None
+                    m_wo_a_mxfp8_groups: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None
+                    m_wo_b_mxfp8: torch.Tensor | None = None
+                    m_wo_b_mxfp8_sf: torch.Tensor | None = None
                     if self.tp_size == self.o_groups:
                         m_wo_a = _load_linear_bf16(
                             f"{mp}.attn.wo_a",
@@ -2550,7 +2575,7 @@ class DeepSeekV41AscendStepRunner:
                             full_cols=o_group_dim,
                             pre_transpose=True,
                         )
-                        m_wo_b = _load_linear_bf16(
+                        m_wo_b_raw = _load_linear_bf16(
                             f"{mp}.attn.wo_b",
                             col_slice=(
                                 r * (full_o_lora // self.tp_size),
@@ -2559,7 +2584,15 @@ class DeepSeekV41AscendStepRunner:
                             full_rows=self.hidden_size,
                             full_cols=full_o_lora,
                             use_nz=False,
-                        ).t()
+                        )
+                        if self._gmm_mxfp4_enabled and (m_wo_b_raw.shape[1] % 64) == 0:
+                            m_wo_b_mxfp8, m_wo_b_mxfp8_sf = ascend_ops.pack_mxfp8_dense_weight(
+                                m_wo_b_raw.contiguous()
+                            )
+                            m_wo_b = torch.empty((0,), dtype=torch.bfloat16, device=self.device)
+                        else:
+                            m_wo_b = m_wo_b_raw.t()
+                        del m_wo_b_raw
                     elif self.tp_size < self.o_groups:
                         local_og = self.o_groups // self.tp_size
                         m_wo_a_raw = _load_linear_bf16(
@@ -2596,6 +2629,12 @@ class DeepSeekV41AscendStepRunner:
                                 del m_wf, m_scg, m_qg
                             m_wo_a_i8_groups = tuple(m_grp_i8)
                             m_wo_a = torch.empty((0,), dtype=torch.bfloat16, device=self.device)
+                        elif self._gmm_mxfp4_enabled and (o_group_dim % 64) == 0:
+                            m_wo_a_mxfp8_groups = tuple(
+                                ascend_ops.pack_mxfp8_dense_weight(m_wo_a_3d[g].contiguous())
+                                for g in range(local_og)
+                            )
+                            m_wo_a = torch.empty((0,), dtype=torch.bfloat16, device=self.device)
                         else:
                             m_wo_a = m_wo_a_3d.transpose(1, 2).contiguous()
                             if nz:
@@ -2606,7 +2645,7 @@ class DeepSeekV41AscendStepRunner:
                                     for g in range(local_og)
                                 )
                         del m_wo_a_raw, m_wo_a_3d
-                        m_wo_b = _load_linear_bf16(
+                        m_wo_b_raw = _load_linear_bf16(
                             f"{mp}.attn.wo_b",
                             col_slice=(
                                 r * (full_o_lora // self.tp_size),
@@ -2615,7 +2654,15 @@ class DeepSeekV41AscendStepRunner:
                             full_rows=self.hidden_size,
                             full_cols=full_o_lora,
                             use_nz=False,
-                        ).t()
+                        )
+                        if self._gmm_mxfp4_enabled and (m_wo_b_raw.shape[1] % 64) == 0:
+                            m_wo_b_mxfp8, m_wo_b_mxfp8_sf = ascend_ops.pack_mxfp8_dense_weight(
+                                m_wo_b_raw.contiguous()
+                            )
+                            m_wo_b = torch.empty((0,), dtype=torch.bfloat16, device=self.device)
+                        else:
+                            m_wo_b = m_wo_b_raw.t()
+                        del m_wo_b_raw
                     else:
                         sub_per_group = self.tp_size // self.o_groups
                         og = r // sub_per_group
@@ -2645,6 +2692,8 @@ class DeepSeekV41AscendStepRunner:
                     m_wq_kv_t: torch.Tensor | None = None
                     m_wq_kv_i8: torch.Tensor | None = None
                     m_wq_kv_i8_sc: torch.Tensor | None = None
+                    m_wq_kv_mxfp8: torch.Tensor | None = None
+                    m_wq_kv_mxfp8_sf: torch.Tensor | None = None
                     if stg >= 1 and can_w8a8_wq_kv_base:
                         m_qkv_f = m_wq_kv_cat.float()
                         m_sc_qkv = (
@@ -2660,6 +2709,10 @@ class DeepSeekV41AscendStepRunner:
                         m_wq_kv_i8 = m_q_qkv.t()
                         m_wq_kv_i8_sc = m_sc_qkv.squeeze(-1).to(torch.bfloat16).contiguous()
                         del m_qkv_f, m_sc_qkv, m_q_qkv
+                    elif self._gmm_mxfp4_enabled and (self.hidden_size % 64) == 0:
+                        m_wq_kv_mxfp8, m_wq_kv_mxfp8_sf = ascend_ops.pack_mxfp8_dense_weight(
+                            m_wq_kv_cat.contiguous()
+                        )
                     else:
                         m_wq_kv_t = ascend_ops.cast_weight_nz(
                             m_wq_kv_cat.t().contiguous(),
@@ -2671,6 +2724,8 @@ class DeepSeekV41AscendStepRunner:
                     del m_wq_a_raw, m_wkv_raw, m_wq_kv_cat
                     m_wq_b_i8: torch.Tensor | None = None
                     m_wq_b_i8_sc: torch.Tensor | None = None
+                    m_wq_b_mxfp8: torch.Tensor | None = None
+                    m_wq_b_mxfp8_sf: torch.Tensor | None = None
                     if can_w8a8_wq_b:
                         m_wqb_raw = _load_linear_bf16(
                             f"{mp}.attn.wq_b",
@@ -2694,6 +2749,19 @@ class DeepSeekV41AscendStepRunner:
                         m_wq_b_i8_sc = m_sc_wqb.squeeze(-1).to(torch.bfloat16).contiguous()
                         m_wq_b_bf16 = torch.empty((0,), dtype=torch.bfloat16, device=self.device)
                         del m_wqb_raw, m_wqb_f, m_sc_wqb, m_q_wqb
+                    elif self._gmm_mxfp4_enabled and (self.q_lora_rank % 64) == 0:
+                        m_wqb_raw = _load_linear_bf16(
+                            f"{mp}.attn.wq_b",
+                            row_slice=(r * local_q_dim, (r + 1) * local_q_dim),
+                            full_rows=full_q_dim,
+                            full_cols=self.q_lora_rank,
+                            use_nz=False,
+                        )
+                        m_wq_b_mxfp8, m_wq_b_mxfp8_sf = ascend_ops.pack_mxfp8_dense_weight(
+                            m_wqb_raw.contiguous()
+                        )
+                        m_wq_b_bf16 = torch.empty((0,), dtype=torch.bfloat16, device=self.device)
+                        del m_wqb_raw
                     else:
                         m_wq_b_bf16 = _load_linear_bf16(
                             f"{mp}.attn.wq_b",
@@ -2790,9 +2858,16 @@ class DeepSeekV41AscendStepRunner:
                             wq_kv_t_bf16=m_wq_kv_t,
                             wq_kv_i8=m_wq_kv_i8,
                             wq_kv_i8_scale=m_wq_kv_i8_sc,
+                            wq_kv_mxfp8=m_wq_kv_mxfp8,
+                            wq_kv_mxfp8_sf=m_wq_kv_mxfp8_sf,
                             wq_b_i8=m_wq_b_i8,
                             wq_b_i8_scale=m_wq_b_i8_sc,
+                            wq_b_mxfp8=m_wq_b_mxfp8,
+                            wq_b_mxfp8_sf=m_wq_b_mxfp8_sf,
                             wo_a_i8_groups=m_wo_a_i8_groups,
+                            wo_a_mxfp8_groups=m_wo_a_mxfp8_groups,
+                            wo_b_mxfp8=m_wo_b_mxfp8,
+                            wo_b_mxfp8_sf=m_wo_b_mxfp8_sf,
                             wo_a_nz_groups=m_wo_a_nz_groups,
                             gate_weight_f32=m_gate_nz,
                             gate_bias_f32=_get_tensor(f"{mp}.ffn.gate.bias")
@@ -5891,7 +5966,11 @@ class DeepSeekV41AscendStepRunner:
                 if (use_sp8 and rows < pad_rows and self._mm_x_pad_buf is not None)
                 else self.sub_local_buf[:rows]
             )
-            if lw.wo_b_bf16.shape[1] == self.hidden_size:
+            if lw.wo_b_mxfp8 is not None and lw.wo_b_mxfp8_sf is not None:
+                ascend_ops.dense_mxfp8_gemm(
+                    o_lora, lw.wo_b_mxfp8, lw.wo_b_mxfp8_sf, out=attn_local
+                )
+            elif lw.wo_b_bf16.shape[1] == self.hidden_size:
                 ascend_ops.dense_bf16_gemm(o_lora, lw.wo_b_bf16, out=attn_local)
             else:
                 ascend_ops.dense_bf16_gemm(o_lora, lw.wo_b_bf16.t(), out=attn_local)
