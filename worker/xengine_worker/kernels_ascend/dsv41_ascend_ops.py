@@ -3565,6 +3565,23 @@ def apply_rope_inplace(
         ext = get_ascend_ops_extension()
         if ext is not None:
             return ext.rope_inplace(x, cos_sin, positions_i32, inverse=inverse)
+    if (
+        rope_dim == 64
+        and x.device.type == "npu"
+        and x.dtype == torch.bfloat16
+        and x.dim() == 3
+        and x.shape[2] >= 64
+        and x.stride(2) == 1
+        and cos_sin.is_contiguous()
+        and positions_i32.is_contiguous()
+    ):
+        from xengine_worker.kernels_ascend.triton_mhc import (
+            is_triton_mhc_available,
+            triton_rope_inplace_64,
+        )
+
+        if is_triton_mhc_available():
+            return triton_rope_inplace_64(x, cos_sin, positions_i32, inverse=inverse)
     pos_i64 = positions_i32.to(torch.int64)
     cs = cos_sin.index_select(0, pos_i64)  # [rows, rope_dim] FP32
     cos = cs[:, 0::2].unsqueeze(1)  # [rows, 1, rope_dim // 2]
@@ -3836,6 +3853,32 @@ def mhc_pre_rmsnorm(
                 h_stream, pre_mix, norm_weight, normed_out, norm_eps, rstd_out=rstd_out
             )
             return normed_out
+    if (
+        h_stream.device.type == "npu"
+        and h_stream.dtype == torch.bfloat16
+        and norm_weight.dtype == torch.bfloat16
+        and normed_out.dtype == torch.bfloat16
+        and h_stream.shape[1] == 4
+        and h_stream.shape[2] % 1024 == 0
+        and h_stream.is_contiguous()
+        and pre_mix.is_contiguous()
+        and norm_weight.is_contiguous()
+        and normed_out.is_contiguous()
+    ):
+        from xengine_worker.kernels_ascend.triton_mhc import (
+            is_triton_mhc_available,
+            triton_mhc_pre_rmsnorm_4stream,
+        )
+
+        if is_triton_mhc_available():
+            return triton_mhc_pre_rmsnorm_4stream(
+                h_stream,
+                pre_mix,
+                norm_weight,
+                normed_out,
+                norm_eps=norm_eps,
+                rstd_out=rstd_out,
+            )
     mixed = (h_stream.float() * pre_mix.unsqueeze(-1)).sum(dim=1).to(h_stream.dtype)
     if rstd_out is not None:
         flat = h_stream.reshape(h_stream.shape[0], -1).float()
@@ -3858,6 +3901,26 @@ def mhc_post(
         if ext is not None:
             ext.mhc_post_add(sub_out, h_in, post_mix, comb_mix, out)
             return out
+    if (
+        sub_out.device.type == "npu"
+        and sub_out.dtype == torch.bfloat16
+        and h_in.dtype == torch.bfloat16
+        and out.dtype == torch.bfloat16
+        and h_in.shape[1] == 4
+        and sub_out.shape[1] % 1024 == 0
+        and sub_out.is_contiguous()
+        and h_in.is_contiguous()
+        and out.is_contiguous()
+        and post_mix.is_contiguous()
+        and comb_mix.is_contiguous()
+    ):
+        from xengine_worker.kernels_ascend.triton_mhc import (
+            is_triton_mhc_available,
+            triton_mhc_post_4stream,
+        )
+
+        if is_triton_mhc_available():
+            return triton_mhc_post_4stream(sub_out, h_in, post_mix, comb_mix, out)
     comb_part = torch.bmm(comb_mix, h_in.float())
     post_part = post_mix.unsqueeze(-1) * sub_out.float().unsqueeze(1)
     out.copy_((comb_part + post_part).to(h_in.dtype))
