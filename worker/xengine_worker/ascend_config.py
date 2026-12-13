@@ -33,11 +33,31 @@ def _parse_int(name: str, default: int, *, environ: Mapping[str, str]) -> int:
         raise ValueError(f"Invalid integer for {name}: {raw!r}") from exc
 
 
-def _parse_flag(name: str, default: bool, *, environ: Mapping[str, str]) -> bool:
-    raw = environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
+def _parse_flag(
+    name: str,
+    default: bool,
+    *,
+    environ: Mapping[str, str],
+    aliases: Sequence[str] = (),
+) -> bool:
+    for key in (name, *aliases):
+        raw = environ.get(key)
+        if raw is not None and raw.strip():
+            return raw.strip().lower() not in ("0", "false", "no", "off")
+    return default
+
+
+def _parse_optional_int(name: str, *, environ: Mapping[str, str]) -> int | None:
+    raw = environ.get(name, "").strip()
+    if not raw or raw.lower() == "auto":
+        return None
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer for {name}: {raw!r}") from exc
+    if val <= 0:
+        raise ValueError(f"{name} must be > 0 when set (got {val})")
+    return val
 
 
 def _parse_optional_flag(name: str, *, environ: Mapping[str, str]) -> bool | None:
@@ -92,6 +112,11 @@ class AscendRuntimeConfig:
     dp_size: int = 0
     enable_mega_moe: bool = True
     enable_mega_w4a8: bool = True
+    enable_mega_shared_fusion: bool = True
+    enable_mxfp8_dense: bool = True
+    enable_mxfp4_gmm: bool = True
+    enable_engram_cpu_offload: bool = False
+    aux_aiv_cap: int | None = None
     enable_cube_moe: bool = False
     enable_cube_w4a8_moe: bool = False
     ep_size: int = 1
@@ -133,7 +158,12 @@ class AscendRuntimeConfig:
                 f"Unsupported XENGINE_ASCEND_MOE_BACKEND={moe_backend!r}; "
                 f"expected one of {sorted(VALID_ASCEND_MOE_BACKENDS)}"
             )
-        use_nz_weights = _parse_flag("XENGINE_ASCEND_USE_NZ_WEIGHTS", True, environ=env)
+        use_nz_weights = _parse_flag(
+            "XENGINE_ASCEND_USE_NZ_WEIGHTS",
+            True,
+            environ=env,
+            aliases=("XENGINE_ASCEND_WEIGHT_NZ",),
+        )
         w8a8_attn = _parse_optional_flag("XENGINE_ASCEND_W8A8_ATTN", environ=env)
         enable_ascendc_ops = _parse_flag("XENGINE_ASCEND_ENABLE_ASCENDC_OPS", True, environ=env)
         enable_mix_mla = _parse_flag("XENGINE_ASCEND_MIX_MLA", True, environ=env)
@@ -147,7 +177,12 @@ class AscendRuntimeConfig:
             raise ValueError(
                 f"XENGINE_ASCEND_DP_SIZE must be one of (0, 1, 2, 4) (got {dp_size})"
             )
-        enable_mega_moe = _parse_flag("XENGINE_ASCEND_MEGA_MOE", True, environ=env)
+        enable_mega_moe = _parse_flag(
+            "XENGINE_ASCEND_MEGA_MOE",
+            True,
+            environ=env,
+            aliases=("XENGINE_ASCEND_MEGAMOE",),
+        )
         raw_w4a8 = env.get("XENGINE_ASCEND_W4A8_MOE")
         mega_w4a8_default = (
             _parse_flag("XENGINE_ASCEND_W4A8_MOE", True, environ=env)
@@ -155,8 +190,23 @@ class AscendRuntimeConfig:
             else True
         )
         enable_mega_w4a8 = _parse_flag(
-            "XENGINE_ASCEND_MEGA_W4A8", mega_w4a8_default, environ=env
+            "XENGINE_ASCEND_MEGA_W4A8",
+            mega_w4a8_default,
+            environ=env,
+            aliases=("XENGINE_ASCEND_MEGAMOE_W4A8",),
         )
+        enable_mega_shared_fusion = _parse_flag(
+            "XENGINE_ASCEND_MEGA_SHARED_FUSION",
+            True,
+            environ=env,
+            aliases=("XENGINE_ASCEND_MEGAMOE_SHARED_FUSION",),
+        )
+        enable_mxfp8_dense = _parse_flag("XENGINE_ASCEND_MXFP8_DENSE", True, environ=env)
+        enable_mxfp4_gmm = _parse_flag("XENGINE_ASCEND_MXFP4_GMM", True, environ=env)
+        enable_engram_cpu_offload = _parse_flag(
+            "XENGINE_ASCEND_ENGRAM_CPU_OFFLOAD", False, environ=env
+        )
+        aux_aiv_cap = _parse_optional_int("XENGINE_ASCEND_AUX_AIV_CAP", environ=env)
         enable_cube_moe = _parse_flag("XENGINE_ASCEND_CUBE_MOE", False, environ=env)
         enable_cube_w4a8_moe = _parse_flag("XENGINE_ASCEND_W4A8_MOE", False, environ=env)
         ep_size = _parse_int("XENGINE_ASCEND_EP_SIZE", 1, environ=env)
@@ -206,6 +256,11 @@ class AscendRuntimeConfig:
             dp_size=dp_size,
             enable_mega_moe=enable_mega_moe,
             enable_mega_w4a8=enable_mega_w4a8,
+            enable_mega_shared_fusion=enable_mega_shared_fusion,
+            enable_mxfp8_dense=enable_mxfp8_dense,
+            enable_mxfp4_gmm=enable_mxfp4_gmm,
+            enable_engram_cpu_offload=enable_engram_cpu_offload,
+            aux_aiv_cap=aux_aiv_cap,
             enable_cube_moe=enable_cube_moe,
             enable_cube_w4a8_moe=enable_cube_w4a8_moe,
             ep_size=ep_size,
@@ -234,6 +289,11 @@ class AscendRuntimeConfig:
             f"ascend_dp={self.dp_size} "
             f"ascend_mega_moe={int(self.enable_mega_moe)} "
             f"ascend_mega_w4a8={int(self.enable_mega_w4a8)} "
+            f"ascend_mega_sh={int(self.enable_mega_shared_fusion)} "
+            f"ascend_mxfp8_dense={int(self.enable_mxfp8_dense)} "
+            f"ascend_mxfp4_gmm={int(self.enable_mxfp4_gmm)} "
+            f"ascend_engram_cpu={int(self.enable_engram_cpu_offload)} "
+            f"ascend_aux_aiv={'auto' if self.aux_aiv_cap is None else self.aux_aiv_cap} "
             f"ascend_cube_moe={int(self.enable_cube_moe)} "
             f"ascend_w4a8_moe={int(self.enable_cube_w4a8_moe)} "
             f"ascend_ep={self.ep_size} "
@@ -396,7 +456,16 @@ def resolve_w8a8_attn_enabled(w8a8_attn: bool | None, *, aiv_cores: int) -> bool
     return aiv_cores < 48
 
 
+def is_mxfp8_triton_aligned(hidden: int) -> bool:
+    """Return True iff `x_fp8` (`hidden` B) and `x_sf` (`hidden // 32` B) row strides are 32B-aligned."""
+    h = int(hidden)
+    return h > 0 and (h % 1024) == 0
+
+
 def mxfp8_router_packed_bytes(hidden: int, top_k: int) -> int:
     """Return 32B-aligned packed byte width for `(x_fp8, x_sf, topk_ids, topk_w)`."""
+    h = int(hidden)
+    sf_aligned = ((h // 32 + 31) // 32) * 32
     k_aligned = ((int(top_k) + 7) // 8) * 8
-    return int(hidden) + int(hidden) // 32 + 2 * k_aligned * 4
+    raw = h + sf_aligned + 2 * k_aligned * 4
+    return ((raw + 31) // 32) * 32

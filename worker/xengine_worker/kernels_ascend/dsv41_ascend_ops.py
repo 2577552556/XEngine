@@ -5378,6 +5378,7 @@ def dsv41_moe_forward(
                 )
             )
             m_ex = int(expanded_packed.shape[0])
+            from xengine_worker.ascend_config import is_mxfp8_triton_aligned
             from xengine_worker.kernels_ascend.triton_mhc import (
                 is_triton_mhc_available,
                 triton_split_mxfp8_expanded,
@@ -5385,7 +5386,7 @@ def dsv41_moe_forward(
 
             if (
                 is_triton_mhc_available()
-                and (hidden % 128) == 0
+                and is_mxfp8_triton_aligned(hidden)
                 and expanded_packed.is_contiguous()
             ):
                 x_fp8, x_sf = triton_split_mxfp8_expanded(

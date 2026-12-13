@@ -31,7 +31,9 @@ import torch.nn.functional as F
 
 from xengine_worker.ascend_config import (
     build_mega_moe_active_mask_slice,
+    is_mxfp8_triton_aligned,
     resolve_w8a8_attn_enabled,
+    wrap_guarded_mega_moe,
 )
 from xengine_worker.env_config import WorkerRuntimeConfig
 from xengine_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
@@ -765,7 +767,11 @@ class DeepSeekV41AscendStepRunner:
                             dispatch_quant_mode=2,
                             dispatch_quant_out_dtype=258,
                         )
-                        self._mega_moe_op = mega_moe_fn
+                        self._mega_moe_op = (
+                            mega_moe_fn
+                            if self.ascend_cfg.enable_mega_shared_fusion
+                            else wrap_guarded_mega_moe(mega_moe_fn, soc_version="Ascend910")
+                        )
                         self._dspark_mega_moe_max_tok_per_die = dspark_max_tok
                     except Exception:
                         self._dspark_mega_moe_sym_buf = None
@@ -792,7 +798,11 @@ class DeepSeekV41AscendStepRunner:
                         dispatch_quant_mode=mm_quant_mode,
                         dispatch_quant_out_dtype=mm_quant_dtype,
                     )
-                    self._mega_moe_op = mega_moe_fn
+                    self._mega_moe_op = (
+                        mega_moe_fn
+                        if self.ascend_cfg.enable_mega_shared_fusion
+                        else wrap_guarded_mega_moe(mega_moe_fn, soc_version="Ascend910")
+                    )
                     self._mega_moe_enabled = True
                     self._mega_mxfp4_enabled = use_mxfp4_mm
                     self._mega_w4a8_enabled = bool(
@@ -854,8 +864,14 @@ class DeepSeekV41AscendStepRunner:
             not self._mega_moe_enabled
             and not self._cube_moe_enabled
             and not self.ascend_cfg.no_aclnn
+            and self.ascend_cfg.enable_mxfp4_gmm
             and self.moe_ep_size >= 2
             and self.ascend_cfg.use_nz_weights
+            and ascend_ops.mega_moe_uses_mxfp4()
+        )
+        self._mxfp8_dense_enabled: bool = bool(
+            self.ascend_cfg.enable_mxfp8_dense
+            and not self.ascend_cfg.no_aclnn
             and ascend_ops.mega_moe_uses_mxfp4()
         )
 
@@ -1278,7 +1294,7 @@ class DeepSeekV41AscendStepRunner:
             self.dspark_lm_head_mxfp8_sf = None
             if (
                 self.dspark_enabled
-                and self._gmm_mxfp4_enabled
+                and self._mxfp8_dense_enabled
                 and (self.hidden_size % 64) == 0
                 and (vpr % 32) == 0
             ):
@@ -1452,11 +1468,11 @@ class DeepSeekV41AscendStepRunner:
                         row_slice=(r * idx_q_local, (r + 1) * idx_q_local),
                         full_rows=idx_q_full,
                         full_cols=self.q_lora_rank,
-                        use_nz=not self._gmm_mxfp4_enabled,
+                        use_nz=not self._mxfp8_dense_enabled,
                     )
                     iwq_mxfp8: torch.Tensor | None = None
                     iwq_mxfp8_sf: torch.Tensor | None = None
-                    if self._gmm_mxfp4_enabled and (self.q_lora_rank % 64) == 0:
+                    if self._mxfp8_dense_enabled and (self.q_lora_rank % 64) == 0:
                         iwq_mxfp8, iwq_mxfp8_sf = ascend_ops.pack_mxfp8_dense_weight(iwq)
                         iwq = torch.empty((0,), dtype=torch.bfloat16, device=self.device)
                     iwp = ascend_ops.cast_weight_nz(
@@ -1530,12 +1546,16 @@ class DeepSeekV41AscendStepRunner:
                     # MXFP4 MoE (~24 GiB routed MoE vs ~45 GiB W8A8), 1/8 Engram (~48M rows/table,
                     # ~23.6 GiB total/die) also fits in HBM and unlocks full 40-layer NPUGraph!
                     max_hbm_engram_rows = (
-                        60_000_000
-                        if (
-                            self.world_size >= 8
-                            and (self._mega_mxfp4_enabled or self._gmm_mxfp4_enabled)
+                        0
+                        if self.ascend_cfg.enable_engram_cpu_offload
+                        else (
+                            60_000_000
+                            if (
+                                self.world_size >= 8
+                                and (self._mega_mxfp4_enabled or self._gmm_mxfp4_enabled)
+                            )
+                            else (30_000_000 if self.world_size >= 16 else 10_000_000)
                         )
-                        else (30_000_000 if self.world_size >= 16 else 10_000_000)
                     )
                     if (hi_e - lo_e) <= max_hbm_engram_rows:
                         ew_u8 = ew_u8.to(self.device)
@@ -1989,7 +2009,7 @@ class DeepSeekV41AscendStepRunner:
                         full_cols=full_o_lora,
                         use_nz=False,
                     )
-                    if self._gmm_mxfp4_enabled and (wo_b_raw.shape[1] % 64) == 0:
+                    if self._mxfp8_dense_enabled and (wo_b_raw.shape[1] % 64) == 0:
                         wo_b_mxfp8, wo_b_mxfp8_sf = ascend_ops.pack_mxfp8_dense_weight(
                             wo_b_raw.contiguous()
                         )
@@ -2030,7 +2050,7 @@ class DeepSeekV41AscendStepRunner:
                             del wf, sc_g, q_g
                         wo_a_i8_groups = tuple(grp_i8)
                         wo_a_w = empty_bf16
-                    elif self._gmm_mxfp4_enabled and (o_group_dim % 64) == 0:
+                    elif self._mxfp8_dense_enabled and (o_group_dim % 64) == 0:
                         wo_a_mxfp8_groups = tuple(
                             ascend_ops.pack_mxfp8_dense_weight(wo_a_3d[g].contiguous())
                             for g in range(local_og)
@@ -2055,7 +2075,7 @@ class DeepSeekV41AscendStepRunner:
                         full_cols=full_o_lora,
                         use_nz=False,
                     )
-                    if self._gmm_mxfp4_enabled and (wo_b_raw.shape[1] % 64) == 0:
+                    if self._mxfp8_dense_enabled and (wo_b_raw.shape[1] % 64) == 0:
                         wo_b_mxfp8, wo_b_mxfp8_sf = ascend_ops.pack_mxfp8_dense_weight(
                             wo_b_raw.contiguous()
                         )
@@ -2116,7 +2136,7 @@ class DeepSeekV41AscendStepRunner:
                     wq_kv_i8 = q_qkv.t()
                     wq_kv_i8_sc = sc_qkv.squeeze(-1).to(torch.bfloat16).contiguous()
                     del wq_kv_f, sc_qkv, q_qkv
-                elif self._gmm_mxfp4_enabled and (self.hidden_size % 64) == 0:
+                elif self._mxfp8_dense_enabled and (self.hidden_size % 64) == 0:
                     wq_kv_mxfp8, wq_kv_mxfp8_sf = ascend_ops.pack_mxfp8_dense_weight(
                         wq_kv_cat
                     )
@@ -2152,7 +2172,7 @@ class DeepSeekV41AscendStepRunner:
                     wq_b_i8_sc = sc_wqb.squeeze(-1).to(torch.bfloat16).contiguous()
                     wq_b_w = empty_bf16
                     del wq_b_raw, wq_b_f, sc_wqb, q_wqb
-                elif self._gmm_mxfp4_enabled and (self.q_lora_rank % 64) == 0:
+                elif self._mxfp8_dense_enabled and (self.q_lora_rank % 64) == 0:
                     wq_b_raw = _load_linear_bf16(
                         f"{p}.attn.wq_b",
                         row_slice=(r * local_q_dim, (r + 1) * local_q_dim),
@@ -2639,7 +2659,7 @@ class DeepSeekV41AscendStepRunner:
                             full_cols=full_o_lora,
                             use_nz=False,
                         )
-                        if self._gmm_mxfp4_enabled and (m_wo_b_raw.shape[1] % 64) == 0:
+                        if self._mxfp8_dense_enabled and (m_wo_b_raw.shape[1] % 64) == 0:
                             m_wo_b_mxfp8, m_wo_b_mxfp8_sf = ascend_ops.pack_mxfp8_dense_weight(
                                 m_wo_b_raw.contiguous()
                             )
@@ -2683,7 +2703,7 @@ class DeepSeekV41AscendStepRunner:
                                 del m_wf, m_scg, m_qg
                             m_wo_a_i8_groups = tuple(m_grp_i8)
                             m_wo_a = torch.empty((0,), dtype=torch.bfloat16, device=self.device)
-                        elif self._gmm_mxfp4_enabled and (o_group_dim % 64) == 0:
+                        elif self._mxfp8_dense_enabled and (o_group_dim % 64) == 0:
                             m_wo_a_mxfp8_groups = tuple(
                                 ascend_ops.pack_mxfp8_dense_weight(m_wo_a_3d[g].contiguous())
                                 for g in range(local_og)
@@ -2709,7 +2729,7 @@ class DeepSeekV41AscendStepRunner:
                             full_cols=full_o_lora,
                             use_nz=False,
                         )
-                        if self._gmm_mxfp4_enabled and (m_wo_b_raw.shape[1] % 64) == 0:
+                        if self._mxfp8_dense_enabled and (m_wo_b_raw.shape[1] % 64) == 0:
                             m_wo_b_mxfp8, m_wo_b_mxfp8_sf = ascend_ops.pack_mxfp8_dense_weight(
                                 m_wo_b_raw.contiguous()
                             )
@@ -2763,7 +2783,7 @@ class DeepSeekV41AscendStepRunner:
                         m_wq_kv_i8 = m_q_qkv.t()
                         m_wq_kv_i8_sc = m_sc_qkv.squeeze(-1).to(torch.bfloat16).contiguous()
                         del m_qkv_f, m_sc_qkv, m_q_qkv
-                    elif self._gmm_mxfp4_enabled and (self.hidden_size % 64) == 0:
+                    elif self._mxfp8_dense_enabled and (self.hidden_size % 64) == 0:
                         m_wq_kv_mxfp8, m_wq_kv_mxfp8_sf = ascend_ops.pack_mxfp8_dense_weight(
                             m_wq_kv_cat.contiguous()
                         )
@@ -2803,7 +2823,7 @@ class DeepSeekV41AscendStepRunner:
                         m_wq_b_i8_sc = m_sc_wqb.squeeze(-1).to(torch.bfloat16).contiguous()
                         m_wq_b_bf16 = torch.empty((0,), dtype=torch.bfloat16, device=self.device)
                         del m_wqb_raw, m_wqb_f, m_sc_wqb, m_q_wqb
-                    elif self._gmm_mxfp4_enabled and (self.q_lora_rank % 64) == 0:
+                    elif self._mxfp8_dense_enabled and (self.q_lora_rank % 64) == 0:
                         m_wqb_raw = _load_linear_bf16(
                             f"{mp}.attn.wq_b",
                             row_slice=(r * local_q_dim, (r + 1) * local_q_dim),
@@ -3381,11 +3401,10 @@ class DeepSeekV41AscendStepRunner:
             if alloc_legacy_dp_moe
             else None
         )
-        k_aligned = ((self.num_experts_per_tok + 7) // 8) * 8
-        dp_packed_cols = (
-            self.hidden_size
-            + self.hidden_size // 32
-            + 2 * k_aligned * 4
+        from xengine_worker.ascend_config import mxfp8_router_packed_bytes
+
+        dp_packed_cols = mxfp8_router_packed_bytes(
+            self.hidden_size, self.num_experts_per_tok
         )
         use_dp_packed = (
             alloc_legacy_dp_moe
@@ -3473,7 +3492,16 @@ class DeepSeekV41AscendStepRunner:
         # spin-wait and is deadlock-free under NPUGraph against MIX-24 (N=4608) on both 40-AIV
         # and 48-AIV chips. Vertical-acc 2-stage wins through M=20 (<=40 AIVs) and splits=1
         # beats Cube through M=40 (always leaving >=8 AIVs free) on 48-AIV; 40-AIV uses M<=24.
-        self._aux_mhc_aiv_max_rows = 40 if self._aiv_cores >= 48 else 24
+        default_aiv_cap = 48 if self._aiv_cores >= 56 else (40 if self._aiv_cores >= 48 else 24)
+        self._aux_mhc_aiv_max_rows = (
+            min(self.ascend_cfg.aux_aiv_cap, max(8, self._aiv_cores - 8))
+            if self.ascend_cfg.aux_aiv_cap is not None and self._aiv_cores > 0
+            else (
+                self.ascend_cfg.aux_aiv_cap
+                if self.ascend_cfg.aux_aiv_cap is not None
+                else default_aiv_cap
+            )
+        )
         self._aux_mhc_allow_split = True
         self.shared_out_buf = torch.empty(
             (max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device
@@ -7108,7 +7136,7 @@ class DeepSeekV41AscendStepRunner:
             )
             use_triton_pack = (
                 is_triton_mhc_available()
-                and (self.hidden_size % 128) == 0
+                and is_mxfp8_triton_aligned(self.hidden_size)
                 and self._moe_pre_mxfp8_buf is not None
                 and self._moe_pre_topk_ids_buf is not None
                 and self._moe_pre_topk_w_buf is not None

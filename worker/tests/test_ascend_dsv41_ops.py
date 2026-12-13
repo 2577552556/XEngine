@@ -3405,6 +3405,7 @@ def test_ascend950_wave17_ccu_ep8_sp_moe_and_pack_alignment() -> None:
     from xengine_worker.ascend_config import (
         VALID_ASCEND_HCCL_MODES,
         AscendRuntimeConfig,
+        is_mxfp8_triton_aligned,
         mxfp8_router_packed_bytes,
     )
 
@@ -3414,9 +3415,39 @@ def test_ascend950_wave17_ccu_ep8_sp_moe_and_pack_alignment() -> None:
 
     for top_k in (3, 6, 8):
         pb_4k = mxfp8_router_packed_bytes(4096, top_k)
+        pb_4608 = mxfp8_router_packed_bytes(4608, top_k)
         pb_5k = mxfp8_router_packed_bytes(5120, top_k)
+        pb_6k = mxfp8_router_packed_bytes(6144, top_k)
         assert pb_4k == 4288 and pb_4k % 32 == 0
+        assert pb_4608 == 4832 and pb_4608 % 32 == 0
         assert pb_5k == 5344 and pb_5k % 32 == 0
+        assert pb_6k == 6400 and pb_6k % 32 == 0
+
+    assert is_mxfp8_triton_aligned(4096)
+    assert not is_mxfp8_triton_aligned(4608)
+    assert is_mxfp8_triton_aligned(5120)
+    assert is_mxfp8_triton_aligned(6144)
+
+    cfg_off = AscendRuntimeConfig.from_env(
+        {
+            "XENGINE_ASCEND_MEGA_MOE": "0",
+            "XENGINE_ASCEND_MEGA_W4A8": "0",
+            "XENGINE_ASCEND_MEGA_SHARED_FUSION": "0",
+            "XENGINE_ASCEND_USE_NZ_WEIGHTS": "0",
+            "XENGINE_ASCEND_MXFP8_DENSE": "0",
+            "XENGINE_ASCEND_MXFP4_GMM": "0",
+            "XENGINE_ASCEND_ENGRAM_CPU_OFFLOAD": "1",
+            "XENGINE_ASCEND_AUX_AIV_CAP": "32",
+        }
+    )
+    assert not cfg_off.enable_mega_moe
+    assert not cfg_off.enable_mega_w4a8
+    assert not cfg_off.enable_mega_shared_fusion
+    assert not cfg_off.use_nz_weights
+    assert not cfg_off.enable_mxfp8_dense
+    assert not cfg_off.enable_mxfp4_gmm
+    assert cfg_off.enable_engram_cpu_offload
+    assert cfg_off.aux_aiv_cap == 32
 
     # Verify exact rank-by-rank algebraic equivalence of EP8_AG -> MoE -> EP8_RS -> +sh_sp -> TP4_AG
     # against DP2_AG -> MoE -> DP2_RS -> +sh_out -> TP4_AR on 2x4 (DP=2, TP=4, EP=8).

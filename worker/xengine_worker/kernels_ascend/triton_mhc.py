@@ -1074,6 +1074,10 @@ def triton_pack_mxfp8_router(
     """1-pass 32B-aligned pack of `(x_fp8, x_sf, topk_ids, topk_w)` into `packed_out` (`int8`)."""
     rows = int(x_fp8.shape[0])
     hidden = int(x_fp8.shape[1])
+    if hidden <= 0 or (hidden % 1024) != 0:
+        raise ValueError(
+            f"triton_pack_mxfp8_router requires hidden % 1024 == 0 for 32B x_sf row alignment, got {hidden}"
+        )
     top_k = int(topk_ids.shape[1])
     h_words = hidden // 4
     sf_words = hidden // 128
@@ -1109,6 +1113,10 @@ def triton_unpack_mxfp8_router(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """1-pass 32B-aligned unpack of `packed_all` into `(mxfp8_packed, topk_ids, topk_w)`."""
     tot_rows = int(packed_all.shape[0])
+    if int(hidden) <= 0 or (int(hidden) % 1024) != 0:
+        raise ValueError(
+            f"triton_unpack_mxfp8_router requires hidden % 1024 == 0 for 32B mx_packed row alignment, got {hidden}"
+        )
     top_k = int(topk_ids_out.shape[1])
     h_words = int(hidden) // 4
     sf_words = int(hidden) // 128
@@ -1140,6 +1148,10 @@ def triton_split_mxfp8_expanded(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """1-pass split of `expanded_packed` `[m_ex, hidden + hidden//32]` into `(x_fp8, x_sf)`."""
     m_ex = int(expanded_packed.shape[0])
+    if int(hidden) <= 0 or (int(hidden) % 1024) != 0:
+        raise ValueError(
+            f"triton_split_mxfp8_expanded requires hidden % 1024 == 0 for 32B x_sf row alignment, got {hidden}"
+        )
     h_words = int(hidden) // 4
     sf_words = int(hidden) // 128
     sf_pad = 1 << max(sf_words - 1, 0).bit_length()
