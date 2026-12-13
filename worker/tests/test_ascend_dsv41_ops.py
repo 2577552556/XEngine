@@ -3396,9 +3396,98 @@ def test_ascend950_moe_dp2_rs_then_tp4_ar_order_guard() -> None:
     assert "self.tp_comm.all_reduce_bf16(moe_red, output=moe_red)" in model_src
 
 
+def test_ascend950_wave17_ccu_ep8_sp_moe_and_pack_alignment() -> None:
+    """Verify Wave 17 CCU_SCHED + EP8 SP MoE algebraic equivalence & 32B pack alignment."""
+    from pathlib import Path
 
+    import numpy as np
 
+    from xengine_worker.ascend_config import (
+        VALID_ASCEND_HCCL_MODES,
+        AscendRuntimeConfig,
+        mxfp8_router_packed_bytes,
+    )
 
+    assert {"CCU_SCHED", "CCU_MS"}.issubset(VALID_ASCEND_HCCL_MODES)
+    cfg = AscendRuntimeConfig.from_env({"XENGINE_ASCEND_HCCL_OP_EXPANSION_MODE": "CCU_SCHED"})
+    assert cfg.hccl_op_expansion_mode == "CCU_SCHED"
 
+    for top_k in (3, 6, 8):
+        pb_4k = mxfp8_router_packed_bytes(4096, top_k)
+        pb_5k = mxfp8_router_packed_bytes(5120, top_k)
+        assert pb_4k == 4288 and pb_4k % 32 == 0
+        assert pb_5k == 5344 and pb_5k % 32 == 0
 
+    # Verify exact rank-by-rank algebraic equivalence of EP8_AG -> MoE -> EP8_RS -> +sh_sp -> TP4_AG
+    # against DP2_AG -> MoE -> DP2_RS -> +sh_out -> TP4_AR on 2x4 (DP=2, TP=4, EP=8).
+    rng = np.random.default_rng(20261213)
+    rows, h_dim, dp_sz, tp_sz = 16, 32, 2, 4
+    m_sp = rows // tp_sz
+    x_dp = [rng.standard_normal((rows, h_dim)) for _ in range(dp_sz)]
+    sh_w = rng.standard_normal((h_dim, h_dim))
+    exp_w = [rng.standard_normal((h_dim, h_dim)) for _ in range(dp_sz * tp_sz)]
+
+    x_all_ref = np.concatenate(x_dp, axis=0)
+    moe_locals = [x_all_ref @ exp_w[r] for r in range(8)]
+    ref_per_dp = []
+    for d in range(dp_sz):
+        dp_sum = sum(
+            moe_locals[d2 * tp_sz + t][d * rows : (d + 1) * rows]
+            for d2 in range(dp_sz)
+            for t in range(tp_sz)
+        )
+        ref_per_dp.append(dp_sum + (x_dp[d] @ sh_w))
+
+    sp_slices = [
+        x_dp[d][t * m_sp : (t + 1) * m_sp] for d in range(dp_sz) for t in range(tp_sz)
+    ]
+    x_all_ep8 = np.concatenate(sp_slices, axis=0)
+    assert np.array_equal(x_all_ep8, x_all_ref)
+
+    moe_sum_all = sum(x_all_ep8 @ exp_w[r] for r in range(8))
+    ep8_rs_slices = [
+        moe_sum_all[r * m_sp : (r + 1) * m_sp] + (sp_slices[r] @ sh_w) for r in range(8)
+    ]
+    for d in range(dp_sz):
+        tp4_ag = np.concatenate(ep8_rs_slices[d * tp_sz : (d + 1) * tp_sz], axis=0)
+        assert np.allclose(tp4_ag, ref_per_dp[d], atol=1e-10, rtol=1e-10)
+
+    # 2-stage hierarchical TP4_AG -> DP2_AG -> MoE -> DP2_RS -> TP4_RS -> +sh_sp -> TP4_AG
+    tp4_gathered = [
+        np.concatenate([sp_slices[d * tp_sz + t] for t in range(tp_sz)], axis=0)
+        for d in range(dp_sz)
+    ]
+    x_all_2stage = np.concatenate(tp4_gathered, axis=0)
+    assert np.array_equal(x_all_2stage, x_all_ref)
+
+    moe_2stage = [x_all_2stage @ exp_w[r] for r in range(8)]
+    for d in range(dp_sz):
+        # DP2_RS per TP lane `t`: sum across `d2 in {0, 1}` of slice `[d*rows : (d+1)*rows]`
+        dp2_rs_by_t = [
+            sum(moe_2stage[d2 * tp_sz + t][d * rows : (d + 1) * rows] for d2 in range(dp_sz))
+            for t in range(tp_sz)
+        ]
+        # TP4_RS across `t2 in {0..3}` + local `sh_sp`
+        tp4_rs_by_t = [
+            sum(dp2_rs_by_t[t2][t * m_sp : (t + 1) * m_sp] for t2 in range(tp_sz))
+            + (sp_slices[d * tp_sz + t] @ sh_w)
+            for t in range(tp_sz)
+        ]
+        tp4_ag_2stage = np.concatenate(tp4_rs_by_t, axis=0)
+        assert np.allclose(tp4_ag_2stage, ref_per_dp[d], atol=1e-10, rtol=1e-10)
+
+    models_dir = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
+    triton_src = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "kernels_ascend"
+        / "triton_mhc.py"
+    ).read_text(encoding="utf-8")
+    backbone_src = (models_dir / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    dspark_src = (models_dir / "deepseek_v41_ascend_dspark.py").read_text(encoding="utf-8")
+    assert "def _run_dp_ep_moe_block(" in backbone_src
+    assert "triton_pack_mxfp8_router(" in backbone_src
+    assert "triton_unpack_mxfp8_router(" in backbone_src
+    assert "for ki in tl.static_range(0, top_k):" in triton_src
+    assert "runner._run_dp_ep_moe_block(" in dspark_src
 

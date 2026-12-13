@@ -19,7 +19,7 @@ import numpy as np
 
 VALID_ASCEND_SPARSE_ATTN_BACKENDS = frozenset({"auto", "ascendc", "eager_bf16"})
 VALID_ASCEND_MOE_BACKENDS = frozenset({"auto", "grouped_matmul", "eager_bf16", "mix_w8a8"})
-VALID_ASCEND_HCCL_MODES = frozenset({"AIV", "AI_CPU", "HOST"})
+VALID_ASCEND_HCCL_MODES = frozenset({"AIV", "AI_CPU", "HOST", "CCU_SCHED", "CCU_MS"})
 VALID_ASCEND_P2P_BOOTSTRAP_MODES = frozenset({"auto", "file", "hccl"})
 
 
@@ -394,3 +394,9 @@ def resolve_w8a8_attn_enabled(w8a8_attn: bool | None, *, aiv_cores: int) -> bool
     if w8a8_attn is not None:
         return w8a8_attn
     return aiv_cores < 48
+
+
+def mxfp8_router_packed_bytes(hidden: int, top_k: int) -> int:
+    """Return 32B-aligned packed byte width for `(x_fp8, x_sf, topk_ids, topk_w)`."""
+    k_aligned = ((int(top_k) + 7) // 8) * 8
+    return int(hidden) + int(hidden) // 32 + 2 * k_aligned * 4

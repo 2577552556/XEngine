@@ -999,6 +999,12 @@ def main() -> int:
     _set_parent_death_signal()
     _install_signal_handlers()
     args = _parse_args()
+    base_triton_cache = os.environ.get("TRITON_CACHE_DIR", "").strip()
+    if not base_triton_cache:
+        base_triton_cache = os.path.join(os.path.expanduser("~"), ".triton", "cache")
+    rank_suffix = f"rank_{args.rank}"
+    if os.path.basename(base_triton_cache.rstrip("/")) != rank_suffix:
+        os.environ["TRITON_CACHE_DIR"] = os.path.join(base_triton_cache, rank_suffix)
     runtime = None
     aborted = False
     try:
