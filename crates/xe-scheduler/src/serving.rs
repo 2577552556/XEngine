@@ -1224,11 +1224,8 @@ fn promote_completed_prefixes_in_batch_with_l2(
         if let Some(seed) = shared_l2_seed
             && pages_per_node == 1
         {
-            let hashes = chained_block_hashes(
-                seed,
-                &seq.apc_key_tokens()[..target_tokens],
-                node_tokens,
-            );
+            let hashes =
+                chained_block_hashes(seed, &seq.apc_key_tokens()[..target_tokens], node_tokens);
             for node_idx in already_promoted_nodes..already_promoted_nodes + promotable_nodes {
                 if let (Some(&pid), Some(&h)) =
                     (canonical_pages.get(node_idx), hashes.get(node_idx))
@@ -2317,8 +2314,11 @@ impl ServingEngine {
             return Ok(0);
         }
         let probe_len = (hbm_matched_nodes + hbm_leases.len()) * block_tokens;
-        let all_hashes =
-            chained_block_hashes(&self.shared_l2_hash_seed, &prompt_tokens[..probe_len], block_tokens);
+        let all_hashes = chained_block_hashes(
+            &self.shared_l2_hash_seed,
+            &prompt_tokens[..probe_len],
+            block_tokens,
+        );
         let suffix_hashes = &all_hashes[hbm_matched_nodes..];
         hbm_leases.truncate(suffix_hashes.len());
         if hbm_leases.is_empty() {

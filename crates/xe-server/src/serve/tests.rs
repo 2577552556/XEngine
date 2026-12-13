@@ -574,8 +574,9 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
     // Resident vision tower (non-SAIL generic default, e.g. Ascend/SM120 Qwen4): reserve 1/12
     // of the default KV pool so high-concurrency text traffic keeps text-only HBM headroom.
     // Calibrated on 8-die Ascend 910C Qwen3.8-Flash-Next TP=8 (49,152 OOM at c32, 45,056 fits).
-    let qwen4_vis_dir =
-        TempModelDir(std::env::temp_dir().join(format!("xengine_qwen4_vis_{}", std::process::id())));
+    let qwen4_vis_dir = TempModelDir(
+        std::env::temp_dir().join(format!("xengine_qwen4_vis_{}", std::process::id())),
+    );
     std::fs::create_dir_all(&qwen4_vis_dir.0).expect("qwen4 vision temp dir");
     std::fs::write(
         qwen4_vis_dir.0.join("config.json"),

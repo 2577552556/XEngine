@@ -851,7 +851,10 @@ fn spawn_workers(
             );
         }
         if config.launch.swa_kv_pages > 0 {
-            command.env("XENGINE_SWA_KV_PAGES", config.launch.swa_kv_pages.to_string());
+            command.env(
+                "XENGINE_SWA_KV_PAGES",
+                config.launch.swa_kv_pages.to_string(),
+            );
         } else {
             command.env_remove("XENGINE_SWA_KV_PAGES");
         }
@@ -872,7 +875,10 @@ fn spawn_workers(
         );
         if config.launch.shared_l2.is_enabled() {
             command
-                .env("XENGINE_SHARED_L2_BACKEND", &config.launch.shared_l2.backend)
+                .env(
+                    "XENGINE_SHARED_L2_BACKEND",
+                    &config.launch.shared_l2.backend,
+                )
                 .env(
                     "XENGINE_SHARED_L2_MASTER",
                     &config.launch.shared_l2.master_addr,
@@ -881,7 +887,10 @@ fn spawn_workers(
                     "XENGINE_SHARED_L2_METADATA_SERVER",
                     &config.launch.shared_l2.metadata_server,
                 )
-                .env("XENGINE_SHARED_L2_PROTOCOL", &config.launch.shared_l2.protocol)
+                .env(
+                    "XENGINE_SHARED_L2_PROTOCOL",
+                    &config.launch.shared_l2.protocol,
+                )
                 .env(
                     "XENGINE_SHARED_L2_RDMA_DEVICES",
                     &config.launch.shared_l2.rdma_devices,
