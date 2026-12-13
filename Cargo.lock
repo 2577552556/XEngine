@@ -1680,6 +1680,62 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
+name = "xe-kv"
+version = "1.6.14"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
+name = "xe-scheduler"
+version = "1.6.14"
+dependencies = [
+ "libc",
+ "xe-kv",
+ "xe-shm",
+ "xe-wire",
+]
+
+[[package]]
+name = "xe-server"
+version = "1.6.14"
+dependencies = [
+ "axum",
+ "futures-util",
+ "rmpv",
+ "serde",
+ "serde_json",
+ "tokio",
+ "xe-kv",
+ "xe-scheduler",
+ "xe-tokenizer",
+ "xe-wire",
+ "zeromq",
+]
+
+[[package]]
+name = "xe-shm"
+version = "1.6.14"
+dependencies = [
+ "libc",
+ "xe-wire",
+]
+
+[[package]]
+name = "xe-tokenizer"
+version = "1.6.14"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokenizers",
+]
+
+[[package]]
+name = "xe-wire"
+version = "1.6.14"
+
+[[package]]
 name = "zerocopy"
 version = "0.8.56"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1729,59 +1785,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "xe-kv"
-version = "1.6.14"
-dependencies = [
- "sha2",
-]
-
-[[package]]
-name = "xe-scheduler"
-version = "1.6.14"
-dependencies = [
- "libc",
- "xe-kv",
- "xe-shm",
- "xe-wire",
-]
-
-[[package]]
-name = "xe-server"
-version = "1.6.14"
-dependencies = [
- "axum",
- "futures-util",
- "rmpv",
- "serde",
- "serde_json",
- "tokio",
- "zeromq",
- "xe-kv",
- "xe-scheduler",
- "xe-tokenizer",
- "xe-wire",
-]
-
-[[package]]
-name = "xe-shm"
-version = "1.6.14"
-dependencies = [
- "libc",
- "xe-wire",
-]
-
-[[package]]
-name = "xe-tokenizer"
-version = "1.6.14"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.20",
- "tokenizers",
-]
-
-[[package]]
-name = "xe-wire"
-version = "1.6.14"
