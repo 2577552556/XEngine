@@ -5091,6 +5091,9 @@ def dsv41_moe_forward(
     y_pad_buf: torch.Tensor | None = None,
     gate_bias_vl: torch.Tensor | None = None,
     is_image_mask: torch.Tensor | None = None,
+    pre_mxfp8_packed: torch.Tensor | None = None,
+    pre_topk_ids: torch.Tensor | None = None,
+    pre_topk_w: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sparse MoE forward on Ascend 910C (shared expert + routed experts).
 
@@ -5099,15 +5102,18 @@ def dsv41_moe_forward(
     (EP=8/16 or BF16 mode), or gathers active MXFP4 experts on-device when packed.
     """
     rows, hidden = x_norm.shape
-    topk_w, topk_ids = dsv41_router_topk(
-        x_norm,
-        gate_weight_f32,
-        gate_bias_f32,
-        top_k=top_k,
-        route_scale=route_scale,
-        gate_bias_vl=gate_bias_vl,
-        is_image_mask=is_image_mask,
-    )
+    if pre_topk_ids is not None and pre_topk_w is not None:
+        topk_w, topk_ids = pre_topk_w, pre_topk_ids
+    else:
+        topk_w, topk_ids = dsv41_router_topk(
+            x_norm,
+            gate_weight_f32,
+            gate_bias_f32,
+            top_k=top_k,
+            route_scale=route_scale,
+            gate_bias_vl=gate_bias_vl,
+            is_image_mask=is_image_mask,
+        )
 
     use_gmm_mxfp4_fast = (
         experts_w13_mxfp4_nz is not None
@@ -5159,22 +5165,49 @@ def dsv41_moe_forward(
         n_total_exp = int(gate_bias_f32.shape[0])
         ep_lo = int(expert_start_id) if use_ep_slice else 0
         ep_hi = int(expert_end_id) if use_ep_slice else n_total_exp
-        expanded_x, expanded_row_idx, group_list, _ = torch_npu.npu_moe_init_routing_v2(
-            x_norm,
-            topk_ids,
-            active_num=rows * top_k,
-            expert_capacity=0,
-            expert_num=n_total_exp,
-            drop_pad_mode=0,
-            expert_tokens_num_type=1,
-            expert_tokens_num_flag=True,
-            active_expert_range=[ep_lo, ep_hi],
-            quant_mode=-1,
-            row_idx_type=0,
-        )
-        x_fp8, x_sf = torch_npu.npu_dynamic_mx_quant(
-            expanded_x, dst_type=torch.float8_e4m3fn
-        )
+        if pre_mxfp8_packed is not None:
+            expanded_packed, expanded_row_idx, group_list, _ = (
+                torch_npu.npu_moe_init_routing_v2(
+                    pre_mxfp8_packed,
+                    topk_ids,
+                    active_num=rows * top_k,
+                    expert_capacity=0,
+                    expert_num=n_total_exp,
+                    drop_pad_mode=0,
+                    expert_tokens_num_type=1,
+                    expert_tokens_num_flag=True,
+                    active_expert_range=[ep_lo, ep_hi],
+                    quant_mode=-1,
+                    row_idx_type=0,
+                )
+            )
+            m_ex = int(expanded_packed.shape[0])
+            x_fp8 = expanded_packed[:, :hidden].contiguous().view(torch.float8_e4m3fn)
+            x_sf = (
+                expanded_packed[:, hidden:]
+                .contiguous()
+                .view(m_ex, hidden // 64, 2)
+                .view(torch.float8_e8m0fnu)
+            )
+        else:
+            expanded_x, expanded_row_idx, group_list, _ = (
+                torch_npu.npu_moe_init_routing_v2(
+                    x_norm,
+                    topk_ids,
+                    active_num=rows * top_k,
+                    expert_capacity=0,
+                    expert_num=n_total_exp,
+                    drop_pad_mode=0,
+                    expert_tokens_num_type=1,
+                    expert_tokens_num_flag=True,
+                    active_expert_range=[ep_lo, ep_hi],
+                    quant_mode=-1,
+                    row_idx_type=0,
+                )
+            )
+            x_fp8, x_sf = torch_npu.npu_dynamic_mx_quant(
+                expanded_x, dst_type=torch.float8_e4m3fn
+            )
         gu = torch_npu.npu_grouped_matmul(
             x=[x_fp8],
             weight=[experts_w13_mxfp4_nz],
