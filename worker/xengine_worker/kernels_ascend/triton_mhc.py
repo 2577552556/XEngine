@@ -607,6 +607,104 @@ if _HAS_TRITON:
         tl.store(out_ptr + tail + pair * 2, y0.to(tl.bfloat16))
         tl.store(out_ptr + tail + pair * 2 + 1, y1.to(tl.bfloat16))
 
+    @triton.jit
+    def _pack_mxfp8_router_i32_kernel(
+        fp8_ptr,
+        sf_ptr,
+        ids_ptr,
+        w_ptr,
+        out_ptr,
+        n_rows,
+        h_words: tl.constexpr,
+        sf_words: tl.constexpr,
+        sf_pad: tl.constexpr,
+        top_k: tl.constexpr,
+        k_pad: tl.constexpr,
+        k_aligned: tl.constexpr,
+        packed_words: tl.constexpr,
+    ):
+        r = tl.program_id(0)
+        if r >= n_rows:
+            return
+        fp8_base = fp8_ptr + r * h_words
+        out_base = out_ptr + r * packed_words
+        for c0 in tl.static_range(0, h_words, 256):
+            offs = c0 + tl.arange(0, 256)
+            mask = offs < h_words
+            tl.store(out_base + offs, tl.load(fp8_base + offs, mask=mask, other=0), mask=mask)
+        sf_offs = tl.arange(0, sf_pad)
+        sf_mask = sf_offs < sf_words
+        sf_v = tl.load(sf_ptr + r * sf_words + sf_offs, mask=sf_mask, other=0)
+        tl.store(out_base + h_words + sf_offs, sf_v, mask=sf_mask)
+        # Scalar static loop avoids unaligned 32B MTE2/MTE3 vector DMA when
+        # `top_k * 4` is not a 32B multiple (e.g. `top_k=6` -> 24B, `top_k=3` -> 12B).
+        for ki in tl.static_range(0, top_k):
+            tl.store(out_base + h_words + sf_words + ki, tl.load(ids_ptr + r * top_k + ki))
+            tl.store(
+                out_base + h_words + sf_words + k_aligned + ki,
+                tl.load(w_ptr + r * top_k + ki),
+            )
+        for ki in tl.static_range(top_k, k_aligned):
+            tl.store(out_base + h_words + sf_words + ki, 0)
+            tl.store(out_base + h_words + sf_words + k_aligned + ki, 0)
+
+    @triton.jit
+    def _unpack_mxfp8_router_i32_kernel(
+        in_ptr,
+        mx_out_ptr,
+        ids_out_ptr,
+        w_out_ptr,
+        n_rows,
+        mx_words: tl.constexpr,
+        top_k: tl.constexpr,
+        k_pad: tl.constexpr,
+        k_aligned: tl.constexpr,
+        packed_words: tl.constexpr,
+    ):
+        r = tl.program_id(0)
+        if r >= n_rows:
+            return
+        in_base = in_ptr + r * packed_words
+        mx_base = mx_out_ptr + r * mx_words
+        for c0 in tl.static_range(0, mx_words, 256):
+            offs = c0 + tl.arange(0, 256)
+            mask = offs < mx_words
+            tl.store(mx_base + offs, tl.load(in_base + offs, mask=mask, other=0), mask=mask)
+        for ki in tl.static_range(0, top_k):
+            tl.store(ids_out_ptr + r * top_k + ki, tl.load(in_base + mx_words + ki))
+            tl.store(
+                w_out_ptr + r * top_k + ki,
+                tl.load(in_base + mx_words + k_aligned + ki),
+            )
+
+    @triton.jit
+    def _split_mxfp8_expanded_i32_kernel(
+        exp_ptr,
+        fp8_out_ptr,
+        sf_out_ptr,
+        n_rows,
+        h_words: tl.constexpr,
+        sf_words: tl.constexpr,
+        sf_pad: tl.constexpr,
+        mx_words: tl.constexpr,
+    ):
+        r = tl.program_id(0)
+        if r >= n_rows:
+            return
+        exp_base = exp_ptr + r * mx_words
+        fp8_base = fp8_out_ptr + r * h_words
+        for c0 in tl.static_range(0, h_words, 256):
+            offs = c0 + tl.arange(0, 256)
+            mask = offs < h_words
+            tl.store(fp8_base + offs, tl.load(exp_base + offs, mask=mask, other=0), mask=mask)
+        sf_offs = tl.arange(0, sf_pad)
+        sf_mask = sf_offs < sf_words
+        tl.store(
+            sf_out_ptr + r * sf_words + sf_offs,
+            tl.load(exp_base + h_words + sf_offs, mask=sf_mask, other=0),
+            mask=sf_mask,
+        )
+
 
 def is_triton_mhc_available() -> bool:
     return _HAS_TRITON
@@ -964,3 +1062,121 @@ def triton_inv_rope_64_inplace(
         dim,
     )
     return out
+
+
+def triton_pack_mxfp8_router(
+    x_fp8: torch.Tensor,
+    x_sf: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_w: torch.Tensor,
+    packed_out: torch.Tensor,
+) -> torch.Tensor:
+    """1-pass 32B-aligned pack of `(x_fp8, x_sf, topk_ids, topk_w)` into `packed_out` (`int8`)."""
+    rows = int(x_fp8.shape[0])
+    hidden = int(x_fp8.shape[1])
+    if hidden <= 0 or (hidden % 1024) != 0:
+        raise ValueError(
+            f"triton_pack_mxfp8_router requires hidden % 1024 == 0 for 32B x_sf row alignment, got {hidden}"
+        )
+    top_k = int(topk_ids.shape[1])
+    h_words = hidden // 4
+    sf_words = hidden // 128
+    sf_pad = 1 << max(sf_words - 1, 0).bit_length()
+    k_aligned = ((top_k + 7) // 8) * 8
+    k_pad = 1 << max(k_aligned - 1, 0).bit_length()
+    packed_words = h_words + sf_words + 2 * k_aligned
+    _pack_mxfp8_router_i32_kernel[(rows,)](
+        x_fp8.contiguous().view(torch.int8).reshape(rows, hidden).view(torch.int32),
+        x_sf.contiguous().view(torch.int8).reshape(rows, hidden // 32).view(torch.int32),
+        topk_ids.contiguous(),
+        topk_w.contiguous().view(torch.int32),
+        packed_out.view(torch.int32),
+        rows,
+        h_words,
+        sf_words,
+        sf_pad,
+        top_k,
+        k_pad,
+        k_aligned,
+        packed_words,
+    )
+    return packed_out
+
+
+def triton_unpack_mxfp8_router(
+    packed_all: torch.Tensor,
+    mxfp8_packed_out: torch.Tensor,
+    topk_ids_out: torch.Tensor,
+    topk_w_out: torch.Tensor,
+    *,
+    hidden: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """1-pass 32B-aligned unpack of `packed_all` into `(mxfp8_packed, topk_ids, topk_w)`."""
+    tot_rows = int(packed_all.shape[0])
+    if int(hidden) <= 0 or (int(hidden) % 1024) != 0:
+        raise ValueError(
+            f"triton_unpack_mxfp8_router requires hidden % 1024 == 0 for 32B mx_packed row alignment, got {hidden}"
+        )
+    top_k = int(topk_ids_out.shape[1])
+    h_words = int(hidden) // 4
+    sf_words = int(hidden) // 128
+    mx_words = h_words + sf_words
+    k_aligned = ((top_k + 7) // 8) * 8
+    k_pad = 1 << max(k_aligned - 1, 0).bit_length()
+    packed_words = mx_words + 2 * k_aligned
+    _unpack_mxfp8_router_i32_kernel[(tot_rows,)](
+        packed_all.view(torch.int32),
+        mxfp8_packed_out.view(torch.int32),
+        topk_ids_out,
+        topk_w_out.view(torch.int32),
+        tot_rows,
+        mx_words,
+        top_k,
+        k_pad,
+        k_aligned,
+        packed_words,
+    )
+    return mxfp8_packed_out, topk_ids_out, topk_w_out
+
+
+def triton_split_mxfp8_expanded(
+    expanded_packed: torch.Tensor,
+    *,
+    hidden: int,
+    x_fp8_out: torch.Tensor | None = None,
+    x_sf_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """1-pass split of `expanded_packed` `[m_ex, hidden + hidden//32]` into `(x_fp8, x_sf)`."""
+    m_ex = int(expanded_packed.shape[0])
+    if int(hidden) <= 0 or (int(hidden) % 1024) != 0:
+        raise ValueError(
+            f"triton_split_mxfp8_expanded requires hidden % 1024 == 0 for 32B x_sf row alignment, got {hidden}"
+        )
+    h_words = int(hidden) // 4
+    sf_words = int(hidden) // 128
+    sf_pad = 1 << max(sf_words - 1, 0).bit_length()
+    mx_words = h_words + sf_words
+    if x_fp8_out is None:
+        x_fp8_i8 = torch.empty((m_ex, hidden), dtype=torch.int8, device=expanded_packed.device)
+    else:
+        x_fp8_i8 = x_fp8_out.view(torch.int8)
+    if x_sf_out is None:
+        x_sf_i8 = torch.empty(
+            (m_ex, hidden // 32), dtype=torch.int8, device=expanded_packed.device
+        )
+    else:
+        x_sf_i8 = x_sf_out.view(torch.int8).reshape(m_ex, hidden // 32)
+    _split_mxfp8_expanded_i32_kernel[(m_ex,)](
+        expanded_packed.view(torch.int32),
+        x_fp8_i8.view(torch.int32),
+        x_sf_i8.view(torch.int32),
+        m_ex,
+        h_words,
+        sf_words,
+        sf_pad,
+        mx_words,
+    )
+    return (
+        x_fp8_i8.view(torch.float8_e4m3fn),
+        x_sf_i8.view(m_ex, hidden // 64, 2).view(torch.float8_e8m0fnu),
+    )

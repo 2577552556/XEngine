@@ -5378,13 +5378,29 @@ def dsv41_moe_forward(
                 )
             )
             m_ex = int(expanded_packed.shape[0])
-            x_fp8 = expanded_packed[:, :hidden].contiguous().view(torch.float8_e4m3fn)
-            x_sf = (
-                expanded_packed[:, hidden:]
-                .contiguous()
-                .view(m_ex, hidden // 64, 2)
-                .view(torch.float8_e8m0fnu)
+            from xengine_worker.ascend_config import is_mxfp8_triton_aligned
+            from xengine_worker.kernels_ascend.triton_mhc import (
+                is_triton_mhc_available,
+                triton_split_mxfp8_expanded,
             )
+
+            if (
+                is_triton_mhc_available()
+                and is_mxfp8_triton_aligned(hidden)
+                and expanded_packed.is_contiguous()
+            ):
+                x_fp8, x_sf = triton_split_mxfp8_expanded(
+                    expanded_packed,
+                    hidden=hidden,
+                )
+            else:
+                x_fp8 = expanded_packed[:, :hidden].contiguous().view(torch.float8_e4m3fn)
+                x_sf = (
+                    expanded_packed[:, hidden:]
+                    .contiguous()
+                    .view(m_ex, hidden // 64, 2)
+                    .view(torch.float8_e8m0fnu)
+                )
         else:
             expanded_x, expanded_row_idx, group_list, _ = (
                 torch_npu.npu_moe_init_routing_v2(
