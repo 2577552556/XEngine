@@ -97,16 +97,21 @@ struct PdRoleState {
     epoch: u64,
     draining_decode: bool,
     drain_timeout_secs: u64,
+    ep_node_scoped: bool,
     configured_ep_extra_replicas: u32,
     ep_active_extra_replicas: u32,
+    worker_lut_synced: bool,
     updated_at_ms: u64,
 }
 
 impl PdRoleState {
-    fn with_configured_ep_extra(configured_ep_extra_replicas: u32) -> Self {
+    fn with_ep_config(ep_placement_scope: &str, configured_ep_extra_replicas: u32) -> Self {
+        let ep_node_scoped = ep_placement_scope.eq_ignore_ascii_case("node");
         Self {
+            ep_node_scoped,
             configured_ep_extra_replicas,
             ep_active_extra_replicas: configured_ep_extra_replicas,
+            worker_lut_synced: ep_node_scoped,
             ..Self::default()
         }
     }
@@ -119,8 +124,10 @@ impl Default for PdRoleState {
             epoch: 0,
             draining_decode: false,
             drain_timeout_secs: 30,
+            ep_node_scoped: false,
             configured_ep_extra_replicas: 0,
             ep_active_extra_replicas: 0,
+            worker_lut_synced: false,
             updated_at_ms: 0,
         }
     }
@@ -700,6 +707,8 @@ struct PdRoleUpdateRequest {
     finish_drain: bool,
     #[serde(default)]
     ep_active_extra_replicas: Option<u32>,
+    #[serde(default)]
+    participating_nodes: Option<u32>,
 }
 
 fn pd_role_json(s: PdRoleState) -> Value {
@@ -709,6 +718,7 @@ fn pd_role_json(s: PdRoleState) -> Value {
         "draining_decode": s.draining_decode,
         "drain_timeout_secs": s.drain_timeout_secs,
         "ep_active_extra_replicas": s.ep_active_extra_replicas,
+        "worker_lut_synced": s.worker_lut_synced,
         "updated_at_ms": s.updated_at_ms,
         "weight_migration_bytes": 0,
     })
@@ -759,11 +769,12 @@ async fn admin_pd_role_set(State(state): State<Arc<AppState>>, req: Request<Body
         );
     };
 
-    let updated = {
+    let (previous, mut updated, ep_changed) = {
         let mut guard = state
             .pd_role
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = *guard;
         let is_stale = parsed.epoch < guard.epoch
             || (parsed.epoch == guard.epoch && target_role != guard.role);
         if is_stale {
@@ -801,9 +812,53 @@ async fn admin_pd_role_set(State(state): State<Arc<AppState>>, req: Request<Body
             None if target_role == ReplicaPdRole::Prefill => 0,
             None => guard.configured_ep_extra_replicas,
         };
+        let ep_changed = guard.ep_active_extra_replicas != previous.ep_active_extra_replicas
+            || parsed.participating_nodes.is_some();
         guard.updated_at_ms = now_unix_ms();
-        *guard
+        (previous, *guard, ep_changed)
     };
+
+    if updated.ep_node_scoped && ep_changed {
+        if let Some(handle) = state.handle() {
+            let target_extra = updated.ep_active_extra_replicas;
+            let participating_nodes = parsed.participating_nodes.unwrap_or(1).max(1);
+            let sync_res = tokio::task::spawn_blocking(move || {
+                handle.update_ep_active_extra_replicas(target_extra, participating_nodes)
+            })
+            .await
+            .unwrap_or_else(|err| Err(format!("EP LUT update task failed: {err}")));
+            match sync_res {
+                Ok(()) => {
+                    let mut guard = state
+                        .pd_role
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.worker_lut_synced = true;
+                    updated = *guard;
+                }
+                Err(err) => {
+                    let mut guard = state
+                        .pd_role
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *guard = previous;
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "ep_lut_sync_failed",
+                        &format!("failed to hot-switch worker EP dispatch LUT: {err}"),
+                    );
+                }
+            }
+        } else {
+            let mut guard = state
+                .pd_role
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.worker_lut_synced = false;
+            updated = *guard;
+        }
+    }
 
     (StatusCode::OK, Json(pd_role_json(updated))).into_response()
 }
@@ -2681,7 +2736,8 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
-        pd_role: Mutex::new(PdRoleState::with_configured_ep_extra(
+        pd_role: Mutex::new(PdRoleState::with_ep_config(
+            &args.ep_placement_scope,
             args.ep_active_extra_replicas,
         )),
     });

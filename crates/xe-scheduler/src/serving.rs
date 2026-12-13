@@ -2519,6 +2519,43 @@ impl ServingEngine {
         Ok(())
     }
 
+    /// Publish and await one [`StepOpcode::UpdateEpReplicas`] control micro-step across all
+    /// workers to update Node-Scoped EP dispatch LUTs in-place with zero weight migration.
+    pub fn execute_update_ep_replicas(
+        &mut self,
+        active_extra_replicas: u32,
+        participating_nodes: u32,
+    ) -> Result<()> {
+        self.step_cursor += 1;
+        let update_sid = self.step_cursor;
+        {
+            let mut plan = self.coordinator.plan_slot_mut(update_sid)?;
+            *plan.header_mut()? = StepHeader {
+                step_id: AtomicU64::new(0),
+                opcode: StepOpcode::UpdateEpReplicas as u32,
+                num_seqs: 0,
+                num_encoder_tokens: active_extra_replicas,
+                encoder_graph_bucket: participating_nodes.max(1),
+                num_decoder_rows: 0,
+                decoder_graph_bucket: 0,
+                num_sample_rows: 0,
+                is_dspark_verify: 0,
+                flags: 0,
+                _reserved: [0; 3],
+            };
+        }
+        let token = self.ledger.acquire_slot().map_err(ledger_err)?;
+        self.coordinator.publish_step(update_sid)?;
+        if let Err(err) = self.coordinator.wait_step_completed(update_sid) {
+            self.ledger
+                .quarantine_inflight_pages(QuarantineReason::HardwareFault);
+            return Err(err);
+        }
+        self.ledger.mark_gpu_done(token).map_err(ledger_err)?;
+        let _ = self.ledger.finish_slot(token).map_err(ledger_err)?;
+        Ok(())
+    }
+
     /// Admit admissible waiting multimodal requests and run [`Self::execute_encode_multimodal`]
     /// synchronously before allocating the next `NormalStep` `step_id`.
     #[expect(

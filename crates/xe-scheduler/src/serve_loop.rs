@@ -338,6 +338,7 @@ struct OnlineState {
     consecutive_prefills: usize,
     steps: u64,
     prev_l2_restored_tokens: u64,
+    ep_update_pending: bool,
     pending: Arc<AtomicU64>,
     harvest_scratch: Vec<HarvestedOutput>,
 }
@@ -345,6 +346,12 @@ struct OnlineState {
 struct PendingHotReload {
     manifest_path: String,
     flush_prefix_cache: bool,
+    reply: SyncSender<std::result::Result<(), String>>,
+}
+
+struct PendingEpReplicaUpdate {
+    active_extra_replicas: u32,
+    participating_nodes: u32,
     reply: SyncSender<std::result::Result<(), String>>,
 }
 
@@ -359,6 +366,11 @@ enum LoopCommand {
     HotReload {
         manifest_path: String,
         flush_prefix_cache: bool,
+        reply: SyncSender<std::result::Result<(), String>>,
+    },
+    UpdateEpReplicas {
+        active_extra_replicas: u32,
+        participating_nodes: u32,
         reply: SyncSender<std::result::Result<(), String>>,
     },
     Shutdown,
@@ -510,6 +522,38 @@ impl ServeLoopHandle {
             .unwrap_or_else(|_| Err("serve loop exited before completing hot reload".to_owned()))
     }
 
+    /// Update active Node-Scoped EP dispatch LUT replicas across all workers in-place at the next
+    /// step boundary without draining active sequences or migrating weights.
+    pub fn update_ep_active_extra_replicas(
+        &self,
+        active_extra_replicas: u32,
+        participating_nodes: u32,
+    ) -> std::result::Result<(), String> {
+        let cur_state = self.state();
+        if cur_state != EngineState::Ready {
+            return Err(format!(
+                "engine is not ready for EP replica update ({cur_state:?})"
+            ));
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        {
+            let guard = self
+                .tx
+                .lock()
+                .map_err(|_| "serve loop command channel poisoned".to_owned())?;
+            guard
+                .try_send(LoopCommand::UpdateEpReplicas {
+                    active_extra_replicas,
+                    participating_nodes: participating_nodes.max(1),
+                    reply: reply_tx,
+                })
+                .map_err(|err| format!("failed to enqueue EP replica update: {err}"))?;
+        }
+        reply_rx.recv().unwrap_or_else(|_| {
+            Err("serve loop exited before completing EP replica update".to_owned())
+        })
+    }
+
     /// Stop the loop thread (cancelling any remaining requests) and tear down the engine.
     pub fn shutdown(&self) {
         let _ = self.state.compare_exchange(
@@ -631,6 +675,7 @@ fn run_loop(
         consecutive_prefills: 0,
         steps: 0,
         prev_l2_restored_tokens: 0,
+        ep_update_pending: false,
         pending,
         harvest_scratch: Vec::with_capacity(max_seqs),
     };
@@ -639,6 +684,7 @@ fn run_loop(
     let mut shutting_down = false;
     let mut fault: Option<String> = None;
     let mut pending_hot_reloads: VecDeque<PendingHotReload> = VecDeque::new();
+    let mut pending_ep_updates: VecDeque<PendingEpReplicaUpdate> = VecDeque::new();
     let mut held_waiting: VecDeque<PendingRequest> = VecDeque::new();
 
     loop {
@@ -714,6 +760,21 @@ fn run_loop(
                         }
                     }
                 }
+                Ok(LoopCommand::UpdateEpReplicas {
+                    active_extra_replicas,
+                    participating_nodes,
+                    reply,
+                }) => {
+                    if draining || shutting_down {
+                        let _ = reply.send(Err("engine is draining or shutting down".to_owned()));
+                    } else {
+                        pending_ep_updates.push_back(PendingEpReplicaUpdate {
+                            active_extra_replicas,
+                            participating_nodes,
+                            reply,
+                        });
+                    }
+                }
                 Ok(LoopCommand::Shutdown) => {
                     draining = true;
                     shutting_down = true;
@@ -729,6 +790,9 @@ fn run_loop(
 
         if shutting_down {
             while let Some(item) = pending_hot_reloads.pop_front() {
+                let _ = item.reply.send(Err("engine shutting down".to_owned()));
+            }
+            while let Some(item) = pending_ep_updates.pop_front() {
                 let _ = item.reply.send(Err("engine shutting down".to_owned()));
             }
             while let Some(req) = held_waiting.pop_front() {
@@ -769,6 +833,40 @@ fn run_loop(
             && online.waiting.is_empty()
         {
             break;
+        }
+
+        online.ep_update_pending = !pending_ep_updates.is_empty();
+        if !pending_ep_updates.is_empty() && online.published_ahead.is_none() {
+            online.pre_staged = None;
+            while let Some(item) = pending_ep_updates.pop_front() {
+                match engine.execute_update_ep_replicas(
+                    item.active_extra_replicas,
+                    item.participating_nodes,
+                ) {
+                    Ok(()) => {
+                        let _ = item.reply.send(Ok(()));
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let _ = item.reply.send(Err(msg.clone()));
+                        if engine.coordinator.check_workers_healthy().is_err() {
+                            fault = Some(msg);
+                            break;
+                        }
+                    }
+                }
+            }
+            online.ep_update_pending = !pending_ep_updates.is_empty();
+            if fault.is_some() {
+                while let Some(item) = pending_ep_updates.pop_front() {
+                    let _ = item
+                        .reply
+                        .send(Err("engine faulted during EP replica update".to_owned()));
+                }
+                break;
+            }
+            update_gauges(&engine, &online, &metrics);
+            continue;
         }
 
         if !pending_hot_reloads.is_empty() {
@@ -1443,7 +1541,8 @@ fn online_step(
     let has_prefix_cache = engine.has_prefix_cache();
     let stop_overlap = !online.draining_finished.is_empty()
         || !online.cancelled.is_empty()
-        || !online.completed_stops.is_empty();
+        || !online.completed_stops.is_empty()
+        || online.ep_update_pending;
 
     if let Some((mid, next_is_b)) = online.pp_1f1b_split {
         let spec_width = 1 + engine.speculative.num_speculative_tokens;
@@ -1986,6 +2085,17 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                                 let _ = reply.send(res);
                             }
                         }
+                        Ok(LoopCommand::UpdateEpReplicas {
+                            active_extra_replicas: _,
+                            participating_nodes: _,
+                            reply,
+                        }) => {
+                            if draining || shutting_down {
+                                let _ = reply.send(Err("mock engine is draining".to_owned()));
+                            } else {
+                                let _ = reply.send(Ok(()));
+                            }
+                        }
                         Ok(LoopCommand::Shutdown) => {
                             draining = true;
                             shutting_down = true;
@@ -2248,6 +2358,7 @@ mod tests {
             consecutive_prefills: 0,
             steps: 0,
             prev_l2_restored_tokens: 0,
+            ep_update_pending: false,
             pending: Arc::clone(&pending),
             harvest_scratch: Vec::new(),
         };
@@ -2465,6 +2576,7 @@ mod tests {
             consecutive_prefills: 0,
             steps: 1,
             prev_l2_restored_tokens: 0,
+            ep_update_pending: false,
             pending: Arc::clone(&pending),
             harvest_scratch: Vec::new(),
         };
@@ -2560,6 +2672,7 @@ mod tests {
             consecutive_prefills: 0,
             steps: 1,
             prev_l2_restored_tokens: 0,
+            ep_update_pending: false,
             pending: Arc::clone(&pending),
             harvest_scratch: Vec::new(),
         };
@@ -2779,6 +2892,7 @@ mod tests {
             consecutive_prefills: 0,
             steps: 0,
             prev_l2_restored_tokens: 0,
+            ep_update_pending: false,
             pending: Arc::clone(&pending),
             harvest_scratch: Vec::new(),
         };
@@ -3017,6 +3131,7 @@ mod tests {
             consecutive_prefills: 0,
             steps: 2,
             prev_l2_restored_tokens: 0,
+            ep_update_pending: false,
             pending: Arc::clone(&pending),
             harvest_scratch: Vec::new(),
         };

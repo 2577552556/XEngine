@@ -3452,7 +3452,7 @@ async fn admin_pd_role_monotonic_epoch_drain_and_metrics_work() {
     assert_eq!(v0["draining_decode"], false);
 
     // Configure 2 node-scoped EP extra replicas to verify automatic P/D linkage.
-    *state.pd_role.lock().expect("lock") = PdRoleState::with_configured_ep_extra(2);
+    *state.pd_role.lock().expect("lock") = PdRoleState::with_ep_config("group", 2);
 
     // 2. Switch mixed -> decode at epoch 1 (retains configured 2 EP extra slots).
     let to_d = json!({"role": "decode", "epoch": 1}).to_string();
@@ -3724,4 +3724,70 @@ fn cli_parses_shared_l2_flags_and_pull_hint_header() {
     assert_eq!(extract_kv_pull_hint_tokens(&hdrs), 8192);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn admin_pd_role_hot_switches_node_scoped_ep_lut_via_serve_loop() {
+    let handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+    handle.set_state(EngineState::Ready);
+    let state = Arc::new(AppState {
+        phase: handle.state_arc(),
+        handle: Mutex::new(Some(handle.clone())),
+        shutdown_requested: Arc::new(AtomicBool::new(false)),
+        api_key: None,
+        enable_hot_reload: false,
+        allow_remote_metrics: true,
+        tokenizer: test_tokenizer(),
+        served_model_name: "xengine-ep-pd-test".to_owned(),
+        tokenizer_mode: "auto".to_owned(),
+        enable_prefix_caching: true,
+        speculative_enabled: false,
+        max_model_len: 4096,
+        page_block_tokens: 16,
+        max_pages_per_seq: 256,
+        num_kv_pages: 4096,
+        created_at: 0,
+        started: Instant::now(),
+        request_counter: AtomicU64::new(0),
+        kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        retention: KvRetentionTable::new_shared(),
+        pd_role: Mutex::new(PdRoleState::with_ep_config("node", 4)),
+    });
+    let addr = spawn_server(state).await;
+
+    let (st_prefill, _, body_prefill) = tokio::task::spawn_blocking(move || {
+        http(
+            addr,
+            "POST",
+            "/admin/pd-role",
+            Some(r#"{"role":"prefill","epoch":1}"#),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(st_prefill, 200, "prefill switch failed: {body_prefill}");
+    let v_p: Value = serde_json::from_str(&body_prefill).expect("json");
+    assert_eq!(v_p["ep_active_extra_replicas"], 0);
+    assert_eq!(v_p["worker_lut_synced"], true);
+    assert_eq!(v_p["weight_migration_bytes"], 0);
+
+    let (st_decode, _, body_decode) = tokio::task::spawn_blocking(move || {
+        http(
+            addr,
+            "POST",
+            "/admin/pd-role",
+            Some(r#"{"role":"decode","epoch":2,"ep_active_extra_replicas":4,"participating_nodes":2}"#),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(st_decode, 200, "decode switch failed: {body_decode}");
+    let v_d: Value = serde_json::from_str(&body_decode).expect("json");
+    assert_eq!(v_d["ep_active_extra_replicas"], 4);
+    assert_eq!(v_d["worker_lut_synced"], true);
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
 }

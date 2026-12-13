@@ -34,6 +34,7 @@ import select
 import signal
 import struct
 import threading
+import time
 import traceback
 from unittest.mock import patch
 
@@ -63,6 +64,7 @@ OPCODE_NORMAL_STEP = 1
 OPCODE_RELOAD_FORWARD = 3
 OPCODE_KV_TRANSFER = 4
 OPCODE_ENCODE_MULTIMODAL = 5
+OPCODE_UPDATE_EP_REPLICAS = 6
 OPCODE_SHUTDOWN = 99
 WORKER_STATUS_READY = 1
 WORKER_STATUS_RUNNING = 2
@@ -829,6 +831,23 @@ class RuntimeLoop:
                                 "StepOpcode::EncodeMultimodal"
                             )
                         gpu_exec_us = int(encode_mm_fn(plan, header))
+                        self._complete_step(header.step_id, [], gpu_exec_us, watched_count)
+                        continue
+                    if header.opcode == OPCODE_UPDATE_EP_REPLICAS:
+                        if pending is not None:
+                            self._finish_pending(pending, watched_count)
+                            pending = None
+                        self._prefill_runahead.drain()
+                        t_ep0 = time.perf_counter_ns()
+                        update_ep_fn = getattr(
+                            self.runner, "update_ep_active_extra_replicas", None
+                        )
+                        if callable(update_ep_fn) and getattr(self.runner, "ep_plan", None) is not None:
+                            update_ep_fn(
+                                int(header.num_encoder_tokens),
+                                participating_nodes=max(1, int(header.encoder_graph_bucket)),
+                            )
+                        gpu_exec_us = max(1, (time.perf_counter_ns() - t_ep0) // 1000)
                         self._complete_step(header.step_id, [], gpu_exec_us, watched_count)
                         continue
                     if header.opcode != OPCODE_NORMAL_STEP:

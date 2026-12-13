@@ -187,6 +187,7 @@ pub enum StepOpcode {
     ReloadForward = 3,
     KvTransfer = 4,
     EncodeMultimodal = 5,
+    UpdateEpReplicas = 6,
     Shutdown = 99,
 }
 
