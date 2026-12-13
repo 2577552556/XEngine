@@ -6561,16 +6561,21 @@ class DeepSeekV41AscendStepRunner:
                     pre_topk_ids=pre_topk_ids,
                     pre_topk_w=pre_topk_w,
                 )
-                if self._aux_stream is not None and self._aux_ev_done is not None:
-                    torch.npu.current_stream(self.device).wait_event(self._aux_ev_done)
-                dp_lo = self.dp_rank * rows
-                moe_local_all[dp_lo : dp_lo + rows].add_(sh_out)
-                moe_red_all = self.moe_red_all_buf[:tot_moe_rows]
-                if self._gmm_mxfp4_enabled and self.dp_size == 2 and rows <= 48:
-                    self.tp_comm.all_reduce_bf16(moe_local_all, output=moe_red_all)
+                if self._gmm_mxfp4_enabled and self.dp_size == 2 and rows >= 64:
+                    # Bandwidth-optimal order on 2x4 UB+SYS: DP2 ReduceScatter (2*rows -> rows)
+                    # halves TP4 AllReduce payload and lets shared_experts overlap with DP2_RS.
                     moe_red = self.sub_red_buf[:rows]
-                    self.dp_comm.reduce_scatter_bf16(moe_red_all, output=moe_red)
+                    self.dp_comm.reduce_scatter_bf16(moe_local_all, output=moe_red)
+                    if self._aux_stream is not None and self._aux_ev_done is not None:
+                        torch.npu.current_stream(self.device).wait_event(self._aux_ev_done)
+                    moe_red.add_(sh_out)
+                    self.tp_comm.all_reduce_bf16(moe_red, output=moe_red)
                 else:
+                    if self._aux_stream is not None and self._aux_ev_done is not None:
+                        torch.npu.current_stream(self.device).wait_event(self._aux_ev_done)
+                    dp_lo = self.dp_rank * rows
+                    moe_local_all[dp_lo : dp_lo + rows].add_(sh_out)
+                    moe_red_all = self.moe_red_all_buf[:tot_moe_rows]
                     self.comm.all_reduce_bf16(moe_local_all, output=moe_red_all)
                     moe_red = moe_red_all[dp_lo : dp_lo + rows]
             else:

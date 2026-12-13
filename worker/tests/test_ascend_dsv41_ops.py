@@ -3381,6 +3381,22 @@ def test_ascend950_wo_a_mxfp8_groups_guard() -> None:
     assert "m_wq_b_mxfp8" in model_src
 
 
+def test_ascend950_moe_dp2_rs_then_tp4_ar_order_guard() -> None:
+    """Verify Wave 16 DP2_RS -> add_(sh_out) -> TP4_AR order for rows >= 64."""
+    from pathlib import Path
+
+    model_src = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "models"
+        / "deepseek_v41_ascend.py"
+    ).read_text(encoding="utf-8")
+    assert "self.dp_size == 2 and rows >= 64" in model_src
+    assert "self.dp_comm.reduce_scatter_bf16(moe_local_all, output=moe_red)" in model_src
+    assert "self.tp_comm.all_reduce_bf16(moe_red, output=moe_red)" in model_src
+
+
+
 
 
 
