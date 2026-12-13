@@ -100,6 +100,133 @@ pub struct KvTransferOp {
     pub is_h2d: bool,
 }
 
+/// Default minimum uncached prefix length (tokens) before probing cross-node Shared L2.
+pub const DEFAULT_SHARED_L2_MIN_PULL_TOKENS: usize = 512;
+/// Default Mooncake per-node Host DRAM segment contribution (MiB).
+pub const DEFAULT_SHARED_L2_SEGMENT_MB: u64 = 4096;
+/// Default Mooncake local registered staging buffer size (MiB).
+pub const DEFAULT_SHARED_L2_LOCAL_BUFFER_MB: u64 = 512;
+
+/// Configuration for the cross-node Shared Host DRAM L2 KV cache backend (e.g. Mooncake RDMA).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedL2Config {
+    /// Backend selector: `""` (disabled), `"mooncake"`, or `"file_mock"` (deterministic tests).
+    pub backend: String,
+    /// Mooncake master RPC endpoint (`host:port`) or mock root directory for `"file_mock"`.
+    pub master_addr: String,
+    /// Mooncake HTTP/etcd metadata server URL (e.g. `http://<master>:8089/metadata`).
+    pub metadata_server: String,
+    /// Transport protocol (`"rdma"` or `"tcp"`).
+    pub protocol: String,
+    /// Optional comma-separated RDMA device filter (`""` = auto-discover `mlx5_*`).
+    pub rdma_devices: String,
+    /// Optional explicit local advertise IP/hostname (`""` = auto-detect).
+    pub local_hostname: String,
+    /// Per-node segment size mounted into the Shared L2 pool (MiB; `0` = client-only).
+    pub segment_mb: u64,
+    /// Registered local RDMA staging buffer size (MiB).
+    pub local_buffer_mb: u64,
+    /// Key namespace isolating distinct models / precisions / block sizes inside one pool.
+    pub model_key: String,
+    /// Minimum uncached prompt suffix tokens before issuing a remote Shared L2 pull probe.
+    pub min_pull_tokens: usize,
+    /// Probe Shared L2 on cache misses even when `x-nebula-kv-pull-hint` is absent.
+    pub probe_on_miss: bool,
+    /// Trailing `block_tokens` pages replayed after remote SWA-skipped L2 pulls (`1` for SWA models).
+    pub swa_skip_replay_blocks: usize,
+}
+
+impl Default for SharedL2Config {
+    fn default() -> Self {
+        Self {
+            backend: String::new(),
+            master_addr: String::new(),
+            metadata_server: String::new(),
+            protocol: "rdma".to_owned(),
+            rdma_devices: String::new(),
+            local_hostname: String::new(),
+            segment_mb: DEFAULT_SHARED_L2_SEGMENT_MB,
+            local_buffer_mb: DEFAULT_SHARED_L2_LOCAL_BUFFER_MB,
+            model_key: String::new(),
+            min_pull_tokens: DEFAULT_SHARED_L2_MIN_PULL_TOKENS,
+            probe_on_miss: true,
+            swa_skip_replay_blocks: 0,
+        }
+    }
+}
+
+impl SharedL2Config {
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        !self.backend.trim().is_empty()
+    }
+
+    pub fn validate(&self) -> Result<(), KvError> {
+        let backend = self.backend.trim();
+        if backend.is_empty() {
+            return Ok(());
+        }
+        if !matches!(backend, "mooncake" | "file_mock") {
+            return Err(KvError::InvalidGeometry(format!(
+                "unsupported shared_l2 backend `{backend}` (expected `mooncake` or `file_mock`)"
+            )));
+        }
+        if self.master_addr.trim().is_empty() {
+            return Err(KvError::InvalidGeometry(format!(
+                "shared_l2 backend `{backend}` requires non-empty master_addr"
+            )));
+        }
+        if backend == "mooncake" && self.metadata_server.trim().is_empty() {
+            return Err(KvError::InvalidGeometry(
+                "shared_l2 backend `mooncake` requires non-empty metadata_server".to_owned(),
+            ));
+        }
+        let proto = self.protocol.trim();
+        if !matches!(proto, "rdma" | "tcp") {
+            return Err(KvError::InvalidGeometry(format!(
+                "unsupported shared_l2 protocol `{proto}` (expected `rdma` or `tcp`)"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Cumulative observability counters for cross-node Shared L2 KV operations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SharedL2Stats {
+    pub put_blocks: u64,
+    pub pull_probes: u64,
+    pub pull_hits_blocks: u64,
+    pub pull_hits_tokens: u64,
+    pub pull_misses: u64,
+}
+
+/// Compute chained 256-bit `sha256_cbor` hashes for every complete `block_tokens` chunk in `tokens`.
+pub fn chained_block_hashes(seed: &str, tokens: &[i32], block_tokens: usize) -> Vec<[u8; 32]> {
+    if block_tokens == 0 || tokens.len() < block_tokens {
+        return Vec::new();
+    }
+    let full_blocks = tokens.len() / block_tokens;
+    let mut out = Vec::with_capacity(full_blocks);
+    let mut parent = kv_hash::none_hash_for_seed(seed);
+    for chunk in tokens[..full_blocks * block_tokens].chunks_exact(block_tokens) {
+        parent = kv_hash::block_hash(&parent, chunk);
+        out.push(parent);
+    }
+    out
+}
+
+/// Format a 256-bit chained block hash into a compact 32-hex-char Shared L2 object key suffix.
+pub fn shared_l2_key_hex(hash: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in &hash[..16] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// Cumulative observability counters for the Host DRAM KV tier.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DramTierStats {
@@ -694,5 +821,39 @@ mod tests {
             .expect("suffix promotion must succeed");
         assert_eq!(merged.matched_tokens(), 12);
         dram.release_dram_slots(&[taken[0].1]);
+    }
+
+    #[test]
+    fn shared_l2_config_validation_and_chained_key_hex_are_deterministic() {
+        let disabled = SharedL2Config::default();
+        assert!(!disabled.is_enabled());
+        assert!(disabled.validate().is_ok());
+
+        let bad_backend = SharedL2Config {
+            backend: "redis".to_owned(),
+            master_addr: "127.0.0.1:50051".to_owned(),
+            ..SharedL2Config::default()
+        };
+        assert!(bad_backend.validate().is_err());
+
+        let valid_mc = SharedL2Config {
+            backend: "mooncake".to_owned(),
+            master_addr: "127.0.0.1:50051".to_owned(),
+            metadata_server: "http://127.0.0.1:8089/metadata".to_owned(),
+            protocol: "rdma".to_owned(),
+            ..SharedL2Config::default()
+        };
+        assert!(valid_mc.is_enabled());
+        assert!(valid_mc.validate().is_ok());
+
+        let toks: Vec<i32> = (1..=10).collect();
+        let h1 = chained_block_hashes("42", &toks, 4);
+        let h2 = chained_block_hashes("42", &toks, 4);
+        assert_eq!(h1.len(), 2);
+        assert_eq!(h1, h2);
+        let k0 = shared_l2_key_hex(&h1[0]);
+        let k1 = shared_l2_key_hex(&h1[1]);
+        assert_eq!(k0.len(), 32);
+        assert_ne!(k0, k1);
     }
 }

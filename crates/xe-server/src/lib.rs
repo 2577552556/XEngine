@@ -821,6 +821,7 @@ fn run_engine(args: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             disable_vision: false,
             ep_placement_scope: "group".to_owned(),
             ep_active_extra_replicas: 0,
+            shared_l2: xe_scheduler::SharedL2Config::default(),
             cancel_flag: None,
         },
         ready_timeout: Duration::from_secs(args.ready_timeout_secs),

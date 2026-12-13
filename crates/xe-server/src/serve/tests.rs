@@ -574,9 +574,8 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
     // Resident vision tower (non-SAIL generic default, e.g. Ascend/SM120 Qwen4): reserve 1/12
     // of the default KV pool so high-concurrency text traffic keeps text-only HBM headroom.
     // Calibrated on 8-die Ascend 910C Qwen3.8-Flash-Next TP=8 (49,152 OOM at c32, 45,056 fits).
-    let qwen4_vis_dir = TempModelDir(
-        std::env::temp_dir().join(format!("xengine_qwen4_vis_{}", std::process::id())),
-    );
+    let qwen4_vis_dir =
+        TempModelDir(std::env::temp_dir().join(format!("xengine_qwen4_vis_{}", std::process::id())));
     std::fs::create_dir_all(&qwen4_vis_dir.0).expect("qwen4 vision temp dir");
     std::fs::write(
         qwen4_vis_dir.0.join("config.json"),
@@ -3662,4 +3661,59 @@ async fn admin_hot_reload_enforces_opt_in_validation_and_roundtrip() {
 
     enabled_handle.shutdown();
     let _ = enabled_handle.join(Duration::from_secs(2));
+}
+
+#[test]
+fn cli_parses_shared_l2_flags_and_pull_hint_header() {
+    let dir = std::env::temp_dir().join(format!("xengine_l2_cli_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let argv: Vec<String> = vec![
+        "--model-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--shared-l2-backend".into(),
+        "mooncake".into(),
+        "--shared-l2-master".into(),
+        "127.0.0.1:50051".into(),
+        "--shared-l2-metadata-server".into(),
+        "http://127.0.0.1:8089/metadata".into(),
+        "--shared-l2-protocol".into(),
+        "rdma".into(),
+        "--shared-l2-segment-mb".into(),
+        "8192".into(),
+        "--shared-l2-min-pull-tokens".into(),
+        "1024".into(),
+    ];
+    let parsed = ServeArgs::parse_with_env(&argv, None, None).expect("valid shared_l2 args");
+    assert!(parsed.shared_l2.is_enabled());
+    assert_eq!(parsed.shared_l2.backend, "mooncake");
+    assert_eq!(parsed.shared_l2.master_addr, "127.0.0.1:50051");
+    assert_eq!(
+        parsed.shared_l2.metadata_server,
+        "http://127.0.0.1:8089/metadata"
+    );
+    assert_eq!(parsed.shared_l2.protocol, "rdma");
+    assert_eq!(parsed.shared_l2.segment_mb, 8192);
+    assert_eq!(parsed.shared_l2.min_pull_tokens, 1024);
+
+    let bad: Vec<String> = vec![
+        "--model-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--shared-l2-backend".into(),
+        "mooncake".into(),
+        "--shared-l2-master".into(),
+        "127.0.0.1:50051".into(),
+    ];
+    assert!(ServeArgs::parse_with_env(&bad, None, None).is_err());
+
+    let mut hdrs = HeaderMap::new();
+    assert_eq!(extract_kv_pull_hint_tokens(&hdrs), 0);
+    hdrs.insert("x-nebula-kv-pull-hint", HeaderValue::from_static("4096"));
+    assert_eq!(extract_kv_pull_hint_tokens(&hdrs), 4096);
+    hdrs.insert(
+        "x-nebula-kv-pull-hint",
+        HeaderValue::from_static("tokens=8192;source=shared_l2"),
+    );
+    assert_eq!(extract_kv_pull_hint_tokens(&hdrs), 8192);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

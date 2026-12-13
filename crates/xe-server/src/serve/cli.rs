@@ -49,6 +49,14 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --allreduce-threads N          SHM AllReduce threads/block (default: 256)\n\
   --ep-placement-scope MODE      EP expert placement scope: group | node (default: group)\n\
   --ep-active-extra-replicas N   Active redundant expert slots per rank in node scope (default: 0)\n\
+  --shared-l2-backend BACKEND    Cross-node Shared L2 KV backend: mooncake | file_mock\n\
+  --shared-l2-master ADDR        Mooncake master host:port (or directory for file_mock)\n\
+  --shared-l2-metadata-server URL Mooncake HTTP/etcd metadata server URL\n\
+  --shared-l2-protocol PROTO     Shared L2 transport protocol: rdma | tcp (default: rdma)\n\
+  --shared-l2-rdma-devices CSV   Optional comma-separated RDMA devices (default: auto-discover)\n\
+  --shared-l2-local-hostname IP  Optional local advertise IP/hostname for Shared L2\n\
+  --shared-l2-segment-mb MB      Per-node Shared L2 segment contribution in MiB (default: 4096)\n\
+  --shared-l2-min-pull-tokens N  Min uncached tokens before Shared L2 pull probe (default: 512)\n\
   --speculative-method METHOD    none | ngram | mtp | dspark | dfly2 (default: none)\n\
   --num-speculative-tokens K     Draft tokens per verify step, 1..=7\n\
   --prompt-lookup-max N          Maximum ngram suffix window (default: 5)\n\
@@ -124,6 +132,7 @@ pub struct ServeArgs {
     pub backend_env: Option<String>,
     pub ep_placement_scope: String,
     pub ep_active_extra_replicas: u32,
+    pub shared_l2: xe_scheduler::SharedL2Config,
 }
 
 fn default_python_executable() -> String {
@@ -197,6 +206,14 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--allreduce-threads",
         "--ep-placement-scope",
         "--ep-active-extra-replicas",
+        "--shared-l2-backend",
+        "--shared-l2-master",
+        "--shared-l2-metadata-server",
+        "--shared-l2-protocol",
+        "--shared-l2-rdma-devices",
+        "--shared-l2-local-hostname",
+        "--shared-l2-segment-mb",
+        "--shared-l2-min-pull-tokens",
         "--speculative-method",
         "--num-speculative-tokens",
         "--max-spec-batch-size",
@@ -806,6 +823,103 @@ impl ServeArgs {
                 _ => 0,
             },
         };
+        let shared_l2_backend = values
+            .get("--shared-l2-backend")
+            .cloned()
+            .or_else(|| std::env::var("XENGINE_SHARED_L2_BACKEND").ok())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let shared_l2_master = values
+            .get("--shared-l2-master")
+            .cloned()
+            .or_else(|| std::env::var("XENGINE_SHARED_L2_MASTER").ok())
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let shared_l2_metadata_server = values
+            .get("--shared-l2-metadata-server")
+            .cloned()
+            .or_else(|| std::env::var("XENGINE_SHARED_L2_METADATA_SERVER").ok())
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let shared_l2_protocol = values
+            .get("--shared-l2-protocol")
+            .cloned()
+            .or_else(|| std::env::var("XENGINE_SHARED_L2_PROTOCOL").ok())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "rdma".to_owned());
+        let shared_l2_rdma_devices = values
+            .get("--shared-l2-rdma-devices")
+            .cloned()
+            .or_else(|| std::env::var("XENGINE_SHARED_L2_RDMA_DEVICES").ok())
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let shared_l2_local_hostname = values
+            .get("--shared-l2-local-hostname")
+            .cloned()
+            .or_else(|| std::env::var("XENGINE_SHARED_L2_LOCAL_HOSTNAME").ok())
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let shared_l2_segment_mb: u64 = match values.get("--shared-l2-segment-mb") {
+            Some(raw) => raw.parse::<u64>().map_err(|_| {
+                format!("invalid --shared-l2-segment-mb `{raw}`: expected non-negative integer")
+            })?,
+            None => match std::env::var("XENGINE_SHARED_L2_SEGMENT_MB") {
+                Ok(raw) if !raw.trim().is_empty() => raw.trim().parse::<u64>().map_err(|_| {
+                    format!(
+                        "invalid XENGINE_SHARED_L2_SEGMENT_MB={raw:?}: expected non-negative integer"
+                    )
+                })?,
+                _ => xe_scheduler::DEFAULT_SHARED_L2_SEGMENT_MB,
+            },
+        };
+        let shared_l2_min_pull_tokens: usize = match values.get("--shared-l2-min-pull-tokens") {
+            Some(raw) => raw.parse::<usize>().map_err(|_| {
+                format!("invalid --shared-l2-min-pull-tokens `{raw}`: expected non-negative integer")
+            })?,
+            None => match std::env::var("XENGINE_SHARED_L2_MIN_PULL_TOKENS") {
+                Ok(raw) if !raw.trim().is_empty() => raw.trim().parse::<usize>().map_err(|_| {
+                    format!(
+                        "invalid XENGINE_SHARED_L2_MIN_PULL_TOKENS={raw:?}: expected non-negative integer"
+                    )
+                })?,
+                _ => xe_scheduler::DEFAULT_SHARED_L2_MIN_PULL_TOKENS,
+            },
+        };
+        let shared_l2_model_key = std::env::var("XENGINE_SHARED_L2_MODEL_KEY")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "{}:b{}:{}",
+                    served_model_name,
+                    page_block_tokens,
+                    if is_dsv41 { "mla_noswa" } else { "full" }
+                )
+            });
+        let shared_l2 = xe_scheduler::SharedL2Config {
+            backend: shared_l2_backend,
+            master_addr: shared_l2_master,
+            metadata_server: shared_l2_metadata_server,
+            protocol: shared_l2_protocol,
+            rdma_devices: shared_l2_rdma_devices,
+            local_hostname: shared_l2_local_hostname,
+            segment_mb: shared_l2_segment_mb,
+            local_buffer_mb: xe_scheduler::DEFAULT_SHARED_L2_LOCAL_BUFFER_MB,
+            model_key: shared_l2_model_key,
+            min_pull_tokens: shared_l2_min_pull_tokens,
+            probe_on_miss: !matches!(
+                std::env::var("XENGINE_SHARED_L2_PROBE_ON_MISS")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "0" | "false" | "no" | "off"
+            ),
+            swa_skip_replay_blocks: usize::from(is_dsv41),
+        };
+        shared_l2.validate().map_err(|err| err.to_string())?;
         let args = Self {
             model_dir,
             served_model_name,
@@ -869,6 +983,7 @@ impl ServeArgs {
             backend_env: normalized_backend,
             ep_placement_scope,
             ep_active_extra_replicas,
+            shared_l2,
         };
         if is_dsv41
             && let Some(explicit) = args.swa_kv_pages_env
@@ -1075,6 +1190,7 @@ impl ServeArgs {
                 disable_vision: self.disable_vision,
                 ep_placement_scope: self.ep_placement_scope.clone(),
                 ep_active_extra_replicas: self.ep_active_extra_replicas,
+                shared_l2: self.shared_l2.clone(),
                 cancel_flag,
             },
             ready_timeout: self.ready_timeout,

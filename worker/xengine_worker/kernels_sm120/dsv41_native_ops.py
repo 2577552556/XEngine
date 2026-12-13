@@ -227,12 +227,12 @@ def prepare_b12x_mxfp4_moe_weights(
     `w1` (gate) in `[:inter_per_rank]` and `w3` (up) in `[inter_per_rank:]`,
     which maps to `b12x` `W13Layout('w31')`.
     """
-    os.environ.setdefault("B12X_W4A8_TINY_DECODE", "0")
-    import flashinfer.experimental.b12x.moe.fused_moe as b_moe
-
     device = w13_packed_u8.device
     i0 = int(inter_per_rank)
     eff_i = mxfp4_effective_intermediate(i0)
+    if eff_i != i0:
+        os.environ.setdefault("B12X_W4A8_TINY_DECODE", "0")
+    import flashinfer.experimental.b12x.moe.fused_moe as b_moe
 
     if eff_i != i0:
         w13 = torch.zeros((num_experts, 2 * eff_i, hidden_size // 2), dtype=torch.uint8, device=device)
@@ -303,14 +303,15 @@ class B12xMxfp4MoeExecutor:
         warmup_token_counts: tuple[int, ...],
         device: torch.device,
     ) -> None:
-        os.environ.setdefault("B12X_W4A8_TINY_DECODE", "0")
+        weights_list = (
+            layer_weights if isinstance(layer_weights, list) else [layer_weights]
+        )
+        if any(w.eff_inter_size < 1024 for w in weights_list):
+            os.environ.setdefault("B12X_W4A8_TINY_DECODE", "0")
         import flashinfer.experimental.b12x.moe.fused_moe as b_moe
 
         self._b_moe = b_moe
         self.max_tokens = int(max_tokens)
-        weights_list = (
-            layer_weights if isinstance(layer_weights, list) else [layer_weights]
-        )
         self._eplans: dict[int, Any] = {}
         first_eplan: Any = None
         for w in weights_list:
@@ -720,6 +721,82 @@ def mhc_post_sm120(
 # 5. DeepSeek-V4.1 Router Top-K (`sqrtsoftplus` + `bias` + optional `bias_vl`)
 #    & Fused Shared-Expert Clamped SwiGLU
 # ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _ep_remap_topk_kernel(
+    global_ids_ptr,
+    global_wts_ptr,
+    replica_counts_ptr,
+    owner_ranks_ptr,
+    local_slots_ptr,
+    out_ids_ptr,
+    out_wts_ptr,
+    local_rank: tl.constexpr,
+    TOP_K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    MAX_REPLICAS: tl.constexpr,
+):
+    """Map global routed expert IDs to local Node-Scoped EP slots with deterministic replica split."""
+    row = tl.program_id(0).to(tl.int64)
+    k = tl.arange(0, BLOCK_K)
+    k_mask = k < TOP_K
+    base = row * TOP_K + k
+    eid = tl.load(global_ids_ptr + base, mask=k_mask, other=-1).to(tl.int32)
+    wt = tl.load(global_wts_ptr + base, mask=k_mask, other=0.0).to(tl.float32)
+
+    valid = k_mask & (eid >= 0)
+    safe_eid = tl.where(valid, eid, 0)
+    n_rep = tl.maximum(tl.load(replica_counts_ptr + safe_eid, mask=k_mask, other=1).to(tl.int32), 1)
+    rep_idx = (row.to(tl.int32) + k.to(tl.int32)) % n_rep
+    lut_off = safe_eid * MAX_REPLICAS + rep_idx
+    owner = tl.load(owner_ranks_ptr + lut_off, mask=k_mask, other=-1).to(tl.int32)
+    slot = tl.load(local_slots_ptr + lut_off, mask=k_mask, other=-1).to(tl.int32)
+
+    is_local = valid & (owner == local_rank)
+    tl.store(out_ids_ptr + base, tl.where(is_local, slot, -1), mask=k_mask)
+    tl.store(out_wts_ptr + base, tl.where(is_local, wt, 0.0), mask=k_mask)
+
+
+def ep_remap_topk_sm120(
+    global_topk_ids: torch.Tensor,
+    global_topk_weights: torch.Tensor,
+    replica_counts: torch.Tensor,
+    owner_ranks: torch.Tensor,
+    local_slots: torch.Tensor,
+    *,
+    local_rank: int,
+    out_ids: torch.Tensor,
+    out_weights: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Remap `[rows, top_k]` global expert IDs to resident local EP slots (CUDA-Graph safe).
+
+    For every `(row, k)` entry, deterministic round-robin `(row + k) % n_rep` selects
+    exactly one active owner rank across the EP group, masking non-local entries to
+    `(-1, 0.0)` so the existing AllReduce produces the exact global MoE sum with zero
+    double-counting and zero extra `all_to_all` traffic.
+    """
+    rows = int(global_topk_ids.shape[0])
+    top_k = int(global_topk_ids.shape[1])
+    max_replicas = int(owner_ranks.shape[1])
+    if rows == 0:
+        return out_ids[:0], out_weights[:0]
+    block_k = triton.next_power_of_2(max(1, top_k))
+    _ep_remap_topk_kernel[(rows,)](
+        global_topk_ids,
+        global_topk_weights,
+        replica_counts,
+        owner_ranks,
+        local_slots,
+        out_ids,
+        out_weights,
+        local_rank=int(local_rank),
+        TOP_K=top_k,
+        BLOCK_K=block_k,
+        MAX_REPLICAS=max_replicas,
+        num_warps=1,
+    )
+    return out_ids[:rows], out_weights[:rows]
 
 
 @triton.jit

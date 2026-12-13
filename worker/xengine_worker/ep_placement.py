@@ -157,3 +157,108 @@ def remap_dispatch_slots_zero_migration(
         expert_targets={eid: tuple(locs) for eid, locs in targets.items()},
         migrated_weight_bytes=0,
     )
+
+
+@dataclass(frozen=True)
+class EpDispatchLut:
+    """Compact deterministic lookup tables backing GPU `ep_remap_topk_sm120`.
+
+    All arrays are `int32`-compatible row-major lists so CPU-only CI stays torch-free:
+    - `replica_counts[eid]`: active replica count (`>= 1`) for logical expert `eid`.
+    - `owner_ranks[eid][j]`: global EP rank owning replica `j` (`-1` when unused).
+    - `local_slots[eid][j]`: local MoE slot index `0..slots_per_gpu-1` (`-1` when unused).
+    """
+
+    num_experts: int
+    max_replicas: int
+    replica_counts: tuple[int, ...]
+    owner_ranks: tuple[tuple[int, ...], ...]
+    local_slots: tuple[tuple[int, ...], ...]
+    migrated_weight_bytes: int = 0
+
+
+def build_ep_dispatch_lut(
+    remap: EpDispatchRemap,
+    *,
+    num_experts: int,
+    max_replicas_cap: int | None = None,
+) -> EpDispatchLut:
+    """Materialize an [`EpDispatchRemap`] into padded static LUTs for zero-sync GPU dispatch.
+
+    When `max_replicas_cap` is provided (e.g. `participating_nodes * (1 + extra_slots_per_gpu)`),
+    the LUT shape stays immutable across runtime `active_extra_replicas` toggles so live
+    captured CUDA Graphs can update the GPU LUT buffers in-place without recapturing.
+    """
+    if num_experts <= 0:
+        raise ValueError(f"num_experts must be > 0 (got {num_experts})")
+    actual_max = max((len(remap.expert_targets.get(eid, ())) for eid in range(num_experts)), default=1)
+    max_rep = max(1, actual_max if max_replicas_cap is None else max(actual_max, int(max_replicas_cap)))
+
+    counts: list[int] = []
+    owners: list[tuple[int, ...]] = []
+    slots: list[tuple[int, ...]] = []
+    for eid in range(num_experts):
+        locs = remap.expert_targets.get(eid, ())
+        if not locs:
+            raise ValueError(f"logical expert {eid} has no active dispatch target in EpDispatchRemap")
+        counts.append(len(locs))
+        o_row = [-1] * max_rep
+        s_row = [-1] * max_rep
+        for j, (g_rank, l_slot) in enumerate(locs):
+            o_row[j] = int(g_rank)
+            s_row[j] = int(l_slot)
+        owners.append(tuple(o_row))
+        slots.append(tuple(s_row))
+
+    return EpDispatchLut(
+        num_experts=num_experts,
+        max_replicas=max_rep,
+        replica_counts=tuple(counts),
+        owner_ranks=tuple(owners),
+        local_slots=tuple(slots),
+        migrated_weight_bytes=remap.migrated_weight_bytes,
+    )
+
+
+class OnlineExpertLoadTracker:
+    """Lightweight sliding expert activation counter for EPLB skew telemetry & hot ranking."""
+
+    def __init__(self, num_experts: int) -> None:
+        if num_experts <= 0:
+            raise ValueError(f"num_experts must be > 0 (got {num_experts})")
+        self.num_experts = int(num_experts)
+        self._counts: list[int] = [0] * self.num_experts
+
+    def observe(self, expert_ids: Sequence[int]) -> None:
+        for raw_id in expert_ids:
+            eid = int(raw_id)
+            if 0 <= eid < self.num_experts:
+                self._counts[eid] += 1
+
+    def hot_expert_weights(self) -> tuple[float, ...]:
+        return tuple(float(c) for c in self._counts)
+
+    def rank_imbalance_ratio(self, remap: EpDispatchRemap, num_ranks: int) -> float:
+        """Compute `max_rank_load / mean_rank_load` assuming round-robin split across replicas."""
+        if num_ranks <= 0:
+            return 1.0
+        loads = [0.0] * num_ranks
+        for eid, cnt in enumerate(self._counts):
+            if cnt <= 0:
+                continue
+            locs = remap.expert_targets.get(eid, ())
+            if not locs:
+                continue
+            share = float(cnt) / float(len(locs))
+            for g_rank, _slot in locs:
+                if 0 <= g_rank < num_ranks:
+                    loads[g_rank] += share
+        total = sum(loads)
+        if total <= 0.0:
+            return 1.0
+        mean = total / float(num_ranks)
+        return max(loads) / mean
+
+    def reset(self) -> None:
+        for i in range(self.num_experts):
+            self._counts[i] = 0

@@ -152,6 +152,8 @@ pub struct SubmitRequest {
     pub max_new_tokens: usize,
     pub sampling: SamplingParams,
     pub constraint: Option<Box<dyn TokenConstraint>>,
+    /// Optional cross-node Shared L2 pull hint tokens parsed from `x-nebula-kv-pull-hint`.
+    pub kv_pull_hint_tokens: usize,
     pub sink: EventSink,
 }
 
@@ -227,6 +229,11 @@ pub struct OnlineMetrics {
     pub prefix_cache_queries: AtomicU64,
     pub prefix_cache_hits: AtomicU64,
     pub prefix_cache_evictions: AtomicU64,
+    pub shared_l2_put_blocks: AtomicU64,
+    pub shared_l2_pull_probes: AtomicU64,
+    pub shared_l2_pull_hits_blocks: AtomicU64,
+    pub shared_l2_pull_hits_tokens: AtomicU64,
+    pub shared_l2_pull_misses: AtomicU64,
     pub triton_recompilations: AtomicU64,
     pub spec_decode_num_drafts: AtomicU64,
     pub spec_decode_num_draft_tokens: AtomicU64,
@@ -656,6 +663,10 @@ fn run_loop(
                                 last_token_time: None,
                             },
                         );
+                        engine.register_kv_pull_hint(
+                            request_id as usize,
+                            request.kv_pull_hint_tokens,
+                        );
                         online.waiting.push_back(PendingRequest {
                             request_id: request_id as usize,
                             prompt_tokens: request.prompt_tokens,
@@ -891,6 +902,23 @@ fn update_gauges(engine: &ServingEngine, online: &OnlineState, metrics: &OnlineM
     metrics
         .prefix_cache_evictions
         .store(evictions, Ordering::Relaxed);
+    if let Some(l2) = engine.shared_l2_stats() {
+        metrics
+            .shared_l2_put_blocks
+            .store(l2.put_blocks, Ordering::Relaxed);
+        metrics
+            .shared_l2_pull_probes
+            .store(l2.pull_probes, Ordering::Relaxed);
+        metrics
+            .shared_l2_pull_hits_blocks
+            .store(l2.pull_hits_blocks, Ordering::Relaxed);
+        metrics
+            .shared_l2_pull_hits_tokens
+            .store(l2.pull_hits_tokens, Ordering::Relaxed);
+        metrics
+            .shared_l2_pull_misses
+            .store(l2.pull_misses, Ordering::Relaxed);
+    }
     metrics.triton_recompilations.store(
         u64::from(engine.coordinator.current_triton_recompilations()),
         Ordering::Relaxed,
@@ -2662,6 +2690,7 @@ mod tests {
                 max_new_tokens: 10,
                 sampling: SamplingParams::default(),
                 constraint: None,
+                kv_pull_hint_tokens: 0,
                 sink: Arc::new(move |ev| done_clone.lock().expect("lock").push(ev)),
             })
             .expect("submit");
@@ -2680,6 +2709,7 @@ mod tests {
             max_new_tokens: 4,
             sampling: SamplingParams::default(),
             constraint: None,
+            kv_pull_hint_tokens: 0,
             sink: Arc::new(|_| {}),
         });
         assert_eq!(
