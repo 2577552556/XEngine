@@ -316,7 +316,23 @@ class AscendHcclCollectives:
             return dst
         if dst.data_ptr() != tensor.data_ptr():
             dst.copy_(tensor)
-        dist.all_reduce(dst, op=dist.ReduceOp.SUM, group=self.hccl_group)
+        # CANN 9.2.1 HCCL_OP_EXPANSION_MODE=AIV with 128 MiB HCCL_BUFFSIZE faults with
+        # rtsPointerGetAttributes on single AllReduce payloads > 16 MiB (e.g. chunk=2048
+        # DP2 MoE 32 MiB); slice contiguous 1D view into <=16 MiB chunks (zero overhead <=16 MiB).
+        max_bf16_elems = 8 * 1024 * 1024  # 16 MiB
+        if num_elems > max_bf16_elems and dst.is_contiguous():
+            flat = dst.view(-1)
+            for off in range(0, num_elems, max_bf16_elems):
+                sl = flat[off : off + max_bf16_elems]
+                if off == 0:
+                    dist.all_reduce(sl, op=dist.ReduceOp.SUM, group=self.hccl_group)
+                else:
+                    # CANN 9.2.1 HCCL requires zero storage_offset on AllReduce input/output.
+                    chunk = sl.clone()
+                    dist.all_reduce(chunk, op=dist.ReduceOp.SUM, group=self.hccl_group)
+                    sl.copy_(chunk)
+        else:
+            dist.all_reduce(dst, op=dist.ReduceOp.SUM, group=self.hccl_group)
         return dst
 
     def all_reduce_f32(
@@ -329,7 +345,20 @@ class AscendHcclCollectives:
         if dst.data_ptr() != tensor.data_ptr():
             dst.copy_(tensor)
         if self.world_size > 1 and self.hccl_group is not None:
-            dist.all_reduce(dst, op=dist.ReduceOp.SUM, group=self.hccl_group)
+            num_elems = int(dst.numel())
+            max_f32_elems = 4 * 1024 * 1024  # 16 MiB
+            if num_elems > max_f32_elems and dst.is_contiguous():
+                flat = dst.view(-1)
+                for off in range(0, num_elems, max_f32_elems):
+                    sl = flat[off : off + max_f32_elems]
+                    if off == 0:
+                        dist.all_reduce(sl, op=dist.ReduceOp.SUM, group=self.hccl_group)
+                    else:
+                        chunk = sl.clone()
+                        dist.all_reduce(chunk, op=dist.ReduceOp.SUM, group=self.hccl_group)
+                        sl.copy_(chunk)
+            else:
+                dist.all_reduce(dst, op=dist.ReduceOp.SUM, group=self.hccl_group)
         return dst
 
     def all_gather_bytes(

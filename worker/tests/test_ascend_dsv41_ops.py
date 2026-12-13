@@ -3334,5 +3334,21 @@ def test_triton_attn_sink_softmax_and_inv_rope_exports() -> None:
     assert "triton_inv_rope_64_inplace(" in ops_src
 
 
+def test_hccl_allreduce_16mib_zero_offset_chunking_guard() -> None:
+    """Verify CANN 9.2.1 <=16 MiB zero-offset AllReduce chunking guard is present."""
+    from pathlib import Path
+
+    hccl_src = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "kernels_ascend"
+        / "hccl_collectives.py"
+    ).read_text(encoding="utf-8")
+    assert "max_bf16_elems = 8 * 1024 * 1024" in hccl_src
+    assert "max_f32_elems = 4 * 1024 * 1024" in hccl_src
+    assert "chunk = sl.clone()" in hccl_src
+
+
+
 
 
