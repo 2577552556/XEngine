@@ -552,6 +552,11 @@ class DeepSeekV41AscendDSparkDrafter:
                     stage.wq_kv_i8_scale,
                     qkv_sx_m,
                 )
+            elif stage.wq_kv_mxfp8 is not None and stage.wq_kv_mxfp8_sf is not None:
+                qkv_in = runner.qkv_in_buf[:rows]
+                ascend_ops.dense_mxfp8_gemm(
+                    x_norm, stage.wq_kv_mxfp8, stage.wq_kv_mxfp8_sf, out=qkv_in
+                )
             elif stage.wq_kv_t_bf16 is not None:
                 qkv_in = runner.qkv_in_buf[:rows]
                 ascend_ops.dense_bf16_gemm(x_norm, stage.wq_kv_t_bf16, out=qkv_in)
@@ -653,6 +658,12 @@ class DeepSeekV41AscendDSparkDrafter:
                     qr_sc_in,
                 )
                 q = q_out.view(rows, runner.local_heads, runner.head_dim)
+            elif stage.wq_b_mxfp8 is not None and stage.wq_b_mxfp8_sf is not None:
+                q_flat = runner.q_buf[:rows].view(rows, -1)
+                ascend_ops.dense_mxfp8_gemm(
+                    qr, stage.wq_b_mxfp8, stage.wq_b_mxfp8_sf, out=q_flat
+                )
+                q = q_flat.view(rows, runner.local_heads, runner.head_dim)
             else:
                 q_flat = runner.q_buf[:rows].view(rows, -1)
                 if stage.wq_b_bf16.shape[0] == runner.q_lora_rank:
@@ -849,6 +860,32 @@ class DeepSeekV41AscendDSparkDrafter:
                         for g_i, (wg_i8, wg_sc) in enumerate(stage.wo_a_i8_groups)
                     ]
                     torch.cat(grp_outs_i8, dim=-1, out=o_lora)
+            elif stage.wo_a_mxfp8_groups is not None:
+                n_og = len(stage.wo_a_mxfp8_groups)
+                heads_per_og = runner.local_heads // n_og
+                if runner._wo_a_grp_bufs is not None and len(runner._wo_a_grp_bufs) == n_og:
+                    grp_outs = []
+                    for g_i, (wg_mx, wg_sf) in enumerate(stage.wo_a_mxfp8_groups):
+                        o_g = attn_o[:, g_i * heads_per_og : (g_i + 1) * heads_per_og, :].reshape(
+                            rows, -1
+                        )
+                        g_out = runner._wo_a_grp_bufs[g_i][:rows]
+                        ascend_ops.dense_mxfp8_gemm(o_g, wg_mx, wg_sf, out=g_out)
+                        grp_outs.append(g_out)
+                    torch.cat(grp_outs, dim=-1, out=o_lora)
+                else:
+                    for g_i, (wg_mx, wg_sf) in enumerate(stage.wo_a_mxfp8_groups):
+                        o_g = attn_o[:, g_i * heads_per_og : (g_i + 1) * heads_per_og, :].reshape(
+                            rows, -1
+                        )
+                        ascend_ops.dense_mxfp8_gemm(
+                            o_g,
+                            wg_mx,
+                            wg_sf,
+                            out=o_lora[
+                                :, g_i * runner.o_lora_rank : (g_i + 1) * runner.o_lora_rank
+                            ],
+                        )
             elif stage.wo_a_nz_groups is not None:
                 n_og = len(stage.wo_a_nz_groups)
                 heads_per_og = runner.local_heads // n_og
@@ -889,7 +926,11 @@ class DeepSeekV41AscendDSparkDrafter:
                 else:
                     ascend_ops.dense_bf16_gemm(o_flat, stage.wo_a_bf16.t(), out=o_lora)
             attn_local = runner.sub_local_buf[:rows]
-            if stage.wo_b_bf16.shape[1] == runner.hidden_size:
+            if stage.wo_b_mxfp8 is not None and stage.wo_b_mxfp8_sf is not None:
+                ascend_ops.dense_mxfp8_gemm(
+                    o_lora, stage.wo_b_mxfp8, stage.wo_b_mxfp8_sf, out=attn_local
+                )
+            elif stage.wo_b_bf16.shape[1] == runner.hidden_size:
                 ascend_ops.dense_bf16_gemm(o_lora, stage.wo_b_bf16, out=attn_local)
             else:
                 ascend_ops.dense_bf16_gemm(o_lora, stage.wo_b_bf16.t(), out=attn_local)
