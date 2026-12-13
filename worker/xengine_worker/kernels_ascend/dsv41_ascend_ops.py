@@ -3714,6 +3714,43 @@ def mhc_mixes_sinkhorn(
                     sinkhorn_iters=sinkhorn_iters,
                     hc_eps=hc_eps,
                 )
+        # Fused Triton-Ascend path when custom AscendC extension is absent (e.g. Ascend 950PR):
+        # reuse pre-computed rstd_in + single Cube GEMM + 1-kernel 20-iter Sinkhorn (~40x faster).
+        if rstd_in is not None:
+            from xengine_worker.kernels_ascend.triton_mhc import (
+                is_triton_mhc_available,
+                triton_mhc_sinkhorn_4x4,
+            )
+
+            if is_triton_mhc_available():
+                if (
+                    hc_fn_kn_nd is not None
+                    and int(hc_fn_kn_nd.shape[0]) == dim
+                    and int(hc_fn_kn_nd.shape[1]) >= 24
+                ):
+                    if (
+                        proj_out is not None
+                        and proj_out.dtype == flat_bf16.dtype
+                        and proj_out.shape == (rows, int(hc_fn_kn_nd.shape[1]))
+                    ):
+                        torch.mm(flat_bf16, hc_fn_kn_nd, out=proj_out)
+                        proj_triton = proj_out
+                    else:
+                        proj_triton = torch.mm(flat_bf16, hc_fn_kn_nd)
+                else:
+                    w_tr = hc_fn_f32 if hc_fn_f32.shape[0] == dim else hc_fn_f32.t()
+                    proj_triton = torch.matmul(flat_bf16, w_tr[:, :24])
+                return triton_mhc_sinkhorn_4x4(
+                    proj_triton,
+                    hc_scale,
+                    hc_base,
+                    pre_out,
+                    post_out,
+                    comb_out,
+                    rstd_in=rstd_in,
+                    sinkhorn_iters=sinkhorn_iters,
+                    hc_eps=hc_eps,
+                )
         # Fallback path when rstd_in is not pre-computed
         l2 = torch.linalg.vector_norm(
             flat_bf16, dim=-1, keepdim=True, dtype=torch.float32
@@ -3735,6 +3772,23 @@ def mhc_mixes_sinkhorn(
                 pre_out,
                 post_out,
                 comb_out,
+                sinkhorn_iters=sinkhorn_iters,
+                hc_eps=hc_eps,
+            )
+        from xengine_worker.kernels_ascend.triton_mhc import (
+            is_triton_mhc_available,
+            triton_mhc_sinkhorn_4x4,
+        )
+
+        if is_triton_mhc_available():
+            return triton_mhc_sinkhorn_4x4(
+                proj,
+                hc_scale,
+                hc_base,
+                pre_out,
+                post_out,
+                comb_out,
+                rstd_in=None,
                 sinkhorn_iters=sinkhorn_iters,
                 hc_eps=hc_eps,
             )
@@ -4992,6 +5046,13 @@ def dsv41_moe_forward(
         is_image_mask=is_image_mask,
     )
 
+    use_gmm_mxfp4_fast = (
+        experts_w13_mxfp4_nz is not None
+        and experts_w13_mxfp4_sf is not None
+        and experts_w2_mxfp4_nz is not None
+        and experts_w2_mxfp4_sf is not None
+        and x_norm.device.type == "npu"
+    )
     # Shared expert (dense Cube GEMM; on EP > 1 only ep_rank == 0 adds it once)
     if run_shared:
         shared_gu = (
@@ -5005,14 +5066,20 @@ def dsv41_moe_forward(
             if shared_w2_bf16.shape[1] == hidden
             else torch.matmul(shared_inter, shared_w2_bf16.t())
         ).float()
-    else:
+    elif not use_gmm_mxfp4_fast:
         acc = torch.zeros((rows, hidden), dtype=torch.float32, device=x_norm.device)
+    else:
+        acc = None
 
     use_ep_slice = expert_end_id > expert_start_id
     if use_ep_slice:
         local_mask = (topk_ids >= expert_start_id) & (topk_ids < expert_end_id)
-        local_topk_ids = torch.where(
-            local_mask, topk_ids - expert_start_id, torch.full_like(topk_ids, -1)
+        local_topk_ids = (
+            None
+            if use_gmm_mxfp4_fast
+            else torch.where(
+                local_mask, topk_ids - expert_start_id, torch.full_like(topk_ids, -1)
+            )
         )
         local_topk_w = torch.where(local_mask, topk_w, torch.zeros_like(topk_w))
     else:
@@ -5023,13 +5090,7 @@ def dsv41_moe_forward(
     # Fast path -1: Native Ascend 950 W4A8-MXFP4 Hardware Cube npu_grouped_matmul.
     # Keeps checkpoint MXFP4 weights directly in FRACTAL_NZ (~2x less HBM & bandwidth vs W8A8)
     # and runs on any multi-NPU interconnect topology (including dual-socket 2x4 UB + SYS).
-    if (
-        experts_w13_mxfp4_nz is not None
-        and experts_w13_mxfp4_sf is not None
-        and experts_w2_mxfp4_nz is not None
-        and experts_w2_mxfp4_sf is not None
-        and x_norm.device.type == "npu"
-    ):
+    if use_gmm_mxfp4_fast:
         import torch_npu
 
         n_total_exp = int(gate_bias_f32.shape[0])
