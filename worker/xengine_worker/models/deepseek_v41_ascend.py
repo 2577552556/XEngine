@@ -4342,7 +4342,7 @@ class DeepSeekV41AscendStepRunner:
             and uniform_width > 1
             and rows == eff_num_seqs * uniform_width
             and self.device.type == "npu"
-            and attn_backend == "auto"
+            and attn_backend in ("auto", "eager_bf16")
         )
         if use_seq_shared:
             (

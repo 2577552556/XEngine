@@ -366,7 +366,7 @@ class DeepSeekV41AscendDSparkDrafter:
         use_seq_shared = (
             k > 1
             and runner.device.type == "npu"
-            and attn_backend != "eager_bf16"
+            and attn_backend in ("auto", "eager_bf16")
         )
         if use_seq_shared:
             valid_draft = torch.ones((b, k), dtype=torch.bool, device=runner.device)
