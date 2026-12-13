@@ -3314,3 +3314,25 @@ def test_ascend_wave9_fused_kernels_parity_on_npu() -> None:
     )
 
 
+def test_triton_attn_sink_softmax_and_inv_rope_exports() -> None:
+    """Verify Wave 11B Triton attention softmax & inv-RoPE helpers are defined and wired."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "xengine_worker" / "kernels_ascend"
+    triton_src = (root / "triton_mhc.py").read_text(encoding="utf-8")
+    triton_funcs = {
+        node.name
+        for node in ast.walk(ast.parse(triton_src))
+        if isinstance(node, ast.FunctionDef)
+    }
+    assert "triton_attn_sink_softmax_bf16" in triton_funcs
+    assert "triton_inv_rope_64_inplace" in triton_funcs
+
+    ops_src = (root / "dsv41_ascend_ops.py").read_text(encoding="utf-8")
+    assert "triton_attn_sink_softmax_bf16(" in ops_src
+    assert "triton_inv_rope_64_inplace(" in ops_src
+
+
+
+

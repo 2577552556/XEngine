@@ -4470,6 +4470,51 @@ def sparse_mla_seq_shared_npu(
 
     if (
         (ext is None or not ext.has_attn_sink_softmax_bf16())
+        and _detect_soc_version().startswith("Ascend950")
+        and num_seqs >= 4
+        and width <= 8
+        and 0 < k_seq <= 768
+        and dim == 512
+        and q.device.type == "npu"
+        and q.dtype == torch.bfloat16
+        and out.dtype == torch.bfloat16
+        and valid_3d.dtype == torch.bool
+        and out.is_contiguous()
+    ):
+        from xengine_worker.kernels_ascend.triton_mhc import (
+            is_triton_mhc_available,
+            triton_attn_sink_softmax_bf16,
+            triton_inv_rope_64_inplace,
+        )
+
+        if is_triton_mhc_available():
+            kv_3d = kv_seq.squeeze(2)
+            q_2 = q.view(num_seqs, width * hq, dim)
+            scores_bf16 = torch.bmm(q_2, kv_3d.transpose(1, 2))
+            triton_attn_sink_softmax_bf16(
+                scores_bf16,
+                valid_3d,
+                attn_sink,
+                sm_scale=sm_scale,
+            )
+            out_3d = out.view(num_seqs, width * hq, dim)
+            torch.bmm(scores_bf16, kv_3d, out=out_3d)
+            if cos_sin is not None and positions_i32 is not None:
+                triton_inv_rope_64_inplace(out, cos_sin, positions_i32)
+                return out, True
+            if cos_step is not None and neg_sin_step is not None:
+                rot = torch_npu.npu_rotary_mul(
+                    out[..., -64:].unsqueeze(0),
+                    cos_step,
+                    neg_sin_step,
+                    rotary_mode="interleave",
+                ).squeeze(0)
+                out[..., -64:].copy_(rot)
+                return out, True
+            return out, False
+
+    if (
+        (ext is None or not ext.has_attn_sink_softmax_bf16())
         and not _detect_soc_version().startswith("Ascend950")
         and width >= 32
         and num_seqs <= 4

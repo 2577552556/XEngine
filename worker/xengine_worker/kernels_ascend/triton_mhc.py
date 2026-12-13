@@ -548,6 +548,65 @@ if _HAS_TRITON:
             acc += tl.maximum(x, 0.0) * wh
         tl.store(out_ptr + (out_row_off + r) * n_c + c_offs, acc, mask=c_mask)
 
+    @triton.jit
+    def _attn_sink_softmax_bf16_kernel(
+        scores_ptr,
+        valid_ptr,
+        sink_ptr,
+        out_ptr,
+        n_rows,
+        n_heads: tl.constexpr,
+        k_seq: tl.constexpr,
+        k_pad: tl.constexpr,
+        sm_scale,
+    ):
+        r = tl.program_id(0)
+        if r >= n_rows:
+            return
+        bw = r // n_heads
+        h = r - bw * n_heads
+        offs_k = tl.arange(0, k_pad)
+        k_in = offs_k < k_seq
+        v = tl.load(valid_ptr + bw * k_seq + offs_k, mask=k_in, other=0) != 0
+        s = (
+            tl.load(scores_ptr + r * k_seq + offs_k, mask=k_in, other=0.0).to(tl.float32)
+            * sm_scale
+        )
+        s_masked = tl.where(v, s, -1.0e30)
+        sink_val = tl.load(sink_ptr + h).to(tl.float32)
+        row_max = tl.maximum(tl.max(s_masked, axis=0), sink_val)
+        exp_s = tl.where(v, tl.exp(s_masked - row_max), 0.0)
+        denom = tl.sum(exp_s, axis=0) + tl.exp(sink_val - row_max)
+        probs = (exp_s * (1.0 / tl.maximum(denom, 1.0e-30))).to(tl.bfloat16)
+        tl.store(out_ptr + r * k_seq + offs_k, probs, mask=k_in)
+
+    @triton.jit
+    def _inv_rope_64_inplace_kernel(
+        out_ptr,
+        cos_sin_ptr,
+        pos_ptr,
+        n_rh,
+        n_heads: tl.constexpr,
+        dim: tl.constexpr,
+    ):
+        rh = tl.program_id(0)
+        if rh >= n_rh:
+            return
+        r = rh // n_heads
+        p = tl.load(pos_ptr + r).to(tl.int64)
+        p = tl.maximum(p, 0)
+        pair = tl.arange(0, 32)
+        cs_base = cos_sin_ptr + p * 64
+        cos_v = tl.load(cs_base + pair * 2).to(tl.float32)
+        sin_v = -tl.load(cs_base + pair * 2 + 1).to(tl.float32)
+        tail = rh * dim + (dim - 64)
+        x0 = tl.load(out_ptr + tail + pair * 2).to(tl.float32)
+        x1 = tl.load(out_ptr + tail + pair * 2 + 1).to(tl.float32)
+        y0 = x0 * cos_v - x1 * sin_v
+        y1 = x0 * sin_v + x1 * cos_v
+        tl.store(out_ptr + tail + pair * 2, y0.to(tl.bfloat16))
+        tl.store(out_ptr + tail + pair * 2 + 1, y1.to(tl.bfloat16))
+
 
 def is_triton_mhc_available() -> bool:
     return _HAS_TRITON
@@ -853,5 +912,55 @@ def triton_indexer_relu_wsum_bf16(
         n_heads,
         block_c,
         float(weight_scale),
+    )
+    return out
+
+
+def triton_attn_sink_softmax_bf16(
+    scores_bf16: torch.Tensor,
+    valid_3d: torch.Tensor,
+    attn_sink: torch.Tensor,
+    *,
+    sm_scale: float,
+) -> torch.Tensor:
+    """In-place fused Triton-Ascend attention softmax with learnable `attn_sink`."""
+    num_seqs, wh, k_seq = (
+        int(scores_bf16.shape[0]),
+        int(scores_bf16.shape[1]),
+        int(scores_bf16.shape[2]),
+    )
+    n_heads = int(attn_sink.shape[0])
+    n_rows = num_seqs * wh
+    k_pad = 1 << (max(k_seq, 1) - 1).bit_length()
+    valid_i8 = valid_3d.contiguous().view(torch.int8)
+    _attn_sink_softmax_bf16_kernel[(n_rows,)](
+        scores_bf16,
+        valid_i8,
+        attn_sink.contiguous(),
+        scores_bf16,
+        n_rows,
+        n_heads,
+        k_seq,
+        k_pad,
+        float(sm_scale),
+    )
+    return scores_bf16
+
+
+def triton_inv_rope_64_inplace(
+    out: torch.Tensor,
+    cos_sin: torch.Tensor,
+    positions_i32: torch.Tensor,
+) -> torch.Tensor:
+    """In-place fused Triton-Ascend inverse RoPE-64 on the trailing 64 dims of `out`."""
+    rows, n_heads, dim = int(out.shape[0]), int(out.shape[1]), int(out.shape[2])
+    n_rh = rows * n_heads
+    _inv_rope_64_inplace_kernel[(n_rh,)](
+        out,
+        cos_sin,
+        positions_i32,
+        n_rh,
+        n_heads,
+        dim,
     )
     return out
