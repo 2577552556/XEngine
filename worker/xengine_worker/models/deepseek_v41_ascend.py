@@ -4565,6 +4565,15 @@ class DeepSeekV41AscendStepRunner:
             if use_seq_shared and seq_valid_swa is not None and seq_base_swa_slots is not None
             else None
         )
+        _is_idle_dp_prefill = bool(
+            pos_np is not None and len(pos_np) == 0 and uniform_width == 0
+        )
+        _all_topk_valid_prefill = bool(
+            pos_np is not None
+            and len(pos_np) == rows
+            and rows >= 256
+            and int(pos_np.min()) >= 1536
+        )
         base_swa_topk: torch.Tensor | None = (
             torch.where(valid_swa, base_swa_win_slots, minus_one_i32_scalar)
             if valid_swa is not None and base_swa_win_slots is not None
@@ -5647,7 +5656,10 @@ class DeepSeekV41AscendStepRunner:
                         len(pf_entries) > 0 or prefill_active_end == 0
                     )
 
-            if not ran_seq_shared:
+            if not ran_seq_shared and _is_idle_dp_prefill:
+                attn_o.zero_()
+                inv_rope_done = True
+            elif not ran_seq_shared:
                 if valid_swa is None or base_swa_win_slots is None:
                     win_p = pos_i32[:, None] - 127 + self._w_offs_128[None, :]
                     valid_win = win_p >= 0
@@ -5721,8 +5733,8 @@ class DeepSeekV41AscendStepRunner:
                     part_l=self.mla_part_l,
                     backend=attn_backend,
                     kv_gather_buf=self._mla_gather_kv_buf,
-                    cos_sin=cos_sin if use_ascendc else None,
-                    positions_i32=pos_i32 if use_ascendc else None,
+                    cos_sin=cos_sin,
+                    positions_i32=pos_i32,
                     out_i8=attn_o_i8,
                     out_sc=attn_o_sc,
                     heads_per_group=8,
@@ -5732,6 +5744,7 @@ class DeepSeekV41AscendStepRunner:
                     layer_swa_base=layer_swa_base,
                     k_topk=k_topk_layer,
                     fuse_q_rope=defer_q_rope,
+                    all_topk_valid=_all_topk_valid_prefill,
                 )
                 if isinstance(res_mla, tuple):
                     inv_rope_done = res_mla[1]
