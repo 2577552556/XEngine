@@ -4340,7 +4340,7 @@ class DeepSeekV41AscendStepRunner:
         use_mixed_shared = (
             mixed_spec is not None
             and self.device.type == "npu"
-            and attn_backend == "auto"
+            and attn_backend in ("auto", "eager_bf16")
         )
         mixed_regions: list[
             tuple[
@@ -4408,7 +4408,7 @@ class DeepSeekV41AscendStepRunner:
             and qsl_np is not None
             and pos_np is not None
             and self.device.type == "npu"
-            and attn_backend == "auto"
+            and attn_backend in ("auto", "eager_bf16")
         ):
             specs: list[
                 tuple[int, int, int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]

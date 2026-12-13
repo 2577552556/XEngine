@@ -192,6 +192,104 @@ if _HAS_TRITON:
             )
 
     @triton.jit
+    def _mhc_post_pre_rmsnorm_4stream_1d_kernel(
+        sub_ptr,
+        h_in_ptr,
+        post_ptr,
+        comb_ptr,
+        pre_ptr,
+        nw_ptr,
+        h_out_ptr,
+        norm_out_ptr,
+        rstd_ptr,
+        n_rows,
+        rstd_stride,
+        has_rstd: tl.constexpr,
+        hidden: tl.constexpr,
+        eps: tl.constexpr,
+    ):
+        r = tl.program_id(0)
+        if r >= n_rows:
+            return
+        po_base = post_ptr + r * 4
+        po0 = tl.load(po_base + 0).to(tl.float32)
+        po1 = tl.load(po_base + 1).to(tl.float32)
+        po2 = tl.load(po_base + 2).to(tl.float32)
+        po3 = tl.load(po_base + 3).to(tl.float32)
+
+        pr_base = pre_ptr + r * 4
+        pr0 = tl.load(pr_base + 0).to(tl.float32)
+        pr1 = tl.load(pr_base + 1).to(tl.float32)
+        pr2 = tl.load(pr_base + 2).to(tl.float32)
+        pr3 = tl.load(pr_base + 3).to(tl.float32)
+
+        c_base = comb_ptr + r * 16
+        c00 = tl.load(c_base + 0).to(tl.float32)
+        c01 = tl.load(c_base + 1).to(tl.float32)
+        c02 = tl.load(c_base + 2).to(tl.float32)
+        c03 = tl.load(c_base + 3).to(tl.float32)
+        c10 = tl.load(c_base + 4).to(tl.float32)
+        c11 = tl.load(c_base + 5).to(tl.float32)
+        c12 = tl.load(c_base + 6).to(tl.float32)
+        c13 = tl.load(c_base + 7).to(tl.float32)
+        c20 = tl.load(c_base + 8).to(tl.float32)
+        c21 = tl.load(c_base + 9).to(tl.float32)
+        c22 = tl.load(c_base + 10).to(tl.float32)
+        c23 = tl.load(c_base + 11).to(tl.float32)
+        c30 = tl.load(c_base + 12).to(tl.float32)
+        c31 = tl.load(c_base + 13).to(tl.float32)
+        c32 = tl.load(c_base + 14).to(tl.float32)
+        c33 = tl.load(c_base + 15).to(tl.float32)
+
+        s_base = sub_ptr + r * hidden
+        h_base = h_in_ptr + r * 4 * hidden
+        ho_base = h_out_ptr + r * 4 * hidden
+        sum_mix_sq = 0.0
+        sum_all_sq = 0.0
+        block_h: tl.constexpr = 1024
+        for d0 in tl.static_range(0, hidden, block_h):
+            offs = d0 + tl.arange(0, block_h)
+            s = tl.load(s_base + offs).to(tl.float32)
+            h0 = tl.load(h_base + 0 * hidden + offs).to(tl.float32)
+            h1 = tl.load(h_base + 1 * hidden + offs).to(tl.float32)
+            h2 = tl.load(h_base + 2 * hidden + offs).to(tl.float32)
+            h3 = tl.load(h_base + 3 * hidden + offs).to(tl.float32)
+            o0_bf = (c00 * h0 + c01 * h1 + c02 * h2 + c03 * h3 + po0 * s).to(tl.bfloat16)
+            o1_bf = (c10 * h0 + c11 * h1 + c12 * h2 + c13 * h3 + po1 * s).to(tl.bfloat16)
+            o2_bf = (c20 * h0 + c21 * h1 + c22 * h2 + c23 * h3 + po2 * s).to(tl.bfloat16)
+            o3_bf = (c30 * h0 + c31 * h1 + c32 * h2 + c33 * h3 + po3 * s).to(tl.bfloat16)
+            tl.store(ho_base + 0 * hidden + offs, o0_bf)
+            tl.store(ho_base + 1 * hidden + offs, o1_bf)
+            tl.store(ho_base + 2 * hidden + offs, o2_bf)
+            tl.store(ho_base + 3 * hidden + offs, o3_bf)
+            o0 = o0_bf.to(tl.float32)
+            o1 = o1_bf.to(tl.float32)
+            o2 = o2_bf.to(tl.float32)
+            o3 = o3_bf.to(tl.float32)
+            mix = pr0 * o0 + pr1 * o1 + pr2 * o2 + pr3 * o3
+            sum_mix_sq += tl.sum(mix * mix)
+            if has_rstd:
+                sum_all_sq += tl.sum(o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3)
+
+        rrms = tl.rsqrt(sum_mix_sq / hidden + eps)
+        if has_rstd:
+            tl.store(
+                rstd_ptr + r * rstd_stride,
+                tl.rsqrt(sum_all_sq / (4.0 * hidden) + eps),
+            )
+
+        no_base = norm_out_ptr + r * hidden
+        for d0 in tl.static_range(0, hidden, block_h):
+            offs = d0 + tl.arange(0, block_h)
+            o0 = tl.load(ho_base + 0 * hidden + offs).to(tl.float32)
+            o1 = tl.load(ho_base + 1 * hidden + offs).to(tl.float32)
+            o2 = tl.load(ho_base + 2 * hidden + offs).to(tl.float32)
+            o3 = tl.load(ho_base + 3 * hidden + offs).to(tl.float32)
+            nw = tl.load(nw_ptr + offs).to(tl.float32)
+            mix = pr0 * o0 + pr1 * o1 + pr2 * o2 + pr3 * o3
+            tl.store(no_base + offs, (mix * rrms * nw).to(tl.bfloat16))
+
+    @triton.jit
     def _rope_inplace_64_kernel(
         x_ptr,
         cs_ptr,
@@ -314,6 +412,44 @@ def triton_mhc_post_4stream(
         hidden,
     )
     return out
+
+
+def triton_mhc_post_pre_rmsnorm_4stream(
+    sub_out: torch.Tensor,
+    h_in: torch.Tensor,
+    post_mix: torch.Tensor,
+    comb_mix: torch.Tensor,
+    pre_mix: torch.Tensor,
+    norm_weight: torch.Tensor,
+    h_out: torch.Tensor,
+    normed_out: torch.Tensor,
+    *,
+    norm_eps: float = 1.0e-20,
+    rstd_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Launch fused 1D-grid 4-stream mHC post-residual + pre-mix + RMSNorm on NPU."""
+    rows = int(sub_out.shape[0])
+    hidden = int(sub_out.shape[1])
+    has_rstd = rstd_out is not None
+    rstd_arg = rstd_out if rstd_out is not None else normed_out
+    rstd_stride = int(rstd_out.stride(0)) if rstd_out is not None else 1
+    _mhc_post_pre_rmsnorm_4stream_1d_kernel[(rows,)](
+        sub_out,
+        h_in,
+        post_mix,
+        comb_mix,
+        pre_mix,
+        norm_weight,
+        h_out,
+        normed_out,
+        rstd_arg,
+        rows,
+        rstd_stride,
+        has_rstd,
+        hidden,
+        float(norm_eps),
+    )
+    return h_out, normed_out
 
 
 def triton_rope_inplace_64(

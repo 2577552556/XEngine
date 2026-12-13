@@ -3987,6 +3987,49 @@ def mhc_post_pre_rmsnorm(
             (sub_out.shape[0], h_in.shape[2]), dtype=sub_out.dtype, device=sub_out.device
         )
     )
+    if (
+        sub2_out is None
+        and qx_out is None
+        and sx_out is None
+        and sub_out.device.type == "npu"
+        and sub_out.dtype == torch.bfloat16
+        and h_in.dtype == torch.bfloat16
+        and h_out.dtype == torch.bfloat16
+        and eff_norm_out.dtype == torch.bfloat16
+        and norm_weight.dtype == torch.bfloat16
+        and h_in.shape[1] == 4
+        and sub_out.shape[0] >= 1
+        and h_in.shape[2] >= 1024
+        and (h_in.shape[2] % 1024) == 0
+        and sub_out.is_contiguous()
+        and h_in.is_contiguous()
+        and h_out.is_contiguous()
+        and eff_norm_out.is_contiguous()
+        and post_mix.is_contiguous()
+        and comb_mix.is_contiguous()
+        and pre_mix.is_contiguous()
+        and norm_weight.is_contiguous()
+        and (rstd_out is None or rstd_out.dtype == torch.float32)
+    ):
+        from xengine_worker.kernels_ascend.triton_mhc import (
+            is_triton_mhc_available,
+            triton_mhc_post_pre_rmsnorm_4stream,
+        )
+
+        if is_triton_mhc_available():
+            triton_mhc_post_pre_rmsnorm_4stream(
+                sub_out,
+                h_in,
+                post_mix,
+                comb_mix,
+                pre_mix,
+                norm_weight,
+                h_out,
+                eff_norm_out,
+                norm_eps=norm_eps,
+                rstd_out=rstd_out,
+            )
+            return h_out, normed_out
     eff_sub = (
         sub_out
         if sub2_out is None
@@ -4427,6 +4470,7 @@ def sparse_mla_seq_shared_npu(
 
     if (
         (ext is None or not ext.has_attn_sink_softmax_bf16())
+        and not _detect_soc_version().startswith("Ascend950")
         and width >= 32
         and num_seqs <= 4
         and k_seq <= 512
