@@ -3349,6 +3349,22 @@ def test_hccl_allreduce_16mib_zero_offset_chunking_guard() -> None:
     assert "chunk = sl.clone()" in hccl_src
 
 
+def test_sparse_mla_eager_npu_sfa_prefill_guard() -> None:
+    """Verify Wave 13 gather-free npu_sparse_flash_attention fast path is wired."""
+    from pathlib import Path
+
+    ops_src = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "kernels_ascend"
+        / "dsv41_ascend_ops.py"
+    ).read_text(encoding="utf-8")
+    assert "npu_sparse_flash_attention(" in ops_src
+    assert "all_topk_valid" in ops_src
+    assert "topk_idxs.min().item()" not in ops_src
+
+
+
 
 
 

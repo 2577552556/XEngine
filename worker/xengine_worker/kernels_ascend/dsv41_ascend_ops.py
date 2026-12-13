@@ -4077,11 +4077,71 @@ def _sparse_mla_eager_npu(
     out_i8: torch.Tensor | None = None,
     out_sc: torch.Tensor | None = None,
     heads_per_group: int = 8,
+    all_topk_valid: bool = False,
 ) -> tuple[torch.Tensor, bool]:
     """Exact AI-Core-safe pure-torch_npu reference for paged sparse MLA (`D=512`)."""
     rows, hq, dim = q.shape
     max_topk = topk_idxs.shape[1]
     kv_2d = kv_arena.view(-1, dim)
+
+    # Gather-free native CANN 9.2+ `npu_sparse_flash_attention` fast path on Ascend 950PR
+    # for full eager prefill chunks (`rows >= 1024` and multiple of 512, avoiding per-shape
+    # ACLNN tiling compiles on odd tail chunks) when all `topk_idxs` are known valid (`>= 0`).
+    if (
+        all_topk_valid
+        and q.device.type == "npu"
+        and rows >= 1024
+        and (rows % 512) == 0
+        and dim == 512
+        and q.dtype == torch.bfloat16
+        and out.dtype == torch.bfloat16
+        and kv_arena.dtype == torch.bfloat16
+        and _detect_soc_version().startswith("Ascend950")
+    ):
+        import torch_npu
+
+        if hasattr(torch_npu, "npu_sparse_flash_attention"):
+            kv_tnd = kv_2d.unsqueeze(1)
+            act_q = torch.tensor([rows], dtype=torch.int32, device=q.device)
+            act_kv = torch.tensor([int(kv_tnd.shape[0])], dtype=torch.int32, device=q.device)
+            sfa_out, s_max, s_sum = torch_npu.npu_sparse_flash_attention(
+                query=q.contiguous(),
+                key=kv_tnd,
+                value=kv_tnd,
+                sparse_indices=topk_idxs.contiguous().unsqueeze(1),
+                scale_value=sm_scale,
+                sparse_block_size=1,
+                actual_seq_lengths_query=act_q,
+                actual_seq_lengths_kv=act_kv,
+                layout_query="TND",
+                layout_kv="TND",
+                sparse_mode=0,
+                attention_mode=2,
+                return_softmax_lse=True,
+            )
+            lse_2d = (s_max + torch.log(s_sum.clamp(min=1.0e-30))).squeeze(0).contiguous()
+            if out.is_contiguous() and attn_sink.is_contiguous():
+                from xengine_worker.kernels_ascend.triton_mhc import (
+                    is_triton_mhc_available,
+                    triton_mla_sink_inv_rope_64,
+                )
+
+                if is_triton_mhc_available():
+                    has_any_u8 = torch.ones((rows,), dtype=torch.int8, device=q.device)
+                    triton_mla_sink_inv_rope_64(
+                        sfa_out,
+                        lse_2d,
+                        attn_sink,
+                        has_any_u8,
+                        out,
+                        width=1,
+                        cos_sin=cos_sin,
+                        positions_i32=positions_i32,
+                    )
+                    return out, (cos_sin is not None and positions_i32 is not None)
+            sink_scale = torch.sigmoid(lse_2d.float() - attn_sink.float().unsqueeze(0))
+            out.copy_((sfa_out.float() * sink_scale.unsqueeze(-1)).to(q.dtype))
+            return out, False
 
     # Cap peak temporary KV gather memory during large eager prefills (e.g., rows=1024, K=640
     # would otherwise allocate 671 MiB). Chunking rows by 256 caps peak gather to <= 160 MiB.
@@ -4662,6 +4722,7 @@ def sparse_mla_forward(
     layer_swa_base: int = 0,
     k_topk: int = 0,
     fuse_q_rope: bool = False,
+    all_topk_valid: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, bool]:
     """Paged sparse MLA (`q: [M, Hq, 512]`, `kv_arena: [S, 1, 512]`, `topk_idxs: [M, K]`).
 
@@ -4759,6 +4820,7 @@ def sparse_mla_forward(
             out_i8=out_i8,
             out_sc=out_sc,
             heads_per_group=heads_per_group,
+            all_topk_valid=all_topk_valid,
         )
         if cos_sin is not None and positions_i32 is not None:
             return res_out, inv_done
