@@ -517,6 +517,37 @@ if _HAS_TRITON:
         tl.store(dst + 448 + pair * 2, y0.to(tl.bfloat16))
         tl.store(dst + 448 + pair * 2 + 1, y1.to(tl.bfloat16))
 
+    @triton.jit
+    def _indexer_relu_wsum_bf16_kernel(
+        raw_ptr,
+        w_ptr,
+        out_ptr,
+        n_rows,
+        n_c,
+        n_c_blocks,
+        out_row_off,
+        n_heads: tl.constexpr,
+        block_c: tl.constexpr,
+        weight_scale: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        r = pid // n_c_blocks
+        cb = pid % n_c_blocks
+        if r >= n_rows:
+            return
+        c_offs = cb * block_c + tl.arange(0, block_c)
+        c_mask = c_offs < n_c
+        acc = tl.zeros((block_c,), dtype=tl.float32)
+        row_base = r * n_heads * n_c
+        w_base = r * n_heads
+        for h in tl.static_range(0, n_heads):
+            wh = tl.load(w_ptr + w_base + h).to(tl.float32) * weight_scale
+            x = tl.load(raw_ptr + row_base + h * n_c + c_offs, mask=c_mask, other=0.0).to(
+                tl.float32
+            )
+            acc += tl.maximum(x, 0.0) * wh
+        tl.store(out_ptr + (out_row_off + r) * n_c + c_offs, acc, mask=c_mask)
+
 
 def is_triton_mhc_available() -> bool:
     return _HAS_TRITON
@@ -797,3 +828,30 @@ def triton_qkv_norm_rope_scatter(
         int(layer_swa_base),
         float(norm_eps),
     )
+
+
+def triton_indexer_relu_wsum_bf16(
+    raw_sc: torch.Tensor,
+    w_idx: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    weight_scale: float,
+    out_row_off: int = 0,
+) -> torch.Tensor:
+    """Fused 1-pass Triton-Ascend `sum_h(relu(raw_sc[r,h,c]) * w_idx[r,h] * scale)`."""
+    rows, n_heads, n_c = int(raw_sc.shape[0]), int(raw_sc.shape[1]), int(raw_sc.shape[2])
+    block_c = 256
+    n_c_blocks = (n_c + block_c - 1) // block_c
+    _indexer_relu_wsum_bf16_kernel[(rows * n_c_blocks,)](
+        raw_sc,
+        w_idx,
+        out,
+        rows,
+        n_c,
+        n_c_blocks,
+        int(out_row_off),
+        n_heads,
+        block_c,
+        float(weight_scale),
+    )
+    return out

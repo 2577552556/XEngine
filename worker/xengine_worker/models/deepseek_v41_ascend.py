@@ -4065,6 +4065,16 @@ class DeepSeekV41AscendStepRunner:
             scores_local = torch.zeros(
                 (rows, eff_max_c), dtype=torch.float32, device=self.device
             )
+            from xengine_worker.kernels_ascend.triton_mhc import (
+                is_triton_mhc_available,
+                triton_indexer_relu_wsum_bf16,
+            )
+
+            use_triton_idx = (
+                ext_idx is None
+                and self.device.type == "npu"
+                and is_triton_mhc_available()
+            )
             w_scaled_f32 = (
                 None if ext_idx is not None else (w_idx.float() * self.index_weight_scale)
             )
@@ -4083,6 +4093,19 @@ class DeepSeekV41AscendStepRunner:
                         w_idx[s_beg:s_end],
                         scores_local[s_beg:s_end],
                         weight_scale=self.index_weight_scale,
+                    )
+                elif (
+                    use_triton_idx
+                    and (s_end - s_beg) >= 64
+                    and raw_sub.dtype == torch.bfloat16
+                    and raw_sub.is_contiguous()
+                ):
+                    triton_indexer_relu_wsum_bf16(
+                        raw_sub,
+                        w_idx[s_beg:s_end].contiguous(),
+                        scores_local,
+                        weight_scale=self.index_weight_scale,
+                        out_row_off=s_beg,
                     )
                 else:
                     assert w_scaled_f32 is not None
