@@ -97,7 +97,19 @@ struct PdRoleState {
     epoch: u64,
     draining_decode: bool,
     drain_timeout_secs: u64,
+    configured_ep_extra_replicas: u32,
+    ep_active_extra_replicas: u32,
     updated_at_ms: u64,
+}
+
+impl PdRoleState {
+    fn with_configured_ep_extra(configured_ep_extra_replicas: u32) -> Self {
+        Self {
+            configured_ep_extra_replicas,
+            ep_active_extra_replicas: configured_ep_extra_replicas,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for PdRoleState {
@@ -107,6 +119,8 @@ impl Default for PdRoleState {
             epoch: 0,
             draining_decode: false,
             drain_timeout_secs: 30,
+            configured_ep_extra_replicas: 0,
+            ep_active_extra_replicas: 0,
             updated_at_ms: 0,
         }
     }
@@ -684,6 +698,8 @@ struct PdRoleUpdateRequest {
     drain_timeout_secs: Option<u64>,
     #[serde(default)]
     finish_drain: bool,
+    #[serde(default)]
+    ep_active_extra_replicas: Option<u32>,
 }
 
 fn pd_role_json(s: PdRoleState) -> Value {
@@ -692,6 +708,7 @@ fn pd_role_json(s: PdRoleState) -> Value {
         "epoch": s.epoch,
         "draining_decode": s.draining_decode,
         "drain_timeout_secs": s.drain_timeout_secs,
+        "ep_active_extra_replicas": s.ep_active_extra_replicas,
         "updated_at_ms": s.updated_at_ms,
         "weight_migration_bytes": 0,
     })
@@ -779,6 +796,11 @@ async fn admin_pd_role_set(State(state): State<Arc<AppState>>, req: Request<Body
         } else {
             guard.draining_decode
         };
+        guard.ep_active_extra_replicas = match parsed.ep_active_extra_replicas {
+            Some(explicit) => explicit,
+            None if target_role == ReplicaPdRole::Prefill => 0,
+            None => guard.configured_ep_extra_replicas,
+        };
         guard.updated_at_ms = now_unix_ms();
         *guard
     };
@@ -823,6 +845,7 @@ async fn admin_step_stats(State(state): State<Arc<AppState>>, req: Request<Body>
             "decode_steps": metrics.step_decode_count.load(Ordering::Relaxed),
             "prefill_uncached_tokens_total": metrics.step_prefill_uncached_tokens.load(Ordering::Relaxed),
             "prefill_cached_tokens_total": metrics.step_prefill_cached_tokens.load(Ordering::Relaxed),
+            "prefill_restored_tokens_total": metrics.step_prefill_restored_tokens.load(Ordering::Relaxed),
             "decode_tokens_total": metrics.step_decode_tokens.load(Ordering::Relaxed),
             "step_duration_ms_total": metrics.step_duration_micros.load(Ordering::Relaxed) as f64 / 1000.0,
             "samples": samples,
@@ -2658,7 +2681,9 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
-        pd_role: Mutex::new(PdRoleState::default()),
+        pd_role: Mutex::new(PdRoleState::with_configured_ep_extra(
+            args.ep_active_extra_replicas,
+        )),
     });
 
     // Cap HTTP worker threads to avoid scattering lightweight SSE framing across dozens

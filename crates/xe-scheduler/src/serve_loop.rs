@@ -243,6 +243,7 @@ pub struct OnlineMetrics {
     pub step_decode_count: AtomicU64,
     pub step_prefill_uncached_tokens: AtomicU64,
     pub step_prefill_cached_tokens: AtomicU64,
+    pub step_prefill_restored_tokens: AtomicU64,
     pub step_decode_tokens: AtomicU64,
     pub step_duration_micros: AtomicU64,
     step_samples: Mutex<VecDeque<StepRooflineSample>>,
@@ -263,6 +264,8 @@ impl OnlineMetrics {
                 .fetch_add(sample.uncached_tokens as u64, Ordering::Relaxed);
             self.step_prefill_cached_tokens
                 .fetch_add(sample.cached_tokens as u64, Ordering::Relaxed);
+            self.step_prefill_restored_tokens
+                .fetch_add(sample.restored_tokens as u64, Ordering::Relaxed);
         }
         let mut ring = self
             .step_samples
@@ -334,6 +337,7 @@ struct OnlineState {
     pp_1f1b_split: Option<(usize, bool)>,
     consecutive_prefills: usize,
     steps: u64,
+    prev_l2_restored_tokens: u64,
     pending: Arc<AtomicU64>,
     harvest_scratch: Vec<HarvestedOutput>,
 }
@@ -626,6 +630,7 @@ fn run_loop(
         pp_1f1b_split: None,
         consecutive_prefills: 0,
         steps: 0,
+        prev_l2_restored_tokens: 0,
         pending,
         harvest_scratch: Vec::with_capacity(max_seqs),
     };
@@ -1598,6 +1603,14 @@ fn online_step(
         } else {
             online.active.len() as u32
         };
+        let cur_l2_restored = engine
+            .dram_tier_stats()
+            .map_or(0, |s| s.dram_hits_tokens)
+            .saturating_add(engine.shared_l2_stats().map_or(0, |s| s.pull_hits_tokens));
+        let restored_tokens = cur_l2_restored
+            .saturating_sub(online.prev_l2_restored_tokens)
+            .min(u32::MAX as u64) as u32;
+        online.prev_l2_restored_tokens = cur_l2_restored;
         if batch_size > 0 {
             metrics.record_step_roofline(StepRooflineSample {
                 ts_ms: xe_kv::now_unix_ms(),
@@ -1605,7 +1618,7 @@ fn online_step(
                 batch_size,
                 uncached_tokens,
                 cached_tokens,
-                restored_tokens: 0,
+                restored_tokens,
                 step_ms,
             });
         }
@@ -2234,6 +2247,7 @@ mod tests {
             pp_1f1b_split: None,
             consecutive_prefills: 0,
             steps: 0,
+            prev_l2_restored_tokens: 0,
             pending: Arc::clone(&pending),
             harvest_scratch: Vec::new(),
         };
@@ -2450,6 +2464,7 @@ mod tests {
             pp_1f1b_split: None,
             consecutive_prefills: 0,
             steps: 1,
+            prev_l2_restored_tokens: 0,
             pending: Arc::clone(&pending),
             harvest_scratch: Vec::new(),
         };
@@ -2544,6 +2559,7 @@ mod tests {
             pp_1f1b_split: None,
             consecutive_prefills: 0,
             steps: 1,
+            prev_l2_restored_tokens: 0,
             pending: Arc::clone(&pending),
             harvest_scratch: Vec::new(),
         };
@@ -2762,6 +2778,7 @@ mod tests {
             pp_1f1b_split: None,
             consecutive_prefills: 0,
             steps: 0,
+            prev_l2_restored_tokens: 0,
             pending: Arc::clone(&pending),
             harvest_scratch: Vec::new(),
         };
@@ -2999,6 +3016,7 @@ mod tests {
             pp_1f1b_split: None,
             consecutive_prefills: 0,
             steps: 2,
+            prev_l2_restored_tokens: 0,
             pending: Arc::clone(&pending),
             harvest_scratch: Vec::new(),
         };

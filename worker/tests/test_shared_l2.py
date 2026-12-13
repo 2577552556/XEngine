@@ -142,3 +142,141 @@ def test_shared_l2_put_and_remote_pull_exact_roundtrip(tmp_path: Path) -> None:
     finally:
         client_a.close()
         client_b.close()
+
+
+def test_nebula_kv_l2_backend_http_batch_roundtrip(tmp_path: Path) -> None:
+    """Verify zero-dependency NebulaKvL2Backend speaks the exact Nebula crates/kv wire protocol."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import struct
+    import threading
+
+    store: dict[str, bytes] = {}
+    store_lock = threading.Lock()
+
+    class _MockNebulaKvHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            _ = (format, args)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            if self.path.endswith("/batch_put"):
+                (count,) = struct.unpack_from("<I", body, 0)
+                cur = 4
+                stored: list[bool] = []
+                with store_lock:
+                    for _ in range(count):
+                        (klen,) = struct.unpack_from("<H", body, cur)
+                        cur += 2
+                        key = body[cur : cur + klen].decode("utf-8")
+                        cur += klen
+                        (dlen,) = struct.unpack_from("<I", body, cur)
+                        cur += 4
+                        store[key] = body[cur : cur + dlen]
+                        cur += dlen
+                        stored.append(True)
+                resp = json.dumps({"stored": stored}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+            elif self.path.endswith("/exists"):
+                keys = json.loads(body.decode("utf-8"))["keys"]
+                with store_lock:
+                    exists = [k in store for k in keys]
+                resp = json.dumps({"exists": exists}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+            elif self.path.endswith("/batch_get"):
+                keys = json.loads(body.decode("utf-8"))["keys"]
+                out = bytearray(struct.pack("<I", len(keys)))
+                with store_lock:
+                    for k in keys:
+                        blob = store.get(k)
+                        if blob is not None:
+                            out.extend(struct.pack("<BI", 1, len(blob)))
+                            out.extend(blob)
+                        else:
+                            out.extend(struct.pack("<BI", 0, 0))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockNebulaKvHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    import ctypes
+
+    from xengine_worker.shared_l2 import NebulaKvL2Backend, SharedL2Config
+
+    cfg = SharedL2Config(
+        backend="nebula_kv",
+        master_addr=f"http://127.0.0.1:{port}",
+        model_key="dsv41",
+    )
+    backend_a = NebulaKvL2Backend(cfg)
+    backend_b = NebulaKvL2Backend(cfg)
+    try:
+        src1 = ctypes.create_string_buffer(b"kv-block-alpha-0123456789abcdef!", 32)
+        src2 = ctypes.create_string_buffer(b"kv-block-beta--fedcba9876543210!", 32)
+        stored = backend_a.put_batch_from_ptrs(
+            ["k1", "k2"],
+            [ctypes.addressof(src1), ctypes.addressof(src2)],
+            [32, 32],
+        )
+        assert stored == [True, True]
+
+        assert backend_b.is_exist_batch(["k1", "k_missing", "k2"]) == [True, False, True]
+
+        dst1 = ctypes.create_string_buffer(32)
+        dst_miss = ctypes.create_string_buffer(32)
+        dst2 = ctypes.create_string_buffer(32)
+        got = backend_b.get_batch_into_ptrs(
+            ["k1", "k_missing", "k2"],
+            [ctypes.addressof(dst1), ctypes.addressof(dst_miss), ctypes.addressof(dst2)],
+            [32, 32, 32],
+        )
+        assert got == [True, False, True]
+        assert dst1.raw == src1.raw
+        assert dst2.raw == src2.raw
+        assert dst_miss.raw == b"\x00" * 32
+
+        # Concurrent writer + reader on the same NebulaKvL2Backend must use
+        # independent thread-local connections without deadlocking or failing.
+        errors: list[BaseException] = []
+
+        def _bg_put() -> None:
+            try:
+                for i in range(4):
+                    res = backend_a.put_batch_from_ptrs(
+                        [f"bg_{i}"],
+                        [ctypes.addressof(src1)],
+                        [32],
+                    )
+                    assert res == [True]
+            except BaseException as exc:
+                errors.append(exc)
+
+        wt = threading.Thread(target=_bg_put)
+        wt.start()
+        for _ in range(4):
+            assert backend_a.is_exist_batch(["k1", "k2"]) == [True, True]
+        wt.join(timeout=5.0)
+        assert not wt.is_alive()
+        assert not errors
+    finally:
+        backend_a.close()
+        backend_b.close()
+        srv.shutdown()
+        srv.server_close()

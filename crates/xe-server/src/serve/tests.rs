@@ -3451,7 +3451,10 @@ async fn admin_pd_role_monotonic_epoch_drain_and_metrics_work() {
     assert_eq!(v0["epoch"], 0);
     assert_eq!(v0["draining_decode"], false);
 
-    // 2. Switch mixed -> decode at epoch 1.
+    // Configure 2 node-scoped EP extra replicas to verify automatic P/D linkage.
+    *state.pd_role.lock().expect("lock") = PdRoleState::with_configured_ep_extra(2);
+
+    // 2. Switch mixed -> decode at epoch 1 (retains configured 2 EP extra slots).
     let to_d = json!({"role": "decode", "epoch": 1}).to_string();
     let (st1, _, b1) =
         tokio::task::spawn_blocking(move || http(addr, "POST", "/admin/pd-role", Some(&to_d), &[]))
@@ -3462,9 +3465,10 @@ async fn admin_pd_role_monotonic_epoch_drain_and_metrics_work() {
     assert_eq!(v1["role"], "decode");
     assert_eq!(v1["epoch"], 1);
     assert_eq!(v1["draining_decode"], false);
+    assert_eq!(v1["ep_active_extra_replicas"], 2);
     assert_eq!(v1["weight_migration_bytes"], 0);
 
-    // 3. Switch decode -> prefill at epoch 2 enters non-destructive drain while staying Ready.
+    // 3. Switch decode -> prefill at epoch 2 enters non-destructive drain and masks EP extra slots to 0.
     let to_p = json!({"role": "prefill", "epoch": 2, "drain_timeout_secs": 30}).to_string();
     let (st2, _, b2) =
         tokio::task::spawn_blocking(move || http(addr, "POST", "/admin/pd-role", Some(&to_p), &[]))
@@ -3475,6 +3479,7 @@ async fn admin_pd_role_monotonic_epoch_drain_and_metrics_work() {
     assert_eq!(v2["role"], "prefill");
     assert_eq!(v2["epoch"], 2);
     assert_eq!(v2["draining_decode"], true);
+    assert_eq!(v2["ep_active_extra_replicas"], 0);
     assert_eq!(state.phase(), EngineState::Ready);
 
     // 4. Stale epoch OR same-epoch role change (even with finish_drain=true) must be rejected with HTTP 409.
@@ -3521,6 +3526,8 @@ async fn admin_pd_role_monotonic_epoch_drain_and_metrics_work() {
     assert!(prom.contains("xengine:pd_role_epoch 2\n"));
     assert!(prom.contains("xengine:pd_role_draining_decode 0\n"));
     assert!(prom.contains("xengine:pd_role_info{role=\"prefill\"} 1\n"));
+    assert!(prom.contains("xengine:pd_role_ep_active_extra_replicas 0\n"));
+    assert!(prom.contains("xengine:step_prefill_restored_tokens_total "));
 
     handle.shutdown();
     let _ = handle.join(Duration::from_secs(2));
