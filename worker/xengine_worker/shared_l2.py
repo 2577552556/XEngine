@@ -15,20 +15,33 @@ and `KV_TRANSFER_DIR_L2_PULL = 3`) over SWA-skipped MLA + Indexer KV pages:
 from __future__ import annotations
 
 from collections.abc import Sequence
+import contextlib
 import ctypes
 from dataclasses import dataclass
+import http.client
 import json
 import logging
 import os
 from pathlib import Path
 import queue
 import socket
+import struct
 import threading
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+from urllib.parse import quote, urlparse
 
 import numpy as np
-import torch
-import torch.distributed as dist
+
+if TYPE_CHECKING:
+    import torch
+    import torch.distributed as dist
+else:
+    try:
+        import torch
+        import torch.distributed as dist
+    except ImportError:
+        torch: Any = None
+        dist: Any = None
 
 _LOG = logging.getLogger(__name__)
 
@@ -189,6 +202,191 @@ class MooncakeL2Backend:
             _LOG.debug("Mooncake store.close() failed", exc_info=True)
 
 
+class NebulaKvL2Backend:
+    """Zero-dependency HTTP binary batch backend backed by Nebula's pure-Rust `crates/kv`.
+
+    Speaks the compact little-endian batch wire protocol on `nebula serve kv`:
+    - `POST /v1/kv/shared/{model_key}/exists`
+    - `POST /v1/kv/shared/{model_key}/batch_put`
+    - `POST /v1/kv/shared/{model_key}/batch_get`
+    """
+
+    def __init__(self, config: SharedL2Config, *, timeout_s: float = 10.0) -> None:
+        raw_addr = config.master_addr.strip()
+        if not raw_addr:
+            raise ValueError(
+                "XENGINE_SHARED_L2_MASTER must specify the Nebula KV server URL "
+                "(e.g. 'http://10.0.0.1:9000' or '10.0.0.1:9000')"
+            )
+        if "://" not in raw_addr:
+            raw_addr = f"http://{raw_addr}"
+        parsed = urlparse(raw_addr)
+        if not parsed.hostname:
+            raise ValueError(f"Invalid Nebula KV master URL: {config.master_addr!r}")
+        self._scheme = parsed.scheme.lower() or "http"
+        self._host = parsed.hostname
+        self._port = parsed.port or (443 if self._scheme == "https" else 80)
+        self._base_path = parsed.path.rstrip("/")
+        self._model_seg = quote(config.model_key or "default", safe="")
+        self._instance_id = config.local_hostname or socket.gethostname()
+        self._timeout_s = float(timeout_s)
+        self._state_lock = threading.Lock()
+        self._tls = threading.local()
+        self._conns: set[http.client.HTTPConnection] = set()
+        self._closed = False
+
+    def _get_thread_conn(self) -> http.client.HTTPConnection:
+        conn: http.client.HTTPConnection | None = getattr(self._tls, "conn", None)
+        if conn is not None:
+            return conn
+        if self._scheme == "https":
+            conn = http.client.HTTPSConnection(
+                self._host, self._port, timeout=self._timeout_s
+            )
+        else:
+            conn = http.client.HTTPConnection(self._host, self._port, timeout=self._timeout_s)
+        self._tls.conn = conn
+        with self._state_lock:
+            if self._closed:
+                conn.close()
+                raise OSError("NebulaKvL2Backend closed")
+            self._conns.add(conn)
+        return conn
+
+    def _reset_thread_conn(self) -> None:
+        conn: http.client.HTTPConnection | None = getattr(self._tls, "conn", None)
+        if conn is not None:
+            self._tls.conn = None
+            with self._state_lock:
+                self._conns.discard(conn)
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    def _post(
+        self, suffix: str, body: bytes | bytearray, content_type: str
+    ) -> tuple[int, bytes]:
+        if self._closed:
+            return 503, b""
+        path = f"{self._base_path}/v1/kv/shared/{self._model_seg}/{suffix}"
+        headers = {
+            "Content-Type": content_type,
+            "Content-Length": str(len(body)),
+            "Connection": "keep-alive",
+            "x-nebula-instance-id": self._instance_id,
+        }
+        for attempt in range(2):
+            if self._closed:
+                return 503, b""
+            try:
+                conn = self._get_thread_conn()
+                conn.request("POST", path, body=body, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read()
+                return int(resp.status), data
+            except (http.client.HTTPException, OSError):
+                self._reset_thread_conn()
+                if attempt == 1:
+                    _LOG.warning(
+                        "NebulaKvL2Backend POST %s failed after reconnect",
+                        path,
+                        exc_info=True,
+                    )
+                    return 503, b""
+        return 503, b""
+
+    def register_buffer(self, ptr: int, size: int) -> None:
+        _ = (ptr, size)
+
+    def is_exist_batch(self, keys: list[str]) -> list[bool]:
+        if not keys:
+            return []
+        payload = json.dumps({"keys": keys}).encode("utf-8")
+        status, data = self._post("exists", payload, "application/json")
+        if status != 200:
+            return [False] * len(keys)
+        try:
+            parsed = json.loads(data.decode("utf-8"))
+            exists = parsed.get("exists", [])
+            if isinstance(exists, list) and len(exists) == len(keys):
+                return [bool(x) for x in exists]
+        except Exception:
+            _LOG.debug("NebulaKvL2Backend failed to parse exists response", exc_info=True)
+        return [False] * len(keys)
+
+    def put_batch_from_ptrs(self, keys: list[str], ptrs: list[int], sizes: list[int]) -> list[bool]:
+        if not keys:
+            return []
+        encoded_keys = [k.encode("utf-8") for k in keys]
+        total_len = 4 + sum(2 + len(ek) + 4 + int(sz) for ek, sz in zip(encoded_keys, sizes, strict=True))
+        buf = bytearray(total_len)
+        struct.pack_into("<I", buf, 0, len(keys))
+        cursor = 4
+        for ek, ptr, sz in zip(encoded_keys, ptrs, sizes, strict=True):
+            isz = int(sz)
+            struct.pack_into("<H", buf, cursor, len(ek))
+            cursor += 2
+            buf[cursor : cursor + len(ek)] = ek
+            cursor += len(ek)
+            struct.pack_into("<I", buf, cursor, isz)
+            cursor += 4
+            if isz > 0:
+                buf[cursor : cursor + isz] = (ctypes.c_char * isz).from_address(int(ptr))
+                cursor += isz
+        status, data = self._post("batch_put", buf, "application/octet-stream")
+        if status != 200:
+            return [False] * len(keys)
+        try:
+            parsed = json.loads(data.decode("utf-8"))
+            stored = parsed.get("stored", [])
+            if isinstance(stored, list) and len(stored) == len(keys):
+                return [bool(x) for x in stored]
+        except Exception:
+            _LOG.debug("NebulaKvL2Backend failed to parse batch_put response", exc_info=True)
+        return [False] * len(keys)
+
+    def get_batch_into_ptrs(self, keys: list[str], ptrs: list[int], sizes: list[int]) -> list[bool]:
+        if not keys:
+            return []
+        payload = json.dumps({"keys": keys}).encode("utf-8")
+        status, data = self._post("batch_get", payload, "application/json")
+        if status != 200 or len(data) < 4:
+            return [False] * len(keys)
+        (count,) = struct.unpack_from("<I", data, 0)
+        if count != len(keys):
+            return [False] * len(keys)
+        cursor = 4
+        out: list[bool] = []
+        base_ptr = ctypes.cast(data, ctypes.c_void_p).value
+        assert base_ptr is not None
+        for ptr, sz in zip(ptrs, sizes, strict=True):
+            if cursor + 5 > len(data):
+                out.extend([False] * (len(keys) - len(out)))
+                break
+            found, dlen = struct.unpack_from("<BI", data, cursor)
+            cursor += 5
+            if cursor + dlen > len(data):
+                out.extend([False] * (len(keys) - len(out)))
+                break
+            if found and dlen == int(sz):
+                if dlen > 0:
+                    ctypes.memmove(int(ptr), base_ptr + cursor, dlen)
+                out.append(True)
+            else:
+                out.append(False)
+            cursor += dlen
+        return out
+
+    def close(self) -> None:
+        with self._state_lock:
+            self._closed = True
+            conns = list(self._conns)
+            self._conns.clear()
+        self._tls.conn = None
+        for conn in conns:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
 class FileMockL2Backend:
     """Deterministic directory-backed Shared L2 backend for CPU & multi-process tests."""
 
@@ -307,6 +505,8 @@ class SharedL2KvClient:
         if self.is_l2_owner and self.bytes_per_block > 0:
             if backend is not None:
                 self._backend = backend
+            elif config.backend in ("nebula_kv", "nebula"):
+                self._backend = NebulaKvL2Backend(config)
             elif config.backend == "mooncake":
                 self._backend = MooncakeL2Backend(config)
             elif config.backend == "file_mock":

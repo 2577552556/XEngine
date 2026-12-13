@@ -49,10 +49,10 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --allreduce-threads N          SHM AllReduce threads/block (default: 256)\n\
   --ep-placement-scope MODE      EP expert placement scope: group | node (default: group)\n\
   --ep-active-extra-replicas N   Active redundant expert slots per rank in node scope (default: 0)\n\
-  --shared-l2-backend BACKEND    Cross-node Shared L2 KV backend: mooncake | file_mock\n\
-  --shared-l2-master ADDR        Mooncake master host:port (or directory for file_mock)\n\
+  --shared-l2-backend BACKEND    Cross-node Shared L2 KV backend: nebula_kv | file_mock | mooncake\n\
+  --shared-l2-master ADDR        Nebula KV URL (http://host:port), Mooncake host:port, or file_mock dir\n\
   --shared-l2-metadata-server URL Mooncake HTTP/etcd metadata server URL\n\
-  --shared-l2-protocol PROTO     Shared L2 transport protocol: rdma | tcp (default: rdma)\n\
+  --shared-l2-protocol PROTO     Shared L2 transport protocol: rdma | tcp | http | https (default: rdma)\n\
   --shared-l2-rdma-devices CSV   Optional comma-separated RDMA devices (default: auto-discover)\n\
   --shared-l2-local-hostname IP  Optional local advertise IP/hostname for Shared L2\n\
   --shared-l2-segment-mb MB      Per-node Shared L2 segment contribution in MiB (default: 4096)\n\
