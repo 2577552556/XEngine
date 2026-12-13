@@ -118,3 +118,9 @@ def test_ep_dispatch_lut_single_owner_invariant_and_hot_expert_skew_reduction() 
     skew_base = tracker.rank_imbalance_ratio(remap_base, num_ranks=8)
     skew_extra = tracker.rank_imbalance_ratio(remap_extra, num_ranks=8)
     assert skew_extra < skew_base * 0.65, f"expected skew drop: base={skew_base:.2f}, extra={skew_extra:.2f}"
+
+
+def test_runtime_loop_update_ep_replicas_opcode_matches_xe_wire() -> None:
+    from xengine_worker.runtime_loop import OPCODE_UPDATE_EP_REPLICAS
+
+    assert OPCODE_UPDATE_EP_REPLICAS == 6
