@@ -4554,6 +4554,34 @@ def sparse_mla_seq_shared_npu(
                 width=width,
             )
             return out, True
+    if (
+        ao_seq.device.type == "npu"
+        and ao_seq.dtype == torch.bfloat16
+        and out.dtype == torch.bfloat16
+        and dim == 512
+        and ao_seq.is_contiguous()
+        and lse_seq.is_contiguous()
+        and out.is_contiguous()
+        and attn_sink.is_contiguous()
+    ):
+        from xengine_worker.kernels_ascend.triton_mhc import (
+            is_triton_mhc_available,
+            triton_mla_sink_inv_rope_64,
+        )
+
+        if is_triton_mhc_available():
+            has_any_u8 = has_any.reshape(rows).contiguous().to(torch.int8)
+            triton_mla_sink_inv_rope_64(
+                ao_seq,
+                lse_seq,
+                attn_sink,
+                has_any_u8,
+                out,
+                width=width,
+                cos_sin=cos_sin,
+                positions_i32=positions_i32,
+            )
+            return out, (cos_sin is not None and positions_i32 is not None)
     lse_2d = lse_seq.squeeze(-1).transpose(1, 2).reshape(rows, hq).float()
     sink_scale = torch.sigmoid(lse_2d - attn_sink.float().unsqueeze(0))
     sink_scale = torch.where(
@@ -5042,6 +5070,27 @@ def dsv41_router_topk(
                     topk_ids,
                     route_scale=route_scale,
                 )
+        if (
+            not use_vl_bias
+            and logits_bf16.dtype == torch.bfloat16
+            and logits_bf16.is_contiguous()
+            and gate_bias_f32.dtype == torch.float32
+            and gate_bias_f32.is_contiguous()
+            and 0 < num_e <= 512
+            and top_k in (4, 8, 16)
+        ):
+            from xengine_worker.kernels_ascend.triton_mhc import (
+                is_triton_mhc_available,
+                triton_dsv41_router_topk,
+            )
+
+            if is_triton_mhc_available():
+                return triton_dsv41_router_topk(
+                    logits_bf16,
+                    gate_bias_f32,
+                    top_k=top_k,
+                    route_scale=route_scale,
+                )
         logits = logits_bf16.float()
     else:
         logits = torch.matmul(x_norm.float(), gate_weight_f32.t())
@@ -5185,14 +5234,10 @@ def dsv41_moe_forward(
         acc = None
 
     use_ep_slice = expert_end_id > expert_start_id
-    if use_ep_slice:
+    if use_ep_slice and not use_gmm_mxfp4_fast:
         local_mask = (topk_ids >= expert_start_id) & (topk_ids < expert_end_id)
-        local_topk_ids = (
-            None
-            if use_gmm_mxfp4_fast
-            else torch.where(
-                local_mask, topk_ids - expert_start_id, torch.full_like(topk_ids, -1)
-            )
+        local_topk_ids = torch.where(
+            local_mask, topk_ids - expert_start_id, torch.full_like(topk_ids, -1)
         )
         local_topk_w = torch.where(local_mask, topk_w, torch.zeros_like(topk_w))
     else:
@@ -5303,7 +5348,31 @@ def dsv41_moe_forward(
             output_dtype=x_norm.dtype,
         )[0]
         if use_ep_slice:
-            assert local_mask is not None
+            if (
+                not run_shared
+                and y_sorted.dtype == torch.bfloat16
+                and out.dtype == torch.bfloat16
+                and (hidden % 1024) == 0
+                and y_sorted.is_contiguous()
+                and expanded_row_idx.is_contiguous()
+                and topk_w.is_contiguous()
+                and out.is_contiguous()
+            ):
+                from xengine_worker.kernels_ascend.triton_mhc import (
+                    is_triton_mhc_available,
+                    triton_moe_unpermute_ep,
+                )
+
+                if is_triton_mhc_available():
+                    triton_moe_unpermute_ep(
+                        y_sorted,
+                        expanded_row_idx,
+                        topk_w,
+                        out,
+                    )
+                    return out
+            local_mask = (topk_ids >= expert_start_id) & (topk_ids < expert_end_id)
+            local_topk_w = torch.where(local_mask, topk_w, torch.zeros_like(topk_w))
             n_act = rows * top_k
             if y_pad_buf is not None and int(y_pad_buf.shape[0]) >= n_act + 1:
                 y_pad = y_pad_buf[: n_act + 1]
@@ -5450,7 +5519,31 @@ def dsv41_moe_forward(
                 group_list_type=0,
             )[0]
         if use_ep_slice:
-            assert local_mask is not None
+            if (
+                not run_shared
+                and y_sorted.dtype == torch.bfloat16
+                and out.dtype == torch.bfloat16
+                and (hidden % 1024) == 0
+                and y_sorted.is_contiguous()
+                and expanded_row_idx.is_contiguous()
+                and topk_w.is_contiguous()
+                and out.is_contiguous()
+            ):
+                from xengine_worker.kernels_ascend.triton_mhc import (
+                    is_triton_mhc_available,
+                    triton_moe_unpermute_ep,
+                )
+
+                if is_triton_mhc_available():
+                    triton_moe_unpermute_ep(
+                        y_sorted,
+                        expanded_row_idx,
+                        topk_w,
+                        out,
+                    )
+                    return out
+            local_mask = (topk_ids >= expert_start_id) & (topk_ids < expert_end_id)
+            local_topk_w = torch.where(local_mask, topk_w, torch.zeros_like(topk_w))
             # Append a single zero row at index `rows * top_k` and map `-1` sentinel
             # indices to it so native `npu_moe_token_unpermute` is 100% immune to
             # out-of-bounds reads and `0.0 * NaN` (even when 0 local experts match),
@@ -5790,3 +5883,49 @@ def pack_gmm_mxfp4_experts(
         .transpose(-3, -2)
     )
     return w_nz, sf_e8m0
+
+
+def pack_mxfp8_dense_weight(
+    w_bf16: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize `[N, K]` BF16 weight to Ascend 950 MXFP8 FRACTAL_NZ + paired E8M0 scale.
+
+    Returns `(w_fp8_nz_t, w_sf_t)` ready for `dense_mxfp8_gemm(x, w_fp8_nz_t, w_sf_t)`.
+    """
+    import torch_npu
+
+    w_fp8, w_sf = torch_npu.npu_dynamic_mx_quant(
+        w_bf16.contiguous(), dst_type=torch.float8_e4m3fn
+    )
+    w_fp8_nz_t = torch_npu.npu_format_cast(w_fp8.contiguous(), 29).t()
+    w_sf_t = w_sf.transpose(-3, -2) if w_sf.ndim == 3 else w_sf.t()
+    return w_fp8_nz_t, w_sf_t
+
+
+def dense_mxfp8_gemm(
+    x_bf16: torch.Tensor,
+    w_fp8_nz_t: torch.Tensor,
+    w_sf_t: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Native Ascend 950 W8A8-MXFP8 dense GEMM (`[M, K] @ [K, N]` -> BF16)."""
+    import torch_npu
+
+    x_fp8, x_sf = torch_npu.npu_dynamic_mx_quant(
+        x_bf16.contiguous(), dst_type=torch.float8_e4m3fn
+    )
+    res = torch_npu.npu_quant_matmul(
+        x_fp8,
+        w_fp8_nz_t,
+        w_sf_t,
+        pertoken_scale=x_sf,
+        scale_dtype=torch_npu.float8_e8m0fnu,
+        pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+        output_dtype=torch.bfloat16,
+        group_sizes=[1, 1, 32],
+    )
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res

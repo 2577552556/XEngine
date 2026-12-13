@@ -578,6 +578,47 @@ class DeepSeekV41AscendDSparkDrafter:
                     )
                     fused_qkv_done = True
                     fused_qr_quant_done = want_qr_q
+                elif (
+                    runner.q_lora_rank == 1536
+                    and runner.head_dim == 512
+                    and runner.rope_dim == 64
+                    and qkv_in.is_contiguous()
+                    and qr.is_contiguous()
+                    and qkv_in.dtype == torch.bfloat16
+                    and qr.dtype == torch.bfloat16
+                ):
+                    from xengine_worker.kernels_ascend.triton_mhc import (
+                        is_triton_mhc_available,
+                        triton_qkv_norm_rope_scatter,
+                    )
+
+                    if is_triton_mhc_available():
+                        triton_qkv_norm_rope_scatter(
+                            qkv_in,
+                            stage.q_norm_weight,
+                            stage.kv_norm_weight,
+                            runner.swa_cos_sin_npu,
+                            pos_i32,
+                            scratch_rel,
+                            qr,
+                            runner.kv_arena,
+                            layer_swa_base=scratch_base,
+                            norm_eps=runner.norm_eps,
+                        )
+                        fused_qkv_done = True
+                    else:
+                        ascend_ops.rmsnorm_bf16(
+                            qkv_in[:, : runner.q_lora_rank],
+                            stage.q_norm_weight,
+                            eps=runner.norm_eps,
+                            out=qr,
+                        )
+                        ascend_ops.rmsnorm_bf16(
+                            qkv_in[:, runner.q_lora_rank :],
+                            stage.kv_norm_weight,
+                            eps=runner.norm_eps,
+                            out=dkv,
+                        )
                 else:
                     ascend_ops.rmsnorm_bf16(
                         qkv_in[:, : runner.q_lora_rank],
@@ -699,8 +740,8 @@ class DeepSeekV41AscendDSparkDrafter:
                     out=attn_o,
                     sm_scale=runner.sm_scale,
                     kv_gather_buf=runner._mla_gather_kv_buf,
-                    cos_sin=runner.swa_cos_sin_npu if use_ascendc else None,
-                    positions_i32=pos_i32 if use_ascendc else None,
+                    cos_sin=runner.swa_cos_sin_npu,
+                    positions_i32=pos_i32,
                     attn_mask_pre=attn_mask_c,
                     has_any_pre=has_any_c,
                     kv_seq_pre=kv_seq_d,
@@ -736,8 +777,8 @@ class DeepSeekV41AscendDSparkDrafter:
                     part_l=runner.mla_part_l,
                     backend=attn_backend,
                     kv_gather_buf=runner._mla_gather_kv_buf,
-                    cos_sin=runner.swa_cos_sin_npu if use_ascendc else None,
-                    positions_i32=pos_i32 if use_ascendc else None,
+                    cos_sin=runner.swa_cos_sin_npu,
+                    positions_i32=pos_i32,
                     out_i8=attn_o_i8,
                     out_sc=attn_o_sc,
                     heads_per_group=8,

@@ -107,6 +107,8 @@ class _AscendIndexerWeights:
     weights_proj_bf16: torch.Tensor
     wk_bf16: torch.Tensor | None
     k_norm_weight: torch.Tensor | None
+    wq_b_mxfp8: torch.Tensor | None = None
+    wq_b_mxfp8_sf: torch.Tensor | None = None
 
 
 @dataclass
@@ -184,8 +186,12 @@ class _AscendLayerWeights:
     wq_kv_t_bf16: torch.Tensor | None = None
     wq_kv_i8: torch.Tensor | None = None
     wq_kv_i8_scale: torch.Tensor | None = None
+    wq_kv_mxfp8: torch.Tensor | None = None
+    wq_kv_mxfp8_sf: torch.Tensor | None = None
     wq_b_i8: torch.Tensor | None = None
     wq_b_i8_scale: torch.Tensor | None = None
+    wq_b_mxfp8: torch.Tensor | None = None
+    wq_b_mxfp8_sf: torch.Tensor | None = None
     wo_a_i8_groups: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None
     wo_a_nz_groups: tuple[torch.Tensor, ...] | None = None
     hc_attn_fn_kn_nd: torch.Tensor | None = None
@@ -968,6 +974,8 @@ class DeepSeekV41AscendStepRunner:
         )
         self.dspark_lm_head_i8: torch.Tensor | None = None
         self.dspark_lm_head_i8_scale: torch.Tensor | None = None
+        self.dspark_lm_head_mxfp8: torch.Tensor | None = None
+        self.dspark_lm_head_mxfp8_sf: torch.Tensor | None = None
 
         # Keep MXFP4 packed experts in HBM so 40 layers fit easily in 64 GiB per die even at world_size=1
         self.layers: list[_AscendLayerWeights] = []
@@ -1209,7 +1217,19 @@ class DeepSeekV41AscendStepRunner:
             )
             self.dspark_lm_head_i8 = None
             self.dspark_lm_head_i8_scale = None
+            self.dspark_lm_head_mxfp8 = None
+            self.dspark_lm_head_mxfp8_sf = None
             if (
+                self.dspark_enabled
+                and self._gmm_mxfp4_enabled
+                and (self.hidden_size % 64) == 0
+                and (vpr % 32) == 0
+            ):
+                (
+                    self.dspark_lm_head_mxfp8,
+                    self.dspark_lm_head_mxfp8_sf,
+                ) = ascend_ops.pack_mxfp8_dense_weight(self.lm_head_weight)
+            elif (
                 self.dspark_enabled
                 and (self._mega_moe_enabled or self._cube_moe_enabled)
                 and (self.hidden_size % 64) == 0
@@ -1375,7 +1395,13 @@ class DeepSeekV41AscendStepRunner:
                         row_slice=(r * idx_q_local, (r + 1) * idx_q_local),
                         full_rows=idx_q_full,
                         full_cols=self.q_lora_rank,
+                        use_nz=not self._gmm_mxfp4_enabled,
                     )
+                    iwq_mxfp8: torch.Tensor | None = None
+                    iwq_mxfp8_sf: torch.Tensor | None = None
+                    if self._gmm_mxfp4_enabled and (self.q_lora_rank % 64) == 0:
+                        iwq_mxfp8, iwq_mxfp8_sf = ascend_ops.pack_mxfp8_dense_weight(iwq)
+                        iwq = torch.empty((0,), dtype=torch.bfloat16, device=self.device)
                     iwp = ascend_ops.cast_weight_nz(
                         _get_tensor(
                             f"{p}.attn.indexer.weights_proj.weight",
@@ -1417,6 +1443,8 @@ class DeepSeekV41AscendStepRunner:
                         weights_proj_bf16=iwp,
                         wk_bf16=iwk,
                         k_norm_weight=ikn,
+                        wq_b_mxfp8=iwq_mxfp8,
+                        wq_b_mxfp8_sf=iwq_mxfp8_sf,
                     )
 
                 eng_w: _AscendEngramWeights | None = None
@@ -1990,6 +2018,8 @@ class DeepSeekV41AscendStepRunner:
                 wq_kv_t: torch.Tensor | None = None
                 wq_kv_i8: torch.Tensor | None = None
                 wq_kv_i8_sc: torch.Tensor | None = None
+                wq_kv_mxfp8: torch.Tensor | None = None
+                wq_kv_mxfp8_sf: torch.Tensor | None = None
                 if can_w8a8_wq_kv:
                     wq_kv_f = wq_kv_cat.float()
                     sc_qkv = (
@@ -2004,6 +2034,10 @@ class DeepSeekV41AscendStepRunner:
                     wq_kv_i8 = q_qkv.t()
                     wq_kv_i8_sc = sc_qkv.squeeze(-1).to(torch.bfloat16).contiguous()
                     del wq_kv_f, sc_qkv, q_qkv
+                elif self._gmm_mxfp4_enabled and (self.hidden_size % 64) == 0:
+                    wq_kv_mxfp8, wq_kv_mxfp8_sf = ascend_ops.pack_mxfp8_dense_weight(
+                        wq_kv_cat
+                    )
                 else:
                     wq_kv_t = ascend_ops.cast_weight_nz(
                         wq_kv_cat.t().contiguous(),
@@ -2012,6 +2046,8 @@ class DeepSeekV41AscendStepRunner:
                 del wq_kv_cat
                 wq_b_i8: torch.Tensor | None = None
                 wq_b_i8_sc: torch.Tensor | None = None
+                wq_b_mxfp8: torch.Tensor | None = None
+                wq_b_mxfp8_sf: torch.Tensor | None = None
                 if can_w8a8_wq_b:
                     wq_b_raw = _load_linear_bf16(
                         f"{p}.attn.wq_b",
@@ -2034,6 +2070,19 @@ class DeepSeekV41AscendStepRunner:
                     wq_b_i8_sc = sc_wqb.squeeze(-1).to(torch.bfloat16).contiguous()
                     wq_b_w = empty_bf16
                     del wq_b_raw, wq_b_f, sc_wqb, q_wqb
+                elif self._gmm_mxfp4_enabled and (self.q_lora_rank % 64) == 0:
+                    wq_b_raw = _load_linear_bf16(
+                        f"{p}.attn.wq_b",
+                        row_slice=(r * local_q_dim, (r + 1) * local_q_dim),
+                        full_rows=full_q_dim,
+                        full_cols=self.q_lora_rank,
+                        use_nz=False,
+                    )
+                    wq_b_mxfp8, wq_b_mxfp8_sf = ascend_ops.pack_mxfp8_dense_weight(
+                        wq_b_raw
+                    )
+                    wq_b_w = empty_bf16
+                    del wq_b_raw
                 else:
                     wq_b_w = _load_linear_bf16(
                         f"{p}.attn.wq_b",
@@ -2124,10 +2173,14 @@ class DeepSeekV41AscendStepRunner:
                         wq_b_bf16=wq_b_w,
                         wq_b_i8=wq_b_i8,
                         wq_b_i8_scale=wq_b_i8_sc,
+                        wq_b_mxfp8=wq_b_mxfp8,
+                        wq_b_mxfp8_sf=wq_b_mxfp8_sf,
                         wkv_bf16=empty_bf16,
                         wq_kv_t_bf16=wq_kv_t,
                         wq_kv_i8=wq_kv_i8,
                         wq_kv_i8_scale=wq_kv_i8_sc,
+                        wq_kv_mxfp8=wq_kv_mxfp8,
+                        wq_kv_mxfp8_sf=wq_kv_mxfp8_sf,
                         kv_norm_weight=_get_tensor(f"{p}.attn.kv_norm.weight")
                         .to(torch.bfloat16)
                         .to(self.device),
@@ -3957,7 +4010,12 @@ class DeepSeekV41AscendStepRunner:
             return None if idx.is_candidate_source else candidates_mask
 
         q_idx_flat = self.idx_q_buf[:rows].view(rows, -1)
-        ascend_ops.dense_bf16_gemm(qr, idx.wq_b_bf16.t(), out=q_idx_flat)
+        if idx.wq_b_mxfp8 is not None and idx.wq_b_mxfp8_sf is not None:
+            ascend_ops.dense_mxfp8_gemm(
+                qr, idx.wq_b_mxfp8, idx.wq_b_mxfp8_sf, out=q_idx_flat
+            )
+        else:
+            ascend_ops.dense_bf16_gemm(qr, idx.wq_b_bf16.t(), out=q_idx_flat)
         q_idx = q_idx_flat.view(rows, self.index_local_heads, self.index_head_dim)
         ascend_ops.apply_rope_inplace(
             q_idx,
@@ -4801,6 +4859,12 @@ class DeepSeekV41AscendStepRunner:
                     lw.wq_kv_i8_scale,
                     qkv_sx_in,
                 )
+            elif lw.wq_kv_mxfp8 is not None and lw.wq_kv_mxfp8_sf is not None:
+                assert x_norm is not None
+                qkv_in = self.qkv_in_buf[:rows]
+                ascend_ops.dense_mxfp8_gemm(
+                    x_norm, lw.wq_kv_mxfp8, lw.wq_kv_mxfp8_sf, out=qkv_in
+                )
             elif lw.wq_kv_t_bf16 is not None:
                 assert x_norm is not None
                 qkv_in = self.qkv_in_buf[:rows]
@@ -4826,6 +4890,47 @@ class DeepSeekV41AscendStepRunner:
                     )
                     fused_qkv_done = True
                     fused_qr_quant_done = want_qr_q
+                elif (
+                    self.q_lora_rank == 1536
+                    and self.head_dim == 512
+                    and self.rope_dim == 64
+                    and qkv_in.is_contiguous()
+                    and qr.is_contiguous()
+                    and qkv_in.dtype == torch.bfloat16
+                    and qr.dtype == torch.bfloat16
+                ):
+                    from xengine_worker.kernels_ascend.triton_mhc import (
+                        is_triton_mhc_available,
+                        triton_qkv_norm_rope_scatter,
+                    )
+
+                    if is_triton_mhc_available():
+                        triton_qkv_norm_rope_scatter(
+                            qkv_in,
+                            lw.q_norm_weight,
+                            lw.kv_norm_weight,
+                            cos_sin,
+                            pos_i32,
+                            swa_write_base,
+                            qr,
+                            self.kv_arena,
+                            layer_swa_base=layer_swa_base,
+                            norm_eps=self.norm_eps,
+                        )
+                        fused_qkv_done = True
+                    else:
+                        ascend_ops.rmsnorm_bf16(
+                            qkv_in[:, : self.q_lora_rank],
+                            lw.q_norm_weight,
+                            eps=self.norm_eps,
+                            out=qr,
+                        )
+                        ascend_ops.rmsnorm_bf16(
+                            qkv_in[:, self.q_lora_rank :],
+                            lw.kv_norm_weight,
+                            eps=self.norm_eps,
+                            out=wkv_out,
+                        )
                 else:
                     ascend_ops.rmsnorm_bf16(
                         qkv_in[:, : self.q_lora_rank],
@@ -4864,7 +4969,11 @@ class DeepSeekV41AscendStepRunner:
                 )
 
             if not fused_qkv_done:
-                if lw.wq_kv_t_bf16 is None and lw.wq_kv_i8 is None:
+                if (
+                    lw.wq_kv_t_bf16 is None
+                    and lw.wq_kv_i8 is None
+                    and lw.wq_kv_mxfp8 is None
+                ):
                     assert x_norm is not None
                     torch.matmul(x_norm, lw.wkv_bf16.t(), out=wkv_out)
                     ascend_ops.rmsnorm_bf16(
@@ -4897,6 +5006,12 @@ class DeepSeekV41AscendStepRunner:
                     qr_sc_in,
                 )
                 q = q_out.view(rows, self.local_heads, self.head_dim)
+            elif lw.wq_b_mxfp8 is not None and lw.wq_b_mxfp8_sf is not None:
+                q_flat = self.q_buf[:rows].view(rows, -1)
+                ascend_ops.dense_mxfp8_gemm(
+                    qr, lw.wq_b_mxfp8, lw.wq_b_mxfp8_sf, out=q_flat
+                )
+                q = q_flat.view(rows, self.local_heads, self.head_dim)
             else:
                 q_flat = self.q_buf[:rows].view(rows, -1)
                 if lw.wq_b_bf16.shape[0] == self.q_lora_rank:
@@ -5314,8 +5429,8 @@ class DeepSeekV41AscendStepRunner:
                         out=attn_o,
                         sm_scale=self.sm_scale,
                         kv_gather_buf=self._mla_gather_kv_buf,
-                        cos_sin=cos_sin if use_ascendc else None,
-                        positions_i32=pos_i32 if use_ascendc else None,
+                        cos_sin=cos_sin,
+                        positions_i32=pos_i32,
                         attn_mask_pre=attn_mask_c,
                         has_any_pre=has_any_c,
                         kv_seq_pre=kv_seq_ss,
@@ -5475,8 +5590,8 @@ class DeepSeekV41AscendStepRunner:
                             out=attn_o[s_beg:s_end],
                             sm_scale=self.sm_scale,
                             kv_gather_buf=self._mla_gather_kv_buf,
-                            cos_sin=cos_sin if use_ascendc else None,
-                            positions_i32=pos_i32[s_beg:s_end] if use_ascendc else None,
+                            cos_sin=cos_sin,
+                            positions_i32=pos_i32[s_beg:s_end],
                             attn_mask_pre=attn_mask_s,
                             has_any_pre=has_any_s,
                             cos_step=cos_step[:, s_beg:s_end] if cos_step is not None else None,
@@ -6586,6 +6701,17 @@ class DeepSeekV41AscendStepRunner:
         for_dspark: bool = False,
     ) -> torch.Tensor:
         """Compute TP-sharded LM head logits (exact BF16 on backbone; W8A8 NZ on DSpark)."""
+        if (
+            for_dspark
+            and self.dspark_lm_head_mxfp8 is not None
+            and self.dspark_lm_head_mxfp8_sf is not None
+        ):
+            assert hidden is not None
+            return ascend_ops.dense_mxfp8_gemm(
+                hidden,
+                self.dspark_lm_head_mxfp8,
+                self.dspark_lm_head_mxfp8_sf,
+            )
         if (
             for_dspark
             and self.dspark_lm_head_i8 is not None
