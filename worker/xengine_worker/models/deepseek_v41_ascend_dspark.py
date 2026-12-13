@@ -1446,19 +1446,21 @@ class DeepSeekV41AscendDSparkDrafter:
                     pre_topk_ids=pre_topk_ids,
                     pre_topk_w=pre_topk_w,
                 )
-                if runner._aux_stream is not None and runner._aux_ev_done is not None:
-                    torch.npu.current_stream(runner.device).wait_event(runner._aux_ev_done)
-                dp_lo = runner.dp_rank * rows
-                moe_local_all[dp_lo : dp_lo + rows].add_(sh_out)
-                moe_red_all = runner.moe_red_all_buf[:tot_moe_rows]
-                if runner._gmm_mxfp4_enabled and runner.dp_size == 2 and rows <= 48:
-                    runner.tp_comm.all_reduce_bf16(moe_local_all, output=moe_red_all)
+                if runner._gmm_mxfp4_enabled and runner.dp_size == 2 and rows >= 64:
                     moe_red = runner.sub_red_buf[:rows]
-                    runner.dp_comm.reduce_scatter_bf16(moe_red_all, output=moe_red)
+                    runner.dp_comm.reduce_scatter_bf16(moe_local_all, output=moe_red)
+                    if runner._aux_stream is not None and runner._aux_ev_done is not None:
+                        torch.npu.current_stream(runner.device).wait_event(runner._aux_ev_done)
+                    moe_red.add_(sh_out)
+                    runner.tp_comm.all_reduce_bf16(moe_red, output=moe_red)
                 else:
+                    if runner._aux_stream is not None and runner._aux_ev_done is not None:
+                        torch.npu.current_stream(runner.device).wait_event(runner._aux_ev_done)
+                    dp_lo = runner.dp_rank * rows
+                    moe_local_all[dp_lo : dp_lo + rows].add_(sh_out)
+                    moe_red_all = runner.moe_red_all_buf[:tot_moe_rows]
                     runner.comm.all_reduce_bf16(moe_local_all, output=moe_red_all)
-                    lo = runner.dp_rank * rows
-                    moe_red = moe_red_all[lo : lo + rows]
+                    moe_red = moe_red_all[dp_lo : dp_lo + rows]
             else:
                 moe_local = runner.sub_local_buf[:rows]
                 ascend_ops.dsv41_moe_forward(
