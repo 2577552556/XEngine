@@ -3364,6 +3364,21 @@ def test_sparse_mla_eager_npu_sfa_prefill_guard() -> None:
     assert "topk_idxs.min().item()" not in ops_src
 
 
+def test_ascend950_wo_a_mxfp8_groups_guard() -> None:
+    """Verify Wave 14B native A5 MXFP8 wo_a_mxfp8_groups path is wired."""
+    from pathlib import Path
+
+    model_src = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "models"
+        / "deepseek_v41_ascend.py"
+    ).read_text(encoding="utf-8")
+    assert "wo_a_mxfp8_groups" in model_src
+    assert "pack_mxfp8_dense_weight(wo_a_3d[g].contiguous())" in model_src
+
+
+
 
 
 

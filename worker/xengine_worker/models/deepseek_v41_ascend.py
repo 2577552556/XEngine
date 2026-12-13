@@ -193,6 +193,7 @@ class _AscendLayerWeights:
     wq_b_mxfp8: torch.Tensor | None = None
     wq_b_mxfp8_sf: torch.Tensor | None = None
     wo_a_i8_groups: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None
+    wo_a_mxfp8_groups: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None
     wo_a_nz_groups: tuple[torch.Tensor, ...] | None = None
     hc_attn_fn_kn_nd: torch.Tensor | None = None
     hc_ffn_fn_kn_nd: torch.Tensor | None = None
@@ -1878,6 +1879,7 @@ class DeepSeekV41AscendStepRunner:
                 empty_bf16 = torch.empty((0,), dtype=torch.bfloat16, device=self.device)
                 wo_a_nz_groups: tuple[torch.Tensor, ...] | None = None
                 wo_a_i8_groups: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None
+                wo_a_mxfp8_groups: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None
                 if self.tp_size == self.o_groups:
                     if can_w8a8_wo_a:
                         wo_a_raw = _load_linear_bf16(
@@ -1961,6 +1963,12 @@ class DeepSeekV41AscendStepRunner:
                             )
                             del wf, sc_g, q_g
                         wo_a_i8_groups = tuple(grp_i8)
+                        wo_a_w = empty_bf16
+                    elif self._gmm_mxfp4_enabled and (o_group_dim % 64) == 0:
+                        wo_a_mxfp8_groups = tuple(
+                            ascend_ops.pack_mxfp8_dense_weight(wo_a_3d[g].contiguous())
+                            for g in range(local_og)
+                        )
                         wo_a_w = empty_bf16
                     else:
                         wo_a_nz_groups = tuple(
@@ -2187,6 +2195,7 @@ class DeepSeekV41AscendStepRunner:
                         wo_a_bf16=wo_a_w,
                         wo_b_bf16=wo_b_w,
                         wo_a_i8_groups=wo_a_i8_groups,
+                        wo_a_mxfp8_groups=wo_a_mxfp8_groups,
                         wo_a_nz_groups=wo_a_nz_groups,
                         gate_weight_f32=gate_w_nz,
                         gate_bias_f32=_get_tensor(f"{p}.ffn.gate.bias")
@@ -5816,6 +5825,30 @@ class DeepSeekV41AscendStepRunner:
                         for g_i, (wg_i8, wg_sc) in enumerate(lw.wo_a_i8_groups)
                     ]
                     torch.cat(grp_outs_i8, dim=-1, out=o_lora)
+            elif lw.wo_a_mxfp8_groups is not None:
+                n_og = len(lw.wo_a_mxfp8_groups)
+                heads_per_og = self.local_heads // n_og
+                if self._wo_a_grp_bufs is not None and len(self._wo_a_grp_bufs) == n_og:
+                    grp_outs = []
+                    for g_i, (wg_mx, wg_sf) in enumerate(lw.wo_a_mxfp8_groups):
+                        o_g = attn_o[:, g_i * heads_per_og : (g_i + 1) * heads_per_og, :].reshape(
+                            rows, -1
+                        )
+                        g_out = self._wo_a_grp_bufs[g_i][:rows]
+                        ascend_ops.dense_mxfp8_gemm(o_g, wg_mx, wg_sf, out=g_out)
+                        grp_outs.append(g_out)
+                    torch.cat(grp_outs, dim=-1, out=o_lora)
+                else:
+                    for g_i, (wg_mx, wg_sf) in enumerate(lw.wo_a_mxfp8_groups):
+                        o_g = attn_o[:, g_i * heads_per_og : (g_i + 1) * heads_per_og, :].reshape(
+                            rows, -1
+                        )
+                        ascend_ops.dense_mxfp8_gemm(
+                            o_g,
+                            wg_mx,
+                            wg_sf,
+                            out=o_lora[:, g_i * self.o_lora_rank : (g_i + 1) * self.o_lora_rank],
+                        )
             elif lw.wo_a_nz_groups is not None:
                 n_og = len(lw.wo_a_nz_groups)
                 heads_per_og = self.local_heads // n_og
