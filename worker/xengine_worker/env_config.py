@@ -269,6 +269,16 @@ class WorkerRuntimeConfig:
     disable_vision: bool = False
     ep_placement_scope: str = "group"
     ep_active_extra_replicas: int = 0
+    shared_l2_backend: str = ""
+    shared_l2_master: str = ""
+    shared_l2_metadata_server: str = ""
+    shared_l2_protocol: str = "rdma"
+    shared_l2_rdma_devices: str = ""
+    shared_l2_local_hostname: str = ""
+    shared_l2_segment_mb: int = 4096
+    shared_l2_local_buffer_mb: int = 512
+    shared_l2_model_key: str = "default"
+    shared_l2_min_pull_tokens: int = 512
     hy4_engram_host_offload: bool = True
     hy4_enable_fused_ihc: bool = True
 
@@ -581,6 +591,22 @@ class WorkerRuntimeConfig:
             ),
             hy4_enable_fused_ihc=env_flag(
                 "XENGINE_HY4_ENABLE_FUSED_IHC", default=True, environ=env
+            ),
+            shared_l2_backend=env.get("XENGINE_SHARED_L2_BACKEND", "").strip().lower(),
+            shared_l2_master=env.get("XENGINE_SHARED_L2_MASTER", "").strip(),
+            shared_l2_metadata_server=env.get("XENGINE_SHARED_L2_METADATA_SERVER", "").strip(),
+            shared_l2_protocol=(
+                env.get("XENGINE_SHARED_L2_PROTOCOL", "rdma").strip().lower() or "rdma"
+            ),
+            shared_l2_rdma_devices=env.get("XENGINE_SHARED_L2_RDMA_DEVICES", "").strip(),
+            shared_l2_local_hostname=env.get("XENGINE_SHARED_L2_LOCAL_HOSTNAME", "").strip(),
+            shared_l2_segment_mb=env_int("XENGINE_SHARED_L2_SEGMENT_MB", 4096, environ=env),
+            shared_l2_local_buffer_mb=env_int("XENGINE_SHARED_L2_LOCAL_BUFFER_MB", 512, environ=env),
+            shared_l2_model_key=(
+                env.get("XENGINE_SHARED_L2_MODEL_KEY", "default").strip() or "default"
+            ),
+            shared_l2_min_pull_tokens=env_int(
+                "XENGINE_SHARED_L2_MIN_PULL_TOKENS", 512, environ=env
             ),
             exec_audit_path=exec_audit_path,
             step_trace_path=step_trace_path,

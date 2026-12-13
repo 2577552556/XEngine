@@ -972,6 +972,30 @@ fn extract_traceparent(headers: &HeaderMap) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// Parse `x-nebula-kv-pull-hint` header (`"4096"` or `"tokens=4096;source=shared_l2"`).
+fn extract_kv_pull_hint_tokens(headers: &HeaderMap) -> usize {
+    let Some(raw) = headers
+        .get("x-nebula-kv-pull-hint")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return 0;
+    };
+    if let Ok(val) = raw.parse::<usize>() {
+        return val;
+    }
+    for part in raw.split([';', ',']) {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed.strip_prefix("tokens=")
+            && let Ok(val) = rest.trim().parse::<usize>()
+        {
+            return val;
+        }
+    }
+    0
+}
+
 struct StructuredTokenConstraint(StructuredOutputConstraint);
 
 impl TokenConstraint for StructuredTokenConstraint {
@@ -1629,6 +1653,7 @@ async fn chat_completions(
         return with_request_id(response, &request_id);
     }
     let traceparent = extract_traceparent(&headers).map(str::to_owned);
+    let kv_pull_hint_tokens = extract_kv_pull_hint_tokens(&headers);
 
     let raw_bytes = match axum::body::to_bytes(body, MAX_HTTP_BODY_BYTES).await {
         Ok(bytes) => bytes,
@@ -1958,6 +1983,7 @@ async fn chat_completions(
             max_new_tokens,
             sampling,
             constraint,
+            kv_pull_hint_tokens,
             sink,
         }) {
             Ok(id) => {
@@ -2228,6 +2254,7 @@ async fn chat_completions(
         max_new_tokens,
         sampling,
         constraint,
+        kv_pull_hint_tokens,
         sink,
     }) {
         Ok(id) => id,
@@ -2884,6 +2911,17 @@ fn launch_engine(
                 let _ = engine.shutdown();
                 if !state.shutdown_requested.load(Ordering::Acquire) {
                     eprintln!("xengine_serve Host DRAM KV tier initialization failed: {error}");
+                    state.set_phase(EngineState::Faulted);
+                }
+                let _ = launch_done_tx.send(());
+                return;
+            }
+            if args.shared_l2.is_enabled()
+                && let Err(error) = engine.enable_shared_l2(args.shared_l2.clone())
+            {
+                let _ = engine.shutdown();
+                if !state.shutdown_requested.load(Ordering::Acquire) {
+                    eprintln!("xengine_serve Shared L2 KV initialization failed: {error}");
                     state.set_phase(EngineState::Faulted);
                 }
                 let _ = launch_done_tx.send(());

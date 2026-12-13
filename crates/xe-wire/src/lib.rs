@@ -168,6 +168,14 @@ pub const KV_TRANSFER_DIR_D2H: i32 = 0;
 /// Direction value stored in `StepPlanSlot::req_slot_ids[i]` for [`StepOpcode::KvTransfer`]:
 /// reload Host DRAM slot `positions[i]` into HBM KV page `token_ids[i]`.
 pub const KV_TRANSFER_DIR_H2D: i32 = 1;
+/// Direction value stored in `StepPlanSlot::req_slot_ids[i]` for [`StepOpcode::KvTransfer`]:
+/// asynchronously publish committed HBM KV pages `token_ids[i]` into the cross-node Shared L2 pool
+/// using block keys staged in `StepPlanSlot::mm_manifest_path`.
+pub const KV_TRANSFER_DIR_L2_PUT: i32 = 2;
+/// Direction value stored in `StepPlanSlot::req_slot_ids[i]` for [`StepOpcode::KvTransfer`]:
+/// probe and pull remote Shared L2 KV pages into allocated HBM pages `token_ids[i]` using block
+/// keys staged in `StepPlanSlot::mm_manifest_path`; worker returns pulled block count in `SeqResult`.
+pub const KV_TRANSFER_DIR_L2_PULL: i32 = 3;
 
 /// Step operation codes published in [`StepHeader::opcode`].
 #[repr(u32)]

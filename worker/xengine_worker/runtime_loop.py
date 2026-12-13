@@ -808,8 +808,14 @@ class RuntimeLoop:
                                 f"runner {type(self.runner).__name__} does not support "
                                 "StepOpcode::KvTransfer"
                             )
-                        gpu_exec_us = int(transfer_fn(plan, header))
-                        self._complete_step(header.step_id, [], gpu_exec_us, watched_count)
+                        raw_transfer_ret = transfer_fn(plan, header)
+                        if isinstance(raw_transfer_ret, tuple):
+                            gpu_exec_us = int(raw_transfer_ret[0])
+                            transfer_outputs = list(raw_transfer_ret[1])
+                        else:
+                            gpu_exec_us = int(raw_transfer_ret)
+                            transfer_outputs = []
+                        self._complete_step(header.step_id, transfer_outputs, gpu_exec_us, watched_count)
                         continue
                     if header.opcode == OPCODE_ENCODE_MULTIMODAL:
                         if pending is not None:

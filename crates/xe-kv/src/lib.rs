@@ -34,7 +34,10 @@ pub mod retention;
 use std::sync::{Arc, Mutex};
 
 pub use dram_tier::{
-    DEFAULT_LOADING_AREA_RATIO, DramPrefixCache, DramTierConfig, DramTierStats, KvTransferOp,
+    DEFAULT_LOADING_AREA_RATIO, DEFAULT_SHARED_L2_LOCAL_BUFFER_MB,
+    DEFAULT_SHARED_L2_MIN_PULL_TOKENS, DEFAULT_SHARED_L2_SEGMENT_MB, DramPrefixCache,
+    DramTierConfig, DramTierStats, KvTransferOp, SharedL2Config, SharedL2Stats,
+    chained_block_hashes, shared_l2_key_hex,
 };
 pub use hybrid_alias::{
     GDN_FINE_GRAINED_TOKENS, HybridBlockAliasEntry, HybridBlockAliasTable, SubPageAllocator,

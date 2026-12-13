@@ -144,6 +144,31 @@ pub(super) fn render_metrics(state: &AppState) -> String {
             metrics.prefix_cache_evictions.load(Ordering::Relaxed),
         );
     }
+    let l2_put = metrics.shared_l2_put_blocks.load(Ordering::Relaxed);
+    let l2_probes = metrics.shared_l2_pull_probes.load(Ordering::Relaxed);
+    let l2_hits_blocks = metrics.shared_l2_pull_hits_blocks.load(Ordering::Relaxed);
+    let l2_hits_tokens = metrics.shared_l2_pull_hits_tokens.load(Ordering::Relaxed);
+    let l2_misses = metrics.shared_l2_pull_misses.load(Ordering::Relaxed);
+    if l2_put > 0 || l2_probes > 0 {
+        out.push_str("# HELP xengine:shared_l2_put_blocks_total Prefix KV blocks published to cross-node Shared L2\n# TYPE xengine:shared_l2_put_blocks_total counter\n");
+        out.push_str(&format!("xengine:shared_l2_put_blocks_total {l2_put}\n"));
+        out.push_str("# HELP xengine:shared_l2_pull_probes_total Cross-node Shared L2 remote pull probes\n# TYPE xengine:shared_l2_pull_probes_total counter\n");
+        out.push_str(&format!(
+            "xengine:shared_l2_pull_probes_total {l2_probes}\n"
+        ));
+        out.push_str("# HELP xengine:shared_l2_pull_hits_blocks_total Prefix KV blocks pulled from cross-node Shared L2\n# TYPE xengine:shared_l2_pull_hits_blocks_total counter\n");
+        out.push_str(&format!(
+            "xengine:shared_l2_pull_hits_blocks_total {l2_hits_blocks}\n"
+        ));
+        out.push_str("# HELP xengine:shared_l2_pull_hits_tokens_total Prompt tokens restored from cross-node Shared L2\n# TYPE xengine:shared_l2_pull_hits_tokens_total counter\n");
+        out.push_str(&format!(
+            "xengine:shared_l2_pull_hits_tokens_total {l2_hits_tokens}\n"
+        ));
+        out.push_str("# HELP xengine:shared_l2_pull_misses_total Cross-node Shared L2 pull probes that missed\n# TYPE xengine:shared_l2_pull_misses_total counter\n");
+        out.push_str(&format!(
+            "xengine:shared_l2_pull_misses_total {l2_misses}\n"
+        ));
+    }
     if state.speculative_enabled {
         append_spec_decode_metrics(&mut out, &metrics);
     }

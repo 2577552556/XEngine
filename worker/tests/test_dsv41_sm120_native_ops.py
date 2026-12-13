@@ -69,6 +69,7 @@ def test_sm120_native_ops_gpu_numerical_equivalence() -> None:
         dsv41_router_topk_sm120,
         engram_gated_residual_sm120,
         engram_lookup_dequant_sm120,
+        ep_remap_topk_sm120,
         indexer_paged_score_sm120,
         indexer_select_topk_and_candidates_sm120,
         mhc_mixes_sinkhorn_sm120,
@@ -270,3 +271,31 @@ def test_sm120_native_ops_gpu_numerical_equivalence() -> None:
         mo = torch.empty_like(xm)
         moe_exec.run(xm, moe_w, tw, ti, mo)
         assert torch.isfinite(mo).all() and mo.abs().sum().item() > 0.0
+
+        # 10. Node-Scoped EP `ep_remap_topk_sm120` Triton kernel single-owner & replica-split check
+        from xengine_worker.ep_placement import (
+            build_ep_dispatch_lut,
+            compute_node_scoped_ep_plan,
+            remap_dispatch_slots_zero_migration,
+        )
+
+        ep_plan = compute_node_scoped_ep_plan(num_experts=16, gpus_per_node=4, extra_slots_per_gpu=1)
+        ep_remap = remap_dispatch_slots_zero_migration(
+            ep_plan, participating_nodes=1, active_extra_replicas=1
+        )
+        ep_lut = build_ep_dispatch_lut(ep_remap, num_experts=16, max_replicas_cap=2)
+        rc_g = torch.tensor(ep_lut.replica_counts, dtype=torch.int32, device=device)
+        or_g = torch.tensor(ep_lut.owner_ranks, dtype=torch.int32, device=device)
+        ls_g = torch.tensor(ep_lut.local_slots, dtype=torch.int32, device=device)
+        out_id_buf = torch.empty_like(ti)
+        out_wt_buf = torch.empty_like(tw)
+        owned_count = torch.zeros_like(ti)
+        wt_sum = torch.zeros_like(tw)
+        for r_sim in range(4):
+            loc_i, loc_w = ep_remap_topk_sm120(
+                ti, tw, rc_g, or_g, ls_g, local_rank=r_sim, out_ids=out_id_buf, out_weights=out_wt_buf
+            )
+            owned_count += (loc_i >= 0).to(torch.int32)
+            wt_sum += loc_w
+        assert (owned_count == 1).all(), "Every (row, k) must be owned by exactly one EP rank"
+        assert (wt_sum - tw).abs().max().item() < 1e-6
