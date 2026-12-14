@@ -1048,6 +1048,9 @@ class DeepSeekV41AscendStepRunner:
         self.mixed_graphs_by_spec: dict[tuple[int, int, int, int], torch.npu.NPUGraph] = {}
         self._captured_mixed_specs: tuple[tuple[int, int, int, int], ...] = ()
         self.decode_graph_tiers: tuple[int, ...] = ()
+        self._npugraph_in_flight: bool = False
+        if self._kv_fp8_enabled and self.has_mla_compressor:
+            self._warmup_fp8_sfa_kernels()
         if self.ascend_cfg.enable_npugraph and not self._has_cpu_engram:
             self._capture_decode_graphs()
 
@@ -4665,42 +4668,87 @@ class DeepSeekV41AscendStepRunner:
                 idx_k_seq_cache[k_cache_key] = k_seq
 
         ext_idx = ascend_ops.get_ascend_ops_extension() if self._indexer_topk_enabled else None
+        # Cap intermediate BF16 `[q_tile, index_local_heads, eff_max_c]` Indexer score buffers to
+        # <= 512 MiB (`q_tile * eff_max_c <= 16,777,216`) during eager 32K/64K+ prefill so 64K
+        # chunks (`2048 x 65536` -> 4.0 GiB un-tiled) never exhaust HBM headroom.
+        max_idx_score_elems = 16_777_216
         if uniform_width >= 1:
-            q_bmm = q_idx.view(
-                num_seqs, uniform_width * self.index_local_heads, self.index_head_dim
-            )
-            raw_sc = torch.bmm(q_bmm, k_seq.transpose(1, 2)).view(
-                rows, self.index_local_heads, eff_max_c
-            )
-            if ext_idx is not None:
-                scores_local = torch.empty(
-                    (rows, eff_max_c), dtype=torch.float32, device=self.device
-                )
-                ext_idx.indexer_relu_wsum_bf16(
-                    raw_sc,
-                    w_idx,
-                    scores_local,
-                    weight_scale=self.index_weight_scale,
-                )
-            else:
+            if (
+                not is_capturing
+                and ext_idx is None
+                and uniform_width * eff_max_c > max_idx_score_elems
+            ):
                 from xengine_worker.kernels_ascend.triton_mhc import (
                     is_triton_mhc_available,
                     triton_indexer_relu_wsum_bf16,
                 )
 
-                if self.device.type == "npu" and is_triton_mhc_available():
+                use_triton_u = self.device.type == "npu" and is_triton_mhc_available()
+                scores_local = torch.empty(
+                    (rows, eff_max_c), dtype=torch.float32, device=self.device
+                )
+                w_tile = max(64, ((max_idx_score_elems // max(eff_max_c, 1)) // 64) * 64)
+                for s_i in range(num_seqs):
+                    base_r = s_i * uniform_width
+                    for w0 in range(0, uniform_width, w_tile):
+                        w1 = min(uniform_width, w0 + w_tile)
+                        r0 = base_r + w0
+                        r1 = base_r + w1
+                        q_sub_u = q_idx[r0:r1].reshape(-1, self.index_head_dim)
+                        raw_sub_u = torch.matmul(q_sub_u, k_seq[s_i].t()).view(
+                            w1 - w0, self.index_local_heads, eff_max_c
+                        )
+                        if use_triton_u and (w1 - w0) >= 64:
+                            triton_indexer_relu_wsum_bf16(
+                                raw_sub_u,
+                                w_idx[r0:r1].contiguous(),
+                                scores_local,
+                                weight_scale=self.index_weight_scale,
+                                out_row_off=r0,
+                            )
+                        else:
+                            w_sc_u = w_idx[r0:r1].float() * self.index_weight_scale
+                            scores_local[r0:r1] = (
+                                raw_sub_u.float().relu_() * w_sc_u.unsqueeze(-1)
+                            ).sum(dim=1)
+            else:
+                q_bmm = q_idx.view(
+                    num_seqs, uniform_width * self.index_local_heads, self.index_head_dim
+                )
+                raw_sc = torch.bmm(q_bmm, k_seq.transpose(1, 2)).view(
+                    rows, self.index_local_heads, eff_max_c
+                )
+                if ext_idx is not None:
                     scores_local = torch.empty(
                         (rows, eff_max_c), dtype=torch.float32, device=self.device
                     )
-                    triton_indexer_relu_wsum_bf16(
+                    ext_idx.indexer_relu_wsum_bf16(
                         raw_sc,
                         w_idx,
                         scores_local,
                         weight_scale=self.index_weight_scale,
                     )
                 else:
-                    w_scaled_f32 = w_idx.float() * self.index_weight_scale
-                    scores_local = (raw_sc.float().relu_() * w_scaled_f32.unsqueeze(-1)).sum(dim=1)
+                    from xengine_worker.kernels_ascend.triton_mhc import (
+                        is_triton_mhc_available,
+                        triton_indexer_relu_wsum_bf16,
+                    )
+
+                    if self.device.type == "npu" and is_triton_mhc_available():
+                        scores_local = torch.empty(
+                            (rows, eff_max_c), dtype=torch.float32, device=self.device
+                        )
+                        triton_indexer_relu_wsum_bf16(
+                            raw_sc,
+                            w_idx,
+                            scores_local,
+                            weight_scale=self.index_weight_scale,
+                        )
+                    else:
+                        w_scaled_f32 = w_idx.float() * self.index_weight_scale
+                        scores_local = (raw_sc.float().relu_() * w_scaled_f32.unsqueeze(-1)).sum(
+                            dim=1
+                        )
         else:
             assert qsl_np is not None
             scores_local = torch.zeros((rows, eff_max_c), dtype=torch.float32, device=self.device)
@@ -4715,40 +4763,47 @@ class DeepSeekV41AscendStepRunner:
             w_scaled_f32 = (
                 None if ext_idx is not None else (w_idx.float() * self.index_weight_scale)
             )
+            r_tile = (
+                max(64, ((max_idx_score_elems // max(eff_max_c, 1)) // 64) * 64)
+                if (not is_capturing and ext_idx is None)
+                else max(rows, 1)
+            )
             for s_i in range(num_seqs):
                 s_beg = int(qsl_np[s_i])
                 s_end = int(qsl_np[s_i + 1])
                 if s_end <= s_beg:
                     continue
-                q_sub = q_idx[s_beg:s_end].reshape(-1, self.index_head_dim)
-                raw_sub = torch.matmul(q_sub, k_seq[s_i].t()).view(
-                    s_end - s_beg, self.index_local_heads, eff_max_c
-                )
-                if ext_idx is not None:
-                    ext_idx.indexer_relu_wsum_bf16(
-                        raw_sub,
-                        w_idx[s_beg:s_end],
-                        scores_local[s_beg:s_end],
-                        weight_scale=self.index_weight_scale,
+                for r0 in range(s_beg, s_end, r_tile):
+                    r1 = min(s_end, r0 + r_tile)
+                    q_sub = q_idx[r0:r1].reshape(-1, self.index_head_dim)
+                    raw_sub = torch.matmul(q_sub, k_seq[s_i].t()).view(
+                        r1 - r0, self.index_local_heads, eff_max_c
                     )
-                elif (
-                    use_triton_idx
-                    and (s_end - s_beg) >= 64
-                    and raw_sub.dtype == torch.bfloat16
-                    and raw_sub.is_contiguous()
-                ):
-                    triton_indexer_relu_wsum_bf16(
-                        raw_sub,
-                        w_idx[s_beg:s_end].contiguous(),
-                        scores_local,
-                        weight_scale=self.index_weight_scale,
-                        out_row_off=s_beg,
-                    )
-                else:
-                    assert w_scaled_f32 is not None
-                    scores_local[s_beg:s_end] = (
-                        raw_sub.float().relu_() * w_scaled_f32[s_beg:s_end].unsqueeze(-1)
-                    ).sum(dim=1)
+                    if ext_idx is not None:
+                        ext_idx.indexer_relu_wsum_bf16(
+                            raw_sub,
+                            w_idx[r0:r1],
+                            scores_local[r0:r1],
+                            weight_scale=self.index_weight_scale,
+                        )
+                    elif (
+                        use_triton_idx
+                        and (r1 - r0) >= 64
+                        and raw_sub.dtype == torch.bfloat16
+                        and raw_sub.is_contiguous()
+                    ):
+                        triton_indexer_relu_wsum_bf16(
+                            raw_sub,
+                            w_idx[r0:r1].contiguous(),
+                            scores_local,
+                            weight_scale=self.index_weight_scale,
+                            out_row_off=r0,
+                        )
+                    else:
+                        assert w_scaled_f32 is not None
+                        scores_local[r0:r1] = (
+                            raw_sub.float().relu_() * w_scaled_f32[r0:r1].unsqueeze(-1)
+                        ).sum(dim=1)
 
         scores_red = scores_local
         self.tp_comm.all_reduce_f32(scores_red, output=scores_red)
@@ -5259,13 +5314,14 @@ class DeepSeekV41AscendStepRunner:
                         torch.Tensor | None,
                         torch.Tensor | None,
                         torch.Tensor,
-                        torch.Tensor,
-                        torch.Tensor,
+                        torch.Tensor | None,
+                        torch.Tensor | None,
                     ]
                 ],
                 tuple[
                     int,
                     int,
+                    bool,
                     bool,
                     torch.Tensor,
                     torch.Tensor,
@@ -6405,92 +6461,8 @@ class DeepSeekV41AscendStepRunner:
                         )
                         if pf_max_k > 640:
                             can_prefill_shared = False
-                    pf_entries: list[
-                        tuple[
-                            int,
-                            int,
-                            torch.Tensor,
-                            torch.Tensor,
-                            torch.Tensor,
-                            torch.Tensor | None,
-                            torch.Tensor | None,
-                            torch.Tensor,
-                            torch.Tensor,
-                            torch.Tensor,
-                        ]
-                    ] = []
-                    if can_prefill_shared:
-                        for (
-                            s_i,
-                            s_beg,
-                            s_end,
-                            swa_base_2d,
-                            swa_valid_2d,
-                            swa_valid_3d_s,
-                            q_pos_t,
-                        ) in prefill_seq_specs:
-                            swa_rel_2d = torch.where(
-                                swa_valid_2d, swa_base_2d, minus_one_i32_scalar
-                            )
-                            if eff_max_c_l > 0:
-                                c_offs_l = self._comp_arange_npu[:eff_max_c_l]
-                                c_i64_l = c_offs_l.to(torch.int64)
-                                seq_phys_mla = self._remap_mla_pages_npu(
-                                    ascend_ops.gather_bt_2d(
-                                        self.mla_bt_npu, s_i, c_i64_l // lat_pp_l
-                                    )
-                                )
-                                seq_mla_rel = (
-                                    seq_phys_mla * lat_pp_l + (c_i64_l % lat_pp_l).to(torch.int32)
-                                ).unsqueeze(0)
-                                seq_phys_mla_2d = seq_phys_mla.unsqueeze(0)
-                                comp_lens_1d = (q_pos_t + 1) // cr_l
-                                seq_mla_valid_3d = (
-                                    (c_offs_l[None, :] < comp_lens_1d[:, None])
-                                    & (seq_phys_mla[None, :] > 0)
-                                ).unsqueeze(0)
-                                seq_all_valid_s = torch.cat(
-                                    (swa_valid_3d_s, seq_mla_valid_3d), dim=-1
-                                )
-                            else:
-                                seq_phys_mla_2d = None
-                                seq_mla_rel = None
-                                seq_all_valid_s = swa_valid_3d_s
-                            has_any_s = seq_all_valid_s.any(dim=-1)
-                            mask_b_s = ~seq_all_valid_s
-                            mask_b_s[:, :, 0] = mask_b_s[:, :, 0] & has_any_s
-                            pf_entries.append(
-                                (
-                                    s_beg,
-                                    s_end,
-                                    swa_base_2d,
-                                    swa_valid_2d,
-                                    swa_rel_2d,
-                                    seq_phys_mla_2d,
-                                    seq_mla_rel,
-                                    seq_all_valid_s,
-                                    mask_b_s.unsqueeze(1),
-                                    has_any_s,
-                                )
-                            )
-                    pf_batched: (
-                        tuple[
-                            int,
-                            int,
-                            bool,
-                            torch.Tensor,
-                            torch.Tensor,
-                            torch.Tensor,
-                            torch.Tensor,
-                            torch.Tensor | None,
-                            torch.Tensor | None,
-                            torch.Tensor,
-                        ]
-                        | None
-                    ) = None
-                    if (
+                    _can_950_pf_batched = bool(
                         can_prefill_shared
-                        and len(pf_entries) >= 2
                         and not self._mix_mla_enabled
                         and ext_attn is None
                         and _has_triton_mhc
@@ -6505,6 +6477,148 @@ class DeepSeekV41AscendStepRunner:
                         and self.kv_arena.storage_offset() == 0
                         and self._mla_gather_kv_buf.storage_offset() == 0
                         and ascend_ops._detect_soc_version().startswith("Ascend950")
+                    )
+                    pf_entries: list[
+                        tuple[
+                            int,
+                            int,
+                            torch.Tensor,
+                            torch.Tensor,
+                            torch.Tensor,
+                            torch.Tensor | None,
+                            torch.Tensor | None,
+                            torch.Tensor,
+                            torch.Tensor | None,
+                            torch.Tensor | None,
+                        ]
+                    ] = []
+                    if can_prefill_shared:
+                        # Sub-tile long contiguous sequences (`q_len > pf_tile_w`, e.g. 2048-token
+                        # prefill chunks across all 20 SWA-128 `cr_l==0` layers and short-context
+                        # `cr_l in (2,4)` chunks) into `w=256` (`eff_max_c_l <= 384`, `k_tot <= 767`)
+                        # or `w=128` (`384 < eff_max_c_l <= 512`, `k_tot <= 767`) query tiles so
+                        # 950PR BatchedBMM + 56-AIV Triton sink-softmax + InvRoPE runs instead of
+                        # `[1, 2048, 2175+]` dense-mask FIA (`5.68x` fewer SWA QK/PV FLOPs).
+                        pf_tile_w = 256 if eff_max_c_l <= 384 else 128
+                        c_offs_l = self._comp_arange_npu[:eff_max_c_l] if eff_max_c_l > 0 else None
+                        c_i64_l = c_offs_l.to(torch.int64) if c_offs_l is not None else None
+                        for (
+                            s_i,
+                            s_beg,
+                            s_end,
+                            swa_base_2d,
+                            swa_valid_2d,
+                            swa_valid_3d_s,
+                            q_pos_t,
+                        ) in prefill_seq_specs:
+                            swa_rel_full = torch.where(
+                                swa_valid_2d, swa_base_2d, minus_one_i32_scalar
+                            )
+                            if eff_max_c_l > 0 and c_offs_l is not None and c_i64_l is not None:
+                                seq_phys_mla = self._remap_mla_pages_npu(
+                                    ascend_ops.gather_bt_2d(
+                                        self.mla_bt_npu, s_i, c_i64_l // lat_pp_l
+                                    )
+                                )
+                                seq_mla_rel = (
+                                    seq_phys_mla * lat_pp_l + (c_i64_l % lat_pp_l).to(torch.int32)
+                                ).unsqueeze(0)
+                                seq_phys_mla_2d: torch.Tensor | None = seq_phys_mla.unsqueeze(0)
+                                comp_lens_full = (q_pos_t + 1) // cr_l
+                                seq_mla_valid_full: torch.Tensor | None = (
+                                    (c_offs_l[None, :] < comp_lens_full[:, None])
+                                    & (seq_phys_mla[None, :] > 0)
+                                ).unsqueeze(0)
+                            else:
+                                seq_phys_mla_2d = None
+                                seq_mla_rel = None
+                                seq_mla_valid_full = None
+
+                            seq_q_len = s_end - s_beg
+                            if _can_950_pf_batched and pos_np is not None and seq_q_len > pf_tile_w:
+                                seq_p_beg = int(pos_np[s_beg])
+                                seq_swa_lo = max(0, seq_p_beg - 127)
+                                for loc0 in range(0, seq_q_len, pf_tile_w):
+                                    loc1 = min(seq_q_len, loc0 + pf_tile_w)
+                                    p_sub_beg = seq_p_beg + loc0
+                                    p_sub_end = seq_p_beg + loc1 - 1
+                                    k_c0 = max(0, p_sub_beg - 127) - seq_swa_lo
+                                    k_c1 = (p_sub_end - seq_swa_lo) + 1
+                                    swa_b_sub = swa_base_2d[:, k_c0:k_c1]
+                                    swa_v_sub = swa_valid_2d[:, k_c0:k_c1]
+                                    swa_r_sub = swa_rel_full[:, k_c0:k_c1]
+                                    swa_v3_sub = swa_valid_3d_s[:, loc0:loc1, k_c0:k_c1]
+                                    if seq_mla_valid_full is not None:
+                                        all_v_sub = torch.cat(
+                                            (swa_v3_sub, seq_mla_valid_full[:, loc0:loc1, :]),
+                                            dim=-1,
+                                        )
+                                    else:
+                                        all_v_sub = swa_v3_sub
+                                    pf_entries.append(
+                                        (
+                                            s_beg + loc0,
+                                            s_beg + loc1,
+                                            swa_b_sub,
+                                            swa_v_sub,
+                                            swa_r_sub,
+                                            seq_phys_mla_2d,
+                                            seq_mla_rel,
+                                            all_v_sub,
+                                            None,
+                                            None,
+                                        )
+                                    )
+                            else:
+                                if seq_mla_valid_full is not None:
+                                    seq_all_valid_s = torch.cat(
+                                        (swa_valid_3d_s, seq_mla_valid_full), dim=-1
+                                    )
+                                else:
+                                    seq_all_valid_s = swa_valid_3d_s
+                                if _can_950_pf_batched:
+                                    mask_s_opt: torch.Tensor | None = None
+                                    has_any_opt: torch.Tensor | None = None
+                                else:
+                                    has_any_s = seq_all_valid_s.any(dim=-1)
+                                    mask_b_s = ~seq_all_valid_s
+                                    mask_b_s[:, :, 0] = mask_b_s[:, :, 0] & has_any_s
+                                    mask_s_opt = mask_b_s.unsqueeze(1)
+                                    has_any_opt = has_any_s
+                                pf_entries.append(
+                                    (
+                                        s_beg,
+                                        s_end,
+                                        swa_base_2d,
+                                        swa_valid_2d,
+                                        swa_rel_full,
+                                        seq_phys_mla_2d,
+                                        seq_mla_rel,
+                                        seq_all_valid_s,
+                                        mask_s_opt,
+                                        has_any_opt,
+                                    )
+                                )
+                    pf_batched: (
+                        tuple[
+                            int,
+                            int,
+                            bool,
+                            bool,
+                            torch.Tensor,
+                            torch.Tensor,
+                            torch.Tensor,
+                            torch.Tensor,
+                            torch.Tensor | None,
+                            torch.Tensor | None,
+                            torch.Tensor,
+                        ]
+                        | None
+                    ) = None
+                    if (
+                        _can_950_pf_batched
+                        and len(pf_entries) >= 1
+                        and self._mla_gather_kv_buf is not None
                     ):
                         n_pf_b = len(pf_entries)
                         w_max_b = max(e[1] - e[0] for e in pf_entries)
@@ -6550,6 +6664,7 @@ class DeepSeekV41AscendStepRunner:
                                 device=self.device,
                             )
                             is_prefix_contig = pf_entries[0][0] == 0
+                            is_uniform_w = True
                             prev_se = 0
                             for idx_b, (
                                 sb_b,
@@ -6567,6 +6682,8 @@ class DeepSeekV41AscendStepRunner:
                                     is_prefix_contig = False
                                 prev_se = se_b
                                 ql_b = se_b - sb_b
+                                if ql_b != w_max_b:
+                                    is_uniform_w = False
                                 ks_b = int(swa_b2.shape[1])
                                 r_ids = torch.arange(
                                     sb_b, se_b, dtype=torch.int64, device=self.device
@@ -6598,10 +6715,17 @@ class DeepSeekV41AscendStepRunner:
                                     ] = all_v_s[0, :, ks_b:]
                             if prev_se != prefill_active_end:
                                 is_prefix_contig = False
+                            is_uniform_contig = bool(
+                                is_prefix_contig
+                                and is_uniform_w
+                                and prefill_active_end > 0
+                                and (n_pf_b * w_max_b == prefill_active_end)
+                            )
                             pf_batched = (
                                 n_pf_b,
                                 w_max_b,
                                 is_prefix_contig,
+                                is_uniform_contig,
                                 q_pad_idx_b,
                                 torch.cat(pad_src_parts, dim=0),
                                 torch.cat(valid_row_parts, dim=0),
@@ -6632,6 +6756,7 @@ class DeepSeekV41AscendStepRunner:
                             n_pf_b,
                             w_max_b,
                             is_prefix_contig,
+                            is_uniform_contig,
                             q_pad_idx_b,
                             pad_src_idx_b,
                             valid_rows_idx_b,
@@ -6676,40 +6801,63 @@ class DeepSeekV41AscendStepRunner:
                         )
                         live_mla_buf_key = pf_buf_key
                         kv_3d_pf = kv_seq_pf.squeeze(2)
-                        q_pad_pf = q.index_select(0, q_pad_idx_b).view(
-                            n_pf_b, w_max_b * self.local_heads, self.head_dim
-                        )
-                        scores_pf = torch.bmm(q_pad_pf, kv_3d_pf.transpose(1, 2))
-                        triton_attn_sink_softmax_bf16(
-                            scores_pf,
-                            b_valid,
-                            lw.attn_sink_f32,
-                            sm_scale=self.sm_scale,
-                        )
-                        ao_pad_pf = torch.bmm(scores_pf, kv_3d_pf).view(
-                            n_pf_b * w_max_b, self.local_heads, self.head_dim
-                        )
-                        if is_prefix_contig:
-                            if prefill_active_end > 0:
-                                torch.index_select(
-                                    ao_pad_pf,
-                                    0,
-                                    pad_src_idx_b,
-                                    out=attn_o[:prefill_active_end],
-                                )
-                                triton_inv_rope_64_inplace(
-                                    attn_o[:prefill_active_end],
-                                    cos_sin,
-                                    pos_i32[:prefill_active_end],
-                                )
+                        if is_uniform_contig:
+                            q_pad_pf = q[:prefill_active_end].view(
+                                n_pf_b, w_max_b * self.local_heads, self.head_dim
+                            )
+                            scores_pf = torch.bmm(q_pad_pf, kv_3d_pf.transpose(1, 2))
+                            triton_attn_sink_softmax_bf16(
+                                scores_pf,
+                                b_valid,
+                                lw.attn_sink_f32,
+                                sm_scale=self.sm_scale,
+                            )
+                            out_3d_pf = attn_o[:prefill_active_end].view(
+                                n_pf_b, w_max_b * self.local_heads, self.head_dim
+                            )
+                            torch.bmm(scores_pf, kv_3d_pf, out=out_3d_pf)
+                            triton_inv_rope_64_inplace(
+                                attn_o[:prefill_active_end],
+                                cos_sin,
+                                pos_i32[:prefill_active_end],
+                            )
                             if prefill_active_end < rows:
                                 attn_o[prefill_active_end:rows].zero_()
                         else:
-                            if prefill_active_end < rows:
-                                attn_o.zero_()
-                            ao_sel = ao_pad_pf.index_select(0, pad_src_idx_b)
-                            attn_o.index_copy_(0, valid_rows_idx_b, ao_sel)
-                            triton_inv_rope_64_inplace(attn_o, cos_sin, pos_i32)
+                            q_pad_pf = q.index_select(0, q_pad_idx_b).view(
+                                n_pf_b, w_max_b * self.local_heads, self.head_dim
+                            )
+                            scores_pf = torch.bmm(q_pad_pf, kv_3d_pf.transpose(1, 2))
+                            triton_attn_sink_softmax_bf16(
+                                scores_pf,
+                                b_valid,
+                                lw.attn_sink_f32,
+                                sm_scale=self.sm_scale,
+                            )
+                            ao_pad_pf = torch.bmm(scores_pf, kv_3d_pf).view(
+                                n_pf_b * w_max_b, self.local_heads, self.head_dim
+                            )
+                            if is_prefix_contig:
+                                if prefill_active_end > 0:
+                                    torch.index_select(
+                                        ao_pad_pf,
+                                        0,
+                                        pad_src_idx_b,
+                                        out=attn_o[:prefill_active_end],
+                                    )
+                                    triton_inv_rope_64_inplace(
+                                        attn_o[:prefill_active_end],
+                                        cos_sin,
+                                        pos_i32[:prefill_active_end],
+                                    )
+                                if prefill_active_end < rows:
+                                    attn_o[prefill_active_end:rows].zero_()
+                            else:
+                                if prefill_active_end < rows:
+                                    attn_o.zero_()
+                                ao_sel = ao_pad_pf.index_select(0, pad_src_idx_b)
+                                attn_o.index_copy_(0, valid_rows_idx_b, ao_sel)
+                                triton_inv_rope_64_inplace(attn_o, cos_sin, pos_i32)
                         ran_seq_shared = True
                         inv_rope_done = True
                     else:
@@ -6867,15 +7015,21 @@ class DeepSeekV41AscendStepRunner:
                         attn_topk_arg = self.swa_topk_buf[:rows]
                     swa_base_arg = None
 
-                fp8_sfa_blks_hint = (
-                    max(
-                        1,
-                        eff_num_seqs
-                        * (((max_seq_len_bound // max(lw.compress_ratio, 1)) + 63) // 64 + 4),
+                # Upper bound on distinct 64-slot blocks touched across BOTH the active chunk's SWA
+                # window (`(rows + 63) // 64 + 2 * eff_num_seqs + 3`) AND compressed MLA arena
+                # (`eff_num_seqs * (((max_seq_len_bound // cr) + 63) // 64 + 2)`), ensuring 2K/4K
+                # chunks never under-allocate SWA blocks while 32K hits bucket 384 and 64K hits 768.
+                if self.kv_arena_scale is not None:
+                    swa_blks_ub = (rows + 63) // 64 + 2 * max(eff_num_seqs, 1) + 3
+                    mla_blks_ub = (
+                        max(eff_num_seqs, 1)
+                        * (((max_seq_len_bound // lw.compress_ratio) + 63) // 64 + 2)
+                        if (lw.compress_ratio > 0 and self.has_mla_compressor)
+                        else 0
                     )
-                    if self.kv_arena_scale is not None
-                    else None
-                )
+                    fp8_sfa_blks_hint: int | None = max(1, swa_blks_ub + mla_blks_ub)
+                else:
+                    fp8_sfa_blks_hint = None
                 res_mla = ascend_ops.sparse_mla_forward(
                     q,
                     self.kv_arena,
@@ -8003,15 +8157,19 @@ class DeepSeekV41AscendStepRunner:
             mask_flags_t: torch.Tensor | None = None
             mask_bits_t: torch.Tensor | None = None
             if use_logit_mask:
+                needed_words = max(1, (self.vocab_size + 31) // 32)
+                raw_bits = plan.logit_mask_bits(num_sample).view(np.int32)
                 mask_flags_t = torch.from_numpy(
                     plan.logit_mask_row_flags(num_sample)[p_idxs].copy()
                 ).to(self.device, non_blocking=True)
                 mask_bits_t = torch.from_numpy(
-                    plan.logit_mask_bits(num_sample).view(np.int32)[p_idxs].copy()
+                    raw_bits[p_idxs, : min(raw_bits.shape[1], needed_words)].copy()
                 ).to(self.device, non_blocking=True)
 
+            active_temp = self._temp_np[:local_num_sample]
             active_tk = self._top_k_np[:local_num_sample]
             active_tp = self._top_p_np[:local_num_sample]
+            all_greedy_hint = bool((active_temp <= 0.0).all())
             max_top_k_hint = int(active_tk.max()) if bool((active_tk > 0).all()) else 0
             no_trunc_hint = bool((active_tk <= 0).all()) and bool((active_tp >= 1.0).all())
             full_logits = gathered_full[:local_num_sample]
@@ -8034,6 +8192,7 @@ class DeepSeekV41AscendStepRunner:
                 return_top2=True,
                 max_top_k_hint=max_top_k_hint,
                 no_truncation_hint=no_trunc_hint,
+                all_greedy_hint=all_greedy_hint,
             )
             self.dp_out_tokens_local[parity][:local_num_sample, 0].copy_(sampled)
             self.dp_out_tokens_local[parity][:local_num_sample, 1].copy_(ru_toks)
@@ -8998,6 +9157,80 @@ class DeepSeekV41AscendStepRunner:
         h2d.copy_(torch.from_numpy(mask_np))
         self._mega_active_mask_npu[:m_chunk].copy_(h2d, non_blocking=True)
 
+    def _drain_in_flight_npugraph(self) -> None:
+        """Drain any in-flight NPUGraph replay before launching uncaptured HCCL/CCU collectives.
+
+        On CANN 9.2.1 (`CCU_SCHED`), enqueuing uncaptured HCCL/P2P collectives (`eager:prefill`,
+        `eager:mixed`, `_sync_kv_pages_across_dp`, or stochastic post-logits all-gather) onto a
+        stream while a captured `NPUGraph.replay()` (main graph or async `dspark_drafter`
+        `draft_graph`) is still executing deadlocks the hardware TaskScheduler across ranks.
+        """
+        if self._npugraph_in_flight:
+            torch.npu.current_stream(self.device).synchronize()
+            self._npugraph_in_flight = False
+            if (
+                self.dspark_drafter is not None
+                and self.dspark_drafter._draft_d2h_pending is not None
+            ):
+                self.dspark_drafter.materialize_pending_d2h()
+
+    def _warmup_fp8_sfa_kernels(self) -> None:
+        """Pre-warm CANN 9.2+ `npu_sparse_flash_attention` bucketed shapes for FP8 KV prefill."""
+        if (
+            not self._kv_fp8_enabled
+            or self.device.type != "npu"
+            or self.head_dim != 512
+            or not ascend_ops._detect_soc_version().startswith("Ascend950")
+        ):
+            return
+        import torch_npu
+
+        if not hasattr(torch_npu, "npu_sparse_flash_attention"):
+            return
+        max_topk = 128 + self.index_topk
+        q_max = min(self._local_max_r, 4096)
+        row_shapes = tuple(r for r in (2048, 4096) if r <= q_max)
+        if not row_shapes:
+            return
+        max_b_w = min(768, int(self._mla_gather_kv_buf.shape[0]) // 64)
+        if max_b_w < 64:
+            return
+        q_dummy = torch.zeros(
+            (max(row_shapes), self.local_heads, self.head_dim),
+            dtype=torch.bfloat16,
+            device=self.device,
+        )
+        kv_dummy = self._mla_gather_kv_buf[: max_b_w * 64].view(max_b_w * 64, 1, self.head_dim)
+        idx_dummy = torch.zeros(
+            (max(row_shapes), 1, max_topk), dtype=torch.int32, device=self.device
+        )
+        for r_w in row_shapes:
+            act_q = torch.tensor([r_w], dtype=torch.int32, device=self.device)
+            buckets_w = (64, 256, 384, 768) if r_w == 2048 else (256, 768)
+            for b_w in buckets_w:
+                if b_w > max_b_w:
+                    continue
+                kv_rows = b_w * 64
+                act_kv = torch.tensor([kv_rows], dtype=torch.int32, device=self.device)
+                _ = torch_npu.npu_sparse_flash_attention(
+                    query=q_dummy[:r_w],
+                    key=kv_dummy[:kv_rows],
+                    value=kv_dummy[:kv_rows],
+                    sparse_indices=idx_dummy[:r_w],
+                    scale_value=self.sm_scale,
+                    sparse_block_size=1,
+                    actual_seq_lengths_query=act_q,
+                    actual_seq_lengths_kv=act_kv,
+                    layout_query="TND",
+                    layout_kv="TND",
+                    sparse_mode=0,
+                    attention_mode=2,
+                    return_softmax_lse=True,
+                )
+        del q_dummy, idx_dummy
+        torch.npu.synchronize(self.device)
+        torch.npu.empty_cache()
+
     def _capture_decode_graphs(self) -> None:
         """Capture full-40-layer `torch.npu.NPUGraph` across decode batch/context buckets."""
         capture_stream = torch.npu.Stream(device=self.device)
@@ -9714,6 +9947,7 @@ class DeepSeekV41AscendStepRunner:
             if self.flash_offload is not None:
                 self.flash_offload.wait_h2d_on_compute_stream()
             graph.replay()
+            self._npugraph_in_flight = True
             if ragged_pad_idx_t is not None:
                 if self.dspark_main_x_buf is not None:
                     main_x_out = self.dspark_main_x_buf.index_select(0, ragged_pad_idx_t)
@@ -9734,6 +9968,7 @@ class DeepSeekV41AscendStepRunner:
                         self.out_logprobs_npu[0][:num_sample]
                     )
         else:
+            self._drain_in_flight_npugraph()
             uniform_w = (
                 int(q_lens[0])
                 if (
@@ -10439,6 +10674,7 @@ class DeepSeekV41AscendStepRunner:
             if self.flash_offload is not None:
                 self.flash_offload.wait_h2d_on_compute_stream()
             graph.replay()
+            self._npugraph_in_flight = True
             graph_out_stride = (
                 mixed_out_stride if is_mixed_graph else (graph_seqs if is_prefill_graph else bucket)
             )
@@ -10448,7 +10684,7 @@ class DeepSeekV41AscendStepRunner:
                 and not is_prefill_graph
                 and not is_mixed_graph
             ):
-                torch.npu.current_stream(self.device).synchronize()
+                self._drain_in_flight_npugraph()
                 self._sample_dp2_stochastic_post_logits(
                     plan=plan,
                     logits=self.logits_buf,
@@ -10480,6 +10716,7 @@ class DeepSeekV41AscendStepRunner:
                 )
             dp_stride = graph_out_stride
         else:
+            self._drain_in_flight_npugraph()
             uniform_w = (
                 int(q_lens[0])
                 if (
@@ -10815,10 +11052,14 @@ class DeepSeekV41AscendStepRunner:
             return
         sync_u8 = self._dp_kv_sync_i32.view(torch.uint8)
         all_dp_mask = (1 << self.dp_size) - 1
+        drained_for_sync = False
         for phys_p in phys_pages:
             mask = int(self._dp_page_valid_mask[phys_p])
             if mask == 0 or mask == all_dp_mask:
                 continue
+            if not drained_for_sync:
+                self._drain_in_flight_npugraph()
+                drained_for_sync = True
             owner_dp = 0
             for d in range(self.dp_size):
                 if (mask >> d) & 1:

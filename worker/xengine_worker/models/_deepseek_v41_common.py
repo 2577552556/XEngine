@@ -43,9 +43,7 @@ def can_use_ragged_verify_graph(
     if not bool(np.all((q_lens >= 1) & (q_lens <= width))):
         return False
     if not bool(
-        np.array_equal(
-            sample_rows_np, np.arange(total_tokens, dtype=sample_rows_np.dtype)
-        )
+        np.array_equal(sample_rows_np, np.arange(total_tokens, dtype=sample_rows_np.dtype))
     ):
         return False
     p_min = pos_np[q_start_np[:num_seqs]].astype(np.int64)
@@ -154,22 +152,22 @@ def stage_and_sample_stochastic_logits(
     mask_flags_t: torch.Tensor | None = None
     mask_bits_t: torch.Tensor | None = None
     if use_logit_mask:
+        needed_words = max(1, (vocab_size + 31) // 32)
+        raw_bits = plan.logit_mask_bits(count).view(np.int32)
         mask_flags_t = torch.from_numpy(plan.logit_mask_row_flags(count).copy()).to(
             logits.device, non_blocking=True
         )
         mask_bits_t = torch.from_numpy(
-            plan.logit_mask_bits(count).view(np.int32).copy()
+            raw_bits[:, : min(raw_bits.shape[1], needed_words)].copy()
         ).to(logits.device, non_blocking=True)
 
+    active_temp = temp_np[:count]
     active_tk = top_k_np[:count]
     active_tp = top_p_np[:count]
-    max_top_k_hint = (
-        int(active_tk.max()) if count > 0 and bool((active_tk > 0).all()) else 0
-    )
+    all_greedy_hint = count > 0 and bool((active_temp <= 0.0).all())
+    max_top_k_hint = int(active_tk.max()) if count > 0 and bool((active_tk > 0).all()) else 0
     no_truncation_hint = (
-        count > 0
-        and bool((active_tk <= 0).all())
-        and bool((active_tp >= 1.0).all())
+        count > 0 and bool((active_tk <= 0).all()) and bool((active_tp >= 1.0).all())
     )
 
     sampled, sampled_lps, ru_toks, ru_lps = sample_tp8_logits(
@@ -191,6 +189,7 @@ def stage_and_sample_stochastic_logits(
         return_top2=True,
         max_top_k_hint=max_top_k_hint,
         no_truncation_hint=no_truncation_hint,
+        all_greedy_hint=all_greedy_hint,
     )
     out_tokens_gpu[:count, 0].copy_(sampled)
     out_tokens_gpu[:count, 1].copy_(ru_toks)
@@ -258,9 +257,7 @@ def stage_and_sample_stochastic_verify_logits(
             seed_np[begin + rel] = z - (1 << 64) if z >= (1 << 63) else z
 
     no_truncation_hint = (
-        num_seqs > 0
-        and bool((top_k_seq <= 0).all())
-        and bool((top_p_seq >= 1.0).all())
+        num_seqs > 0 and bool((top_k_seq <= 0).all()) and bool((top_p_seq >= 1.0).all())
     )
     max_top_k_hint = (
         int(top_k_seq.max())

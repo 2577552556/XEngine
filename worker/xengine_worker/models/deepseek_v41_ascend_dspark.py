@@ -1860,7 +1860,9 @@ class DeepSeekV41AscendDSparkDrafter:
 
         if use_graph:
             active_graphs[eff_b].replay()
+            runner._npugraph_in_flight = True
         else:
+            runner._drain_in_flight_npugraph()
             self._run_draft_forward_and_markov(eff_b, k_override=k)
 
         # Async zero-sync device-side draft path: scatter local drafts into
@@ -1932,6 +1934,7 @@ class DeepSeekV41AscendDSparkDrafter:
             )
             self.draft_done_event.record()
             self.draft_done_event.synchronize()
+            runner._npugraph_in_flight = False
             out_map = {}
             for d, ix in enumerate(idxs_by_dp):
                 mat_d = self._dp_draft_all_flat_np[d * flat_n : (d + 1) * flat_n].reshape(k, eff_b)
@@ -1944,6 +1947,7 @@ class DeepSeekV41AscendDSparkDrafter:
         )
         self.draft_done_event.record()
         self.draft_done_event.synchronize()
+        runner._npugraph_in_flight = False
         mat = self._draft_out_tokens_np[:k, :n]
         out_map = {}
         for i in range(n):

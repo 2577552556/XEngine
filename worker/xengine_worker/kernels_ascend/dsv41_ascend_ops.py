@@ -4155,7 +4155,7 @@ def _gather_kv_rows_bf16(
     return kv_2d.index_select(0, idx_i64)
 
 
-_FP8_SFA_BLOCK_BUCKETS: tuple[int, ...] = (16, 32, 64, 128, 256, 512, 768)
+_FP8_SFA_BLOCK_BUCKETS: tuple[int, ...] = (64, 256, 384, 768, 1088)
 
 
 def _compact_fp8_kv_for_sfa(
@@ -4168,17 +4168,19 @@ def _compact_fp8_kv_for_sfa(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Zero-sync static-bucketed 64-slot FP8 KV compaction into BF16 `TND` `[B*64, 1, D]`.
 
-    Uses pure device-side `torch.topk(used, k=u_bucket)` over fixed block buckets
-    `(16, 32, 64, 128, 256, 512, 768)` with zero host-device sync and zero variable-shape
-    compaction, eliminating per-chunk CANN 9.2+ `aclnnSparseFlashAttention` tiling compiles.
+    Uses pure device-side `torch.topk(used_f16, k=u_bucket)` over fixed block buckets
+    `(64, 256, 384, 768, 1088)` with zero host-device sync and zero
+    variable-shape compaction, eliminating per-chunk CANN 9.2+ `aclnnSparseFlashAttention`
+    tiling compiles while running Vector Core hardware FP16 `aclnnTopk`.
     """
     total_slots = int(kv_arena.shape[0])
     dim = int(kv_arena.shape[-1])
     rows, max_topk = int(topk_idxs.shape[0]), int(topk_idxs.shape[1])
     n_blks = max(1, (total_slots + 63) // 64)
     blk_flat = (topk_idxs >> 6).reshape(-1).to(torch.int64).clamp(min=0, max=n_blks - 1)
-    used = torch.zeros((n_blks,), dtype=torch.int32, device=topk_idxs.device)
-    used.index_fill_(0, blk_flat, 1)
+    used_dtype = torch.float16 if topk_idxs.device.type == "npu" else torch.float32
+    used = torch.zeros((n_blks,), dtype=used_dtype, device=topk_idxs.device)
+    used.index_fill_(0, blk_flat, 1.0)
     u_upper = n_blks if max_active_blocks_hint is None else max(1, int(max_active_blocks_hint))
     u_upper = min(u_upper, n_blks, max(1, rows * max_topk))
     u_bucket = next(
@@ -4309,15 +4311,33 @@ def _sparse_mla_eager_npu(
 
     # Cap peak temporary KV gather memory during eager prefill tail chunks to <= 81,920 rows
     # (`128 * 640`), fitting inside static `_mla_gather_kv_buf` and hitting the BMM+Triton path.
+    # When `kv_arena` is FP8, pre-compact unique 64-slot active blocks into BF16 once per chunk
+    # (e.g. 4,096 unique rows on Chunk 0 instead of 16 x 81,920 = 1,310,720 redundant FP8 dequants).
     if q.device.type == "npu" and rows > 128 and rows * max_topk > 81920:
+        sub_kv_arena = kv_arena
+        sub_kv_scale = kv_arena_scale
+        sub_topk = topk_idxs
+        if is_fp8_kv and kv_arena_scale is not None and dim == 512 and q.dtype == torch.bfloat16:
+            valid_mask = topk_idxs >= 0
+            safe_for_compact = torch.where(valid_mask, topk_idxs, torch.zeros_like(topk_idxs))
+            kv_comp_tnd, remapped_valid = _compact_fp8_kv_for_sfa(
+                kv_arena,
+                kv_arena_scale,
+                safe_for_compact,
+                kv_gather_buf=None,
+                max_active_blocks_hint=max_active_blocks_hint,
+            )
+            sub_kv_arena = kv_comp_tnd.squeeze(1)
+            sub_kv_scale = None
+            sub_topk = torch.where(valid_mask, remapped_valid, topk_idxs)
         all_inv_done = True
         for r0 in range(0, rows, 128):
             r1 = min(rows, r0 + 128)
             _, done_c = _sparse_mla_eager_npu(
                 q[r0:r1],
-                kv_arena,
+                sub_kv_arena,
                 attn_sink,
-                topk_idxs[r0:r1],
+                sub_topk[r0:r1],
                 out=out[r0:r1],
                 sm_scale=sm_scale,
                 kv_gather_buf=kv_gather_buf,
@@ -4326,7 +4346,7 @@ def _sparse_mla_eager_npu(
                 out_i8=out_i8[:, r0:r1, :] if out_i8 is not None else None,
                 out_sc=out_sc[:, r0:r1] if out_sc is not None else None,
                 heads_per_group=heads_per_group,
-                kv_arena_scale=kv_arena_scale,
+                kv_arena_scale=sub_kv_scale,
             )
             all_inv_done = all_inv_done and done_c
         return out, all_inv_done
