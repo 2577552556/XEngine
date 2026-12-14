@@ -4531,7 +4531,7 @@ def sparse_mla_seq_shared_npu(
     if (
         (ext is None or not ext.has_attn_sink_softmax_bf16())
         and _detect_soc_version().startswith("Ascend950")
-        and num_seqs >= 4
+        and num_seqs >= 1
         and width <= 8
         and 0 < k_seq <= 768
         and dim == 512

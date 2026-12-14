@@ -3579,7 +3579,7 @@ impl ServingEngine {
                 let spec_active_for_step =
                     self.speculative.enabled() && !self.speculative.is_batch_bypassed(active.len());
                 let step_tokens_per_seq = if spec_active_for_step {
-                    1 + 2 * self.speculative.num_speculative_tokens
+                    1 + 2 * self.speculative.effective_num_tokens(active.len())
                 } else {
                     1
                 };
@@ -4368,6 +4368,7 @@ impl ServingEngine {
             .launch
             .max_model_len
             .unwrap_or(max_pages_per_seq * page_block_tokens);
+        let eff_spec_tokens = self.speculative.effective_num_tokens(decode_active_count);
         let mut seq_draft_counts: Vec<usize> = Vec::with_capacity(decode_active_count);
         for seq in active
             .iter_mut()
@@ -4385,7 +4386,7 @@ impl ServingEngine {
                     .saturating_sub(seq.generated_tokens.len() + 1);
                 seq.pending_draft_tokens
                     .len()
-                    .min(self.speculative.num_speculative_tokens)
+                    .min(eff_spec_tokens)
                     .min(rem_ctx)
                     .min(rem_out)
             } else {
@@ -4904,7 +4905,11 @@ impl ServingEngine {
         page_block_tokens: usize,
         max_pages_per_seq: usize,
     ) -> Result<()> {
-        let num_spec_tokens = self.speculative.num_speculative_tokens;
+        let decode_count = active
+            .iter()
+            .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
+            .count();
+        let num_spec_tokens = self.speculative.effective_num_tokens(decode_count);
         let mut num_seqs = 0usize;
         let mut total_tokens = 0usize;
 

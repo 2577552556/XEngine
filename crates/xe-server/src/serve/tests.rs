@@ -1257,6 +1257,71 @@ fn speculative_cli_validation_rejects_mismatched_knobs() {
     let dspark = parse(&ds_dir, &["--speculative-method", "dspark"]).expect("valid dspark");
     assert_eq!(dspark.speculative.method, SpeculativeMethod::Dspark);
     assert_eq!(dspark.speculative.num_speculative_tokens, 5);
+    assert_eq!(dspark.speculative.effective_num_tokens(1), 5);
+    assert_eq!(dspark.speculative.effective_num_tokens(12), 5);
+    assert_eq!(dspark.speculative.effective_num_tokens(64), 0);
+
+    // Dynamic high-batch speculative width CLI parsing, effective_num_tokens, and validation.
+    let dspark_dyn = parse(
+        &ds_dir,
+        &[
+            "--speculative-method",
+            "dspark",
+            "--num-speculative-tokens",
+            "4",
+            "--max-spec-batch-size",
+            "0",
+            "--spec-high-batch-threshold",
+            "32",
+            "--spec-high-batch-tokens",
+            "3",
+        ],
+    )
+    .expect("valid dynamic high-batch dspark");
+    assert_eq!(dspark_dyn.speculative.high_batch_threshold, 32);
+    assert_eq!(dspark_dyn.speculative.high_batch_num_tokens, 3);
+    assert_eq!(dspark_dyn.speculative.effective_num_tokens(1), 4);
+    assert_eq!(dspark_dyn.speculative.effective_num_tokens(31), 4);
+    assert_eq!(dspark_dyn.speculative.effective_num_tokens(32), 3);
+    assert_eq!(dspark_dyn.speculative.effective_num_tokens(64), 3);
+
+    assert!(
+        parse(&ds_dir, &["--spec-high-batch-threshold", "32"])
+            .unwrap_err()
+            .contains("require --speculative-method")
+    );
+    assert!(
+        parse(
+            &ds_dir,
+            &[
+                "--speculative-method",
+                "dspark",
+                "--num-speculative-tokens",
+                "4",
+                "--spec-high-batch-threshold",
+                "32",
+            ]
+        )
+        .unwrap_err()
+        .contains("must both be > 0")
+    );
+    assert!(
+        parse(
+            &ds_dir,
+            &[
+                "--speculative-method",
+                "dspark",
+                "--num-speculative-tokens",
+                "4",
+                "--spec-high-batch-threshold",
+                "32",
+                "--spec-high-batch-tokens",
+                "5",
+            ]
+        )
+        .unwrap_err()
+        .contains("must be <= num_speculative_tokens")
+    );
 
     let ngram = parse(
         &qwen_dir,

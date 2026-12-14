@@ -32,6 +32,15 @@ class DeepSeekV41AscendDSparkDrafter:
     def __init__(self, runner: DeepSeekV41AscendStepRunner) -> None:
         self.runner = runner
         self.num_draft_tokens: int = runner.num_spec_tokens
+        self.high_batch_threshold: int = runner.spec_high_batch_threshold
+        self.high_batch_draft_tokens: int = (
+            runner.spec_high_batch_tokens
+            if (
+                runner.spec_high_batch_threshold > 0
+                and 0 < runner.spec_high_batch_tokens < self.num_draft_tokens
+            )
+            else 0
+        )
         self.noise_token_id: int = runner.dspark_noise_token_id
         self.vpr: int = runner.vocab_per_rank
         k = self.num_draft_tokens
@@ -135,6 +144,7 @@ class DeepSeekV41AscendDSparkDrafter:
         self.draft_topk_buf = torch.full((max_rows, 128 + k), -1, dtype=torch.int32, device=dev)
         self.draft_done_event = torch.npu.Event(enable_timing=False)
         self.draft_graphs: dict[int, torch.npu.NPUGraph] = {}
+        self.draft_graphs_high_batch: dict[int, torch.npu.NPUGraph] = {}
         # Device-resident per-slot draft table + host mirror for zero-sync async draft overlap
         self.slot_draft_tokens_npu = torch.zeros((runner.max_seqs, k), dtype=torch.int32, device=dev)
         self._slot_draft_tokens_cpu = np.zeros((runner.max_seqs, k), dtype=np.int32)
@@ -143,7 +153,7 @@ class DeepSeekV41AscendDSparkDrafter:
         ]
         self._scatter_slots_npu = torch.zeros(max_b, dtype=torch.int64, device=dev)
         self._draft_parity: int = 0
-        self._draft_d2h_pending: tuple[bool, int, list[list[int]]] | None = None
+        self._draft_d2h_pending: tuple[bool, int, int, list[list[int]]] | None = None
         d_mm_max = int(runner._dspark_mega_moe_max_tok_per_die)
         self._draft_active_mask_npu: torch.Tensor | None = (
             torch.ones((d_mm_max,), dtype=torch.int8, device=dev)
@@ -187,21 +197,20 @@ class DeepSeekV41AscendDSparkDrafter:
         if pending is None:
             return
         self._draft_d2h_pending = None
-        use_dp, eff_b, slots_by_dp = pending
-        k = self.num_draft_tokens
+        use_dp, eff_b, k_used, slots_by_dp = pending
         if use_dp:
             assert self._dp_draft_all_flat_np is not None
-            flat_n = k * eff_b
+            flat_n = k_used * eff_b
             for d, d_slots in enumerate(slots_by_dp):
                 if d_slots:
                     mat_d = self._dp_draft_all_flat_np[d * flat_n : (d + 1) * flat_n].reshape(
-                        k, eff_b
+                        k_used, eff_b
                     )
-                    self._slot_draft_tokens_cpu[d_slots, :] = mat_d[:, : len(d_slots)].T
+                    self._slot_draft_tokens_cpu[d_slots, :k_used] = mat_d[:, : len(d_slots)].T
         elif slots_by_dp and slots_by_dp[0]:
             s0 = slots_by_dp[0]
-            mat = self._draft_out_tokens_np[:, : len(s0)]
-            self._slot_draft_tokens_cpu[s0, :] = mat.T
+            mat = self._draft_out_tokens_np[:k_used, : len(s0)]
+            self._slot_draft_tokens_cpu[s0, :k_used] = mat.T
 
     def resolve_host_tokens(
         self, tok_np: np.ndarray, slot_np: np.ndarray, q_start_np: np.ndarray
@@ -296,9 +305,10 @@ class DeepSeekV41AscendDSparkDrafter:
             layer_base = runner.swa_arena_base[stage.arena_swa_layer_idx]
             kv_2d.index_copy_(0, (layer_base + base_s).to(torch.int64), kv)
 
-    def _run_draft_forward_and_markov(self, b: int) -> None:
+    def _run_draft_forward_and_markov(self, b: int, k_override: int | None = None) -> None:
         runner = self.runner
-        k = self.num_draft_tokens
+        k = k_override if k_override is not None else self.num_draft_tokens
+        k_offs = self._k_offs[:k]
         rows = b * k
 
         toks_i64 = self.draft_tokens_npu[:rows].to(torch.int64).clamp(
@@ -493,7 +503,7 @@ class DeepSeekV41AscendDSparkDrafter:
             else None
         )
         scratch_rel = (
-            self._b_arange_i64[:b, None] * 8 + self._k_offs[None, :].to(torch.int64)
+            self._b_arange_i64[:b, None] * 8 + k_offs[None, :].to(torch.int64)
         ).reshape(-1)
         for stage_idx, stage in enumerate(runner.mtp_layers):
             if not use_sp8:
@@ -516,21 +526,50 @@ class DeepSeekV41AscendDSparkDrafter:
                     norm_eps=runner.norm_eps,
                     rstd_out=mhc_rstd,
                 )
-                ascend_ops.mhc_mixes_sinkhorn(
-                    h_cur,
-                    stage.hc_attn_fn_f32,
-                    stage.hc_attn_scale_f32,
-                    stage.hc_attn_base_f32,
-                    pre_out=attn_pre,
-                    post_out=attn_post,
-                    comb_out=attn_comb,
-                    norm_eps=runner.norm_eps,
-                    hc_eps=runner.hc_eps,
-                    sinkhorn_iters=runner.hc_sinkhorn_iters,
-                    rstd_in=mhc_rstd,
-                    proj_out=mhc_proj,
-                    hc_fn_kn_nd=stage.hc_attn_fn_kn_nd,
-                )
+                if can_aux_overlap_attn:
+                    assert (
+                        runner._aux_stream is not None
+                        and runner._aux_ev_start is not None
+                        and runner._aux_ev_done is not None
+                    )
+                    cur_s = torch.npu.current_stream(runner.device)
+                    runner._aux_ev_start.record(cur_s)
+                    with torch.npu.stream(runner._aux_stream):
+                        runner._aux_stream.wait_event(runner._aux_ev_start)
+                        ascend_ops.mhc_mixes_sinkhorn(
+                            h_cur,
+                            stage.hc_attn_fn_f32,
+                            stage.hc_attn_scale_f32,
+                            stage.hc_attn_base_f32,
+                            pre_out=attn_pre,
+                            post_out=attn_post,
+                            comb_out=attn_comb,
+                            norm_eps=runner.norm_eps,
+                            hc_eps=runner.hc_eps,
+                            sinkhorn_iters=runner.hc_sinkhorn_iters,
+                            rstd_in=mhc_rstd,
+                            proj_out=mhc_proj,
+                            hc_fn_kn_nd=stage.hc_attn_fn_kn_nd,
+                            aiv_max_rows=runner._aux_mhc_aiv_max_rows,
+                            allow_split=runner._aux_mhc_allow_split,
+                        )
+                        runner._aux_ev_done.record(runner._aux_stream)
+                else:
+                    ascend_ops.mhc_mixes_sinkhorn(
+                        h_cur,
+                        stage.hc_attn_fn_f32,
+                        stage.hc_attn_scale_f32,
+                        stage.hc_attn_base_f32,
+                        pre_out=attn_pre,
+                        post_out=attn_post,
+                        comb_out=attn_comb,
+                        norm_eps=runner.norm_eps,
+                        hc_eps=runner.hc_eps,
+                        sinkhorn_iters=runner.hc_sinkhorn_iters,
+                        rstd_in=mhc_rstd,
+                        proj_out=mhc_proj,
+                        hc_fn_kn_nd=stage.hc_attn_fn_kn_nd,
+                    )
 
             scratch_base = runner.dspark_scratch_arena_base[stage_idx]
             qr = runner.qr_buf[:rows]
@@ -705,7 +744,7 @@ class DeepSeekV41AscendDSparkDrafter:
             draft_s2d = (
                 scratch_base
                 + self._b_arange_i64[:b, None].to(torch.int32) * 8
-                + self._k_offs[None, :]
+                + k_offs[None, :]
             )
             if use_seq_shared and seq_all_valid_3d is not None:
                 stage_swa_base = runner.swa_arena_base[stage.arena_swa_layer_idx]
@@ -767,7 +806,7 @@ class DeepSeekV41AscendDSparkDrafter:
                     fuse_q_rope=use_mix_d_pre,
                 )
             else:
-                topk_view = self.draft_topk_buf[:rows]
+                topk_view = self.draft_topk_buf[:rows, : 128 + k].contiguous()
                 topk_3d = topk_view.view(b, k, 128 + k)
                 ctx_slots = torch.where(
                     valid_ctx,
@@ -862,30 +901,37 @@ class DeepSeekV41AscendDSparkDrafter:
                     torch.cat(grp_outs_i8, dim=-1, out=o_lora)
             elif stage.wo_a_mxfp8_groups is not None:
                 n_og = len(stage.wo_a_mxfp8_groups)
-                heads_per_og = runner.local_heads // n_og
-                if runner._wo_a_grp_bufs is not None and len(runner._wo_a_grp_bufs) == n_og:
-                    grp_outs = []
-                    for g_i, (wg_mx, wg_sf) in enumerate(stage.wo_a_mxfp8_groups):
-                        o_g = attn_o[:, g_i * heads_per_og : (g_i + 1) * heads_per_og, :].reshape(
-                            rows, -1
-                        )
-                        g_out = runner._wo_a_grp_bufs[g_i][:rows]
-                        ascend_ops.dense_mxfp8_gemm(o_g, wg_mx, wg_sf, out=g_out)
-                        grp_outs.append(g_out)
-                    torch.cat(grp_outs, dim=-1, out=o_lora)
+                if n_og == 1:
+                    wg_mx, wg_sf = stage.wo_a_mxfp8_groups[0]
+                    ascend_ops.dense_mxfp8_gemm(
+                        attn_o.view(rows, -1), wg_mx, wg_sf, out=o_lora
+                    )
                 else:
-                    for g_i, (wg_mx, wg_sf) in enumerate(stage.wo_a_mxfp8_groups):
-                        o_g = attn_o[:, g_i * heads_per_og : (g_i + 1) * heads_per_og, :].reshape(
-                            rows, -1
-                        )
-                        ascend_ops.dense_mxfp8_gemm(
-                            o_g,
-                            wg_mx,
-                            wg_sf,
-                            out=o_lora[
-                                :, g_i * runner.o_lora_rank : (g_i + 1) * runner.o_lora_rank
-                            ],
-                        )
+                    heads_per_og = runner.local_heads // n_og
+                    if runner._wo_a_grp_bufs is not None and len(runner._wo_a_grp_bufs) == n_og:
+                        grp_outs = []
+                        for g_i, (wg_mx, wg_sf) in enumerate(stage.wo_a_mxfp8_groups):
+                            o_g = attn_o[
+                                :, g_i * heads_per_og : (g_i + 1) * heads_per_og, :
+                            ].reshape(rows, -1)
+                            g_out = runner._wo_a_grp_bufs[g_i][:rows]
+                            ascend_ops.dense_mxfp8_gemm(o_g, wg_mx, wg_sf, out=g_out)
+                            grp_outs.append(g_out)
+                        torch.cat(grp_outs, dim=-1, out=o_lora)
+                    else:
+                        for g_i, (wg_mx, wg_sf) in enumerate(stage.wo_a_mxfp8_groups):
+                            o_g = attn_o[
+                                :, g_i * heads_per_og : (g_i + 1) * heads_per_og, :
+                            ].reshape(rows, -1)
+                            ascend_ops.dense_mxfp8_gemm(
+                                o_g,
+                                wg_mx,
+                                wg_sf,
+                                out=o_lora[
+                                    :,
+                                    g_i * runner.o_lora_rank : (g_i + 1) * runner.o_lora_rank,
+                                ],
+                            )
             elif stage.wo_a_nz_groups is not None:
                 n_og = len(stage.wo_a_nz_groups)
                 heads_per_og = runner.local_heads // n_og
@@ -1272,6 +1318,9 @@ class DeepSeekV41AscendDSparkDrafter:
                         head_hidden = ag_out[:rows]
                 continue
 
+            if can_aux_overlap_attn:
+                assert runner._aux_ev_done is not None
+                torch.npu.current_stream(runner.device).wait_event(runner._aux_ev_done)
             attn_red = runner.sub_red_buf[:rows]
             runner.tp_comm.all_reduce_bf16(attn_local, output=attn_red)
             ffn_post = runner.tmp_post_buf[:rows]
@@ -1289,22 +1338,40 @@ class DeepSeekV41AscendDSparkDrafter:
                 use_ascendc=use_ascendc,
                 rstd_out=mhc_rstd,
             )
-            ascend_ops.mhc_mixes_sinkhorn(
-                h_nxt,
-                stage.hc_ffn_fn_f32,
-                stage.hc_ffn_scale_f32,
-                stage.hc_ffn_base_f32,
-                pre_out=pm_nxt,
-                post_out=ffn_post,
-                comb_out=ffn_comb,
-                norm_eps=runner.norm_eps,
-                hc_eps=runner.hc_eps,
-                sinkhorn_iters=runner.hc_sinkhorn_iters,
-                rstd_in=mhc_rstd,
-                proj_out=mhc_proj,
-                hc_fn_kn_nd=stage.hc_ffn_fn_kn_nd,
-            )
+            defer_ffn_sinkhorn = bool(runner.use_dp_attn and can_aux_overlap_ffn)
+            if not defer_ffn_sinkhorn:
+                ascend_ops.mhc_mixes_sinkhorn(
+                    h_nxt,
+                    stage.hc_ffn_fn_f32,
+                    stage.hc_ffn_scale_f32,
+                    stage.hc_ffn_base_f32,
+                    pre_out=pm_nxt,
+                    post_out=ffn_post,
+                    comb_out=ffn_comb,
+                    norm_eps=runner.norm_eps,
+                    hc_eps=runner.hc_eps,
+                    sinkhorn_iters=runner.hc_sinkhorn_iters,
+                    rstd_in=mhc_rstd,
+                    proj_out=mhc_proj,
+                    hc_fn_kn_nd=stage.hc_ffn_fn_kn_nd,
+                )
             if runner.use_dp_attn:
+                aux_ffn_args = (
+                    (
+                        h_nxt,
+                        stage.hc_ffn_fn_f32,
+                        stage.hc_ffn_scale_f32,
+                        stage.hc_ffn_base_f32,
+                        pm_nxt,
+                        ffn_post,
+                        ffn_comb,
+                        mhc_rstd,
+                        mhc_proj,
+                        stage.hc_ffn_fn_kn_nd,
+                    )
+                    if defer_ffn_sinkhorn
+                    else None
+                )
                 moe_red = runner._run_dp_ep_moe_block(
                     x_norm,
                     rows=rows,
@@ -1335,6 +1402,7 @@ class DeepSeekV41AscendDSparkDrafter:
                     expert_start_id=runner.dspark_expert_start_id if runner.moe_ep_size > 1 else 0,
                     expert_end_id=runner.dspark_expert_end_id if runner.moe_ep_size > 1 else 0,
                     sh_buf=runner.sub_local_buf,
+                    aux_ffn_sinkhorn=aux_ffn_args,
                 )
             else:
                 moe_local = runner.sub_local_buf[:rows]
@@ -1456,6 +1524,34 @@ class DeepSeekV41AscendDSparkDrafter:
             with torch.npu.graph(g, pool=graph_pool, stream=capture_stream):
                 self._run_draft_forward_and_markov(b)
             self.draft_graphs[b] = g
+        if self.high_batch_draft_tokens > 0:
+            k_hi = self.high_batch_draft_tokens
+            dp_min_b = max(
+                1, (self.high_batch_threshold + runner.dp_size - 1) // runner.dp_size
+            )
+            for b in self.draft_buckets:
+                if b < min(8, dp_min_b):
+                    continue
+                rows_hi = b * k_hi
+                self.draft_tokens_npu[:rows_hi].fill_(self.noise_token_id)
+                self.draft_tokens_npu[0:rows_hi:k_hi].zero_()
+                self.draft_positions_npu[:rows_hi].copy_(
+                    torch.arange(rows_hi, dtype=torch.int32, device=runner.device) % k_hi + 1
+                )
+                self.draft_last_ctx_pos_npu[:b].zero_()
+                self.draft_swa_bt_npu[:b].zero_()
+
+                with torch.npu.stream(capture_stream):
+                    self._stage_draft_active_mask(pad_rows=rows_hi, parity=0)
+                    for _ in range(2):
+                        self._run_draft_forward_and_markov(b, k_override=k_hi)
+                torch.npu.synchronize(runner.device)
+                torch.npu.empty_cache()
+
+                g_hi = torch.npu.NPUGraph()
+                with torch.npu.graph(g_hi, pool=graph_pool, stream=capture_stream):
+                    self._run_draft_forward_and_markov(b, k_override=k_hi)
+                self.draft_graphs_high_batch[b] = g_hi
         self._last_draft_mask_key = None
         torch.npu.synchronize(runner.device)
 
@@ -1496,7 +1592,11 @@ class DeepSeekV41AscendDSparkDrafter:
         if n_global == 0:
             return {}
 
-        k = self.num_draft_tokens
+        use_hi = (
+            self.high_batch_draft_tokens > 0 and n_global >= self.high_batch_threshold
+        )
+        k = self.high_batch_draft_tokens if use_hi else self.num_draft_tokens
+        active_graphs = self.draft_graphs_high_batch if use_hi else self.draft_graphs
         if runner.use_dp_attn:
             dp_sz = runner.dp_size
             idxs_by_dp = [
@@ -1508,7 +1608,7 @@ class DeepSeekV41AscendDSparkDrafter:
             local_idxs = idxs_by_dp[runner.dp_rank]
             n = len(local_idxs)
             cand_b = select_dspark_draft_bucket(dp_n, self.draft_buckets)
-            use_graph = cand_b in self.draft_graphs
+            use_graph = cand_b in active_graphs
             eff_b = cand_b if use_graph else dp_n
             loc_seqs = [sequences[i] for i in local_idxs]
             loc_last_ctx = [last_ctx_list[i] for i in local_idxs]
@@ -1518,7 +1618,7 @@ class DeepSeekV41AscendDSparkDrafter:
             idxs_by_dp = []
             n = n_global
             cand_b = select_dspark_draft_bucket(n, self.draft_buckets)
-            use_graph = cand_b in self.draft_graphs
+            use_graph = cand_b in active_graphs
             eff_b = cand_b if use_graph else n
             loc_seqs = sequences
             loc_last_ctx = last_ctx_list
@@ -1579,9 +1679,9 @@ class DeepSeekV41AscendDSparkDrafter:
         self._stage_draft_active_mask(pad_rows=rows, parity=dp, active_rows=actual_rows)
 
         if use_graph:
-            self.draft_graphs[eff_b].replay()
+            active_graphs[eff_b].replay()
         else:
-            self._run_draft_forward_and_markov(eff_b)
+            self._run_draft_forward_and_markov(eff_b, k_override=k)
 
         # Async zero-sync device-side draft path: scatter local drafts into
         # `slot_draft_tokens_npu`, fire non-blocking D2H for the next step's
@@ -1599,7 +1699,7 @@ class DeepSeekV41AscendDSparkDrafter:
                 self.slot_draft_tokens_npu.index_copy_(
                     0,
                     self._scatter_slots_npu[:n],
-                    self.draft_out_tokens_npu[:k, :n].t().contiguous(),
+                    self.draft_out_tokens_npu[:, :n].t().contiguous(),
                 )
             if runner.use_dp_attn:
                 assert (
@@ -1615,16 +1715,18 @@ class DeepSeekV41AscendDSparkDrafter:
                 self._draft_d2h_pending = (
                     True,
                     eff_b,
+                    k,
                     [[sequences[gi].req_slot for gi in ix] for ix in idxs_by_dp],
                 )
             else:
-                self.draft_out_tokens_cpu[:, :n].copy_(
-                    self.draft_out_tokens_npu[:, :n], non_blocking=True
+                self.draft_out_tokens_cpu[:k, :n].copy_(
+                    self.draft_out_tokens_npu[:k, :n], non_blocking=True
                 )
                 self.draft_done_event.record()
                 self._draft_d2h_pending = (
                     False,
                     eff_b,
+                    k,
                     [[s.req_slot for s in sequences]],
                 )
             if not runner.is_result_rank:
@@ -1659,12 +1761,12 @@ class DeepSeekV41AscendDSparkDrafter:
                     lim = min(k, max_ctx - int(pos_next_list[gi]))
                     out_map[sequences[gi].req_slot] = [int(mat_d[s, li]) for s in range(lim)]
             return out_map
-        self.draft_out_tokens_cpu[:, :n].copy_(
-            self.draft_out_tokens_npu[:, :n], non_blocking=True
+        self.draft_out_tokens_cpu[:k, :n].copy_(
+            self.draft_out_tokens_npu[:k, :n], non_blocking=True
         )
         self.draft_done_event.record()
         self.draft_done_event.synchronize()
-        mat = self._draft_out_tokens_np[:, :n]
+        mat = self._draft_out_tokens_np[:k, :n]
         out_map = {}
         for i in range(n):
             lim = min(k, max_ctx - int(pos_next_list[i]))

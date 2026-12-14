@@ -79,6 +79,12 @@ pub struct SpeculativeConfig {
     /// When concurrency exceeds this threshold, prefill and decode bypass speculation
     /// and run pure decode CUDA Graphs with device-token overlap.
     pub max_spec_batch_size: usize,
+    /// Optional high-concurrency batch threshold (`>= 1`; `0` = disabled) at or above which
+    /// speculative verification/drafting truncates to `high_batch_num_tokens` tokens/seq.
+    pub high_batch_threshold: usize,
+    /// Draft tokens per sequence (`1..=num_speculative_tokens`; `0` = disabled) used when
+    /// active decode concurrency is `>= high_batch_threshold`.
+    pub high_batch_num_tokens: usize,
     /// Allow exact lossless stochastic speculative verification (`temperature > 0`) when no
     /// presence/frequency penalties or grammar constraints are active.
     pub allow_stochastic_verify: bool,
@@ -92,6 +98,8 @@ impl Default for SpeculativeConfig {
             prompt_lookup_max: 5,
             prompt_lookup_min: 2,
             max_spec_batch_size: 0,
+            high_batch_threshold: 0,
+            high_batch_num_tokens: 0,
             allow_stochastic_verify: false,
         }
     }
@@ -106,12 +114,41 @@ impl SpeculativeConfig {
         self.enabled() && self.max_spec_batch_size > 0 && batch_size > self.max_spec_batch_size
     }
 
+    pub fn effective_num_tokens(&self, active_batch_size: usize) -> usize {
+        if !self.enabled() || self.is_batch_bypassed(active_batch_size) {
+            return 0;
+        }
+        if self.high_batch_threshold > 0
+            && self.high_batch_num_tokens > 0
+            && active_batch_size >= self.high_batch_threshold
+        {
+            self.high_batch_num_tokens.min(self.num_speculative_tokens)
+        } else {
+            self.num_speculative_tokens
+        }
+    }
+
     pub fn validate(&self) -> std::result::Result<(), String> {
         if !self.enabled() {
+            if self.high_batch_threshold != 0 || self.high_batch_num_tokens != 0 {
+                return Err(
+                    "--spec-high-batch-threshold and --spec-high-batch-tokens require --speculative-method"
+                        .to_owned(),
+                );
+            }
             return Ok(());
         }
         if !(1..=7).contains(&self.num_speculative_tokens) {
             return Err("num_speculative_tokens must be in 1..=7".to_owned());
+        }
+        if (self.high_batch_threshold > 0) != (self.high_batch_num_tokens > 0) {
+            return Err(
+                "high_batch_threshold and high_batch_num_tokens must both be > 0 when enabled"
+                    .to_owned(),
+            );
+        }
+        if self.high_batch_num_tokens > self.num_speculative_tokens {
+            return Err("high_batch_num_tokens must be <= num_speculative_tokens".to_owned());
         }
         if self.prompt_lookup_min == 0 || self.prompt_lookup_max < self.prompt_lookup_min {
             return Err("prompt lookup bounds must satisfy 1 <= min <= max".to_owned());
@@ -926,6 +963,14 @@ fn spawn_workers(
             .env(
                 "XENGINE_NUM_SPEC_TOKENS",
                 config.speculative.num_speculative_tokens.to_string(),
+            )
+            .env(
+                "XENGINE_SPEC_HIGH_BATCH_THRESHOLD",
+                config.speculative.high_batch_threshold.to_string(),
+            )
+            .env(
+                "XENGINE_SPEC_HIGH_BATCH_TOKENS",
+                config.speculative.high_batch_num_tokens.to_string(),
             );
         // SAFETY: the closure only calls async-signal-safe `prctl` and `dup2`; the targets are
         // disjoint from normal descriptors and `dup2` clears CLOEXEC on the inherited descriptors.
