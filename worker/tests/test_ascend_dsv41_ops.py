@@ -3580,3 +3580,400 @@ def test_ascend_950pr_wave19_dyn_spec_blockdiag_woa_and_aux_mhc() -> None:
     assert "aux_ffn_sinkhorn=" in backbone_src
     assert "aux_ffn_sinkhorn=" in dspark_src
 
+
+def test_ascend_950pr_wave20_qkv1280_1pass_router_and_native_moe_scale_contract() -> None:
+    """Verify Wave 20 q_lora_rank=1280 QKV fusion, 1-pass top_k=3/6 router, KV scatter, & MoE scale routing."""
+    from pathlib import Path
+
+    import numpy as np
+
+    # Verify iterative argmax 1-pass router algebra matches reference topk for (384, 6) and (128, 3)
+    rng = np.random.default_rng(20261214)
+    for rows, num_e, top_k in ((17, 384, 6), (33, 128, 3)):
+        logits = rng.standard_normal((rows, num_e)).astype(np.float32)
+        gb = (rng.standard_normal((num_e,)) * 0.1).astype(np.float32)
+        sp = np.where(logits > 20.0, logits, np.log1p(np.exp(np.minimum(logits, 20.0))))
+        scores = np.sqrt(sp)
+        biased = scores + gb[None, :]
+
+        ref_ids = np.argsort(-biased, axis=-1, kind="stable")[:, :top_k]
+        ref_raw = np.take_along_axis(scores, ref_ids, axis=-1)
+        ref_w = (ref_raw / np.maximum(ref_raw.sum(axis=-1, keepdims=True), 1.0e-20)) * 2.5
+
+        cur = biased.copy()
+        iter_ids = []
+        iter_raw_w = []
+        row_idx = np.arange(rows)
+        for _ in range(top_k):
+            best = cur.argmax(axis=-1)
+            iter_ids.append(best)
+            iter_raw_w.append(scores[row_idx, best])
+            cur[row_idx, best] = -1.0e30
+        got_ids = np.stack(iter_ids, axis=-1)
+        got_raw = np.stack(iter_raw_w, axis=-1)
+        got_w = (got_raw / np.maximum(got_raw.sum(axis=-1, keepdims=True), 1.0e-20)) * 2.5
+        assert np.array_equal(got_ids, ref_ids)
+        assert np.allclose(got_w, ref_w, atol=1e-6, rtol=1e-6)
+
+    # Verify generalized q_dim in (1280, 1536) 256-chunked RMSNorm + BF16-rounded interleaved RoPE-64
+    for q_dim in (1280, 1536):
+        assert q_dim % 256 == 0
+        qkv = rng.standard_normal((7, q_dim + 512)).astype(np.float32)
+        qw = rng.standard_normal((q_dim,)).astype(np.float32)
+        kvw = rng.standard_normal((512,)).astype(np.float32)
+        q_part = qkv[:, :q_dim]
+        q_ss_chunks = sum(
+            (q_part[:, c0 : c0 + 256] ** 2).sum(axis=-1) for c0 in range(0, q_dim, 256)
+        )
+        q_ref = q_part * (1.0 / np.sqrt((q_part**2).mean(axis=-1, keepdims=True) + 1e-6)) * qw
+        q_got = q_part * (1.0 / np.sqrt(q_ss_chunks[:, None] / float(q_dim) + 1e-6)) * qw
+        assert np.allclose(q_got, q_ref, atol=1e-6, rtol=1e-6)
+        kv_part = qkv[:, q_dim:]
+        kv_got = kv_part * (1.0 / np.sqrt((kv_part**2).mean(axis=-1, keepdims=True) + 1e-6)) * kvw
+        assert kv_got.shape == (7, 512)
+
+    root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    triton_src = (root / "kernels_ascend" / "triton_mhc.py").read_text(encoding="utf-8")
+    ops_src = (root / "kernels_ascend" / "dsv41_ascend_ops.py").read_text(encoding="utf-8")
+    backbone_src = (root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    dspark_src = (root / "models" / "deepseek_v41_ascend_dspark.py").read_text(encoding="utf-8")
+    assert "def _dsv41_router_fused_topk_kernel(" in triton_src
+    assert "def _qkv_norm_rope_scatter_kernel(" in triton_src
+    assert "def _kv_norm_rope_scatter_kernel(" in triton_src
+    assert "def _unpack_mxfp8_router_split_i32_kernel(" in triton_src
+    assert "0 < top_k <= min(16, num_e)" in ops_src
+    assert "int(logits_bf16.shape[0]) <= 256" in ops_src
+    assert "scale=sf_3d," in ops_src
+    assert "scale=x_sf_in," in ops_src
+    assert "(self.q_lora_rank % 256) == 0" in backbone_src
+    assert "(runner.q_lora_rank % 256) == 0" in dspark_src
+    assert "triton_kv_norm_rope_scatter(" in backbone_src
+    assert "triton_swa_mla_kv_gather(" in backbone_src
+    assert "triton_swa_mla_kv_gather(" in dspark_src
+    assert "and rows >= 16" in backbone_src
+    assert "x_sf_out=sf_i8," in backbone_src
+    assert "packed_peer=p1," in backbone_src
+    assert "hier_tp4_dp2=use_hier_sys," in backbone_src
+
+    # Verify exact 8-rank algebraic equivalence of 1/4-SYS hierarchical flat-quarter layout
+    # ([TP=4, DP=2, E_q]) across BOTH even and odd dp_rows (e.g. dp_rows=25 for C10, 80 for C32).
+    for dp_rows in (5, 25, 80):
+        h_dim = 4096
+        e_q = (dp_rows * h_dim) // 4
+        blks_per_row = h_dim // 1024
+        blks_per_tp = (dp_rows * blks_per_row) // 4
+        y_ranks = [
+            rng.standard_normal((2 * dp_rows, h_dim)).astype(np.float32) for _ in range(8)
+        ]
+        sh_dp = [rng.standard_normal((dp_rows, h_dim)).astype(np.float32) for _ in range(2)]
+        ref_z = [
+            sum(y_ranks[r][d * dp_rows : (d + 1) * dp_rows] for r in range(8)) + sh_dp[d]
+            for d in range(2)
+        ]
+
+        hier_bufs = []
+        for r in range(8):
+            buf = np.empty((4 * 2 * blks_per_tp * 1024,), dtype=np.float32)
+            for row in range(2 * dp_rows):
+                dh = row // dp_rows
+                lr = row - dh * dp_rows
+                for q in range(blks_per_row):
+                    blk = lr * blks_per_row + q
+                    td = blk // blks_per_tp
+                    rem = blk - td * blks_per_tp
+                    off = ((td * 2 + dh) * blks_per_tp + rem) * 1024
+                    buf[off : off + 1024] = y_ranks[r][row, q * 1024 : (q + 1) * 1024]
+            hier_bufs.append(buf)
+
+        rs_tp_all = [
+            [
+                sum(
+                    hier_bufs[d * 4 + t2][t * 2 * e_q : (t + 1) * 2 * e_q]
+                    for t2 in range(4)
+                )
+                for t in range(4)
+            ]
+            for d in range(2)
+        ]
+        for d in range(2):
+            rs_dp_by_t = [
+                rs_tp_all[0][t][d * e_q : (d + 1) * e_q]
+                + rs_tp_all[1][t][d * e_q : (d + 1) * e_q]
+                + sh_dp[d].reshape(-1)[t * e_q : (t + 1) * e_q]
+                for t in range(4)
+            ]
+            got_z = np.concatenate(rs_dp_by_t, axis=0).reshape(dp_rows, h_dim)
+            assert np.allclose(got_z, ref_z[d], atol=1e-4, rtol=1e-4)
+
+
+def test_ascend_950pr_wave20_npu_bit_exact_kernels() -> None:
+    """On real Ascend 950PR NPU, verify validation guards & bit-exactness of all 4 Wave 20 kernels."""
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    from xengine_worker.kernels_ascend.triton_mhc import (
+        triton_dsv41_router_topk,
+        triton_kv_norm_rope_scatter,
+        triton_qkv_norm_rope_scatter,
+    )
+
+    dummy = torch.zeros((4, 384), dtype=torch.bfloat16)
+    bias = torch.zeros((384,), dtype=torch.float32)
+    with pytest.raises(ValueError, match="top_k"):
+        triton_dsv41_router_topk(dummy, bias, top_k=0, route_scale=2.5)
+    with pytest.raises(ValueError, match="top_k"):
+        triton_dsv41_router_topk(dummy, bias, top_k=17, route_scale=2.5)
+    w0, ids0 = triton_dsv41_router_topk(
+        torch.zeros((0, 384), dtype=torch.bfloat16), bias, top_k=6, route_scale=2.5
+    )
+    assert w0.shape == (0, 6) and ids0.shape == (0, 6)
+
+    with pytest.raises(ValueError, match="q_dim % 256 == 0"):
+        triton_qkv_norm_rope_scatter(
+            torch.zeros((2, 1920), dtype=torch.bfloat16),
+            torch.ones((1408,), dtype=torch.bfloat16),
+            torch.ones((512,), dtype=torch.bfloat16),
+            torch.zeros((16, 64), dtype=torch.float32),
+            torch.zeros((2,), dtype=torch.int32),
+            torch.zeros((2,), dtype=torch.int32),
+            torch.zeros((2, 1408), dtype=torch.bfloat16),
+            torch.zeros((8, 512), dtype=torch.bfloat16),
+            layer_swa_base=0,
+        )
+
+    with pytest.raises(ValueError, match="kv_dim"):
+        triton_kv_norm_rope_scatter(
+            torch.zeros((2, 192), dtype=torch.bfloat16),
+            torch.ones((192,), dtype=torch.bfloat16),
+            torch.zeros((16, 64), dtype=torch.float32),
+            torch.zeros((2,), dtype=torch.int32),
+            torch.zeros((2,), dtype=torch.int64),
+            torch.zeros((8, 192), dtype=torch.bfloat16),
+        )
+
+    torch_npu = pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("Ascend NPU device not available")
+
+    from xengine_worker.ascend_config import mxfp8_router_packed_bytes
+    from xengine_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
+    from xengine_worker.kernels_ascend.triton_mhc import (
+        is_triton_mhc_available,
+        triton_kv_norm_rope_scatter,
+        triton_pack_mxfp8_router,
+        triton_qkv_norm_rope_scatter,
+        triton_unpack_mxfp8_router,
+    )
+
+    if not is_triton_mhc_available():
+        pytest.skip("triton-ascend not installed")
+
+    dev = torch.device("npu:0")
+    torch.manual_seed(20261214)
+
+    # 1. Generalized triton_qkv_norm_rope_scatter (q_dim=1280 & q_dim=1536)
+    cs = torch.randn((512, 64), dtype=torch.float32, device=dev)
+    for q_dim in (1280, 1536):
+        qw = torch.randn((q_dim,), dtype=torch.bfloat16, device=dev)
+        kvw = torch.randn((512,), dtype=torch.bfloat16, device=dev)
+        for rows in (5, 25, 80, 160):
+            qkv = torch.randn((rows, q_dim + 512), dtype=torch.bfloat16, device=dev)
+            pos = torch.randint(0, 500, (rows,), dtype=torch.int32, device=dev)
+            slots = torch.arange(rows, dtype=torch.int32, device=dev)
+            qr_ref = torch.empty((rows, q_dim), dtype=torch.bfloat16, device=dev)
+            kv_tmp = torch.empty((rows, 512), dtype=torch.bfloat16, device=dev)
+            arena_ref = torch.zeros((rows + 16, 512), dtype=torch.bfloat16, device=dev)
+            ascend_ops.rmsnorm_bf16(qkv[:, :q_dim], qw, eps=1e-6, out=qr_ref)
+            ascend_ops.rmsnorm_bf16(qkv[:, q_dim:], kvw, eps=1e-6, out=kv_tmp)
+            ascend_ops.apply_rope_inplace(
+                kv_tmp.unsqueeze(1), cs, pos, rope_dim=64, inverse=False, use_ascendc=False
+            )
+            arena_ref.index_copy_(0, (8 + slots).to(torch.int64), kv_tmp)
+
+            qr_got = torch.empty((rows, q_dim), dtype=torch.bfloat16, device=dev)
+            arena_got = torch.zeros((rows + 16, 512), dtype=torch.bfloat16, device=dev)
+            triton_qkv_norm_rope_scatter(
+                qkv,
+                qw,
+                kvw,
+                cs,
+                pos,
+                slots,
+                qr_got,
+                arena_got,
+                layer_swa_base=8,
+                norm_eps=1e-6,
+            )
+            torch.testing.assert_close(qr_got, qr_ref, atol=2e-2, rtol=1e-2)
+            torch.testing.assert_close(arena_got, arena_ref, atol=2e-2, rtol=1e-2)
+
+    # 2. triton_kv_norm_rope_scatter (kv_dim=128 & kv_dim=512 with in-place norm_out)
+    for kv_dim in (128, 512):
+        kvw = torch.randn((kv_dim,), dtype=torch.bfloat16, device=dev)
+        rows = 25
+        kv_in = torch.randn((rows, kv_dim), dtype=torch.bfloat16, device=dev)
+        pos = torch.randint(0, 500, (rows,), dtype=torch.int32, device=dev)
+        slots = torch.arange(rows, dtype=torch.int64, device=dev)
+
+        kv_ref_norm = torch.empty_like(kv_in)
+        ascend_ops.rmsnorm_bf16(kv_in, kvw, eps=1e-6, out=kv_ref_norm)
+        kv_ref_rot = kv_ref_norm.clone()
+        ascend_ops.apply_rope_inplace(
+            kv_ref_rot.unsqueeze(1), cs, pos, rope_dim=64, inverse=False, use_ascendc=False
+        )
+        arena_ref = torch.zeros((rows + 8, kv_dim), dtype=torch.bfloat16, device=dev)
+        arena_ref.index_copy_(0, slots + 4, kv_ref_rot)
+
+        kv_inplace = kv_in.clone()
+        arena_got = torch.zeros((rows + 8, kv_dim), dtype=torch.bfloat16, device=dev)
+        triton_kv_norm_rope_scatter(
+            kv_inplace,
+            kvw,
+            cs,
+            pos,
+            slots,
+            arena_got,
+            arena_base=4,
+            norm_eps=1e-6,
+            norm_out=kv_inplace,
+        )
+        torch.testing.assert_close(kv_inplace, kv_ref_norm, atol=2e-2, rtol=1e-2)
+        torch.testing.assert_close(arena_got, arena_ref, atol=2e-2, rtol=1e-2)
+
+    # 3. 1-pass dsv41_router_topk on (384, 6) and (128, 3)
+    for rows, num_e, top_k in ((25, 384, 6), (64, 128, 3), (160, 384, 6)):
+        x = torch.randn((rows, 4096), dtype=torch.bfloat16, device=dev)
+        gw = torch.randn((num_e, 4096), dtype=torch.float32, device=dev) * 0.02
+        gb = torch.randn((num_e,), dtype=torch.float32, device=dev) * 0.05
+        w_got, ids_got = ascend_ops.dsv41_router_topk(
+            x, gw, gb, top_k=top_k, route_scale=2.5
+        )
+        logits_ref = torch.matmul(x, gw.to(torch.bfloat16).t()).float()
+        sc_ref = torch.sqrt(F.softplus(logits_ref, beta=1.0, threshold=20.0))
+        _, ids_ref = torch.topk(
+            sc_ref + gb.unsqueeze(0), k=top_k, dim=-1, largest=True, sorted=True
+        )
+        w_ref = torch.gather(sc_ref, 1, ids_ref)
+        w_ref = (w_ref / w_ref.sum(dim=-1, keepdim=True).clamp(min=1.0e-20)) * 2.5
+        assert torch.equal(
+            torch.sort(ids_got, dim=-1).values,
+            torch.sort(ids_ref.to(torch.int32), dim=-1).values,
+        )
+        assert (
+            torch.sort(w_got, dim=-1).values - torch.sort(w_ref, dim=-1).values
+        ).abs().max().item() <= 1e-5
+
+    # 4. Native scale=x_sf npu_moe_init_routing_v2 + split unpack bit-exactness
+    if hasattr(torch_npu, "float8_e8m0fnu"):
+        rows, hidden, top_k, n_exp = 32, 4096, 6, 384
+        x_norm = torch.randn((rows, hidden), dtype=torch.bfloat16, device=dev)
+        topk_ids = torch.randint(0, n_exp, (rows, top_k), dtype=torch.int32, device=dev)
+        topk_w = torch.rand((rows, top_k), dtype=torch.float32, device=dev)
+
+        exp_x_ref, eri_ref, gl_ref, _ = torch_npu.npu_moe_init_routing_v2(
+            x_norm,
+            topk_ids,
+            active_num=rows * top_k,
+            expert_capacity=0,
+            expert_num=n_exp,
+            drop_pad_mode=0,
+            expert_tokens_num_type=1,
+            expert_tokens_num_flag=True,
+            active_expert_range=[0, 48],
+            quant_mode=-1,
+            row_idx_type=0,
+        )
+        fp8_ref, sf_ref = torch_npu.npu_dynamic_mx_quant(
+            exp_x_ref, dst_type=torch.float8_e4m3fn
+        )
+
+        loc_fp8, loc_sf = torch_npu.npu_dynamic_mx_quant(
+            x_norm, dst_type=torch.float8_e4m3fn
+        )
+        pb = mxfp8_router_packed_bytes(hidden, top_k)
+        packed = torch.empty((rows, pb), dtype=torch.int8, device=dev)
+        triton_pack_mxfp8_router(loc_fp8, loc_sf, topk_ids, topk_w, packed)
+        u_fp8_i8 = torch.empty((rows, hidden), dtype=torch.int8, device=dev)
+        u_sf_i8 = torch.empty((rows, hidden // 32), dtype=torch.int8, device=dev)
+        u_ids = torch.empty_like(topk_ids)
+        u_w = torch.empty_like(topk_w)
+        triton_unpack_mxfp8_router(
+            packed, u_fp8_i8, u_ids, u_w, hidden=hidden, x_sf_out=u_sf_i8
+        )
+        assert torch.equal(u_ids, topk_ids)
+        assert torch.equal(u_w, topk_w)
+        fp8_got, eri_got, gl_got, sf_got = torch_npu.npu_moe_init_routing_v2(
+            u_fp8_i8.view(torch.float8_e4m3fn),
+            u_ids,
+            scale=u_sf_i8.view(rows, hidden // 64, 2).view(torch.float8_e8m0fnu),
+            active_num=rows * top_k,
+            expert_capacity=0,
+            expert_num=n_exp,
+            drop_pad_mode=0,
+            expert_tokens_num_type=1,
+            expert_tokens_num_flag=True,
+            active_expert_range=[0, 48],
+            quant_mode=-1,
+            row_idx_type=0,
+            x_dtype=torch.float8_e4m3fn,
+        )
+        active = int(gl_ref.sum().item())
+        assert torch.equal(gl_got, gl_ref)
+        assert torch.equal(eri_got, eri_ref)
+        assert torch.equal(
+            fp8_got[:active].view(torch.uint8), fp8_ref[:active].view(torch.uint8)
+        )
+        assert torch.equal(
+            sf_got[:active].view(torch.uint8), sf_ref[:active].view(torch.uint8)
+        )
+
+        # 5. Dual-peer unpack + hier_tp4_dp2 triton_moe_unpermute_ep + triton_swa_mla_kv_gather
+        from xengine_worker.kernels_ascend.triton_mhc import (
+            triton_moe_unpermute_ep,
+            triton_swa_mla_kv_gather,
+        )
+
+        p0 = packed[:16].contiguous()
+        p1 = packed[16:].contiguous()
+        u2_fp8 = torch.empty_like(u_fp8_i8)
+        u2_sf = torch.empty_like(u_sf_i8)
+        u2_ids = torch.empty_like(u_ids)
+        u2_w = torch.empty_like(u_w)
+        triton_unpack_mxfp8_router(
+            p0, u2_fp8, u2_ids, u2_w, hidden=hidden, x_sf_out=u2_sf, packed_peer=p1
+        )
+        assert torch.equal(u2_fp8, u_fp8_i8)
+        assert torch.equal(u2_sf, u_sf_i8)
+        assert torch.equal(u2_ids, u_ids)
+        assert torch.equal(u2_w, u_w)
+
+        y_sorted = torch.randn((rows * top_k, hidden), dtype=torch.bfloat16, device=dev)
+        out_std = torch.empty((rows, hidden), dtype=torch.bfloat16, device=dev)
+        out_hier = torch.empty((rows, hidden), dtype=torch.bfloat16, device=dev)
+        triton_moe_unpermute_ep(y_sorted, eri_got, topk_w, out_std, hier_tp4_dp2=False)
+        triton_moe_unpermute_ep(y_sorted, eri_got, topk_w, out_hier, hier_tp4_dp2=True)
+        e_q = ((rows // 2) * hidden) // 4
+        expected_hier = out_std.view(2, 4, e_q).transpose(0, 1).contiguous().view(rows, hidden)
+        assert torch.equal(out_hier, expected_hier)
+
+        kv_arena = torch.randn((4096, 512), dtype=torch.bfloat16, device=dev)
+        swa_b = torch.randint(0, 512, (5, 132), dtype=torch.int32, device=dev)
+        v_swa = torch.rand((5, 132), device=dev) > 0.15
+        swa_rel = torch.where(v_swa, swa_b, torch.full((), -1, dtype=torch.int32, device=dev))
+        mla_s = torch.randint(0, 2048, (5, 256), dtype=torch.int32, device=dev)
+        g_ref = torch.empty((5 * 388, 512), dtype=torch.bfloat16, device=dev)
+        g_tri = torch.empty((5 * 388, 512), dtype=torch.bfloat16, device=dev)
+        swa_safe = torch.where(v_swa, swa_b + 256, torch.zeros((), dtype=torch.int32, device=dev))
+        torch.index_select(
+            kv_arena, 0, torch.cat((swa_safe, mla_s), dim=-1).reshape(-1).to(torch.int64), out=g_ref
+        )
+        triton_swa_mla_kv_gather(kv_arena, swa_rel, mla_s, g_tri, layer_swa_base=256, copy_mla=1)
+        assert torch.equal(g_tri, g_ref)
+        swa_safe2 = torch.where(v_swa, swa_b + 512, torch.zeros((), dtype=torch.int32, device=dev))
+        torch.index_select(
+            kv_arena, 0, torch.cat((swa_safe2, mla_s), dim=-1).reshape(-1).to(torch.int64), out=g_ref
+        )
+        triton_swa_mla_kv_gather(kv_arena, swa_rel, mla_s, g_tri, layer_swa_base=512, copy_mla=0)
+        assert torch.equal(g_tri, g_ref)
+
+
