@@ -434,7 +434,7 @@ class Qwen35DenseSailStepRunner:
 
         # Capture decode CUDA Graphs
         self.decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self.decode_graph_enabled = os.environ.get("XENGINE_DISABLE_CUDA_GRAPH", "0") != "1"
+        self.decode_graph_enabled = True
         if self.decode_graph_enabled:
             self._capture_decode_graphs()
 
