@@ -185,6 +185,8 @@ pub struct WorkerLaunchConfig {
     pub ep_active_extra_replicas: u32,
     /// Cross-node Shared L2 KV backend configuration (e.g. Mooncake RDMA).
     pub shared_l2: xe_kv::SharedL2Config,
+    /// Scheduler Attention Data-Parallel width (`1`, `2`, or `4`) synchronized with worker `dp_size`.
+    pub attention_dp_width: usize,
     pub cancel_flag: Option<Arc<AtomicBool>>,
 }
 
@@ -957,6 +959,17 @@ fn spawn_workers(
         }
         if std::env::var_os("PYTORCH_CUDA_ALLOC_CONF").is_none() {
             command.env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True");
+        }
+        if config.launch.attention_dp_width >= 1 {
+            let dp_w = config.launch.attention_dp_width.clamp(1, 4);
+            command.env("XENGINE_SCHEDULER_ATTENTION_DP_WIDTH", dp_w.to_string());
+            let is_ascend_env = std::env::var("XENGINE_BACKEND").ok().is_some_and(|b| {
+                matches!(b.trim().to_ascii_lowercase().as_str(), "ascend" | "npu")
+            });
+            if is_ascend_env {
+                command.env("XENGINE_ASCEND_DP_SIZE", dp_w.to_string());
+                command.env("XENGINE_ASCEND_DP_ATTN", if dp_w > 1 { "1" } else { "0" });
+            }
         }
         command
             .env("XENGINE_SPEC_METHOD", config.speculative.method.as_str())

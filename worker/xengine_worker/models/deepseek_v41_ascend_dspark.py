@@ -399,12 +399,15 @@ class DeepSeekV41AscendDSparkDrafter:
                 * mxfp8_router_packed_bytes(runner.hidden_size, runner.mtp_layers[0].top_k)
                 <= int(runner._ep8_sp_packed_dp2_buf.numel())
             )
+            and runner._moe_dp_packed_loc_buf is not None
+            and runner._moe_dp_packed_all_buf is not None
+            and runner._moe_pre_x_fp8_buf is not None
+            and runner._moe_pre_x_sf_buf is not None
+            and runner._moe_pre_topk_ids_buf is not None
+            and runner._moe_pre_topk_w_buf is not None
             and (
-                runner._moe_pre_topk_ids_buf is None
-                or (
-                    m_chunk * runner.world_size * runner.mtp_layers[0].top_k
-                    <= int(runner._moe_pre_topk_ids_buf.numel())
-                )
+                m_chunk * runner.world_size * runner.mtp_layers[0].top_k
+                <= int(runner._moe_pre_topk_ids_buf.numel())
             )
         )
         use_sp8 = use_sp8_ep8 or (

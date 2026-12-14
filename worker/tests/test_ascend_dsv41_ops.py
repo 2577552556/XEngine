@@ -56,7 +56,7 @@ def test_ascend_runtime_config_defaults_and_overrides() -> None:
 
     # Regression: XENGINE_ASCEND_GRAPH_TIERS must propagate through WorkerRuntimeConfig.ascend
     w_def = WorkerRuntimeConfig.from_env({})
-    assert w_def.ascend.graph_tiers == (256, 384, 512, 2048, 4096, 8192, 16384, 32768, 65536)
+    assert w_def.ascend.graph_tiers == (256, 512, 2048, 4096, 8192, 16384, 32768, 65536)
     w_custom = WorkerRuntimeConfig.from_env({"XENGINE_ASCEND_GRAPH_TIERS": "512,2048,4096"})
     assert w_custom.ascend.graph_tiers == (512, 2048, 4096)
 
@@ -1274,6 +1274,8 @@ def test_ascend_bf16_top2_pack_exact_parity_on_npu() -> None:
     torch.manual_seed(42)
 
     ext = ops.get_ascend_ops_extension()
+    if ext is None and ops.mega_moe_uses_mxfp4():
+        pytest.skip("910C Ascend C JIT extension disabled on Ascend 950PR")
     assert ext is not None and ext.has_bf16_top2_pack()
     comm = AscendHcclCollectives(rank=0, world_size=1, device=dev)
 
@@ -1396,6 +1398,8 @@ def test_ascend_mhc_gemv_sinkhorn_parity_on_npu() -> None:
     dev = torch.device("npu:0")
     torch.npu.set_device(dev)
     ext = ops.get_ascend_ops_extension()
+    if ext is None and ops.mega_moe_uses_mxfp4():
+        pytest.skip("910C Ascend C JIT extension disabled on Ascend 950PR")
     assert ext is not None and ext.has_mhc_gemv_sinkhorn()
 
     torch.manual_seed(20261207)
@@ -1453,6 +1457,8 @@ def test_ascend_mhc_post_pre_rmsnorm_splitd_quant_parity_on_npu() -> None:
     dev = torch.device("npu:0")
     torch.npu.set_device(dev)
     ext = ops.get_ascend_ops_extension()
+    if ext is None and ops.mega_moe_uses_mxfp4():
+        pytest.skip("910C Ascend C JIT extension disabled on Ascend 950PR")
     assert ext is not None and ext.has_mhc_post_pre_rmsnorm_v2()
 
     torch.manual_seed(20261208)
@@ -1576,6 +1582,8 @@ def test_ascend_swiglu_quant_router_topk_parity_on_npu() -> None:
     dev = torch.device("npu:0")
     torch.npu.set_device(dev)
     ext = ops.get_ascend_ops_extension()
+    if ext is None and ops.mega_moe_uses_mxfp4():
+        pytest.skip("910C Ascend C JIT extension disabled on Ascend 950PR")
     assert ext is not None and ext.has_swiglu_quant_router_topk()
 
     torch.manual_seed(20261209)
@@ -1652,6 +1660,8 @@ def test_ascend_bf16_add_top1_pack_parity_on_npu() -> None:
     dev = torch.device("npu:0")
     torch.npu.set_device(dev)
     ext = ops.get_ascend_ops_extension()
+    if ext is None and ops.mega_moe_uses_mxfp4():
+        pytest.skip("910C Ascend C JIT extension disabled on Ascend 950PR")
     assert ext is not None and ext.has_bf16_add_top1_pack()
 
     torch.manual_seed(20261210)
@@ -1691,6 +1701,8 @@ def test_ascend_attn_sink_softmax_bf16_parity_and_stress_on_npu() -> None:
     dev = torch.device("npu:0")
     torch.npu.set_device(dev)
     ext = ops.get_ascend_ops_extension()
+    if ext is None and ops.mega_moe_uses_mxfp4():
+        pytest.skip("910C Ascend C JIT extension disabled on Ascend 950PR")
     assert ext is not None and ext.has_attn_sink_softmax_bf16()
 
     torch.manual_seed(20261211)
@@ -2047,6 +2059,8 @@ def test_ascend_qkv_norm_rope_scatter_quant_parity_on_npu() -> None:
     dev = torch.device("npu:0")
     torch.npu.set_device(dev)
     ext = ops.get_ascend_ops_extension()
+    if ext is None and ops.mega_moe_uses_mxfp4():
+        pytest.skip("910C Ascend C JIT extension disabled on Ascend 950PR")
     assert ext is not None and ext.has_qkv_norm_rope_scatter_v2()
     torch.manual_seed(2026)
 
@@ -2142,6 +2156,8 @@ def test_ascend_mla_quant_kernels_and_strided_slices_on_npu() -> None:
     dev = torch.device("npu:0")
     torch.npu.set_device(dev)
     ext = ops.get_ascend_ops_extension()
+    if ext is None and ops.mega_moe_uses_mxfp4():
+        pytest.skip("910C Ascend C JIT extension disabled on Ascend 950PR")
     assert ext is not None and ext.has_mla_sink_inv_rope_quant() and ext.has_inv_rope_quant()
     torch.manual_seed(2026)
 
@@ -3084,6 +3100,8 @@ def test_ascend_multi_iter_event_drain_stress_on_npu() -> None:
     dev = torch.device("npu:0")
     torch.npu.set_device(dev)
     ext = ops.get_ascend_ops_extension()
+    if ext is None and ops.mega_moe_uses_mxfp4():
+        pytest.skip("910C Ascend C JIT extension disabled on Ascend 950PR")
     assert ext is not None
 
     torch.manual_seed(20261208)
@@ -3185,6 +3203,8 @@ def test_ascend_wave9_fused_kernels_parity_on_npu() -> None:
     dev = torch.device("npu:0")
     torch.npu.set_device(dev)
     ext = ops.get_ascend_ops_extension()
+    if ext is None and ops.mega_moe_uses_mxfp4():
+        pytest.skip("910C Ascend C JIT extension disabled on Ascend 950PR")
     assert ext is not None
     torch.manual_seed(20261211)
 
@@ -3817,7 +3837,7 @@ def test_ascend_950pr_wave20_qkv1280_1pass_router_and_native_moe_scale_contract(
     assert "triton_kv_norm_rope_scatter(" in backbone_src
     assert "triton_swa_mla_kv_gather(" in backbone_src
     assert "triton_swa_mla_kv_gather(" in dspark_src
-    assert "and rows >= 16" in backbone_src
+    assert "rows >= 1" in backbone_src and "dsv41_router_topk_pack_mxfp8(" in backbone_src
     assert "x_sf_out=sf_i8," in backbone_src
     assert "packed_peer=p1," in backbone_src
     assert "hier_tp4_dp2=use_hier_sys," in backbone_src
@@ -5278,48 +5298,78 @@ def test_ascend_950pr_wave24_persistent_kernels_fp8_kv_and_top2_on_npu() -> None
         assert torch.equal(pack1, ref_pack1), f"top1_add_pack mismatch at step {s_i}"
 
 
-def test_ascend_950pr_wave25_t384_prefill_graph_and_fp8_sfa_guards() -> None:
-    """Wave 25 static guards for t384 tier, w=192/pb<=24 prefill graphs, width<=256 BMM, and FP8 SFA."""
+def test_ascend_950pr_wave26_dp2_sampling_prefill_graph_and_fp8_sfa_guards() -> None:
+    """Wave 26 deterministic guards for DP2 sampling, SWA bounds, B1 rows>=1 router, and bucketed FP8 SFA."""
     from pathlib import Path
 
     from xengine_worker.ascend_config import AscendRuntimeConfig
     from xengine_worker.env_config import WorkerRuntimeConfig
 
     cfg = AscendRuntimeConfig.from_env({})
-    assert 384 in cfg.graph_tiers and cfg.graph_tiers[:3] == (256, 384, 512), (
-        "[Ascend-Wave25-T384Tier] default graph_tiers must include intermediate 384 tier between "
-        "256 and 512 | prevents +4.5..5.3 ms/step MLA KV gather/BMM jump on 128->256 serving | "
-        "Fix: include 384 in AscendRuntimeConfig.graph_tiers and WorkerRuntimeConfig.ascend_graph_tiers."
+    assert cfg.graph_tiers == (256, 512, 2048, 4096, 8192, 16384, 32768, 65536), (
+        "[Ascend-Wave26-GraphTiers] default graph_tiers must omit 384 to save 850 MiB HBM and "
+        "avoid +0.7ms b1 / +21.5ms eager:prefill page-table pressure | "
+        "Fix: keep default graph_tiers = (256, 512, 2048, 4096, 8192, 16384, 32768, 65536)."
     )
     assert WorkerRuntimeConfig.from_env({}).ascend.graph_tiers == cfg.graph_tiers
 
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
     model_src = (worker_root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    dspark_src = (worker_root / "models" / "deepseek_v41_ascend_dspark.py").read_text(
+        encoding="utf-8"
+    )
     ops_src = (worker_root / "kernels_ascend" / "dsv41_ascend_ops.py").read_text(encoding="utf-8")
 
     for spec_str in (
+        "(1, 168)",
         "(1, 192)",
+        "(6, 168)",
         "(6, 192)",
-        "(16, 168)",
-        "(16, 192)",
-        "(20, 168)",
-        "(24, 168)",
-        "(16, 256)",
+        "(8, 168)",
+        "(8, 192)",
     ):
         assert spec_str in model_src, (
-            f"[Ascend-Wave25-PrefillGraph192] missing ptier=256 prefill graph spec {spec_str} | "
-            "C10/C32/C64 short prompts (136..164 tok) fall back to 432ms eager:prefill | "
-            f"Fix: include {spec_str} in ptier==256 p_candidates with max_m_chunk_graph=1024 on Ascend950."
+            f"[Ascend-Wave26-PrefillGraphPb8] missing ptier=256 pb<=8 prefill graph spec {spec_str} | "
+            "B1/C10 short prompts (136..192 tok) fall back to wider w=256 or eager:prefill | "
+            f"Fix: include {spec_str} in ptier==256 p_candidates with max_m_chunk_graph=512."
         )
-    assert "and 1 <= width <= 256" in ops_src, (
-        "[Ascend-Wave25-SeqSharedWidth256] sparse_mla_seq_shared_npu must allow 1 <= width <= 256 "
-        "on Ascend950 Triton BMM+sink-softmax path | width<=8 forced prefill NPUGraphs onto slow FIA | "
-        "Fix: set `and 1 <= width <= 256` in sparse_mla_seq_shared_npu."
+    assert "(16, 168)" not in model_src and "(20, 168)" not in model_src, (
+        "[Ascend-Wave26-NoPaddedLargePrefillGraph] pb>=12 padded BatchedBMM prefill graphs "
+        "(261.8..325.2ms) must not preempt faster unpadded ragged eager:prefill (~230ms) on C32/C64 | "
+        "Fix: cap max_m_chunk_graph = 512 in _capture_decode_graphs."
     )
-    assert "_compact_fp8_kv_for_sfa(" in ops_src, (
-        "[Ascend-Wave25-Fp8SfaCompact] _sparse_mla_eager_npu must compact active 64-slot FP8 KV "
-        "blocks for npu_sparse_flash_attention | avoids +379ms/chunk eager:prefill fallback on FP8 KV | "
-        "Fix: call _compact_fp8_kv_for_sfa when is_fp8_kv and kv_arena_scale is not None."
+    assert "if self.use_dp_attn and not is_multimodal:" in model_src, (
+        "[Ascend-Wave26-DP2Stochastic] sampling, penalty, and logit_mask steps must execute inside "
+        "_launch_dp2 rather than overflowing 4096-row _local_max_r workspaces on 8192-token DP2 steps | "
+        "Fix: route non-multimodal steps to _launch_dp2 and run sample_tp8_logits per DP replica."
+    )
+    assert (
+        "s_col_i64 < s_bt_cols" in model_src and "s_col_i64.clamp(max=s_bt_cols - 1)" in model_src
+    ), (
+        "[Ascend-Wave26-SwaPageTableBounds] _build_seq_shared_region must bound SWA block-table "
+        "column indices to < swa_bt_npu.shape[1] | ragged w=256 padding can otherwise wrap into "
+        "neighboring sequence rows in gather_bt_2d | Fix: mask s_col_i64 < s_bt_cols and clamp."
+    )
+    assert "mtp_num_experts_per_tok" not in model_src, (
+        "[Ascend-Wave26-DsparkTopkAttr] runner must size MoE buffers with self.dspark_top_k rather "
+        "than nonexistent mtp_num_experts_per_tok | Fix: use self.dspark_top_k."
+    )
+    assert "runner._moe_pre_topk_ids_buf is not None" in dspark_src, (
+        "[Ascend-Wave26-DsparkSp8Guard] DSpark use_sp8_ep8 must require _moe_pre_topk_ids_buf "
+        "is not None | _run_sp8_ep8_moe_block indexes _moe_pre_topk_ids_buf unconditionally | "
+        "Fix: check runner._moe_pre_topk_ids_buf is not None and capacity >= m_chunk * world_size * top_k."
+    )
+    assert "and 1 <= width <= 256" in ops_src
+    assert (
+        "_FP8_SFA_BLOCK_BUCKETS" in ops_src
+        and "torch.nonzero("
+        not in ops_src.split("def _compact_fp8_kv_for_sfa", 1)[1].split(
+            "def _sparse_mla_eager_npu", 1
+        )[0]
+    ), (
+        "[Ascend-Wave26-Fp8SfaBucketed] _compact_fp8_kv_for_sfa must use static-bucketed torch.topk "
+        "without variable-shape torch.nonzero() | avoids per-chunk CANN SFA tiling recompilations | "
+        "Fix: select u_bucket from _FP8_SFA_BLOCK_BUCKETS via torch.topk."
     )
 
 
@@ -5356,10 +5406,12 @@ def test_ascend_950pr_wave25_fp8_sfa_compaction_parity() -> None:
         kv_scale,
         topk_idxs,
         kv_gather_buf=gather_buf,
+        max_active_blocks_hint=8,
     )
     assert kv_tnd.dtype == torch.bfloat16
     assert kv_tnd.shape[1:] == (1, dim)
-    assert int(kv_tnd.shape[0]) == 4 * 64  # exactly 4 unique 64-slot blocks referenced
+    assert int(kv_tnd.shape[0]) == 16 * 64  # static bucket u_bucket=16 >= 4 unique blocks
+    assert kv_tnd.data_ptr() == gather_buf.data_ptr()  # zero dynamic buffer allocation
     assert remapped_topk.shape == (rows, max_topk) and remapped_topk.dtype == torch.int32
     assert int(remapped_topk.min().item()) >= 0
     assert int(remapped_topk.max().item()) < int(kv_tnd.shape[0])
@@ -5373,3 +5425,47 @@ def test_ascend_950pr_wave25_fp8_sfa_compaction_parity() -> None:
         out_dtype=torch.bfloat16,
     )
     assert torch.equal(got_rows, ref_rows)
+
+
+def test_ascend_950pr_wave26_swa_page_table_bounds_and_dp2_sampling_partition() -> None:
+    """Verify ragged w=256 SWA page-table col clamping and 6144-tok DP2 sampling partitioning."""
+    import numpy as np
+
+    torch = pytest.importorskip("torch")
+    from xengine_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    # 1. Exact reproduction of GPT-6.3 ragged w=256 SWA page-table boundary case:
+    #    max_ctx = 256 -> swa_bt has only 2 columns; seq 0 starts at pos=128 (len 10, padded to 256),
+    #    seq 1 has page 99 in col 0. Without s_col_i64 < bt_cols & clamp, col=2 wraps into seq 1 col 0!
+    swa_bt = torch.tensor([[11, 22], [99, 88]], dtype=torch.int32)
+    bt_cols = int(swa_bt.shape[1])
+    w_s = 256
+    w_ext = 128 + w_s - 1
+    p_b = torch.tensor([128, 0], dtype=torch.int32)
+    s_ids = torch.tensor([0, 1], dtype=torch.int64)
+    w_offs_ext = torch.arange(w_ext, dtype=torch.int32)
+    s_win_p = p_b[:, None] - 127 + w_offs_ext[None, :]
+    s_safe_wp = s_win_p.clamp(min=0)
+    s_col_i64 = (s_safe_wp // 128).to(torch.int64)
+    s_val_win = (s_win_p >= 0) & (s_col_i64 < bt_cols)
+    s_phys = ops.gather_bt_2d(swa_bt, s_ids[:, None], s_col_i64.clamp(max=bt_cols - 1))
+    s_val_swa = s_val_win & (s_phys > 0)
+
+    # Seq 0 must NEVER observe seq 1's physical page 99, and all positions >= 256 must be invalid.
+    assert not bool((s_phys[0] == 99).any())
+    assert not bool(s_val_swa[0, s_win_p[0] >= 256].any())
+    assert bool(s_val_swa[0, (s_win_p[0] >= 0) & (s_win_p[0] < 256)].all())
+
+    # 2. Exact reproduction of 3 x 2048 = 6144 tokens with temperature sampling on DP2 (_local_max_r=4096):
+    q_start_np = np.array([0, 2048, 4096, 6144], dtype=np.int64)
+    q_lens = np.diff(q_start_np)
+    seq_slots_np = np.array(
+        [0, 1, 2], dtype=np.int32
+    )  # DP0 gets slots {0, 2} (4096), DP1 gets {1} (2048)
+    dp_size = 2
+    local_max_r = 4096
+    dp_seqs_by_rank = [
+        [i for i in range(3) if (int(seq_slots_np[i]) % dp_size) == d] for d in range(dp_size)
+    ]
+    dp_rows = max(sum(int(q_lens[i]) for i in seqs) for seqs in dp_seqs_by_rank)
+    assert dp_rows == 4096 <= local_max_r

@@ -51,7 +51,7 @@ const SSE_CHANNEL_CAPACITY: usize = 256;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 mod auth;
-mod cli;
+pub(crate) mod cli;
 mod kv_events;
 mod metrics;
 
@@ -1454,6 +1454,14 @@ struct CancelGuard {
 }
 
 impl CancelGuard {
+    fn new(handle: ServeLoopHandle, request_id: u64) -> Self {
+        Self {
+            handle: Some(handle),
+            request_id,
+            armed: true,
+        }
+    }
+
     fn disarm(&mut self) {
         self.armed = false;
     }
@@ -2054,7 +2062,7 @@ async fn chat_completions(
             })
         };
 
-        let loop_request_id = match submit_request_async(
+        let (loop_request_id, guard) = match submit_request_async(
             &handle,
             SubmitRequest {
                 prompt_tokens: prompt_ids,
@@ -2069,12 +2077,12 @@ async fn chat_completions(
         )
         .await
         {
-            Ok(id) => {
+            Ok((id, guard)) => {
                 assigned_loop_id.store(id, Ordering::Release);
                 if overflowed.load(Ordering::Acquire) {
                     handle.cancel(id);
                 }
-                id
+                (id, guard)
             }
             Err(err) => return with_request_id(map_submit_error(err), &request_id),
         };
@@ -2090,11 +2098,6 @@ async fn chat_completions(
         let created = now_secs();
         let model = state.served_model_name.clone();
         let decoder = StreamDecoder::new(&state.tokenizer, stops);
-        let guard = CancelGuard {
-            handle: Some(handle.clone()),
-            request_id: loop_request_id,
-            armed: true,
-        };
         let initial_state = StreamState {
             rx,
             decoder,
@@ -2330,7 +2333,7 @@ async fn chat_completions(
     let sink: xe_scheduler::EventSink = Arc::new(move |event: LoopEvent| {
         let _ = tx.send(event);
     });
-    let loop_request_id = match submit_request_async(
+    let (loop_request_id, mut guard) = match submit_request_async(
         &handle,
         SubmitRequest {
             prompt_tokens: prompt_ids,
@@ -2345,7 +2348,7 @@ async fn chat_completions(
     )
     .await
     {
-        Ok(id) => id,
+        Ok(pair) => pair,
         Err(err) => return with_request_id(map_submit_error(err), &request_id),
     };
 
@@ -2360,11 +2363,6 @@ async fn chat_completions(
     let created = now_secs();
     let model = state.served_model_name.clone();
     let mut decoder = StreamDecoder::new(&state.tokenizer, stops);
-    let mut guard = CancelGuard {
-        handle: Some(handle.clone()),
-        request_id: loop_request_id,
-        armed: true,
-    };
     let enable_logprobs = request.logprobs.unwrap_or(false);
     let top_logprobs_requested = request.top_logprobs.is_some();
     let mut logprobs_content = Vec::new();
@@ -2670,10 +2668,15 @@ fn emit_stream_tool_events(
 async fn submit_request_async(
     handle: &ServeLoopHandle,
     request: SubmitRequest,
-) -> std::result::Result<u64, SubmitError> {
+) -> std::result::Result<(u64, CancelGuard), SubmitError> {
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let guard_handle = handle.clone();
     handle.submit_with_reply(request, move |res| {
-        let _ = reply_tx.send(res);
+        let guarded = res.map(|request_id| {
+            let guard = CancelGuard::new(guard_handle, request_id);
+            (request_id, guard)
+        });
+        let _ = reply_tx.send(guarded);
     })?;
     reply_rx
         .await

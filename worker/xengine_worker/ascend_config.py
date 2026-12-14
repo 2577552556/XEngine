@@ -172,10 +172,11 @@ class AscendRuntimeConfig:
     flash_offload_hot_pages: int = 0
     allow_synthetic_weights: bool = False
     observe_path: str = ""
-    graph_tiers: tuple[int, ...] = (256, 384, 512, 2048, 4096, 8192, 16384, 32768, 65536)
+    graph_tiers: tuple[int, ...] = (256, 512, 2048, 4096, 8192, 16384, 32768, 65536)
     no_aclnn: bool = False
     aot_ops_lib: str = ""
     p2p_bootstrap_mode: str = "auto"
+    scheduler_attention_dp_width: int = 0
 
     @classmethod
     def from_env(
@@ -226,6 +227,14 @@ class AscendRuntimeConfig:
         dp_size = _parse_int("XENGINE_ASCEND_DP_SIZE", 0, environ=env)
         if dp_size not in (0, 1, 2, 4):
             raise ValueError(f"XENGINE_ASCEND_DP_SIZE must be one of (0, 1, 2, 4) (got {dp_size})")
+        scheduler_attention_dp_width = _parse_int(
+            "XENGINE_SCHEDULER_ATTENTION_DP_WIDTH", 0, environ=env
+        )
+        if scheduler_attention_dp_width not in (0, 1, 2, 4):
+            raise ValueError(
+                "XENGINE_SCHEDULER_ATTENTION_DP_WIDTH must be one of (0, 1, 2, 4) "
+                f"(got {scheduler_attention_dp_width})"
+            )
         enable_mega_moe = _parse_flag(
             "XENGINE_ASCEND_MEGA_MOE",
             True,
@@ -292,12 +301,14 @@ class AscendRuntimeConfig:
         observe_path = env.get("XENGINE_ASCEND_OBSERVE_PATH", "").strip()
         graph_tiers = _parse_int_tuple(
             "XENGINE_ASCEND_GRAPH_TIERS",
-            (256, 384, 512, 2048, 4096, 8192, 16384, 32768, 65536),
+            (256, 512, 2048, 4096, 8192, 16384, 32768, 65536),
             environ=env,
         )
         no_aclnn = _parse_flag("XENGINE_ASCEND_NO_ACLNN", False, environ=env)
         aot_ops_lib = env.get("XENGINE_ASCEND_AOT_OPS_LIB", "").strip()
-        p2p_bootstrap_mode = env.get("XENGINE_ASCEND_P2P_BOOTSTRAP", "auto").strip().lower() or "auto"
+        p2p_bootstrap_mode = (
+            env.get("XENGINE_ASCEND_P2P_BOOTSTRAP", "auto").strip().lower() or "auto"
+        )
         if p2p_bootstrap_mode not in VALID_ASCEND_P2P_BOOTSTRAP_MODES:
             raise ValueError(
                 f"Unsupported XENGINE_ASCEND_P2P_BOOTSTRAP={p2p_bootstrap_mode!r}; "
@@ -337,6 +348,7 @@ class AscendRuntimeConfig:
             no_aclnn=no_aclnn,
             aot_ops_lib=aot_ops_lib,
             p2p_bootstrap_mode=p2p_bootstrap_mode,
+            scheduler_attention_dp_width=scheduler_attention_dp_width,
         )
 
     def format_log_fragment(self) -> str:
