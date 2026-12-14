@@ -3977,3 +3977,278 @@ def test_ascend_950pr_wave20_npu_bit_exact_kernels() -> None:
         assert torch.equal(g_tri, g_ref)
 
 
+def test_ascend_950pr_wave21_ep8_sp_moe_config_and_algebra_contract() -> None:
+    """Verify Wave 21 `enable_ep8_sp_moe` config parsing and `DP=2 x TP=4 + EP=8` SP-MoE algebra."""
+    import numpy as np
+
+    from xengine_worker.ascend_config import AscendRuntimeConfig
+
+    cfg_default = AscendRuntimeConfig.from_env({})
+    assert cfg_default.enable_ep8_sp_moe is True
+    assert cfg_default.ep8_sp_moe_min_rows == 32
+    assert "ascend_ep8_sp_moe=1@32" in cfg_default.format_log_fragment()
+
+    cfg_off = AscendRuntimeConfig.from_env({"XENGINE_ASCEND_EP8_SP_MOE": "0"})
+    assert cfg_off.enable_ep8_sp_moe is False
+    cfg_alias = AscendRuntimeConfig.from_env(
+        {
+            "XENGINE_ASCEND_CCU_EP8_SP_MOE": "false",
+            "XENGINE_ASCEND_EP8_SP_MOE_MIN_ROWS": "80",
+        }
+    )
+    assert cfg_alias.enable_ep8_sp_moe is False
+    assert cfg_alias.ep8_sp_moe_min_rows == 80
+
+    for bad_rows in ("8", "8192"):
+        with pytest.raises(ValueError, match="XENGINE_ASCEND_EP8_SP_MOE_MIN_ROWS"):
+            AscendRuntimeConfig.from_env({"XENGINE_ASCEND_EP8_SP_MOE_MIN_ROWS": bad_rows})
+
+    rng = np.random.default_rng(20261214)
+    dp_size, tp_size, world_size = 2, 4, 8
+    rows_per_dp, hidden, inter, num_experts, top_k = 16, 32, 24, 16, 3
+    m_chunk = rows_per_dp // tp_size
+    exp_per_rank = num_experts // world_size
+
+    x_dp = rng.standard_normal((dp_size, rows_per_dp, hidden)).astype(np.float64)
+    topk_ids_dp = rng.integers(0, num_experts, size=(dp_size, rows_per_dp, top_k))
+    topk_w_dp = rng.uniform(0.1, 1.0, size=(dp_size, rows_per_dp, top_k))
+    exp_w1 = rng.standard_normal((num_experts, hidden, inter)).astype(np.float64) * 0.2
+    exp_w2 = rng.standard_normal((num_experts, inter, hidden)).astype(np.float64) * 0.2
+    sh_w1 = rng.standard_normal((hidden, inter)).astype(np.float64) * 0.2
+    sh_w2 = rng.standard_normal((inter, hidden)).astype(np.float64) * 0.2
+
+    def _expert_slice_forward(
+        x_all: np.ndarray, ids_all: np.ndarray, w_all: np.ndarray, rank: int
+    ) -> np.ndarray:
+        e_lo = rank * exp_per_rank
+        e_hi = e_lo + exp_per_rank
+        out = np.zeros_like(x_all)
+        for r_i in range(x_all.shape[0]):
+            for k_i in range(top_k):
+                e_id = int(ids_all[r_i, k_i])
+                if e_lo <= e_id < e_hi:
+                    h = np.tanh(x_all[r_i] @ exp_w1[e_id])
+                    out[r_i] += w_all[r_i, k_i] * (h @ exp_w2[e_id])
+        return out
+
+    # Path 1 (Legacy): DP2_AG -> ExpertSlice -> DP2_RS + TP4-sharded Shared -> TP4_AR
+    x_dp_ag = x_dp.reshape(dp_size * rows_per_dp, hidden)
+    ids_dp_ag = topk_ids_dp.reshape(dp_size * rows_per_dp, top_k)
+    w_dp_ag = topk_w_dp.reshape(dp_size * rows_per_dp, top_k)
+    p1_rank_full: list[np.ndarray] = []
+    ipr = inter // tp_size
+    for dp_r in range(dp_size):
+        tp_partials: list[np.ndarray] = []
+        for tp_r in range(tp_size):
+            g_rank = dp_r * tp_size + tp_r
+            moe_all = _expert_slice_forward(x_dp_ag, ids_dp_ag, w_dp_ag, g_rank)
+            # DP2 ReduceScatter sums across identical tp_r peers (g_rank and peer_dp*4 + tp_r)
+            peer_rank = (1 - dp_r) * tp_size + tp_r
+            moe_peer = _expert_slice_forward(x_dp_ag, ids_dp_ag, w_dp_ag, peer_rank)
+            dp_lo = dp_r * rows_per_dp
+            moe_dp_rs = (moe_all + moe_peer)[dp_lo : dp_lo + rows_per_dp]
+            sh_tp = np.tanh(
+                x_dp[dp_r] @ sh_w1[:, tp_r * ipr : (tp_r + 1) * ipr]
+            ) @ sh_w2[tp_r * ipr : (tp_r + 1) * ipr, :]
+            tp_partials.append(moe_dp_rs + sh_tp)
+        tp_ar = sum(tp_partials)
+        for _ in range(tp_size):
+            p1_rank_full.append(tp_ar)
+
+    # Path 2 (Wave 21): SP4 shards -> EP8_AG -> ExpertSlice -> EP8_RS + unsharded Shared_SP
+    sp_x_shards: list[np.ndarray] = []
+    sp_id_shards: list[np.ndarray] = []
+    sp_w_shards: list[np.ndarray] = []
+    for dp_r in range(dp_size):
+        for tp_r in range(tp_size):
+            s_lo = tp_r * m_chunk
+            s_hi = s_lo + m_chunk
+            sp_x_shards.append(x_dp[dp_r, s_lo:s_hi])
+            sp_id_shards.append(topk_ids_dp[dp_r, s_lo:s_hi])
+            sp_w_shards.append(topk_w_dp[dp_r, s_lo:s_hi])
+    x_ep8_ag = np.concatenate(sp_x_shards, axis=0)
+    ids_ep8_ag = np.concatenate(sp_id_shards, axis=0)
+    w_ep8_ag = np.concatenate(sp_w_shards, axis=0)
+    ep8_partials = [
+        _expert_slice_forward(x_ep8_ag, ids_ep8_ag, w_ep8_ag, r) for r in range(world_size)
+    ]
+    ep8_sum_all = sum(ep8_partials)
+
+    for dp_r in range(dp_size):
+        for tp_r in range(tp_size):
+            g_rank = dp_r * tp_size + tp_r
+            moe_ep8_rs = ep8_sum_all[g_rank * m_chunk : (g_rank + 1) * m_chunk]
+            sh_sp = np.tanh(sp_x_shards[g_rank] @ sh_w1) @ sh_w2
+            p2_shard = moe_ep8_rs + sh_sp
+            p1_expected_shard = p1_rank_full[g_rank][tp_r * m_chunk : (tp_r + 1) * m_chunk]
+            assert np.allclose(p2_shard, p1_expected_shard, rtol=1e-12, atol=1e-12)
+
+    # Path 3 (2D Hierarchical SYS+UB P2P): DP2_AG -> TP4_AG -> ExpertSlice -> TP4_RS -> DP2_RS
+    dp2_ag_by_tp: list[np.ndarray] = []
+    dp2_ids_by_tp: list[np.ndarray] = []
+    dp2_w_by_tp: list[np.ndarray] = []
+    for tp_r in range(tp_size):
+        s_lo = tp_r * m_chunk
+        s_hi = s_lo + m_chunk
+        dp2_ag_by_tp.append(np.concatenate([x_dp[0, s_lo:s_hi], x_dp[1, s_lo:s_hi]], axis=0))
+        dp2_ids_by_tp.append(
+            np.concatenate([topk_ids_dp[0, s_lo:s_hi], topk_ids_dp[1, s_lo:s_hi]], axis=0)
+        )
+        dp2_w_by_tp.append(
+            np.concatenate([topk_w_dp[0, s_lo:s_hi], topk_w_dp[1, s_lo:s_hi]], axis=0)
+        )
+    x_2d_ag = np.concatenate(dp2_ag_by_tp, axis=0)
+    ids_2d_ag = np.concatenate(dp2_ids_by_tp, axis=0)
+    w_2d_ag = np.concatenate(dp2_w_by_tp, axis=0)
+    moe_2d_partials = [
+        _expert_slice_forward(x_2d_ag, ids_2d_ag, w_2d_ag, r) for r in range(world_size)
+    ]
+    dp2_rows = dp_size * m_chunk
+    for dp_r in range(dp_size):
+        for tp_r in range(tp_size):
+            g_rank = dp_r * tp_size + tp_r
+            # TP4 ReduceScatter within dp_r selects chunk tp_r of size (2 * m_chunk, hidden)
+            tp_rs_01 = sum(
+                moe_2d_partials[dp_r * tp_size + t][tp_r * dp2_rows : (tp_r + 1) * dp2_rows]
+                for t in range(tp_size)
+            )
+            peer_tp_rs_01 = sum(
+                moe_2d_partials[(1 - dp_r) * tp_size + t][
+                    tp_r * dp2_rows : (tp_r + 1) * dp2_rows
+                ]
+                for t in range(tp_size)
+            )
+            # DP2 ReduceScatter across dp={0,1} selects half dp_r of size (m_chunk, hidden)
+            moe_2d_slice = (tp_rs_01 + peer_tp_rs_01)[
+                dp_r * m_chunk : (dp_r + 1) * m_chunk
+            ]
+            sh_sp = np.tanh(sp_x_shards[g_rank] @ sh_w1) @ sh_w2
+            p3_shard = moe_2d_slice + sh_sp
+            p1_expected_shard = p1_rank_full[g_rank][tp_r * m_chunk : (tp_r + 1) * m_chunk]
+            assert np.allclose(p3_shard, p1_expected_shard, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU required")
+def test_ascend_950pr_wave21_npu_kernels() -> None:
+    """Verify Wave 21 Triton 950PR kernels (`mhc+sub2`, all-heads RoPE, 8h sink-softmax @ K=644)."""
+    import math
+
+    import torch
+
+    from xengine_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
+    from xengine_worker.kernels_ascend.triton_mhc import (
+        _inv_rope_64_inplace_kernel,
+        _rope_inplace_64_kernel,
+        is_triton_mhc_available,
+        triton_attn_sink_softmax_bf16,
+        triton_inv_rope_64_inplace,
+        triton_mhc_post_pre_rmsnorm_4stream,
+        triton_rope_inplace_64,
+    )
+
+    if not is_triton_mhc_available():
+        pytest.skip("Triton-Ascend unavailable")
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    torch.manual_seed(20261214)
+
+    # 1. Fused sub2_out inside 4-stream mHC post + pre + RMSNorm
+    hidden = 4096
+    norm_w = torch.randn((hidden,), dtype=torch.bfloat16, device=dev)
+    for rows in (16, 20, 40):
+        sub = torch.randn((rows, hidden), dtype=torch.bfloat16, device=dev) * 0.5
+        sub2 = torch.randn((rows, hidden), dtype=torch.bfloat16, device=dev) * 0.5
+        h_in = torch.randn((rows, 4, hidden), dtype=torch.bfloat16, device=dev)
+        post = torch.rand((rows, 4), dtype=torch.float32, device=dev)
+        comb = torch.rand((rows, 4, 4), dtype=torch.float32, device=dev) * 0.25
+        pre = torch.rand((rows, 4), dtype=torch.float32, device=dev) * 0.25
+
+        sub_sum = (sub + sub2).to(torch.bfloat16)
+        h_ref = torch.empty_like(h_in)
+        norm_ref = torch.empty_like(sub)
+        rstd_ref = torch.zeros((rows, 8), dtype=torch.float32, device=dev)
+        triton_mhc_post_pre_rmsnorm_4stream(
+            sub_sum,
+            h_in,
+            post,
+            comb,
+            pre,
+            norm_w,
+            h_ref,
+            norm_ref,
+            norm_eps=1e-6,
+            rstd_out=rstd_ref,
+            sub2_out=None,
+        )
+
+        h_got = torch.empty_like(h_in)
+        norm_got = torch.empty_like(sub)
+        rstd_got = torch.zeros((rows, 8), dtype=torch.float32, device=dev)
+        ascend_ops.mhc_post_pre_rmsnorm(
+            sub,
+            h_in,
+            post,
+            comb,
+            pre,
+            norm_w,
+            h_out=h_got,
+            normed_out=norm_got,
+            norm_eps=1e-6,
+            use_ascendc=False,
+            rstd_out=rstd_got,
+            sub2_out=sub2,
+        )
+        assert torch.equal(h_got, h_ref)
+        assert torch.equal(norm_got, norm_ref)
+        assert torch.equal(rstd_got[:, 0], rstd_ref[:, 0])
+
+    # 2. Persistent all-heads RoPE & Inv-RoPE bit-exactness
+    cs = torch.randn((1024, 64), dtype=torch.float32, device=dev)
+    for rows, n_heads, head_dim in ((25, 8, 128), (80, 16, 512), (160, 16, 512)):
+        pos = torch.randint(0, 900, (rows,), dtype=torch.int32, device=dev)
+        x_base = torch.randn((rows, n_heads, head_dim), dtype=torch.bfloat16, device=dev)
+
+        x_ref = x_base.clone()
+        _rope_inplace_64_kernel[(rows * n_heads,)](
+            x_ref, cs, pos, rows, n_heads, head_dim, n_heads * head_dim, head_dim, False
+        )
+        x_got = x_base.clone()
+        triton_rope_inplace_64(x_got, cs, pos, inverse=False)
+        assert torch.equal(x_got, x_ref)
+
+        inv_ref = x_base.clone()
+        _inv_rope_64_inplace_kernel[(rows * n_heads,)](
+            inv_ref, cs, pos, rows * n_heads, n_heads, head_dim
+        )
+        inv_got = x_base.clone()
+        triton_inv_rope_64_inplace(inv_got, cs, pos)
+        assert torch.equal(inv_got, inv_ref)
+
+    # 3. Persistent 8-head tiled sink-softmax (including K=644 -> k_pad=1024 UB safety!)
+    hq = 16
+    sm_scale = 1.0 / math.sqrt(512.0)
+    sink = torch.randn((hq,), dtype=torch.float32, device=dev) * 0.5
+    for b, w, k_seq in ((1, 5, 133), (16, 5, 260), (32, 5, 388), (16, 5, 644)):
+        scores = torch.randn((b, w * hq, k_seq), dtype=torch.bfloat16, device=dev) * 6.0
+        valid = torch.rand((b, w, k_seq), device=dev) > 0.2
+        valid[0, 0, :] = False
+
+        s_ref = scores.view(b, w, hq, k_seq).float() * sm_scale
+        s_ref = s_ref.masked_fill(~valid.unsqueeze(2), -1.0e30)
+        sk = sink.view(1, 1, hq, 1)
+        m = torch.maximum(s_ref.amax(dim=-1, keepdim=True), sk)
+        p_ref = torch.exp(s_ref - m)
+        p_ref = torch.where(valid.unsqueeze(2), p_ref, torch.zeros_like(p_ref))
+        denom = p_ref.sum(dim=-1, keepdim=True) + torch.exp(sk - m)
+        p_ref_bf16 = (p_ref / denom.clamp(min=1.0e-30)).to(torch.bfloat16).view(b, w * hq, k_seq)
+
+        p_got = scores.clone()
+        triton_attn_sink_softmax_bf16(p_got, valid, sink, sm_scale=sm_scale)
+        torch.npu.synchronize(dev)
+        max_diff = (p_got.float() - p_ref_bf16.float()).abs().max().item()
+        assert max_diff <= 1e-2, f"8h sink_softmax max_diff={max_diff} ({b},{w},{k_seq})"
+        assert (p_got[0, :hq, :] == 0).all()
+
+
+

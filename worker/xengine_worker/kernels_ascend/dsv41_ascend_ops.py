@@ -3988,7 +3988,14 @@ def mhc_post_pre_rmsnorm(
         )
     )
     if (
-        sub2_out is None
+        (
+            sub2_out is None
+            or (
+                sub2_out.dtype == torch.bfloat16
+                and sub2_out.shape == sub_out.shape
+                and sub2_out.is_contiguous()
+            )
+        )
         and qx_out is None
         and sx_out is None
         and sub_out.device.type == "npu"
@@ -4028,6 +4035,7 @@ def mhc_post_pre_rmsnorm(
                 eff_norm_out,
                 norm_eps=norm_eps,
                 rstd_out=rstd_out,
+                sub2_out=sub2_out,
             )
             return h_out, normed_out
     eff_sub = (
@@ -6086,13 +6094,19 @@ def dense_mxfp8_gemm(
     w_sf_t: torch.Tensor,
     *,
     out: torch.Tensor | None = None,
+    pre_x_fp8: torch.Tensor | None = None,
+    pre_x_sf: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Native Ascend 950 W8A8-MXFP8 dense GEMM (`[M, K] @ [K, N]` -> BF16)."""
     import torch_npu
 
-    x_fp8, x_sf = torch_npu.npu_dynamic_mx_quant(
-        x_bf16.contiguous(), dst_type=torch.float8_e4m3fn
-    )
+    if pre_x_fp8 is not None and pre_x_sf is not None:
+        x_fp8, x_sf = pre_x_fp8, pre_x_sf
+    else:
+        x_fp8, x_sf = torch_npu.npu_dynamic_mx_quant(
+            x_bf16 if x_bf16.is_contiguous() else x_bf16.contiguous(),
+            dst_type=torch.float8_e4m3fn,
+        )
     res = torch_npu.npu_quant_matmul(
         x_fp8,
         w_fp8_nz_t,

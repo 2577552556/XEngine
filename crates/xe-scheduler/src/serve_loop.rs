@@ -689,7 +689,45 @@ fn run_loop(
 
     loop {
         loop {
-            match rx.try_recv() {
+            let next_cmd = match rx.try_recv() {
+                Ok(cmd) => Ok(cmd),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    let can_coalesce = !draining
+                        && !shutting_down
+                        && online.published_ahead.is_none()
+                        && online.pre_staged.is_none()
+                        && pending_hot_reloads.is_empty()
+                        && pending_ep_updates.is_empty();
+                    let rem = if can_coalesce {
+                        idle_burst_coalesce_remaining(
+                            engine.coordinator.config().geometry.world_size,
+                            engine.max_prefill_coalesce_wait_ms,
+                            max_seqs,
+                            online.active.is_empty(),
+                            online.waiting.len(),
+                            online.waiting.front().map(|req| req.submit_time.elapsed()),
+                        )
+                    } else {
+                        None
+                    };
+                    match rem {
+                        Some(wait_dur) => match rx.recv_timeout(wait_dur) {
+                            Ok(cmd) => Ok(cmd),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                Err(std::sync::mpsc::TryRecvError::Empty)
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                Err(std::sync::mpsc::TryRecvError::Disconnected)
+                            }
+                        },
+                        None => Err(std::sync::mpsc::TryRecvError::Empty),
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err(std::sync::mpsc::TryRecvError::Disconnected)
+                }
+            };
+            match next_cmd {
                 Ok(LoopCommand::Submit(request, reply)) => {
                     let cur_state = EngineState::from_u8(state.load(Ordering::Acquire));
                     let result = if draining || shutting_down || cur_state != EngineState::Ready {
@@ -1930,6 +1968,30 @@ fn should_use_spec_mixed_step(gate: SpecMixedStepGate, waiting: &VecDeque<Pendin
     waiting.len() >= 2
         || waiting.len() >= free_slots
         || front.permit_time.elapsed().as_millis() >= u128::from(gate.max_prefill_coalesce_wait_ms)
+}
+
+const IDLE_MULTI_DP_BURST_COALESCE_CAP_US: u64 = 2_500;
+
+fn idle_burst_coalesce_remaining(
+    world_size: u32,
+    max_prefill_coalesce_wait_ms: u64,
+    max_seqs: usize,
+    active_empty: bool,
+    waiting_len: usize,
+    front_elapsed: Option<Duration>,
+) -> Option<Duration> {
+    if world_size < 8
+        || max_prefill_coalesce_wait_ms == 0
+        || !active_empty
+        || waiting_len == 0
+        || waiting_len >= max_seqs
+    {
+        return None;
+    }
+    let elapsed = front_elapsed?;
+    let cap = Duration::from_micros(IDLE_MULTI_DP_BURST_COALESCE_CAP_US)
+        .min(Duration::from_millis(max_prefill_coalesce_wait_ms));
+    cap.checked_sub(elapsed).filter(|d| !d.is_zero())
 }
 
 // ---------------------------------------------------------------------------
@@ -3450,5 +3512,41 @@ mod tests {
             },
             &q1
         ));
+    }
+
+    #[test]
+    fn idle_burst_coalesce_remaining_bounds_multi_dp_step1_window() {
+        assert_eq!(
+            idle_burst_coalesce_remaining(4, 25, 64, true, 1, Some(Duration::from_micros(100))),
+            None
+        );
+        assert_eq!(
+            idle_burst_coalesce_remaining(8, 0, 64, true, 1, Some(Duration::from_micros(100))),
+            None
+        );
+        assert_eq!(
+            idle_burst_coalesce_remaining(8, 25, 64, false, 1, Some(Duration::from_micros(100))),
+            None
+        );
+        assert_eq!(
+            idle_burst_coalesce_remaining(8, 25, 64, true, 0, None),
+            None
+        );
+        assert_eq!(
+            idle_burst_coalesce_remaining(8, 25, 64, true, 64, Some(Duration::from_micros(100))),
+            None
+        );
+        assert_eq!(
+            idle_burst_coalesce_remaining(8, 25, 64, true, 2, Some(Duration::from_micros(400))),
+            Some(Duration::from_micros(2_100))
+        );
+        assert_eq!(
+            idle_burst_coalesce_remaining(8, 1, 64, true, 1, Some(Duration::from_micros(400))),
+            Some(Duration::from_micros(600))
+        );
+        assert_eq!(
+            idle_burst_coalesce_remaining(8, 25, 64, true, 3, Some(Duration::from_micros(2_500))),
+            None
+        );
     }
 }

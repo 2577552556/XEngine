@@ -194,6 +194,7 @@ if _HAS_TRITON:
     @triton.jit
     def _mhc_post_pre_rmsnorm_4stream_1d_kernel(
         sub_ptr,
+        sub2_ptr,
         h_in_ptr,
         post_ptr,
         comb_ptr,
@@ -205,6 +206,7 @@ if _HAS_TRITON:
         n_rows,
         rstd_stride,
         has_rstd: tl.constexpr,
+        has_sub2: tl.constexpr,
         hidden: tl.constexpr,
         eps: tl.constexpr,
     ):
@@ -242,6 +244,7 @@ if _HAS_TRITON:
         c33 = tl.load(c_base + 15).to(tl.float32)
 
         s_base = sub_ptr + r * hidden
+        s2_base = sub2_ptr + r * hidden
         h_base = h_in_ptr + r * 4 * hidden
         ho_base = h_out_ptr + r * 4 * hidden
         sum_mix_sq = 0.0
@@ -250,6 +253,9 @@ if _HAS_TRITON:
         for d0 in tl.static_range(0, hidden, block_h):
             offs = d0 + tl.arange(0, block_h)
             s = tl.load(s_base + offs).to(tl.float32)
+            if has_sub2:
+                s2 = tl.load(s2_base + offs).to(tl.float32)
+                s = (s + s2).to(tl.bfloat16).to(tl.float32)
             h0 = tl.load(h_base + 0 * hidden + offs).to(tl.float32)
             h1 = tl.load(h_base + 1 * hidden + offs).to(tl.float32)
             h2 = tl.load(h_base + 2 * hidden + offs).to(tl.float32)
@@ -321,6 +327,41 @@ if _HAS_TRITON:
         y1 = x0 * sin_v + x1 * cos_v
         tl.store(x_base + pair * 2, y0.to(tl.bfloat16))
         tl.store(x_base + pair * 2 + 1, y1.to(tl.bfloat16))
+
+    @triton.jit
+    def _rope_inplace_64_allheads_kernel(
+        x_ptr,
+        cs_ptr,
+        pos_ptr,
+        n_rows,
+        n_progs: tl.constexpr,
+        n_heads: tl.constexpr,
+        head_dim: tl.constexpr,
+        stride_r: tl.constexpr,
+        stride_h: tl.constexpr,
+        inverse: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        pair = tl.arange(0, 32)
+        h_offs = tl.arange(0, n_heads)[:, None] * stride_h + (head_dim - 64)
+        p2 = pair[None, :] * 2
+        r = pid
+        while r < n_rows:
+            p = tl.load(pos_ptr + r).to(tl.int64)
+            p = tl.maximum(p, 0)
+            cs_base = cs_ptr + p * 64
+            cos_v = tl.load(cs_base + pair * 2).to(tl.float32)[None, :]
+            sin_v = tl.load(cs_base + pair * 2 + 1).to(tl.float32)[None, :]
+            if inverse:
+                sin_v = -sin_v
+            rb = x_ptr + r * stride_r + h_offs
+            x0 = tl.load(rb + p2).to(tl.float32)
+            x1 = tl.load(rb + p2 + 1).to(tl.float32)
+            y0 = (x0 * cos_v - x1 * sin_v).to(tl.bfloat16)
+            y1 = (x0 * sin_v + x1 * cos_v).to(tl.bfloat16)
+            tl.store(rb + p2, y0)
+            tl.store(rb + p2 + 1, y1)
+            r += n_progs
 
     @triton.jit
     def _moe_unpermute_ep_kernel(
@@ -659,6 +700,44 @@ if _HAS_TRITON:
         denom = tl.sum(exp_s, axis=0) + tl.exp(sink_val - row_max)
         probs = (exp_s * (1.0 / tl.maximum(denom, 1.0e-30))).to(tl.bfloat16)
         tl.store(out_ptr + r * k_seq + offs_k, probs, mask=k_in)
+
+    @triton.jit
+    def _attn_sink_softmax_8h_bf16_kernel(
+        scores_ptr,
+        valid_ptr,
+        sink_ptr,
+        out_ptr,
+        n_tiles,
+        n_progs: tl.constexpr,
+        tiles_per_bw: tl.constexpr,
+        k_seq,
+        k_pad: tl.constexpr,
+        sm_scale,
+    ):
+        pid = tl.program_id(0)
+        offs_k = tl.arange(0, k_pad)
+        k_in = offs_k < k_seq
+        h_local = tl.arange(0, 8)
+        t = pid
+        while t < n_tiles:
+            bw = t // tiles_per_bw
+            hb = (t - bw * tiles_per_bw) * 8
+            h_idx = hb + h_local
+            v_i8 = tl.load(valid_ptr + bw * k_seq + offs_k, mask=k_in, other=0)
+            is_val = (k_in & (v_i8 != 0))[None, :]
+            row_ptrs = (bw * (tiles_per_bw * 8) + h_idx[:, None]) * k_seq + offs_k[None, :]
+            s = (
+                tl.load(scores_ptr + row_ptrs, mask=k_in[None, :], other=0.0).to(tl.float32)
+                * sm_scale
+            )
+            s_masked = tl.where(is_val, s, -1.0e30)
+            sink_v = tl.load(sink_ptr + h_idx).to(tl.float32)[:, None]
+            row_max = tl.maximum(tl.max(s_masked, axis=1)[:, None], sink_v)
+            exp_s = tl.where(is_val, tl.exp(s_masked - row_max), 0.0)
+            denom = tl.sum(exp_s, axis=1)[:, None] + tl.exp(sink_v - row_max)
+            probs = (exp_s * (1.0 / tl.maximum(denom, 1.0e-30))).to(tl.bfloat16)
+            tl.store(out_ptr + row_ptrs, probs, mask=k_in[None, :])
+            t += n_progs
 
     @triton.jit
     def _inv_rope_64_inplace_kernel(
@@ -1024,15 +1103,19 @@ def triton_mhc_post_pre_rmsnorm_4stream(
     *,
     norm_eps: float = 1.0e-20,
     rstd_out: torch.Tensor | None = None,
+    sub2_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Launch fused 1D-grid 4-stream mHC post-residual + pre-mix + RMSNorm on NPU."""
+    """Launch fused 1D-grid 4-stream mHC post-residual (+ optional `sub2_out`) + pre-mix + RMSNorm."""
     rows = int(sub_out.shape[0])
     hidden = int(sub_out.shape[1])
     has_rstd = rstd_out is not None
     rstd_arg = rstd_out if rstd_out is not None else normed_out
     rstd_stride = int(rstd_out.stride(0)) if rstd_out is not None else 1
+    has_sub2 = sub2_out is not None
+    sub2_arg = sub2_out if sub2_out is not None else sub_out
     _mhc_post_pre_rmsnorm_4stream_1d_kernel[(rows,)](
         sub_out,
+        sub2_arg,
         h_in,
         post_mix,
         comb_mix,
@@ -1044,6 +1127,7 @@ def triton_mhc_post_pre_rmsnorm_4stream(
         rows,
         rstd_stride,
         has_rstd,
+        has_sub2,
         hidden,
         float(norm_eps),
     )
@@ -1061,6 +1145,29 @@ def triton_rope_inplace_64(
     rows = int(x.shape[0])
     n_heads = int(x.shape[1])
     head_dim = int(x.shape[2])
+    stride_r = int(x.stride(0))
+    stride_h = int(x.stride(1))
+    if (
+        rows >= 1
+        and n_heads in (8, 16, 32)
+        and head_dim in (128, 256, 512)
+        and stride_h == head_dim
+        and stride_r == n_heads * head_dim
+    ):
+        n_progs = min(rows, 56)
+        _rope_inplace_64_allheads_kernel[(n_progs,)](
+            x,
+            cos_sin,
+            positions_i32,
+            rows,
+            n_progs,
+            n_heads,
+            head_dim,
+            stride_r,
+            stride_h,
+            bool(inverse),
+        )
+        return x
     _rope_inplace_64_kernel[(rows * n_heads,)](
         x,
         cos_sin,
@@ -1068,8 +1175,8 @@ def triton_rope_inplace_64(
         rows,
         n_heads,
         head_dim,
-        int(x.stride(0)),
-        int(x.stride(1)),
+        stride_r,
+        stride_h,
         bool(inverse),
     )
     return x
@@ -1363,10 +1470,28 @@ def triton_attn_sink_softmax_bf16(
     n_rows = num_seqs * wh
     k_pad = 1 << (max(k_seq, 1) - 1).bit_length()
     valid_i8 = valid_3d.contiguous().view(torch.int8)
+    sink_c = attn_sink.contiguous()
+    if n_rows >= 8 and n_heads > 0 and (n_heads % 8) == 0 and k_pad <= 1024:
+        tiles_per_bw = n_heads // 8
+        n_tiles = n_rows // 8
+        n_progs = min(n_tiles, 56)
+        _attn_sink_softmax_8h_bf16_kernel[(n_progs,)](
+            scores_bf16,
+            valid_i8,
+            sink_c,
+            scores_bf16,
+            n_tiles,
+            n_progs,
+            tiles_per_bw,
+            k_seq,
+            k_pad,
+            float(sm_scale),
+        )
+        return scores_bf16
     _attn_sink_softmax_bf16_kernel[(n_rows,)](
         scores_bf16,
         valid_i8,
-        attn_sink.contiguous(),
+        sink_c,
         scores_bf16,
         n_rows,
         n_heads,
@@ -1384,6 +1509,26 @@ def triton_inv_rope_64_inplace(
 ) -> torch.Tensor:
     """In-place fused Triton-Ascend inverse RoPE-64 on the trailing 64 dims of `out`."""
     rows, n_heads, dim = int(out.shape[0]), int(out.shape[1]), int(out.shape[2])
+    if (
+        rows >= 1
+        and n_heads in (8, 16, 32)
+        and dim in (128, 256, 512)
+        and out.is_contiguous()
+    ):
+        n_progs = min(rows, 56)
+        _rope_inplace_64_allheads_kernel[(n_progs,)](
+            out,
+            cos_sin,
+            positions_i32,
+            rows,
+            n_progs,
+            n_heads,
+            dim,
+            n_heads * dim,
+            dim,
+            True,
+        )
+        return out
     n_rh = rows * n_heads
     _inv_rope_64_inplace_kernel[(n_rh,)](
         out,
