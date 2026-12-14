@@ -14,15 +14,15 @@ Architecture (`Qwen3_5ForConditionalGeneration`):
 - CUDA-Graph-safe `PpuIcnCollectives` (`ICNLink` P2P IPC + `PCCL` hybrid) for TP=2/4 and local
   no-op collectives for TP=1.
 - Automatic Prefix Caching (APC) for both paged KV cache and GDN recurrent checkpoints.
-- Bounded policy knobs via `ZSTEP_SAIL_POLICY_PATH` for Evolith measurement-first optimization.
+- Bounded policy knobs via `XENGINE_SAIL_POLICY_PATH` for Evolith measurement-first optimization.
 """
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from datetime import timedelta
 import json
-import math
 import os
 from pathlib import Path
 from typing import Any
@@ -47,12 +47,10 @@ from xengine_worker.kernels_sail.qwen35_dense_ops import (
 )
 from xengine_worker.kernels_sail.qwen4_exp_ops import (
     group_zero_centered_rmsnorm,
-    qwen4_attn_prologue,
     qwen4_batch_rollback_states,
     qwen4_linear_attn_decode,
     qwen4_linear_attn_prefill_varlen,
     qwen4_local_gumbel_top2,
-    qwen4_paged_gqa_decode_gated,
     qwen4_paged_gqa_prefill_varlen_gated,
 )
 from xengine_worker.models._deepseek_v41_common import stage_and_sample_stochastic_logits
@@ -211,7 +209,7 @@ def _build_rope_cos_sin(
 
 
 def _load_qwen35_policy(runtime_config: WorkerRuntimeConfig) -> dict[str, Any]:
-    raw_path = os.environ.get("ZSTEP_SAIL_POLICY_PATH", "").strip()
+    raw_path = runtime_config.sail_policy_path.strip()
     if not raw_path:
         return {}
     p = Path(raw_path)
@@ -293,7 +291,7 @@ class Qwen35DenseSailStepRunner:
             if self.rank != 0:
                 get_sail_ops_extension()
 
-        # Policy knobs (Evolith-tunable via ZSTEP_SAIL_POLICY_PATH)
+        # Policy knobs (Evolith-tunable via XENGINE_SAIL_POLICY_PATH)
         self.policy = _load_qwen35_policy(self.runtime_config)
         self.mlp_swiglu_backend: str = str(self.policy.get("mlp_swiglu_backend", "triton_fused"))
         self.rmsnorm_backend: str = str(self.policy.get("rmsnorm_backend", "fused_residual"))
@@ -1486,7 +1484,5 @@ class Qwen35DenseSailStepRunner:
         if self.icn_comm is not None:
             self.icn_comm.close()
         if self.exchange_group is not None and dist.is_initialized():
-            try:
+            with contextlib.suppress(Exception):
                 dist.destroy_process_group()
-            except Exception:
-                pass

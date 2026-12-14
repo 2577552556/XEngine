@@ -389,9 +389,7 @@ impl Tokenizer {
 
     /// Infer the chat template format when `--tokenizer-mode auto` is active.
     pub fn default_template_format(&self) -> ChatTemplateFormat {
-        if self.is_qwen4
-            || matches!(self.model_type.as_deref(), Some("qwen3_5" | "qwen3_5_text"))
-        {
+        if self.is_qwen4 || matches!(self.model_type.as_deref(), Some("qwen3_5" | "qwen3_5_text")) {
             return ChatTemplateFormat::Qwen4;
         }
         if self
