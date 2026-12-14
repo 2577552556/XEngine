@@ -4155,6 +4155,46 @@ def _gather_kv_rows_bf16(
     return kv_2d.index_select(0, idx_i64)
 
 
+def _compact_fp8_kv_for_sfa(
+    kv_arena: torch.Tensor,
+    kv_arena_scale: torch.Tensor,
+    topk_idxs: torch.Tensor,
+    *,
+    kv_gather_buf: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compact active 64-slot FP8 KV blocks into BF16 `TND` `[U*64, 1, D]` and remap `topk_idxs`.
+
+    Enables gather-free hardware AICube `torch_npu.npu_sparse_flash_attention` on `float8_e4m3fn`
+    paged KV arenas during `>= 1024`-row eager prefill chunks while dequantizing only the
+    `U <= ~550` referenced 64-slot blocks (`<= 35,200` rows, fitting inside static `kv_gather_buf`).
+    """
+    total_slots = int(kv_arena.shape[0])
+    dim = int(kv_arena.shape[-1])
+    rows, max_topk = int(topk_idxs.shape[0]), int(topk_idxs.shape[1])
+    n_blks = (total_slots + 63) // 64
+    blk_flat = (topk_idxs >> 6).reshape(-1).to(torch.int64)
+    used = torch.zeros((n_blks,), dtype=torch.int32, device=topk_idxs.device)
+    used.index_fill_(0, blk_flat, 1)
+    uniq_blks = torch.nonzero(used).reshape(-1)
+    u_cnt = int(uniq_blks.numel())
+    if u_cnt == 0:
+        empty_kv = torch.zeros((64, 1, dim), dtype=torch.bfloat16, device=topk_idxs.device)
+        return empty_kv, (topk_idxs & 63).contiguous()
+    remap = torch.cumsum(used, dim=0, dtype=torch.int32) - 1
+    remapped_blk = remap.index_select(0, blk_flat).view(rows, max_topk)
+    remapped_topk = ((remapped_blk << 6) | (topk_idxs & 63)).contiguous()
+    offs_64 = torch.arange(64, dtype=torch.int64, device=topk_idxs.device)
+    slot_ids = (uniq_blks[:, None] * 64 + offs_64[None, :]).reshape(-1).clamp(max=total_slots - 1)
+    kv_flat = _gather_kv_rows_bf16(
+        kv_arena,
+        slot_ids,
+        kv_gather_buf=kv_gather_buf,
+        kv_arena_scale=kv_arena_scale,
+        out_dtype=torch.bfloat16,
+    )
+    return kv_flat.view(u_cnt * 64, 1, dim), remapped_topk
+
+
 def _sparse_mla_eager_npu(
     q: torch.Tensor,
     kv_arena: torch.Tensor,
@@ -4176,6 +4216,7 @@ def _sparse_mla_eager_npu(
     rows, hq, dim = q.shape
     max_topk = topk_idxs.shape[1]
     kv_2d = kv_arena.view(-1, dim)
+    is_fp8_kv = hasattr(torch, "float8_e4m3fn") and kv_arena.dtype == torch.float8_e4m3fn
 
     # Gather-free native CANN 9.2+ `npu_sparse_flash_attention` fast path on Ascend 950PR
     # for full eager prefill chunks (`rows >= 1024` and multiple of 512, avoiding per-shape
@@ -4188,20 +4229,29 @@ def _sparse_mla_eager_npu(
         and dim == 512
         and q.dtype == torch.bfloat16
         and out.dtype == torch.bfloat16
-        and kv_arena.dtype == torch.bfloat16
+        and (kv_arena.dtype == torch.bfloat16 or (is_fp8_kv and kv_arena_scale is not None))
         and _detect_soc_version().startswith("Ascend950")
     ):
         import torch_npu
 
         if hasattr(torch_npu, "npu_sparse_flash_attention"):
-            kv_tnd = kv_2d.unsqueeze(1)
+            if is_fp8_kv and kv_arena_scale is not None:
+                kv_tnd, sfa_topk = _compact_fp8_kv_for_sfa(
+                    kv_arena,
+                    kv_arena_scale,
+                    topk_idxs,
+                    kv_gather_buf=kv_gather_buf,
+                )
+            else:
+                kv_tnd = kv_2d.unsqueeze(1)
+                sfa_topk = topk_idxs.contiguous()
             act_q = torch.tensor([rows], dtype=torch.int32, device=q.device)
             act_kv = torch.tensor([int(kv_tnd.shape[0])], dtype=torch.int32, device=q.device)
             sfa_out, s_max, s_sum = torch_npu.npu_sparse_flash_attention(
                 query=q.contiguous(),
                 key=kv_tnd,
                 value=kv_tnd,
-                sparse_indices=topk_idxs.contiguous().unsqueeze(1),
+                sparse_indices=sfa_topk.unsqueeze(1),
                 scale_value=sm_scale,
                 sparse_block_size=1,
                 actual_seq_lengths_query=act_q,
@@ -4236,12 +4286,12 @@ def _sparse_mla_eager_npu(
             out.copy_((sfa_out.float() * sink_scale.unsqueeze(-1)).to(q.dtype))
             return out, False
 
-    # Cap peak temporary KV gather memory during large eager prefills (e.g., rows=1024, K=640
-    # would otherwise allocate 671 MiB). Chunking rows by 256 caps peak gather to <= 160 MiB.
-    if q.device.type == "npu" and rows > 256 and rows * max_topk > 163840:
+    # Cap peak temporary KV gather memory during eager prefill tail chunks to <= 81,920 rows
+    # (`128 * 640`), fitting inside static `_mla_gather_kv_buf` and hitting the BMM+Triton path.
+    if q.device.type == "npu" and rows > 128 and rows * max_topk > 81920:
         all_inv_done = True
-        for r0 in range(0, rows, 256):
-            r1 = min(rows, r0 + 256)
+        for r0 in range(0, rows, 128):
+            r1 = min(rows, r0 + 128)
             _, done_c = _sparse_mla_eager_npu(
                 q[r0:r1],
                 kv_arena,
@@ -4266,11 +4316,10 @@ def _sparse_mla_eager_npu(
         import torch_npu
 
         ext = get_ascend_ops_extension()
-        is_fp8_kv = hasattr(torch, "float8_e4m3fn") and kv_arena.dtype == torch.float8_e4m3fn
         if (
             ext is None
             and _detect_soc_version().startswith("Ascend950")
-            and 1 <= rows <= 64
+            and 1 <= rows <= 128
             and 0 < max_topk <= 768
             and dim == 512
             and q.dtype == torch.bfloat16
@@ -4716,7 +4765,7 @@ def sparse_mla_seq_shared_npu(
         (ext is None or not ext.has_attn_sink_softmax_bf16())
         and _detect_soc_version().startswith("Ascend950")
         and num_seqs >= 1
-        and width <= 8
+        and 1 <= width <= 256
         and 0 < k_seq <= 768
         and dim == 512
         and q.device.type == "npu"

@@ -320,7 +320,7 @@ class WorkerRuntimeConfig:
     ascend_flash_offload_hot_pages: int = 0
     ascend_allow_synthetic_weights: bool = False
     ascend_observe_path: str = ""
-    ascend_graph_tiers: tuple[int, ...] = (256, 512, 2048, 4096, 8192, 16384, 32768, 65536)
+    ascend_graph_tiers: tuple[int, ...] = (256, 384, 512, 2048, 4096, 8192, 16384, 32768, 65536)
     ascend_no_aclnn: bool = False
     ascend_aot_ops_lib: str = ""
     ascend_p2p_bootstrap_mode: str = "auto"
@@ -347,30 +347,22 @@ class WorkerRuntimeConfig:
             raise ValueError("XENGINE_NUM_SPEC_TOKENS must be in 1..=7")
         if spec_method == "none" and not 0 <= num_spec_tokens <= 7:
             raise ValueError("XENGINE_NUM_SPEC_TOKENS must be in 0..=7")
-        spec_high_batch_threshold = env_int(
-            "XENGINE_SPEC_HIGH_BATCH_THRESHOLD", 0, environ=env
-        )
+        spec_high_batch_threshold = env_int("XENGINE_SPEC_HIGH_BATCH_THRESHOLD", 0, environ=env)
         if spec_high_batch_threshold < 0:
             raise ValueError(
-                "XENGINE_SPEC_HIGH_BATCH_THRESHOLD must be >= 0 "
-                f"(got {spec_high_batch_threshold})"
+                f"XENGINE_SPEC_HIGH_BATCH_THRESHOLD must be >= 0 (got {spec_high_batch_threshold})"
             )
-        spec_high_batch_tokens = env_int(
-            "XENGINE_SPEC_HIGH_BATCH_TOKENS", 0, environ=env
-        )
+        spec_high_batch_tokens = env_int("XENGINE_SPEC_HIGH_BATCH_TOKENS", 0, environ=env)
         if not 0 <= spec_high_batch_tokens <= 7:
             raise ValueError(
-                "XENGINE_SPEC_HIGH_BATCH_TOKENS must be in 0..=7 "
-                f"(got {spec_high_batch_tokens})"
+                f"XENGINE_SPEC_HIGH_BATCH_TOKENS must be in 0..=7 (got {spec_high_batch_tokens})"
             )
 
         max_model_len = env_int("XENGINE_MAX_MODEL_LEN", 32768, environ=env)
         if max_model_len <= 0:
             raise ValueError(f"XENGINE_MAX_MODEL_LEN must be > 0 (got {max_model_len})")
 
-        num_recurrent_checkpoints = env_int(
-            "XENGINE_NUM_RECURRENT_CHECKPOINTS", 0, environ=env
-        )
+        num_recurrent_checkpoints = env_int("XENGINE_NUM_RECURRENT_CHECKPOINTS", 0, environ=env)
         if not 0 <= num_recurrent_checkpoints <= 255:
             raise ValueError(
                 "XENGINE_NUM_RECURRENT_CHECKPOINTS must be in 0..=255 "
@@ -381,9 +373,7 @@ class WorkerRuntimeConfig:
         if dram_kv_blocks < 0:
             raise ValueError(f"XENGINE_DRAM_KV_BLOCKS must be >= 0 (got {dram_kv_blocks})")
         dram_skip_swa = env_flag("XENGINE_DRAM_SKIP_SWA", default=True, environ=env)
-        kv_dram_codec = (
-            env.get("XENGINE_KV_DRAM_CODEC", "none").strip().lower() or "none"
-        )
+        kv_dram_codec = env.get("XENGINE_KV_DRAM_CODEC", "none").strip().lower() or "none"
         if kv_dram_codec not in VALID_KV_DRAM_CODECS:
             raise ValueError(
                 f"Unsupported XENGINE_KV_DRAM_CODEC={kv_dram_codec!r}; "
@@ -396,9 +386,7 @@ class WorkerRuntimeConfig:
         enable_driver_batch_memcpy = env_flag(
             "XENGINE_ENABLE_DRIVER_BATCH_MEMCPY", default=True, environ=env
         )
-        enable_vmm_peer_arena = env_flag(
-            "XENGINE_ENABLE_VMM_PEER_ARENA", default=False, environ=env
-        )
+        enable_vmm_peer_arena = env_flag("XENGINE_ENABLE_VMM_PEER_ARENA", default=False, environ=env)
         prefill_runahead_depth = env_int("XENGINE_PREFILL_RUNAHEAD_DEPTH", 2, environ=env)
         if prefill_runahead_depth < 0:
             raise ValueError(
@@ -416,57 +404,38 @@ class WorkerRuntimeConfig:
         )
         if p2p_min_pxb_bi_gbps < 0.0:
             raise ValueError(
-                "XENGINE_P2P_MIN_PXB_BI_GBPS must be >= 0.0 "
-                f"(got {p2p_min_pxb_bi_gbps})"
+                f"XENGINE_P2P_MIN_PXB_BI_GBPS must be >= 0.0 (got {p2p_min_pxb_bi_gbps})"
             )
 
         shm_max_ar_numel = env_optional_int("XENGINE_SHM_MAX_AR_NUMEL", environ=env)
         if shm_max_ar_numel is not None and shm_max_ar_numel < 0:
-            raise ValueError(
-                f"XENGINE_SHM_MAX_AR_NUMEL must be >= 0 (got {shm_max_ar_numel})"
-            )
+            raise ValueError(f"XENGINE_SHM_MAX_AR_NUMEL must be >= 0 (got {shm_max_ar_numel})")
         shm_max_ag_numel = env_optional_int("XENGINE_SHM_MAX_AG_NUMEL", environ=env)
         if shm_max_ag_numel is not None and shm_max_ag_numel < 0:
-            raise ValueError(
-                f"XENGINE_SHM_MAX_AG_NUMEL must be >= 0 (got {shm_max_ag_numel})"
-            )
+            raise ValueError(f"XENGINE_SHM_MAX_AG_NUMEL must be >= 0 (got {shm_max_ag_numel})")
 
-        pipeline_parallel_size = env_int(
-            "XENGINE_PIPELINE_PARALLEL_SIZE", 1, environ=env
-        )
+        pipeline_parallel_size = env_int("XENGINE_PIPELINE_PARALLEL_SIZE", 1, environ=env)
         if pipeline_parallel_size not in (1, 2):
             raise ValueError(
-                "XENGINE_PIPELINE_PARALLEL_SIZE must be 1 or 2 "
-                f"(got {pipeline_parallel_size})"
+                f"XENGINE_PIPELINE_PARALLEL_SIZE must be 1 or 2 (got {pipeline_parallel_size})"
             )
-        pp_prefill_microbatches = env_int(
-            "XENGINE_PP_PREFILL_MICROBATCHES", 4, environ=env
-        )
+        pp_prefill_microbatches = env_int("XENGINE_PP_PREFILL_MICROBATCHES", 4, environ=env)
         if pp_prefill_microbatches < 1:
             raise ValueError(
-                "XENGINE_PP_PREFILL_MICROBATCHES must be >= 1 "
-                f"(got {pp_prefill_microbatches})"
+                f"XENGINE_PP_PREFILL_MICROBATCHES must be >= 1 (got {pp_prefill_microbatches})"
             )
         pp_engram_gpu_layers = env_int("XENGINE_PP_ENGRAM_GPU_LAYERS", 1, environ=env)
         if pp_engram_gpu_layers < 0:
             raise ValueError(
-                "XENGINE_PP_ENGRAM_GPU_LAYERS must be >= 0 "
-                f"(got {pp_engram_gpu_layers})"
+                f"XENGINE_PP_ENGRAM_GPU_LAYERS must be >= 0 (got {pp_engram_gpu_layers})"
             )
-        engram_gpu_layers = env_int(
-            "XENGINE_ENGRAM_GPU_LAYERS", pp_engram_gpu_layers, environ=env
-        )
+        engram_gpu_layers = env_int("XENGINE_ENGRAM_GPU_LAYERS", pp_engram_gpu_layers, environ=env)
         if engram_gpu_layers < 0:
-            raise ValueError(
-                f"XENGINE_ENGRAM_GPU_LAYERS must be >= 0 (got {engram_gpu_layers})"
-            )
-        dspark_conf_threshold = env_float(
-            "XENGINE_DSPARK_CONF_THRESHOLD", 0.0, environ=env
-        )
+            raise ValueError(f"XENGINE_ENGRAM_GPU_LAYERS must be >= 0 (got {engram_gpu_layers})")
+        dspark_conf_threshold = env_float("XENGINE_DSPARK_CONF_THRESHOLD", 0.0, environ=env)
         if not 0.0 <= dspark_conf_threshold < 1.0:
             raise ValueError(
-                "XENGINE_DSPARK_CONF_THRESHOLD must be in [0.0, 1.0) "
-                f"(got {dspark_conf_threshold})"
+                f"XENGINE_DSPARK_CONF_THRESHOLD must be in [0.0, 1.0) (got {dspark_conf_threshold})"
             )
 
         backend = env.get("XENGINE_BACKEND", "auto").strip().lower() or "auto"
@@ -477,9 +446,7 @@ class WorkerRuntimeConfig:
             )
         exec_audit_path = env.get("XENGINE_EXEC_AUDIT_PATH", "").strip()
         step_trace_path = env.get("XENGINE_STEP_TRACE_PATH", "").strip()
-        policy_strict_source = env_flag(
-            "XENGINE_POLICY_STRICT_SOURCE", default=True, environ=env
-        )
+        policy_strict_source = env_flag("XENGINE_POLICY_STRICT_SOURCE", default=True, environ=env)
         sm120 = Sm120RuntimeConfig.from_env(
             env,
             current_env=current_env,
@@ -492,28 +459,21 @@ class WorkerRuntimeConfig:
         )
         ascend = AscendRuntimeConfig.from_env(env)
 
-        qwen4_mtp_max_batch_size = env_int(
-            "XENGINE_QWEN4_MTP_MAX_BATCH_SIZE", 0, environ=env
-        )
+        qwen4_mtp_max_batch_size = env_int("XENGINE_QWEN4_MTP_MAX_BATCH_SIZE", 0, environ=env)
         if qwen4_mtp_max_batch_size < 0:
             raise ValueError(
                 f"XENGINE_QWEN4_MTP_MAX_BATCH_SIZE must be >= 0 (got {qwen4_mtp_max_batch_size})"
             )
-        ep_placement_scope = (
-            env.get("XENGINE_EP_PLACEMENT_SCOPE", "group").strip().lower() or "group"
-        )
+        ep_placement_scope = env.get("XENGINE_EP_PLACEMENT_SCOPE", "group").strip().lower() or "group"
         if ep_placement_scope not in VALID_EP_PLACEMENT_SCOPES:
             raise ValueError(
                 f"Unsupported XENGINE_EP_PLACEMENT_SCOPE={ep_placement_scope!r}; "
                 f"expected one of {sorted(VALID_EP_PLACEMENT_SCOPES)}"
             )
-        ep_active_extra_replicas = env_int(
-            "XENGINE_EP_ACTIVE_EXTRA_REPLICAS", 0, environ=env
-        )
+        ep_active_extra_replicas = env_int("XENGINE_EP_ACTIVE_EXTRA_REPLICAS", 0, environ=env)
         if ep_active_extra_replicas < 0:
             raise ValueError(
-                "XENGINE_EP_ACTIVE_EXTRA_REPLICAS must be >= 0 "
-                f"(got {ep_active_extra_replicas})"
+                f"XENGINE_EP_ACTIVE_EXTRA_REPLICAS must be >= 0 (got {ep_active_extra_replicas})"
             )
 
         return cls(
@@ -534,18 +494,14 @@ class WorkerRuntimeConfig:
             disable_verify_graphs=env_flag(
                 "XENGINE_DISABLE_VERIFY_GRAPHS", default=False, environ=env
             ),
-            disable_draft_graphs=env_flag(
-                "XENGINE_DISABLE_DRAFT_GRAPHS", default=False, environ=env
-            ),
+            disable_draft_graphs=env_flag("XENGINE_DISABLE_DRAFT_GRAPHS", default=False, environ=env),
             enable_fused_spec_graph=env_flag(
                 "XENGINE_ENABLE_FUSED_SPEC_GRAPH", default=True, environ=env
             ),
             dspark_conf_threshold=dspark_conf_threshold,
             p2p_mode=p2p_mode,
             p2p_min_pxb_bi_gbps=p2p_min_pxb_bi_gbps,
-            shm_enable_pxb_p2p=env_flag(
-                "XENGINE_SHM_ENABLE_PXB_P2P", default=True, environ=env
-            ),
+            shm_enable_pxb_p2p=env_flag("XENGINE_SHM_ENABLE_PXB_P2P", default=True, environ=env),
             shm_pxb_bfp_mode=parse_pxb_bfp_mode(env),
             shm_max_ar_numel=shm_max_ar_numel,
             shm_max_ag_numel=shm_max_ag_numel,
@@ -617,9 +573,7 @@ class WorkerRuntimeConfig:
             hy4_engram_host_offload=env_flag(
                 "XENGINE_HY4_ENGRAM_HOST_OFFLOAD", default=True, environ=env
             ),
-            hy4_enable_fused_ihc=env_flag(
-                "XENGINE_HY4_ENABLE_FUSED_IHC", default=True, environ=env
-            ),
+            hy4_enable_fused_ihc=env_flag("XENGINE_HY4_ENABLE_FUSED_IHC", default=True, environ=env),
             shared_l2_backend=env.get("XENGINE_SHARED_L2_BACKEND", "").strip().lower(),
             shared_l2_master=env.get("XENGINE_SHARED_L2_MASTER", "").strip(),
             shared_l2_metadata_server=env.get("XENGINE_SHARED_L2_METADATA_SERVER", "").strip(),
@@ -633,9 +587,7 @@ class WorkerRuntimeConfig:
             shared_l2_model_key=(
                 env.get("XENGINE_SHARED_L2_MODEL_KEY", "default").strip() or "default"
             ),
-            shared_l2_min_pull_tokens=env_int(
-                "XENGINE_SHARED_L2_MIN_PULL_TOKENS", 512, environ=env
-            ),
+            shared_l2_min_pull_tokens=env_int("XENGINE_SHARED_L2_MIN_PULL_TOKENS", 512, environ=env),
             exec_audit_path=exec_audit_path,
             step_trace_path=step_trace_path,
             policy_strict_source=policy_strict_source,

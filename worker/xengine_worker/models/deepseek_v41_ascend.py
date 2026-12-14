@@ -5199,8 +5199,8 @@ class DeepSeekV41AscendStepRunner:
                 torch.Tensor | None,
                 torch.Tensor | None,
                 torch.Tensor,
-                torch.Tensor,
-                torch.Tensor,
+                torch.Tensor | None,
+                torch.Tensor | None,
             ],
         ] = {}
         seq_mla_safe_cache: dict[tuple[int, int], torch.Tensor] = {}
@@ -5212,8 +5212,8 @@ class DeepSeekV41AscendStepRunner:
                 torch.Tensor | None,
                 torch.Tensor | None,
                 torch.Tensor,
-                torch.Tensor,
-                torch.Tensor,
+                torch.Tensor | None,
+                torch.Tensor | None,
                 torch.Tensor | None,
             ],
         ] = {}
@@ -5821,16 +5821,35 @@ class DeepSeekV41AscendStepRunner:
                     mk = (reg_idx, cr_l)
                     cached_m = mixed_cr_cache.get(mk)
                     if cached_m is None:
+                        _skip_fia_m = bool(
+                            _has_triton_mhc
+                            and self.device.type == "npu"
+                            and self.head_dim == 512
+                            and not self._mix_mla_enabled
+                            and (ext_attn is None or not ext_attn.has_attn_sink_softmax_bf16())
+                            and ascend_ops._detect_soc_version().startswith("Ascend950")
+                        )
                         if cr_l == 0:
-                            has_any_m = reg_swa_valid_3d.any(dim=-1)
-                            mask_m = ~reg_swa_valid_3d
-                            mask_m[:, :, 0] = mask_m[:, :, 0] & has_any_m
+                            if (
+                                _skip_fia_m
+                                and 1 <= int(reg_swa_valid_3d.shape[1]) <= 256
+                                and 0 < int(reg_swa_valid_3d.shape[2]) <= 768
+                            ):
+                                attn_mask_m_c: torch.Tensor | None = None
+                                has_any_m_c: torch.Tensor | None = None
+                            else:
+                                has_any_m_t = reg_swa_valid_3d.any(dim=-1)
+                                mask_m = ~reg_swa_valid_3d
+                                mask_m[:, :, 0] = mask_m[:, :, 0] & has_any_m_t
+                                attn_mask_m_c = mask_m.unsqueeze(1)
+                                has_any_m_c = has_any_m_t
                             mask_add_m = (
                                 torch.where(
                                     reg_swa_valid_3d, zero_f32_scalar, neg_inf_f32_scalar
                                 ).unsqueeze(2)
                                 if (
-                                    reg_swa_valid_3d.shape[1] >= 32
+                                    not _skip_fia_m
+                                    and reg_swa_valid_3d.shape[1] >= 32
                                     and reg_swa_valid_3d.shape[0] <= 4
                                     and reg_swa_valid_3d.shape[2] <= 512
                                 )
@@ -5842,8 +5861,8 @@ class DeepSeekV41AscendStepRunner:
                                 None,
                                 None,
                                 reg_swa_valid_3d,
-                                mask_m.unsqueeze(1),
-                                has_any_m,
+                                attn_mask_m_c,
+                                has_any_m_c,
                                 mask_add_m,
                             )
                         else:
@@ -5877,15 +5896,26 @@ class DeepSeekV41AscendStepRunner:
                                     reg_phys_mla = None
                                     reg_mla_rel = None
                                     reg_all_valid = reg_swa_valid_3d
-                                has_any_m = reg_all_valid.any(dim=-1)
-                                mask_m = ~reg_all_valid
-                                mask_m[:, :, 0] = mask_m[:, :, 0] & has_any_m
+                                if (
+                                    _skip_fia_m
+                                    and 1 <= int(reg_all_valid.shape[1]) <= 256
+                                    and 0 < int(reg_all_valid.shape[2]) <= 768
+                                ):
+                                    attn_mask_m_c = None
+                                    has_any_m_c = None
+                                else:
+                                    has_any_m_t = reg_all_valid.any(dim=-1)
+                                    mask_m = ~reg_all_valid
+                                    mask_m[:, :, 0] = mask_m[:, :, 0] & has_any_m_t
+                                    attn_mask_m_c = mask_m.unsqueeze(1)
+                                    has_any_m_c = has_any_m_t
                                 mask_add_m = (
                                     torch.where(
                                         reg_all_valid, zero_f32_scalar, neg_inf_f32_scalar
                                     ).unsqueeze(2)
                                     if (
-                                        reg_all_valid.shape[1] >= 32
+                                        not _skip_fia_m
+                                        and reg_all_valid.shape[1] >= 32
                                         and reg_all_valid.shape[0] <= 4
                                         and reg_all_valid.shape[2] <= 512
                                     )
@@ -5897,8 +5927,8 @@ class DeepSeekV41AscendStepRunner:
                                     reg_phys_mla,
                                     reg_mla_rel,
                                     reg_all_valid,
-                                    mask_m.unsqueeze(1),
-                                    has_any_m,
+                                    attn_mask_m_c,
+                                    has_any_m_c,
                                     mask_add_m,
                                 )
                             else:
@@ -6075,18 +6105,36 @@ class DeepSeekV41AscendStepRunner:
                 cr_l = lw.compress_ratio if self.has_mla_compressor else 0
                 cached_ss = seq_shared_cr_cache.get(cr_l)
                 if cached_ss is None:
+                    _skip_fia_ss = bool(
+                        _has_triton_mhc
+                        and self.device.type == "npu"
+                        and self.head_dim == 512
+                        and not self._mix_mla_enabled
+                        and (ext_attn is None or not ext_attn.has_attn_sink_softmax_bf16())
+                        and ascend_ops._detect_soc_version().startswith("Ascend950")
+                    )
                     if cr_l == 0:
-                        has_any_c = seq_swa_valid_3d.any(dim=-1)
-                        mask_b = ~seq_swa_valid_3d
-                        mask_b[:, :, 0] = mask_b[:, :, 0] & has_any_c
+                        if (
+                            _skip_fia_ss
+                            and 1 <= int(seq_swa_valid_3d.shape[1]) <= 256
+                            and 0 < int(seq_swa_valid_3d.shape[2]) <= 768
+                        ):
+                            attn_mask_ss_c: torch.Tensor | None = None
+                            has_any_ss_c: torch.Tensor | None = None
+                        else:
+                            has_any_t = seq_swa_valid_3d.any(dim=-1)
+                            mask_b = ~seq_swa_valid_3d
+                            mask_b[:, :, 0] = mask_b[:, :, 0] & has_any_t
+                            attn_mask_ss_c = mask_b.unsqueeze(1)
+                            has_any_ss_c = has_any_t
                         cached_ss = (
                             True,
                             0,
                             None,
                             None,
                             seq_swa_valid_3d,
-                            mask_b.unsqueeze(1),
-                            has_any_c,
+                            attn_mask_ss_c,
+                            has_any_ss_c,
                         )
                     else:
                         lat_pp_l = 128 // cr_l
@@ -6119,17 +6167,27 @@ class DeepSeekV41AscendStepRunner:
                                 seq_phys_mla = None
                                 seq_mla_rel = None
                                 seq_all_valid_c = seq_swa_valid_3d
-                            has_any_c = seq_all_valid_c.any(dim=-1)
-                            mask_b = ~seq_all_valid_c
-                            mask_b[:, :, 0] = mask_b[:, :, 0] & has_any_c
+                            if (
+                                _skip_fia_ss
+                                and 1 <= int(seq_all_valid_c.shape[1]) <= 256
+                                and 0 < int(seq_all_valid_c.shape[2]) <= 768
+                            ):
+                                attn_mask_ss_c = None
+                                has_any_ss_c = None
+                            else:
+                                has_any_t = seq_all_valid_c.any(dim=-1)
+                                mask_b = ~seq_all_valid_c
+                                mask_b[:, :, 0] = mask_b[:, :, 0] & has_any_t
+                                attn_mask_ss_c = mask_b.unsqueeze(1)
+                                has_any_ss_c = has_any_t
                             cached_ss = (
                                 True,
                                 eff_max_c_l,
                                 seq_phys_mla,
                                 seq_mla_rel,
                                 seq_all_valid_c,
-                                mask_b.unsqueeze(1),
-                                has_any_c,
+                                attn_mask_ss_c,
+                                has_any_ss_c,
                             )
                         else:
                             cached_ss = (
@@ -8901,11 +8959,18 @@ class DeepSeekV41AscendStepRunner:
             # prefill steps interleaved with decode.
             short_tiers = tuple(t for t in self.decode_graph_tiers if t in (256, 512))
             if short_tiers:
+                is_ascend_950 = ascend_ops._detect_soc_version().startswith("Ascend950")
+                max_m_chunk_graph = (
+                    min(1024, (self._local_max_r + self.tp_size - 1) // self.tp_size)
+                    if is_ascend_950
+                    else 512
+                )
                 prefill_specs: list[tuple[int, int, int]] = []
                 for ptier in short_tiers:
                     p_candidates = (
                         (
                             (1, 128),
+                            (1, 192),
                             (2, 128),
                             (1, 256),
                             (3, 128),
@@ -8915,8 +8980,17 @@ class DeepSeekV41AscendStepRunner:
                             (6, 128),
                             (8, 128),
                             (4, 256),
+                            (6, 192),
                             (6, 256),
+                            (8, 168),
                             (8, 256),
+                            (12, 192),
+                            (16, 168),
+                            (16, 192),
+                            (20, 168),
+                            (20, 192),
+                            (24, 168),
+                            (16, 256),
                         )
                         if ptier == 256
                         else (
@@ -8937,8 +9011,12 @@ class DeepSeekV41AscendStepRunner:
                     for pb, pw in p_candidates:
                         p_rows_cand = pb * pw
                         m_chunk_cand = (p_rows_cand + self.tp_size - 1) // self.tp_size
-                        # Cap m_chunk <= 512 during graph capture to avoid CANN 9.3 507015 on DP=4.
-                        if pb <= max_b and p_rows_cand <= self._local_max_r and m_chunk_cand <= 512:
+                        # Cap m_chunk <= 512 on 910C DP=4 (CANN 9.3 507015); allow up to 1024 on 950PR DP=2 TP=4.
+                        if (
+                            pb <= max_b
+                            and p_rows_cand <= self._local_max_r
+                            and m_chunk_cand <= max_m_chunk_graph
+                        ):
                             prefill_specs.append((ptier, pb, pw))
                 self._captured_prefill_specs = tuple(
                     sorted(prefill_specs, key=lambda s: (s[0], s[1] * s[2], s[1]))

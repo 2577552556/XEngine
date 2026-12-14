@@ -2037,7 +2037,7 @@ fn should_use_spec_mixed_step(gate: SpecMixedStepGate, waiting: &VecDeque<Pendin
 
 const IDLE_MULTI_DP_SINGLE_PROBE_US: u64 = 2_500;
 const IDLE_MULTI_DP_INTER_ARRIVAL_GAP_US: u64 = 1_200;
-const IDLE_MULTI_DP_ACTIVE_BURST_CAP_US: u64 = 6_500;
+const IDLE_MULTI_DP_ACTIVE_BURST_CAP_US: u64 = 13_500;
 
 #[derive(Debug, Clone, Copy)]
 struct IdleBurstCoalesceState {
@@ -3691,10 +3691,10 @@ mod tests {
             }),
             None
         );
-        // Confirmed active burst (`waiting_len >= 2`) keeps extending past 2.5 ms up to 6.5 ms
-        // while inter-arrival gap `< 1.2 ms` (even past `max_step_tokens / 2 = 4096` so full C32
-        // 32x147 = 4714-token bursts coalesce into one balanced DP step), and fires immediately
-        // once inter-arrival silence reaches 1.2 ms after the 2.5 ms initial probe window.
+        // Confirmed active burst (`waiting_len >= 2`) keeps extending past 2.5 ms up to 13.5 ms
+        // while inter-arrival gap `< 1.2 ms` (so full C32 ~10 ms 32-request bursts coalesce into
+        // one 16/DP prefill NPUGraph step instead of splitting in two at 6.5 ms), and fires
+        // immediately once inter-arrival silence reaches 1.2 ms after the 2.5 ms initial probe.
         assert_eq!(
             idle_burst_coalesce_remaining(IdleBurstCoalesceState {
                 queued_prefill_tokens: 256,
@@ -3739,6 +3739,16 @@ mod tests {
                 queued_prefill_tokens: 384,
                 waiting_len: 3,
                 front_elapsed: Some(Duration::from_micros(6_500)),
+                last_elapsed: Some(Duration::from_micros(100)),
+                ..base
+            }),
+            Some(Duration::from_micros(1_100))
+        );
+        assert_eq!(
+            idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+                queued_prefill_tokens: 384,
+                waiting_len: 3,
+                front_elapsed: Some(Duration::from_micros(13_500)),
                 last_elapsed: Some(Duration::from_micros(100)),
                 ..base
             }),
