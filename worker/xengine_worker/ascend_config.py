@@ -172,7 +172,7 @@ class AscendRuntimeConfig:
     flash_offload_hot_pages: int = 0
     allow_synthetic_weights: bool = False
     observe_path: str = ""
-    graph_tiers: tuple[int, ...] = (256, 512, 2048, 4096, 8192, 16384, 32768, 65536)
+    graph_tiers: tuple[int, ...] = (256, 384, 512, 2048, 4096, 8192, 16384, 32768, 65536)
     no_aclnn: bool = False
     aot_ops_lib: str = ""
     p2p_bootstrap_mode: str = "auto"
@@ -292,7 +292,7 @@ class AscendRuntimeConfig:
         observe_path = env.get("XENGINE_ASCEND_OBSERVE_PATH", "").strip()
         graph_tiers = _parse_int_tuple(
             "XENGINE_ASCEND_GRAPH_TIERS",
-            (256, 512, 2048, 4096, 8192, 16384, 32768, 65536),
+            (256, 384, 512, 2048, 4096, 8192, 16384, 32768, 65536),
             environ=env,
         )
         no_aclnn = _parse_flag("XENGINE_ASCEND_NO_ACLNN", False, environ=env)

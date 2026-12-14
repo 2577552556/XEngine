@@ -56,7 +56,7 @@ def test_ascend_runtime_config_defaults_and_overrides() -> None:
 
     # Regression: XENGINE_ASCEND_GRAPH_TIERS must propagate through WorkerRuntimeConfig.ascend
     w_def = WorkerRuntimeConfig.from_env({})
-    assert w_def.ascend.graph_tiers == (256, 512, 2048, 4096, 8192, 16384, 32768, 65536)
+    assert w_def.ascend.graph_tiers == (256, 384, 512, 2048, 4096, 8192, 16384, 32768, 65536)
     w_custom = WorkerRuntimeConfig.from_env({"XENGINE_ASCEND_GRAPH_TIERS": "512,2048,4096"})
     assert w_custom.ascend.graph_tiers == (512, 2048, 4096)
 
@@ -5276,3 +5276,100 @@ def test_ascend_950pr_wave24_persistent_kernels_fp8_kv_and_top2_on_npu() -> None
         vm_ref, im_ref = comb_ref.max(dim=-1)
         ref_pack1 = torch.stack((vm_ref.view(torch.int32), im_ref.to(torch.int32) + v_off), dim=-1)
         assert torch.equal(pack1, ref_pack1), f"top1_add_pack mismatch at step {s_i}"
+
+
+def test_ascend_950pr_wave25_t384_prefill_graph_and_fp8_sfa_guards() -> None:
+    """Wave 25 static guards for t384 tier, w=192/pb<=24 prefill graphs, width<=256 BMM, and FP8 SFA."""
+    from pathlib import Path
+
+    from xengine_worker.ascend_config import AscendRuntimeConfig
+    from xengine_worker.env_config import WorkerRuntimeConfig
+
+    cfg = AscendRuntimeConfig.from_env({})
+    assert 384 in cfg.graph_tiers and cfg.graph_tiers[:3] == (256, 384, 512), (
+        "[Ascend-Wave25-T384Tier] default graph_tiers must include intermediate 384 tier between "
+        "256 and 512 | prevents +4.5..5.3 ms/step MLA KV gather/BMM jump on 128->256 serving | "
+        "Fix: include 384 in AscendRuntimeConfig.graph_tiers and WorkerRuntimeConfig.ascend_graph_tiers."
+    )
+    assert WorkerRuntimeConfig.from_env({}).ascend.graph_tiers == cfg.graph_tiers
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    model_src = (worker_root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    ops_src = (worker_root / "kernels_ascend" / "dsv41_ascend_ops.py").read_text(encoding="utf-8")
+
+    for spec_str in (
+        "(1, 192)",
+        "(6, 192)",
+        "(16, 168)",
+        "(16, 192)",
+        "(20, 168)",
+        "(24, 168)",
+        "(16, 256)",
+    ):
+        assert spec_str in model_src, (
+            f"[Ascend-Wave25-PrefillGraph192] missing ptier=256 prefill graph spec {spec_str} | "
+            "C10/C32/C64 short prompts (136..164 tok) fall back to 432ms eager:prefill | "
+            f"Fix: include {spec_str} in ptier==256 p_candidates with max_m_chunk_graph=1024 on Ascend950."
+        )
+    assert "and 1 <= width <= 256" in ops_src, (
+        "[Ascend-Wave25-SeqSharedWidth256] sparse_mla_seq_shared_npu must allow 1 <= width <= 256 "
+        "on Ascend950 Triton BMM+sink-softmax path | width<=8 forced prefill NPUGraphs onto slow FIA | "
+        "Fix: set `and 1 <= width <= 256` in sparse_mla_seq_shared_npu."
+    )
+    assert "_compact_fp8_kv_for_sfa(" in ops_src, (
+        "[Ascend-Wave25-Fp8SfaCompact] _sparse_mla_eager_npu must compact active 64-slot FP8 KV "
+        "blocks for npu_sparse_flash_attention | avoids +379ms/chunk eager:prefill fallback on FP8 KV | "
+        "Fix: call _compact_fp8_kv_for_sfa when is_fp8_kv and kv_arena_scale is not None."
+    )
+
+
+def test_ascend_950pr_wave25_fp8_sfa_compaction_parity() -> None:
+    """Verify exact 0.0 bit-parity of 64-slot FP8 KV block compaction for npu_sparse_flash_attention."""
+    torch = pytest.importorskip("torch")
+    if not hasattr(torch, "float8_e4m3fn"):
+        pytest.skip("torch.float8_e4m3fn unavailable")
+
+    from xengine_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    dev = torch.device("npu:0") if _has_npu() else torch.device("cpu")
+    torch.manual_seed(20261215)
+    # Use non-multiple-of-64 total_slots to exercise tail-block clamping as well
+    total_slots, dim = 4130, 512
+    rows, max_topk = 32, 96
+    arena_u8 = torch.zeros((total_slots, 1, dim), dtype=torch.uint8, device=dev)
+    kv_arena = arena_u8.view(torch.float8_e4m3fn)
+    kv_scale = torch.ones((total_slots,), dtype=torch.float32, device=dev)
+
+    # Populate scattered slots across blocks 0, 7, 31, and the tail block 64
+    write_slots = torch.tensor(
+        [0, 13, 63, 448, 479, 1984, 2047, 4096, 4129], dtype=torch.int64, device=dev
+    )
+    src_bf16 = torch.randn((int(write_slots.numel()), dim), dtype=torch.bfloat16, device=dev)
+    ops.quant_scatter_fp8_kv_rows(src_bf16, write_slots, kv_arena, kv_scale)
+
+    picked = torch.randint(0, int(write_slots.numel()), (rows, max_topk), device=dev)
+    topk_idxs = write_slots.index_select(0, picked.reshape(-1)).view(rows, max_topk).to(torch.int32)
+    gather_buf = torch.empty((1024, dim), dtype=torch.bfloat16, device=dev)
+
+    kv_tnd, remapped_topk = ops._compact_fp8_kv_for_sfa(
+        kv_arena,
+        kv_scale,
+        topk_idxs,
+        kv_gather_buf=gather_buf,
+    )
+    assert kv_tnd.dtype == torch.bfloat16
+    assert kv_tnd.shape[1:] == (1, dim)
+    assert int(kv_tnd.shape[0]) == 4 * 64  # exactly 4 unique 64-slot blocks referenced
+    assert remapped_topk.shape == (rows, max_topk) and remapped_topk.dtype == torch.int32
+    assert int(remapped_topk.min().item()) >= 0
+    assert int(remapped_topk.max().item()) < int(kv_tnd.shape[0])
+
+    # Every gathered row via compacted (kv_tnd, remapped_topk) must match direct _gather_kv_rows_bf16
+    got_rows = kv_tnd.squeeze(1).index_select(0, remapped_topk.reshape(-1).to(torch.int64))
+    ref_rows = ops._gather_kv_rows_bf16(
+        kv_arena,
+        topk_idxs.reshape(-1),
+        kv_arena_scale=kv_scale,
+        out_dtype=torch.bfloat16,
+    )
+    assert torch.equal(got_rows, ref_rows)
