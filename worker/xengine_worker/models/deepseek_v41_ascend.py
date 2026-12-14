@@ -3324,7 +3324,7 @@ class DeepSeekV41AscendStepRunner:
         total_slots = n_swa_layers * slots_per_swa_layer
         self.dspark_scratch_arena_base: list[int] = []
         if self.dspark_enabled and self.mtp_layers:
-            scratch_per_stage = max(self.max_seqs, 64) * 8
+            scratch_per_stage = ((max(self.max_seqs, 64) * 8 + 63) // 64) * 64
             for _ in range(len(self.mtp_layers)):
                 self.dspark_scratch_arena_base.append(total_slots)
                 total_slots += scratch_per_stage
@@ -3370,6 +3370,7 @@ class DeepSeekV41AscendStepRunner:
             for lid in self.kv_source_layers:
                 cr = max(1, self.compress_ratios[lid])
                 lat_pp = 128 // cr
+                total_slots = ((total_slots + 63) // 64) * 64
                 self.mla_lat_per_page.append(lat_pp)
                 self.mla_arena_base.append(total_slots)
                 total_slots += (eff_mla_hbm_pages + 2) * lat_pp
@@ -3947,31 +3948,61 @@ class DeepSeekV41AscendStepRunner:
         self._captured_buckets: tuple[int, ...] = ()
         self._captured_verify_buckets: tuple[int, ...] = ()
 
-        # Stochastic sampling & repetition-penalty staging buffers
-        self._temp_cpu = torch.zeros(max_r, dtype=torch.float32, pin_memory=True)
-        self._top_p_cpu = torch.ones(max_r, dtype=torch.float32, pin_memory=True)
-        self._top_k_cpu = torch.zeros(max_r, dtype=torch.int32, pin_memory=True)
-        self._seed_cpu = torch.zeros(max_r, dtype=torch.int64, pin_memory=True)
-        self._temp_npu = torch.zeros(max_r, dtype=torch.float32, device=self.device)
-        self._top_p_npu = torch.ones(max_r, dtype=torch.float32, device=self.device)
-        self._top_k_npu = torch.zeros(max_r, dtype=torch.int32, device=self.device)
-        self._seed_npu = torch.zeros(max_r, dtype=torch.int64, device=self.device)
-        self._temp_np = self._temp_cpu.numpy()
-        self._top_p_np = self._top_p_cpu.numpy()
-        self._top_k_np = self._top_k_cpu.numpy()
-        self._seed_np = self._seed_cpu.numpy()
-        self._pen_slots_cpu = torch.zeros(max_r, dtype=torch.int64, pin_memory=True)
-        self._pen_pres_cpu = torch.zeros(max_r, dtype=torch.float32, pin_memory=True)
-        self._pen_freq_cpu = torch.zeros(max_r, dtype=torch.float32, pin_memory=True)
-        self._pen_reset_cpu = torch.zeros(max_r, dtype=torch.uint8, pin_memory=True)
-        self._pen_slots_npu = torch.zeros(max_r, dtype=torch.int64, device=self.device)
-        self._pen_pres_npu = torch.zeros(max_r, dtype=torch.float32, device=self.device)
-        self._pen_freq_npu = torch.zeros(max_r, dtype=torch.float32, device=self.device)
-        self._pen_reset_npu = torch.zeros(max_r, dtype=torch.uint8, device=self.device)
-        self._pen_slots_np = self._pen_slots_cpu.numpy()
-        self._pen_pres_np = self._pen_pres_cpu.numpy()
-        self._pen_freq_np = self._pen_freq_cpu.numpy()
-        self._pen_reset_np = self._pen_reset_cpu.numpy()
+        # Parity-double-buffered stochastic sampling & repetition-penalty staging buffers
+        # so depth-1 runahead (`STEP_FLAG_NEXT_PREPUBLISHED`) never overwrites step t's
+        # host/device sampling tensors while eager or graph decode step t is in flight.
+        self._temp_cpu = [
+            torch.zeros(max_r, dtype=torch.float32, pin_memory=True) for _ in range(2)
+        ]
+        self._top_p_cpu = [
+            torch.ones(max_r, dtype=torch.float32, pin_memory=True) for _ in range(2)
+        ]
+        self._top_k_cpu = [torch.zeros(max_r, dtype=torch.int32, pin_memory=True) for _ in range(2)]
+        self._seed_cpu = [torch.zeros(max_r, dtype=torch.int64, pin_memory=True) for _ in range(2)]
+        self._temp_npu = [
+            torch.zeros(max_r, dtype=torch.float32, device=self.device) for _ in range(2)
+        ]
+        self._top_p_npu = [
+            torch.ones(max_r, dtype=torch.float32, device=self.device) for _ in range(2)
+        ]
+        self._top_k_npu = [
+            torch.zeros(max_r, dtype=torch.int32, device=self.device) for _ in range(2)
+        ]
+        self._seed_npu = [
+            torch.zeros(max_r, dtype=torch.int64, device=self.device) for _ in range(2)
+        ]
+        self._temp_np = [t.numpy() for t in self._temp_cpu]
+        self._top_p_np = [t.numpy() for t in self._top_p_cpu]
+        self._top_k_np = [t.numpy() for t in self._top_k_cpu]
+        self._seed_np = [t.numpy() for t in self._seed_cpu]
+        self._pen_slots_cpu = [
+            torch.zeros(max_r, dtype=torch.int64, pin_memory=True) for _ in range(2)
+        ]
+        self._pen_pres_cpu = [
+            torch.zeros(max_r, dtype=torch.float32, pin_memory=True) for _ in range(2)
+        ]
+        self._pen_freq_cpu = [
+            torch.zeros(max_r, dtype=torch.float32, pin_memory=True) for _ in range(2)
+        ]
+        self._pen_reset_cpu = [
+            torch.zeros(max_r, dtype=torch.uint8, pin_memory=True) for _ in range(2)
+        ]
+        self._pen_slots_npu = [
+            torch.zeros(max_r, dtype=torch.int64, device=self.device) for _ in range(2)
+        ]
+        self._pen_pres_npu = [
+            torch.zeros(max_r, dtype=torch.float32, device=self.device) for _ in range(2)
+        ]
+        self._pen_freq_npu = [
+            torch.zeros(max_r, dtype=torch.float32, device=self.device) for _ in range(2)
+        ]
+        self._pen_reset_npu = [
+            torch.zeros(max_r, dtype=torch.uint8, device=self.device) for _ in range(2)
+        ]
+        self._pen_slots_np = [t.numpy() for t in self._pen_slots_cpu]
+        self._pen_pres_np = [t.numpy() for t in self._pen_pres_cpu]
+        self._pen_freq_np = [t.numpy() for t in self._pen_freq_cpu]
+        self._pen_reset_np = [t.numpy() for t in self._pen_reset_cpu]
 
         # Double-buffered pinned CPU staging buffers for async non_blocking=True H2D copies.
         # Prevents use-after-free when depth-1 runahead queues step t+1 H2D DMA behind
@@ -7015,18 +7046,26 @@ class DeepSeekV41AscendStepRunner:
                         attn_topk_arg = self.swa_topk_buf[:rows]
                     swa_base_arg = None
 
-                # Upper bound on distinct 64-slot blocks touched across BOTH the active chunk's SWA
-                # window (`(rows + 63) // 64 + 2 * eff_num_seqs + 3`) AND compressed MLA arena
-                # (`eff_num_seqs * (((max_seq_len_bound // cr) + 63) // 64 + 2)`), ensuring 2K/4K
-                # chunks never under-allocate SWA blocks while 32K hits bucket 384 and 64K hits 768.
+                # Fragmentation-proof upper bound on distinct 64-slot blocks touched across BOTH
+                # 64-aligned physical 128-token SWA pages (`<= (rows // 128) + 3 * s_cnt` pages,
+                # at most 2 blocks/page) AND 64-aligned physical MLA pages (`<= (bound + 127) // 128 + 1`
+                # pages/seq, 2 blocks/page for `cr==1` and 1 block/page for `cr >= 2` even when
+                # every physical `cr=2/4` page is maximally scattered across distinct 64-slot blocks).
                 if self.kv_arena_scale is not None:
-                    swa_blks_ub = (rows + 63) // 64 + 2 * max(eff_num_seqs, 1) + 3
-                    mla_blks_ub = (
-                        max(eff_num_seqs, 1)
-                        * (((max_seq_len_bound // lw.compress_ratio) + 63) // 64 + 2)
-                        if (lw.compress_ratio > 0 and self.has_mla_compressor)
-                        else 0
-                    )
+                    s_cnt = max(1, min(eff_num_seqs, rows))
+                    swa_blks_ub = 2 * ((rows // 128) + 3 * s_cnt) + 2
+                    if lw.compress_ratio > 0 and self.has_mla_compressor and max_c_layer > 0:
+                        mla_pages_per_seq = ((max_seq_len_bound + 127) // 128) + 1
+                        blks_per_mla_page = max(1, ((128 // lw.compress_ratio) + 63) // 64)
+                        mla_blks_ub = (
+                            min(
+                                s_cnt * mla_pages_per_seq * blks_per_mla_page,
+                                rows * max_c_layer,
+                            )
+                            + 2
+                        )
+                    else:
+                        mla_blks_ub = 0
                     fp8_sfa_blks_hint: int | None = max(1, swa_blks_ub + mla_blks_ub)
                 else:
                     fp8_sfa_blks_hint = None
@@ -8113,21 +8152,23 @@ class DeepSeekV41AscendStepRunner:
             from xengine_worker.sampler import sample_tp8_logits
 
             p_idxs = np.asarray(loc_sample_plan_idxs, dtype=np.intp)
-            self._temp_np[:local_num_sample] = plan.temperatures(num_sample)[p_idxs]
-            self._top_p_np[:local_num_sample] = plan.top_p(num_sample)[p_idxs]
-            self._top_k_np[:local_num_sample] = plan.top_k(num_sample)[p_idxs]
-            self._seed_np[:local_num_sample] = plan.rng_seeds(num_sample).view(np.int64)[p_idxs]
-            self._temp_npu[:local_num_sample].copy_(
-                self._temp_cpu[:local_num_sample], non_blocking=True
+            self._temp_np[parity][:local_num_sample] = plan.temperatures(num_sample)[p_idxs]
+            self._top_p_np[parity][:local_num_sample] = plan.top_p(num_sample)[p_idxs]
+            self._top_k_np[parity][:local_num_sample] = plan.top_k(num_sample)[p_idxs]
+            self._seed_np[parity][:local_num_sample] = plan.rng_seeds(num_sample).view(np.int64)[
+                p_idxs
+            ]
+            self._temp_npu[parity][:local_num_sample].copy_(
+                self._temp_cpu[parity][:local_num_sample], non_blocking=True
             )
-            self._top_p_npu[:local_num_sample].copy_(
-                self._top_p_cpu[:local_num_sample], non_blocking=True
+            self._top_p_npu[parity][:local_num_sample].copy_(
+                self._top_p_cpu[parity][:local_num_sample], non_blocking=True
             )
-            self._top_k_npu[:local_num_sample].copy_(
-                self._top_k_cpu[:local_num_sample], non_blocking=True
+            self._top_k_npu[parity][:local_num_sample].copy_(
+                self._top_k_cpu[parity][:local_num_sample], non_blocking=True
             )
-            self._seed_npu[:local_num_sample].copy_(
-                self._seed_cpu[:local_num_sample], non_blocking=True
+            self._seed_npu[parity][:local_num_sample].copy_(
+                self._seed_cpu[parity][:local_num_sample], non_blocking=True
             )
 
             active_pen_state: SlotPenaltyState | None = None
@@ -8139,20 +8180,26 @@ class DeepSeekV41AscendStepRunner:
                 if self._penalty_state is None:
                     self._penalty_state = SlotPenaltyState(self.max_seqs + 1, device=self.device)
                 active_pen_state = self._penalty_state
-                self._pen_pres_np[:local_num_sample] = plan.presence_penalties(num_sample)[p_idxs]
-                self._pen_freq_np[:local_num_sample] = plan.frequency_penalties(num_sample)[p_idxs]
-                self._pen_reset_np[:local_num_sample] = plan.penalty_reset_mask(num_sample)[p_idxs]
-                self._pen_slots_np[:local_num_sample] = np.asarray(
+                self._pen_pres_np[parity][:local_num_sample] = plan.presence_penalties(num_sample)[
+                    p_idxs
+                ]
+                self._pen_freq_np[parity][:local_num_sample] = plan.frequency_penalties(num_sample)[
+                    p_idxs
+                ]
+                self._pen_reset_np[parity][:local_num_sample] = plan.penalty_reset_mask(num_sample)[
+                    p_idxs
+                ]
+                self._pen_slots_np[parity][:local_num_sample] = np.asarray(
                     loc_sample_slots_list, dtype=np.int64
                 )
-                pres_t = self._pen_pres_npu[:local_num_sample]
-                freq_t = self._pen_freq_npu[:local_num_sample]
-                reset_t = self._pen_reset_npu[:local_num_sample]
-                slots_t = self._pen_slots_npu[:local_num_sample]
-                pres_t.copy_(self._pen_pres_cpu[:local_num_sample], non_blocking=True)
-                freq_t.copy_(self._pen_freq_cpu[:local_num_sample], non_blocking=True)
-                reset_t.copy_(self._pen_reset_cpu[:local_num_sample], non_blocking=True)
-                slots_t.copy_(self._pen_slots_cpu[:local_num_sample], non_blocking=True)
+                pres_t = self._pen_pres_npu[parity][:local_num_sample]
+                freq_t = self._pen_freq_npu[parity][:local_num_sample]
+                reset_t = self._pen_reset_npu[parity][:local_num_sample]
+                slots_t = self._pen_slots_npu[parity][:local_num_sample]
+                pres_t.copy_(self._pen_pres_cpu[parity][:local_num_sample], non_blocking=True)
+                freq_t.copy_(self._pen_freq_cpu[parity][:local_num_sample], non_blocking=True)
+                reset_t.copy_(self._pen_reset_cpu[parity][:local_num_sample], non_blocking=True)
+                slots_t.copy_(self._pen_slots_cpu[parity][:local_num_sample], non_blocking=True)
 
             mask_flags_t: torch.Tensor | None = None
             mask_bits_t: torch.Tensor | None = None
@@ -8166,19 +8213,19 @@ class DeepSeekV41AscendStepRunner:
                     raw_bits[p_idxs, : min(raw_bits.shape[1], needed_words)].copy()
                 ).to(self.device, non_blocking=True)
 
-            active_temp = self._temp_np[:local_num_sample]
-            active_tk = self._top_k_np[:local_num_sample]
-            active_tp = self._top_p_np[:local_num_sample]
+            active_temp = self._temp_np[parity][:local_num_sample]
+            active_tk = self._top_k_np[parity][:local_num_sample]
+            active_tp = self._top_p_np[parity][:local_num_sample]
             all_greedy_hint = bool((active_temp <= 0.0).all())
             max_top_k_hint = int(active_tk.max()) if bool((active_tk > 0).all()) else 0
             no_trunc_hint = bool((active_tk <= 0).all()) and bool((active_tp >= 1.0).all())
             full_logits = gathered_full[:local_num_sample]
             sampled, sampled_lps, ru_toks, ru_lps = sample_tp8_logits(
                 full_logits,
-                temperatures=self._temp_npu[:local_num_sample],
-                top_p=self._top_p_npu[:local_num_sample],
-                top_k=self._top_k_npu[:local_num_sample],
-                rng_seeds=self._seed_npu[:local_num_sample],
+                temperatures=self._temp_npu[parity][:local_num_sample],
+                top_p=self._top_p_npu[parity][:local_num_sample],
+                top_k=self._top_k_npu[parity][:local_num_sample],
+                rng_seeds=self._seed_npu[parity][:local_num_sample],
                 tp_group=None,
                 world_size=1,
                 vocab_size=self.vocab_size,
@@ -9192,7 +9239,7 @@ class DeepSeekV41AscendStepRunner:
         row_shapes = tuple(r for r in (2048, 4096) if r <= q_max)
         if not row_shapes:
             return
-        max_b_w = min(768, int(self._mla_gather_kv_buf.shape[0]) // 64)
+        max_b_w = min(1280, int(self._mla_gather_kv_buf.shape[0]) // 64)
         if max_b_w < 64:
             return
         q_dummy = torch.zeros(
@@ -9206,7 +9253,7 @@ class DeepSeekV41AscendStepRunner:
         )
         for r_w in row_shapes:
             act_q = torch.tensor([r_w], dtype=torch.int32, device=self.device)
-            buckets_w = (64, 256, 384, 768) if r_w == 2048 else (256, 768)
+            buckets_w = (64, 256, 384, 768, 1280) if r_w == 2048 else (256, 768)
             for b_w in buckets_w:
                 if b_w > max_b_w:
                     continue
@@ -9400,7 +9447,7 @@ class DeepSeekV41AscendStepRunner:
                     for pb, pw in p_candidates:
                         p_rows_cand = pb * pw
                         m_chunk_cand = (p_rows_cand + self.tp_size - 1) // self.tp_size
-                        # Cap m_chunk <= 512 on 910C DP=4 (CANN 9.3 507015); allow up to 1024 on 950PR DP=2 TP=4.
+                        # Cap captured prefill NPUGraph m_chunk <= 512 (avoiding t384/1024 workspace bloat and CANN 9.3 507015).
                         if (
                             pb <= max_b
                             and p_rows_cand <= self._local_max_r
@@ -10012,35 +10059,35 @@ class DeepSeekV41AscendStepRunner:
                         vocab_size=self.vocab_size,
                         world_size=1,
                         tp_group=None,
-                        temp_np=self._temp_np,
-                        top_p_np=self._top_p_np,
-                        top_k_np=self._top_k_np,
-                        seed_np=self._seed_np,
-                        temp_cpu=self._temp_cpu,
-                        top_p_cpu=self._top_p_cpu,
-                        top_k_cpu=self._top_k_cpu,
-                        seed_cpu=self._seed_cpu,
-                        temp_gpu=self._temp_npu,
-                        top_p_gpu=self._top_p_npu,
-                        top_k_gpu=self._top_k_npu,
-                        seed_gpu=self._seed_npu,
+                        temp_np=self._temp_np[parity],
+                        top_p_np=self._top_p_np[parity],
+                        top_k_np=self._top_k_np[parity],
+                        seed_np=self._seed_np[parity],
+                        temp_cpu=self._temp_cpu[parity],
+                        top_p_cpu=self._top_p_cpu[parity],
+                        top_k_cpu=self._top_k_cpu[parity],
+                        seed_cpu=self._seed_cpu[parity],
+                        temp_gpu=self._temp_npu[parity],
+                        top_p_gpu=self._top_p_npu[parity],
+                        top_k_gpu=self._top_k_npu[parity],
+                        seed_gpu=self._seed_npu[parity],
                         out_tokens_gpu=self.out_tokens_npu[parity],
                         out_logprobs_gpu=self.out_logprobs_npu[parity],
                         use_penalty=use_penalty,
                         penalty_state=self._penalty_state,
                         sample_slots_np=sample_slots_np,
-                        slots_stage_np=self._pen_slots_np,
-                        pres_stage_np=self._pen_pres_np,
-                        freq_stage_np=self._pen_freq_np,
-                        reset_stage_np=self._pen_reset_np,
-                        slots_cpu=self._pen_slots_cpu,
-                        pres_cpu=self._pen_pres_cpu,
-                        freq_cpu=self._pen_freq_cpu,
-                        reset_cpu=self._pen_reset_cpu,
-                        slots_gpu=self._pen_slots_npu,
-                        pres_gpu=self._pen_pres_npu,
-                        freq_gpu=self._pen_freq_npu,
-                        reset_gpu=self._pen_reset_npu,
+                        slots_stage_np=self._pen_slots_np[parity],
+                        pres_stage_np=self._pen_pres_np[parity],
+                        freq_stage_np=self._pen_freq_np[parity],
+                        reset_stage_np=self._pen_reset_np[parity],
+                        slots_cpu=self._pen_slots_cpu[parity],
+                        pres_cpu=self._pen_pres_cpu[parity],
+                        freq_cpu=self._pen_freq_cpu[parity],
+                        reset_cpu=self._pen_reset_cpu[parity],
+                        slots_gpu=self._pen_slots_npu[parity],
+                        pres_gpu=self._pen_pres_npu[parity],
+                        freq_gpu=self._pen_freq_npu[parity],
+                        reset_gpu=self._pen_reset_npu[parity],
                         use_logit_mask=use_logit_mask,
                     )
                 else:

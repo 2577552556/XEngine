@@ -4155,7 +4155,7 @@ def _gather_kv_rows_bf16(
     return kv_2d.index_select(0, idx_i64)
 
 
-_FP8_SFA_BLOCK_BUCKETS: tuple[int, ...] = (64, 256, 384, 768, 1088)
+_FP8_SFA_BLOCK_BUCKETS: tuple[int, ...] = (64, 256, 384, 768, 1280)
 
 
 def _compact_fp8_kv_for_sfa(
@@ -4169,29 +4169,30 @@ def _compact_fp8_kv_for_sfa(
     """Zero-sync static-bucketed 64-slot FP8 KV compaction into BF16 `TND` `[B*64, 1, D]`.
 
     Uses pure device-side `torch.topk(used_f16, k=u_bucket)` over fixed block buckets
-    `(64, 256, 384, 768, 1088)` with zero host-device sync and zero
-    variable-shape compaction, eliminating per-chunk CANN 9.2+ `aclnnSparseFlashAttention`
-    tiling compiles while running Vector Core hardware FP16 `aclnnTopk`.
+    `(64, 256, 384, 768, 1280)` (`1280 * 64 == 81,920` rows) with zero host-device sync
+    and zero variable-shape fallback: if `u_upper` exceeds the static bucket / gather-buffer
+    ceiling, raises `ValueError` (callers route oversized batches through 128-row static
+    gather BMM+Triton instead of triggering variable-shape CANN SFA compiles or dynamic allocs).
     """
     total_slots = int(kv_arena.shape[0])
     dim = int(kv_arena.shape[-1])
     rows, max_topk = int(topk_idxs.shape[0]), int(topk_idxs.shape[1])
     n_blks = max(1, (total_slots + 63) // 64)
+    u_upper = n_blks if max_active_blocks_hint is None else max(1, int(max_active_blocks_hint))
+    u_upper = min(u_upper, n_blks, max(1, rows * max_topk))
+    max_bucket = _FP8_SFA_BLOCK_BUCKETS[-1]
+    if kv_gather_buf is not None:
+        max_bucket = min(max_bucket, int(kv_gather_buf.shape[0]) // 64)
+    if u_upper > max_bucket:
+        raise ValueError(
+            f"FP8 SFA active-block upper bound {u_upper} exceeds static bucket ceiling {max_bucket}"
+        )
     blk_flat = (topk_idxs >> 6).reshape(-1).to(torch.int64).clamp(min=0, max=n_blks - 1)
     used_dtype = torch.float16 if topk_idxs.device.type == "npu" else torch.float32
     used = torch.zeros((n_blks,), dtype=used_dtype, device=topk_idxs.device)
     used.index_fill_(0, blk_flat, 1.0)
-    u_upper = n_blks if max_active_blocks_hint is None else max(1, int(max_active_blocks_hint))
-    u_upper = min(u_upper, n_blks, max(1, rows * max_topk))
-    u_bucket = next(
-        (b for b in _FP8_SFA_BLOCK_BUCKETS if b >= u_upper),
-        ((u_upper + 63) // 64) * 64,
-    )
-    u_bucket = min(u_bucket, n_blks)
-    if kv_gather_buf is not None:
-        buf_blks = int(kv_gather_buf.shape[0]) // 64
-        if buf_blks >= u_upper:
-            u_bucket = min(u_bucket, buf_blks)
+    u_bucket = next(b for b in _FP8_SFA_BLOCK_BUCKETS if b >= u_upper)
+    u_bucket = min(u_bucket, n_blks, max_bucket)
     _, sel_blks_i64 = torch.topk(used, k=u_bucket, largest=True, sorted=False)
     sel_blks_i64 = sel_blks_i64.to(torch.int64)
     remap = torch.zeros((n_blks,), dtype=torch.int32, device=topk_idxs.device)
@@ -4240,9 +4241,25 @@ def _sparse_mla_eager_npu(
     kv_2d = kv_arena.view(-1, dim)
     is_fp8_kv = hasattr(torch, "float8_e4m3fn") and kv_arena.dtype == torch.float8_e4m3fn
 
+    n_arena_blks = max(1, (int(kv_2d.shape[0]) + 63) // 64)
+    fp8_eff_blks_ub = (
+        min(
+            n_arena_blks if max_active_blocks_hint is None else max(1, int(max_active_blocks_hint)),
+            n_arena_blks,
+            max(1, rows * max_topk),
+        )
+        if is_fp8_kv
+        else 0
+    )
+    sfa_static_blk_cap = _FP8_SFA_BLOCK_BUCKETS[-1]
+    if kv_gather_buf is not None:
+        sfa_static_blk_cap = min(sfa_static_blk_cap, int(kv_gather_buf.shape[0]) // 64)
+
     # Gather-free native CANN 9.2+ `npu_sparse_flash_attention` fast path on Ascend 950PR
     # for full eager prefill chunks (`rows >= 1024` and multiple of 512, avoiding per-shape
     # ACLNN tiling compiles on odd tail chunks) when all `topk_idxs` are known valid (`>= 0`).
+    # On FP8 KV, skip SFA cleanly whenever `fp8_eff_blks_ub > sfa_static_blk_cap` so execution
+    # routes through 128-row static-buffer BMM+Triton with zero variable-shape tiling compiles.
     if (
         all_topk_valid
         and q.device.type == "npu"
@@ -4251,7 +4268,10 @@ def _sparse_mla_eager_npu(
         and dim == 512
         and q.dtype == torch.bfloat16
         and out.dtype == torch.bfloat16
-        and (kv_arena.dtype == torch.bfloat16 or (is_fp8_kv and kv_arena_scale is not None))
+        and (
+            kv_arena.dtype == torch.bfloat16
+            or (is_fp8_kv and kv_arena_scale is not None and fp8_eff_blks_ub <= sfa_static_blk_cap)
+        )
         and _detect_soc_version().startswith("Ascend950")
     ):
         import torch_npu
@@ -4317,7 +4337,13 @@ def _sparse_mla_eager_npu(
         sub_kv_arena = kv_arena
         sub_kv_scale = kv_arena_scale
         sub_topk = topk_idxs
-        if is_fp8_kv and kv_arena_scale is not None and dim == 512 and q.dtype == torch.bfloat16:
+        if (
+            is_fp8_kv
+            and kv_arena_scale is not None
+            and dim == 512
+            and q.dtype == torch.bfloat16
+            and fp8_eff_blks_ub <= _FP8_SFA_BLOCK_BUCKETS[-1]
+        ):
             valid_mask = topk_idxs >= 0
             safe_for_compact = torch.where(valid_mask, topk_idxs, torch.zeros_like(topk_idxs))
             kv_comp_tnd, remapped_valid = _compact_fp8_kv_for_sfa(

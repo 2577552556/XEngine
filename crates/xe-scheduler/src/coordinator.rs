@@ -963,10 +963,7 @@ fn spawn_workers(
         if config.launch.attention_dp_width >= 1 {
             let dp_w = config.launch.attention_dp_width.clamp(1, 4);
             command.env("XENGINE_SCHEDULER_ATTENTION_DP_WIDTH", dp_w.to_string());
-            let is_ascend_env = std::env::var("XENGINE_BACKEND").ok().is_some_and(|b| {
-                matches!(b.trim().to_ascii_lowercase().as_str(), "ascend" | "npu")
-            });
-            if is_ascend_env {
+            if crate::is_effective_ascend_backend_from_env() {
                 command.env("XENGINE_ASCEND_DP_SIZE", dp_w.to_string());
                 command.env("XENGINE_ASCEND_DP_ATTN", if dp_w > 1 { "1" } else { "0" });
             }

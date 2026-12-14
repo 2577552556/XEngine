@@ -53,6 +53,18 @@ HOTPATH_ITEM_ALLOWED_FUNCTION_COUNTS: dict[tuple[str, str], int] = {
     ("kernels_sail/dsv41_sail_ops.py", "cand_mask_tile_union_compact"): 1,
 }
 
+# Scoped, exact-count full-stream / device `synchronize()` exemptions inside step
+# execution methods. Any new `torch.{cuda,npu}.synchronize(...)` or
+# `torch.{cuda,npu}.current_stream(...).synchronize()` fails immediately with `[XEngine-AST-05]`.
+HOTPATH_STREAM_SYNC_ALLOWED_FUNCTION_COUNTS: dict[tuple[str, str], int] = {
+    # Hardware invariant (CANN 9.2.1 CCU_SCHED): drain in-flight main/DSpark NPUGraph
+    # replays before enqueuing uncaptured HCCL/P2P collectives to prevent TaskScheduler hangs.
+    ("models/deepseek_v41_ascend.py", "_drain_in_flight_npugraph"): 1,
+    # Rank-0 synchronous MTP draft token D2H completion before reading `draft_out_tokens_cpu`.
+    ("models/qwen35_mtp.py", "draft"): 1,
+    ("models/qwen4_mtp.py", "draft"): 1,
+}
+
 
 def discover_hotpath_files(
     worker_pkg: Path = WORKER_PKG,
@@ -67,9 +79,13 @@ def discover_hotpath_files(
                 discovered.add(rel)
     return tuple(sorted(discovered))
 
+
 STEP_EXECUTION_METHODS: frozenset[str] = frozenset(
     {
         "launch",
+        "_launch_dp2",
+        "_drain_in_flight_npugraph",
+        "_sample_dp2_stochastic_post_logits",
         "finish",
         "execute",
         "draft",
@@ -77,6 +93,7 @@ STEP_EXECUTION_METHODS: frozenset[str] = frozenset(
         "_run_draft_forward_and_markov",
         "_forward_gpu",
         "_run_decode_bucket_forward",
+        "_run_verify_bucket_forward",
         "_run_prefill_varlen_forward",
         "_apply_stochastic_sampling",
         "apply_logit_bitmask",
@@ -129,16 +146,21 @@ def scan_hotpath_source(
     source: str,
     rel_path: str,
     allowed_item_counts: dict[tuple[str, str], int] | None = None,
+    allowed_stream_sync_counts: dict[tuple[str, str], int] | None = None,
 ) -> list[str]:
     """Scan a model/kernel/speculative runner source string for hot-path sync/copy hazards."""
     tree = ast.parse(source, filename=rel_path)
     violations: list[str] = []
     allowed_map = (
-        HOTPATH_ITEM_ALLOWED_FUNCTION_COUNTS
-        if allowed_item_counts is None
-        else allowed_item_counts
+        HOTPATH_ITEM_ALLOWED_FUNCTION_COUNTS if allowed_item_counts is None else allowed_item_counts
+    )
+    allowed_sync_map = (
+        HOTPATH_STREAM_SYNC_ALLOWED_FUNCTION_COUNTS
+        if allowed_stream_sync_counts is None
+        else allowed_stream_sync_counts
     )
     observed_allowed_items: dict[tuple[str, str], list[int]] = {}
+    observed_allowed_stream_syncs: dict[tuple[str, str], list[int]] = {}
 
     class _HotpathVisitor(ast.NodeVisitor):
         def __init__(self) -> None:
@@ -189,16 +211,41 @@ def scan_hotpath_source(
                     "| Fix: use deterministic all-rank SHM collective argmax/sampling (`shm_allreduce` / `ppu_collectives`)."
                 )
 
-            if any(fn in STEP_EXECUTION_METHODS for fn in self._fn_stack) and chain in {
+            is_current_stream_sync = (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "synchronize"
+                and isinstance(node.func.value, ast.Call)
+                and _attr_chain(node.func.value.func)
+                in {"torch.cuda.current_stream", "torch.npu.current_stream"}
+            )
+            is_device_or_dist_sync = chain in {
                 "torch.cuda.synchronize",
+                "torch.npu.synchronize",
                 "dist.barrier",
                 "torch.distributed.barrier",
-            }:
-                violations.append(
-                    f"[XEngine-AST-05] {rel_path}:{node.lineno}: forbidden `{chain}()` inside `{enclosing}` "
-                    "| breaks asynchronous step overlap and CUDAGraph execution "
-                    "| Fix: synchronize via stream-ordered CUDA Events or move one-time sync out of per-step methods."
-                )
+            }
+            if any(fn in STEP_EXECUTION_METHODS for fn in self._fn_stack) and (
+                is_device_or_dist_sync or is_current_stream_sync
+            ):
+                sync_key = (rel_path, enclosing)
+                if sync_key in allowed_sync_map and chain not in {
+                    "dist.barrier",
+                    "torch.distributed.barrier",
+                }:
+                    observed_allowed_stream_syncs.setdefault(sync_key, []).append(node.lineno)
+                else:
+                    sync_label = (
+                        f"{_attr_chain(node.func.value.func)}(...).synchronize"
+                        if is_current_stream_sync
+                        and isinstance(node.func, ast.Attribute)
+                        and isinstance(node.func.value, ast.Call)
+                        else chain
+                    )
+                    violations.append(
+                        f"[XEngine-AST-05] {rel_path}:{node.lineno}: forbidden `{sync_label}()` inside `{enclosing}` "
+                        "| breaks asynchronous step overlap and CUDAGraph/NPUGraph execution "
+                        "| Fix: synchronize via stream-ordered Events or move one-time sync out of per-step methods."
+                    )
 
             self.generic_visit(node)
 
@@ -217,6 +264,21 @@ def scan_hotpath_source(
             violations.append(
                 f"{rel_path}: `{fn_name}` has {len(lines)} `.item()` calls, "
                 f"below audited budget {expected_count} — tighten HOTPATH_ITEM_ALLOWED_FUNCTION_COUNTS"
+            )
+
+    for (path_key, fn_name), expected_sync_count in sorted(allowed_sync_map.items()):
+        if path_key != rel_path:
+            continue
+        sync_lines = observed_allowed_stream_syncs.get((path_key, fn_name), [])
+        if len(sync_lines) > expected_sync_count:
+            violations.append(
+                f"{rel_path}: `{fn_name}` has {len(sync_lines)} full-stream `synchronize()` calls "
+                f"(lines {sync_lines}), exceeding audited budget {expected_sync_count}"
+            )
+        elif len(sync_lines) < expected_sync_count:
+            violations.append(
+                f"{rel_path}: `{fn_name}` has {len(sync_lines)} full-stream `synchronize()` calls, "
+                f"below audited budget {expected_sync_count} — tighten HOTPATH_STREAM_SYNC_ALLOWED_FUNCTION_COUNTS"
             )
 
     return violations
@@ -414,9 +476,7 @@ def init_helper(t):
         discovered = discover_hotpath_files(root, ignored=frozenset())
         assert "models/brand_new_model.py" in discovered
         assert "kernels_newarch/ops.py" in discovered
-        ignored_res = discover_hotpath_files(
-            root, ignored=frozenset({"models/brand_new_model.py"})
-        )
+        ignored_res = discover_hotpath_files(root, ignored=frozenset({"models/brand_new_model.py"}))
         assert "models/brand_new_model.py" not in ignored_res
         assert "kernels_newarch/ops.py" in ignored_res
 
@@ -484,13 +544,35 @@ def _check_balanced_delimiters(src: str, label: str) -> None:
 def test_sm120_csrc_sources_have_balanced_delimiters_and_bound_entrypoints() -> None:
     sail_csrc_dir = WORKER_PKG / "kernels_sail" / "csrc"
     specs = (
-        ("kernels_sm120/shm_allreduce.py", CSRC_DIR / "shm_allreduce.cpp", CSRC_DIR / "shm_allreduce_kernels.cu"),
-        ("kernels_sm120/qwen35_ops.py", CSRC_DIR / "qwen35_ops.cpp", CSRC_DIR / "qwen35_ops_kernels.cu"),
-        ("kernels_sm120/kv_rans_codec.py", CSRC_DIR / "kv_rans_codec.cpp", CSRC_DIR / "kv_rans_codec_kernels.cu"),
-        ("kernels_sm120/nvfp4_attn_preprocess.py", CSRC_DIR / "nvfp4_attn_preprocess.cpp", CSRC_DIR / "nvfp4_attn_preprocess_kernels.cu"),
-        ("kernels_sail/ppu_collectives.py", sail_csrc_dir / "sail_ops.cpp", sail_csrc_dir / "kernels"),
+        (
+            "kernels_sm120/shm_allreduce.py",
+            CSRC_DIR / "shm_allreduce.cpp",
+            CSRC_DIR / "shm_allreduce_kernels.cu",
+        ),
+        (
+            "kernels_sm120/qwen35_ops.py",
+            CSRC_DIR / "qwen35_ops.cpp",
+            CSRC_DIR / "qwen35_ops_kernels.cu",
+        ),
+        (
+            "kernels_sm120/kv_rans_codec.py",
+            CSRC_DIR / "kv_rans_codec.cpp",
+            CSRC_DIR / "kv_rans_codec_kernels.cu",
+        ),
+        (
+            "kernels_sm120/nvfp4_attn_preprocess.py",
+            CSRC_DIR / "nvfp4_attn_preprocess.cpp",
+            CSRC_DIR / "nvfp4_attn_preprocess_kernels.cu",
+        ),
+        (
+            "kernels_sail/ppu_collectives.py",
+            sail_csrc_dir / "sail_ops.cpp",
+            sail_csrc_dir / "kernels",
+        ),
     )
-    decl_re = re.compile(r"\b(?:void|int64_t|std::uintptr_t|torch::Tensor)\s+([A-Za-z0-9_]+_cuda)\s*\(")
+    decl_re = re.compile(
+        r"\b(?:void|int64_t|std::uintptr_t|torch::Tensor)\s+([A-Za-z0-9_]+_cuda)\s*\("
+    )
     for py_rel, cpp_path, cu_path in specs:
         py_path = WORKER_PKG / py_rel
         cpp_name = cpp_path.name
@@ -677,9 +759,7 @@ def test_sampler_callsite_kwargs_match_definitions() -> None:
             for node in ast.walk(tree)
             if isinstance(node, ast.FunctionDef) and node.name == fn_name
         )
-        valid_kwargs[fn_name] = {
-            arg.arg for arg in (*fn_def.args.args, *fn_def.args.kwonlyargs)
-        }
+        valid_kwargs[fn_name] = {arg.arg for arg in (*fn_def.args.args, *fn_def.args.kwonlyargs)}
 
     violations: list[str] = []
     for path in sorted(WORKER_PKG.rglob("*.py")):
@@ -819,7 +899,9 @@ def test_all_model_runners_keep_decode_graph_orthogonal_to_sampling() -> None:
     )
 
 
-def test_decode_graph_sampling_orthogonality_guard_catches_regression_and_allows_post_replay() -> None:
+def test_decode_graph_sampling_orthogonality_guard_catches_regression_and_allows_post_replay() -> (
+    None
+):
     bad_qwen_pattern = textwrap.dedent(
         """
         def launch(self, flags, is_decode, bucket, active_graphs):
@@ -862,12 +944,18 @@ def test_decode_graph_sampling_orthogonality_guard_catches_regression_and_allows
                     self._apply_stochastic_sampling()
         """
     )
-    assert scan_decode_graph_sampling_orthogonality(good_post_replay_pattern, "models/good.py") == []
+    assert (
+        scan_decode_graph_sampling_orthogonality(good_post_replay_pattern, "models/good.py") == []
+    )
 
 
 _BACKEND_FORBIDDEN_IMPORTS: dict[str, frozenset[str]] = {
-    "sail": frozenset({"kernels_sm120", "kernels_ascend", "cuda_driver", "sm120_config", "ascend_config"}),
-    "ascend": frozenset({"kernels_sm120", "kernels_sail", "cuda_driver", "sm120_config", "sail_config"}),
+    "sail": frozenset(
+        {"kernels_sm120", "kernels_ascend", "cuda_driver", "sm120_config", "ascend_config"}
+    ),
+    "ascend": frozenset(
+        {"kernels_sm120", "kernels_sail", "cuda_driver", "sm120_config", "sail_config"}
+    ),
     "sm120": frozenset({"kernels_sail", "kernels_ascend", "sail_config", "ascend_config"}),
 }
 
@@ -901,7 +989,11 @@ def scan_cross_backend_imports(source: str, rel_path: str) -> list[str]:
     violations: list[str] = []
     for node in ast.walk(tree):
         imported_roots: list[str] = []
-        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("xengine_worker."):
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module
+            and node.module.startswith("xengine_worker.")
+        ):
             imported_roots.append(node.module.removeprefix("xengine_worker.").split(".")[0])
         elif isinstance(node, ast.Import):
             for alias in node.names:
@@ -1036,12 +1128,11 @@ def test_apologetic_comment_and_escape_hatch_guards_catch_synthetic_slop() -> No
 
     good = "# Hardware invariant: 64-byte cacheline aligned ring slot\n"
     assert scan_apologetic_comments(good, "models/good.py") == []
-    assert scan_c_style_apologetic_comments("// ABI invariant: 64B aligned\n", "crates/good.rs") == []
-
-    bad_escape = (
-        "import foo  # noqa: F401\n"
-        "x = 1  # type: ignore[assignment]\n"
+    assert (
+        scan_c_style_apologetic_comments("// ABI invariant: 64B aligned\n", "crates/good.rs") == []
     )
+
+    bad_escape = "import foo  # noqa: F401\nx = 1  # type: ignore[assignment]\n"
     esc_hits = scan_python_escape_hatches(bad_escape, "models/bad.py")
     assert len(esc_hits) == 2 and all("[XEngine-Slop-02]" in h for h in esc_hits)
     assert scan_python_escape_hatches(good, "models/good.py") == []
@@ -1059,5 +1150,39 @@ def test_docs_benchmarks_have_single_canonical_directory() -> None:
     )
 
 
+def test_hotpath_ast_guard_catches_npu_stream_and_device_synchronize() -> None:
+    bad_npu_stream = textwrap.dedent(
+        """
+        def _launch_dp2(self):
+            torch.npu.current_stream(self.device).synchronize()
+        """
+    )
+    hits = scan_hotpath_source(bad_npu_stream, "models/synthetic_ascend.py")
+    assert len(hits) == 1 and "[XEngine-AST-05]" in hits[0]
 
+    bad_npu_dev = textwrap.dedent(
+        """
+        def _sample_dp2_stochastic_post_logits(self):
+            torch.npu.synchronize(self.device)
+        """
+    )
+    hits_dev = scan_hotpath_source(bad_npu_dev, "models/synthetic_ascend.py")
+    assert len(hits_dev) == 1 and "[XEngine-AST-05]" in hits_dev[0]
 
+    audited_drain = textwrap.dedent(
+        """
+        def _drain_in_flight_npugraph(self):
+            if self._npugraph_in_flight:
+                torch.npu.current_stream(self.device).synchronize()
+        """
+    )
+    assert (
+        scan_hotpath_source(
+            audited_drain,
+            "models/synthetic_ascend.py",
+            allowed_stream_sync_counts={
+                ("models/synthetic_ascend.py", "_drain_in_flight_npugraph"): 1
+            },
+        )
+        == []
+    )

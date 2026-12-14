@@ -5496,9 +5496,13 @@ def test_ascend_950pr_wave27_subtiled_prefill_fp8_chunk0_and_64k_indexer() -> No
         "q_rows * eff_max_c > 16_777_216 | prevents 4.0 GiB raw_sc HBM spikes at 64K context | "
         "Fix: tile Indexer matmul + relu_wsum to <= 512 MiB."
     )
-    assert "swa_blks_ub = (rows + 63) // 64 + 2 * max(eff_num_seqs, 1) + 3" in model_src, (
-        "[Ascend-Wave27-Fp8SfaHintBounds] fp8_sfa_blks_hint must sum active SWA and MLA 64-slot block "
-        "upper bounds | omitting SWA blocks under-counts 2K/4K chunks | Fix: add swa_blks_ub + mla_blks_ub."
+    assert (
+        "swa_blks_ub = 2 * ((rows // 128) + 3 * s_cnt) + 2" in model_src
+        and "blks_per_mla_page = max(1, ((128 // lw.compress_ratio) + 63) // 64)" in model_src
+    ), (
+        "[Ascend-Wave27-Fp8SfaHintBounds] fp8_sfa_blks_hint must sum fragmentation-proof SWA and "
+        "page-granular MLA 64-slot block upper bounds | omitting SWA or scattered cr=4 page blocks "
+        "under-counts active 64-slot blocks | Fix: add swa_blks_ub + mla_blks_ub."
     )
     assert (
         "def _drain_in_flight_npugraph(" in model_src
@@ -5521,18 +5525,22 @@ def test_ascend_950pr_wave27_subtiled_prefill_fp8_chunk0_and_64k_indexer() -> No
         "cumsum, and searchsorted when all_greedy_hint is True | avoids ~78ms/step dead stochastic "
         "work on T=0 JSON tool-calling batches | Fix: pass all_greedy_hint when (temperatures <= 0).all()."
     )
-    assert ops._FP8_SFA_BLOCK_BUCKETS == (64, 256, 384, 768, 1088)
+    assert ops._FP8_SFA_BLOCK_BUCKETS == (64, 256, 384, 768, 1280)
     assert "sub_kv_arena = kv_comp_tnd.squeeze(1)" in ops_src
 
-    # 1. Exact active-block upper-bound check across 2K, 4K, 32K (bucket 384), and 64K (bucket 768)
+    # 1. Exact fragmentation-proof active-block upper-bound check across 2K, 4K, 32K, and 64K
     for rows_c, bound_c, cr_c, min_active, expected_bucket in (
-        (2048, 2048, 4, 43, 64),
-        (2048, 4096, 4, 51, 64),
+        (2048, 2048, 4, 51, 64),
+        (2048, 4096, 4, 66, 256),
         (2048, 4096, 2, 67, 256),
         (2048, 32768, 2, 291, 384),
         (2048, 65536, 2, 547, 768),
+        (2048, 65536, 1, 1059, 1280),
     ):
-        hint = (rows_c + 63) // 64 + 5 + (((bound_c // cr_c) + 63) // 64 + 2)
+        swa_ub = 2 * ((rows_c // 128) + 3) + 2
+        mla_pages = ((bound_c + 127) // 128) + 1
+        blks_pp = max(1, ((128 // cr_c) + 63) // 64)
+        hint = swa_ub + (mla_pages * blks_pp + 2)
         bucket = next(b for b in ops._FP8_SFA_BLOCK_BUCKETS if b >= hint)
         assert hint >= min_active
         assert bucket == expected_bucket
@@ -5658,3 +5666,142 @@ def test_ascend_950pr_wave27_subtiled_prefill_fp8_chunk0_and_64k_indexer() -> No
             raw_sub.float().relu_() * (w_idx[w0:w1].float() * w_scale).unsqueeze(-1)
         ).sum(dim=1)
     assert torch.equal(scores_tiled, scores_ref)
+
+
+def test_fp8_sfa_swa_plus_fragmented_mla_block_bound_and_bucket_ceiling() -> None:
+    """Verify FP8 SFA block upper bound covers SWA + fragmented cr=2/4 pages and rejects >1280."""
+    torch = pytest.importorskip("torch")
+
+    from xengine_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    if not hasattr(torch, "float8_e4m3fn"):
+        pytest.skip("torch.float8_e4m3fn not available")
+
+    torch.manual_seed(20261218)
+    dim = 512
+    rows = 2048
+    max_seq_len_bound = 6144
+    max_c_layer = 512
+    s_cnt = 1
+
+    for cr in (2, 4):
+        swa_blks_ub = 2 * ((rows // 128) + 3 * s_cnt) + 2
+        mla_pages_per_seq = ((max_seq_len_bound + 127) // 128) + 1
+        blks_per_mla_page = max(1, ((128 // cr) + 63) // 64)
+        mla_blks_ub = min(s_cnt * mla_pages_per_seq * blks_per_mla_page, rows * max_c_layer) + 2
+        hint = swa_blks_ub + mla_blks_ub
+        assert hint == 91
+
+        # Build worst-case scattered physical pages: 18 SWA pages (at 0 mod 128 -> 36 blocks)
+        # + 48 scattered MLA pages (each placed in its own distinct 64-slot block, even for cr=4!)
+        total_slots = 16384
+        kv_bf16 = torch.randn((total_slots, 1, dim), dtype=torch.bfloat16)
+        kv_scale = (kv_bf16.float().abs().amax(dim=-1, keepdim=True) / 448.0).clamp(min=1e-6)
+        kv_fp8 = (kv_bf16.float() / kv_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+
+        swa_page_ids = [2 * p for p in range(18)]
+        swa_slots = torch.tensor(
+            [
+                swa_page_ids[(pos // 128) % len(swa_page_ids)] * 128 + (pos % 128)
+                for pos in range(4096 - 127, 6144)
+            ],
+            dtype=torch.int32,
+        )
+        swa_cols = torch.stack([swa_slots[r : r + 128] for r in range(rows)], dim=0)
+
+        mla_arena_base = 8192
+        assert mla_arena_base % 64 == 0
+        lat_pp = 128 // cr
+        # Scatter every physical MLA page across stride-2 pages so no two cr=4 pages share a 64-slot block
+        mla_phys_pages = [2 * p for p in range(48)]
+        mla_all_slots = torch.tensor(
+            [
+                mla_arena_base + mla_phys_pages[p_idx] * lat_pp + off
+                for p_idx in range(48)
+                for off in range(lat_pp)
+            ],
+            dtype=torch.int32,
+        )
+        n_mla = int(mla_all_slots.numel())
+        mla_cols = mla_all_slots[
+            (torch.arange(rows)[:, None] * lat_pp + torch.arange(min(max_c_layer, n_mla))[None, :])
+            % n_mla
+        ]
+        topk_idxs = torch.cat((swa_cols, mla_cols), dim=1).contiguous()
+        actual_unique_blks = int(torch.unique(topk_idxs >> 6).numel())
+        assert actual_unique_blks >= 82
+        assert hint >= actual_unique_blks
+
+        kv_comp, remapped_topk = ops._compact_fp8_kv_for_sfa(
+            kv_fp8,
+            kv_scale,
+            topk_idxs,
+            max_active_blocks_hint=hint,
+        )
+        assert kv_comp.shape == (256 * 64, 1, dim)
+        ref_all = ops._gather_kv_rows_bf16(
+            kv_fp8,
+            torch.arange(total_slots, dtype=torch.int64),
+            kv_arena_scale=kv_scale,
+            out_dtype=torch.bfloat16,
+        )
+        expected_gathered = ref_all.index_select(0, topk_idxs.reshape(-1).to(torch.int64))
+        comp_2d = kv_comp.squeeze(1)
+        actual_gathered = comp_2d.index_select(0, remapped_topk.reshape(-1).to(torch.int64))
+        assert torch.equal(actual_gathered, expected_gathered)
+
+    # Oversized hint (> 1280, e.g. 12 x 8192 cr=1 -> ~1668 blocks) must never fall back
+    # to variable-shape `((u_upper + 63) // 64) * 64` or allocate > 1280 * 64 rows.
+    big_slots = 1400 * 64
+    big_fp8 = torch.zeros((big_slots, 1, dim), dtype=torch.float8_e4m3fn)
+    big_scale = torch.ones((big_slots, 1, 1), dtype=torch.float32)
+    big_topk = torch.zeros((2048, 640), dtype=torch.int32)
+    with pytest.raises(ValueError, match="exceeds static bucket ceiling"):
+        ops._compact_fp8_kv_for_sfa(
+            big_fp8,
+            big_scale,
+            big_topk,
+            max_active_blocks_hint=1584,
+        )
+
+    if _has_npu():
+        dev = torch.device("npu:0")
+        torch.npu.set_device(dev)
+        q_npu = torch.randn((256, 8, dim), dtype=torch.bfloat16, device=dev) * 0.2
+        sink_npu = torch.zeros((8,), dtype=torch.float32, device=dev)
+        kv_npu = kv_fp8.to(dev)
+        sc_npu = kv_scale.to(dev)
+        tk_npu = topk_idxs[:256, :384].to(dev)
+        gather_buf = torch.empty((81920, dim), dtype=torch.bfloat16, device=dev)
+        out_oversized = torch.empty_like(q_npu)
+        ops._sparse_mla_eager_npu(
+            q_npu,
+            kv_npu,
+            sink_npu,
+            tk_npu,
+            out=out_oversized,
+            sm_scale=0.125,
+            kv_gather_buf=gather_buf,
+            all_topk_valid=True,
+            kv_arena_scale=sc_npu,
+            max_active_blocks_hint=1584,
+        )
+        kv_ref_npu = ops._gather_kv_rows_bf16(
+            kv_npu,
+            torch.arange(total_slots, dtype=torch.int64, device=dev),
+            kv_arena_scale=sc_npu,
+            out_dtype=torch.bfloat16,
+        ).unsqueeze(1)
+        out_ref_npu = torch.empty_like(q_npu)
+        ops._sparse_mla_eager_npu(
+            q_npu,
+            kv_ref_npu,
+            sink_npu,
+            tk_npu,
+            out=out_ref_npu,
+            sm_scale=0.125,
+            kv_gather_buf=gather_buf,
+            all_topk_valid=True,
+            kv_arena_scale=None,
+        )
+        assert float((out_oversized.float() - out_ref_npu.float()).abs().max().item()) <= 1e-2

@@ -748,34 +748,20 @@ fn run_engine(args: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
-    let is_ascend_env = std::env::var("XENGINE_BACKEND")
-        .ok()
-        .is_some_and(|b| matches!(b.trim().to_ascii_lowercase().as_str(), "ascend" | "npu"));
+    let is_ascend_env = xe_scheduler::is_effective_ascend_backend_from_env();
     let attention_dp_width = if has_model && is_dsv41 && is_ascend_env {
-        let env_dp = std::env::var("XENGINE_ASCEND_DP_SIZE")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(0);
-        let env_dp_attn = !matches!(
-            std::env::var("XENGINE_ASCEND_DP_ATTN")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "0" | "false" | "no" | "off"
-        );
-        crate::serve::cli::resolve_ascend_attention_dp_width(
+        let (env_dp_attn, env_dp) = xe_scheduler::parse_ascend_dp_env_from_process();
+        xe_scheduler::resolve_ascend_attention_dp_width(
             env_dp,
             args.world_size,
             env_dp_attn,
-            crate::serve::cli::host_has_ascend_950_npu(),
+            xe_scheduler::host_has_ascend_950_npu(),
         )
     } else {
         1usize
     };
     let default_step_tokens = if has_model {
-        (4096u32.max(args.max_prefill_chunk.min(u32::MAX as usize) as u32))
-            .saturating_mul(attention_dp_width as u32)
+        xe_scheduler::default_step_tokens_for_dp(args.max_prefill_chunk, attention_dp_width)
     } else {
         192
     };

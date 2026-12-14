@@ -359,19 +359,8 @@ impl ServeArgs {
             std::env::var("XENGINE_BACKEND").ok().as_deref(),
             host_has_ascend_npu(),
         );
-        let env_ascend_dp_attn = std::env::var("XENGINE_ASCEND_DP_ATTN")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .is_none_or(|v| {
-                !matches!(
-                    v.trim(),
-                    "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
-                )
-            });
-        let env_ascend_dp_size = std::env::var("XENGINE_ASCEND_DP_SIZE")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(0);
+        let (env_ascend_dp_attn, env_ascend_dp_size) =
+            xe_scheduler::parse_ascend_dp_env_from_process();
         Self::parse_with_ascend_dp_env(
             argv,
             env_api_key.as_deref(),
@@ -487,9 +476,7 @@ impl ServeArgs {
         let normalized_backend = env_backend
             .map(|b| b.trim().to_ascii_lowercase())
             .filter(|b| !b.is_empty());
-        let is_ascend_backend = normalized_backend
-            .as_deref()
-            .is_some_and(|b| matches!(b, "ascend" | "npu"));
+        let is_ascend_backend = xe_scheduler::is_ascend_backend_name(normalized_backend.as_deref());
         let auto_dp_width = if is_dsv41 && is_ascend_backend {
             resolve_ascend_attention_dp_width(
                 env_ascend_dp_size,
@@ -513,8 +500,8 @@ impl ServeArgs {
         if max_prefill_chunk == 0 {
             return Err("--max-prefill-chunk must be positive".to_owned());
         }
-        let per_dp_default_step = 4096u32.max(max_prefill_chunk.min(u32::MAX as usize) as u32);
-        let default_step_tokens = per_dp_default_step.saturating_mul(attention_dp_width as u32);
+        let default_step_tokens =
+            xe_scheduler::default_step_tokens_for_dp(max_prefill_chunk, attention_dp_width);
         let max_step_tokens: u32 =
             parse_map_number(&values, "--max-step-tokens", default_step_tokens)?;
         if max_step_tokens < max_seqs {
@@ -1353,68 +1340,10 @@ pub(super) fn model_has_vision_tower(model_dir: &Path) -> bool {
         })
 }
 
-pub(super) fn host_has_ascend_npu() -> bool {
-    Path::new("/dev/davinci_manager").exists() || Path::new("/dev/davinci0").exists()
-}
-
-pub(crate) fn host_has_ascend_950_npu() -> bool {
-    let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        let vendor_ok = std::fs::read_to_string(dir.join("vendor"))
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("0x19e5"));
-        if !vendor_ok {
-            continue;
-        }
-        let device_ok = std::fs::read_to_string(dir.join("device"))
-            .is_ok_and(|d| d.trim().eq_ignore_ascii_case("0xd806"));
-        if device_ok {
-            return true;
-        }
-    }
-    false
-}
-
-/// Mirror Python `ascend_config.resolve_ascend_dp_size` so scheduler per-DP step budgets
-/// match the worker's actual `dp_size` (`DP=2 x TP=4` on 8-NPU Ascend 950PR, `DP=1` on 8-NPU 910C).
-pub(crate) fn resolve_ascend_attention_dp_width(
-    requested_dp: usize,
-    world_size: u32,
-    enable_dp_attn: bool,
-    is_ascend_950: bool,
-) -> usize {
-    if !enable_dp_attn || requested_dp == 1 {
-        return 1;
-    }
-    if world_size == 16 {
-        return if requested_dp == 4 { 4 } else { 2 };
-    }
-    if world_size == 8 {
-        if requested_dp == 2 || (requested_dp == 0 && is_ascend_950) {
-            return 2;
-        }
-        return 1;
-    }
-    1
-}
-
-pub(super) fn resolve_runtime_backend(
-    env_backend: Option<&str>,
-    has_ascend_npu: bool,
-) -> Option<String> {
-    match env_backend.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(v) if !v.eq_ignore_ascii_case("auto") => Some(v.to_owned()),
-        other => {
-            if has_ascend_npu {
-                Some("ascend".to_owned())
-            } else {
-                other.map(str::to_owned)
-            }
-        }
-    }
-}
+pub(crate) use xe_scheduler::{
+    host_has_ascend_950_npu, host_has_ascend_npu, resolve_ascend_attention_dp_width,
+    resolve_runtime_backend,
+};
 
 pub(super) fn unique_shm_name(label: &str) -> String {
     let nanos = SystemTime::now()
