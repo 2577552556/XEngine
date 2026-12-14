@@ -9,7 +9,7 @@ import importlib
 
 import pytest
 
-from xengine_worker.ascend_config import AscendRuntimeConfig
+from xengine_worker.ascend_config import AscendRuntimeConfig, host_has_ascend_950_npu
 from xengine_worker.capabilities import lookup_capability, run_startup_diagnostics
 from xengine_worker.env_config import WorkerRuntimeConfig
 from xengine_worker.models import resolve_step_runner_spec
@@ -18,7 +18,7 @@ from xengine_worker.models import resolve_step_runner_spec
 def test_ascend_runtime_config_defaults_and_overrides() -> None:
     cfg = AscendRuntimeConfig.from_env({})
     assert cfg.enable_npugraph is True
-    assert cfg.hccl_op_expansion_mode == "AIV"
+    assert cfg.hccl_op_expansion_mode == ("CCU_SCHED" if host_has_ascend_950_npu() else "AIV")
     assert cfg.sparse_attn_backend == "auto"
     assert cfg.moe_backend == "auto"
     assert cfg.use_nz_weights is True
@@ -3681,7 +3681,10 @@ def test_ascend950_wave17_ccu_ep8_sp_moe_and_pack_alignment() -> None:
     backbone_src = (models_dir / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
     dspark_src = (models_dir / "deepseek_v41_ascend_dspark.py").read_text(encoding="utf-8")
     assert "def _run_dp_ep_moe_block(" in backbone_src
-    assert "triton_pack_mxfp8_router(" in backbone_src
+    assert (
+        "triton_pack_mxfp8_router(" in backbone_src
+        or "dsv41_router_topk_pack_mxfp8(" in backbone_src
+    )
     assert "triton_unpack_mxfp8_router(" in backbone_src
     assert "for ki in tl.static_range(0, top_k):" in triton_src
     assert "runner._run_dp_ep_moe_block(" in dspark_src
@@ -4744,3 +4747,216 @@ def test_ascend_950pr_wave22_hier_sys_shared_reduction_and_fallback_contracts() 
     kwonly_names = {arg.arg for arg in dense_fn.args.kwonlyargs}
     assert "pre_x_fp8" not in kwonly_names
     assert "pre_x_sf" not in kwonly_names
+
+
+def test_ascend_950pr_wave23_ccu_auto_default_and_source_contracts(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify 950PR `0x19e5:0xd806` auto-defaults HCCL to `CCU_SCHED` and overrides stale env."""
+    import os
+    from pathlib import Path
+
+    from xengine_worker.ascend_config import (
+        AscendRuntimeConfig,
+        apply_hccl_op_expansion_mode_env,
+        host_has_ascend_950_npu,
+        resolve_default_hccl_op_expansion_mode,
+    )
+
+    root = Path(str(tmp_path))
+    sys_910 = root / "sys_910"
+    dev_910 = sys_910 / "bus" / "pci" / "devices" / "0000:01:00.0"
+    dev_910.mkdir(parents=True)
+    (dev_910 / "vendor").write_text("0x19e5\n", encoding="utf-8")
+    (dev_910 / "device").write_text("0xd802\n", encoding="utf-8")
+    assert host_has_ascend_950_npu(sys_910) is False
+    assert resolve_default_hccl_op_expansion_mode(sysfs_root=sys_910) == "AIV"
+    assert AscendRuntimeConfig.from_env({}, sysfs_root=sys_910).hccl_op_expansion_mode == "AIV"
+
+    sys_950 = root / "sys_950"
+    dev_950 = sys_950 / "bus" / "pci" / "devices" / "0000:84:00.0"
+    dev_950.mkdir(parents=True)
+    (dev_950 / "vendor").write_text("0x19e5\n", encoding="utf-8")
+    (dev_950 / "device").write_text("0xd806\n", encoding="utf-8")
+    assert host_has_ascend_950_npu(sys_950) is True
+    assert resolve_default_hccl_op_expansion_mode(sysfs_root=sys_950) == "CCU_SCHED"
+    assert (
+        AscendRuntimeConfig.from_env({}, sysfs_root=sys_950).hccl_op_expansion_mode == "CCU_SCHED"
+    )
+    assert (
+        AscendRuntimeConfig.from_env(
+            {"XENGINE_ASCEND_HCCL_OP_EXPANSION_MODE": "auto"}, sysfs_root=sys_950
+        ).hccl_op_expansion_mode
+        == "CCU_SCHED"
+    )
+    assert (
+        AscendRuntimeConfig.from_env(
+            {"XENGINE_ASCEND_HCCL_OP_EXPANSION_MODE": "AIV"}, sysfs_root=sys_950
+        ).hccl_op_expansion_mode
+        == "AIV"
+    )
+    assert (
+        resolve_default_hccl_op_expansion_mode(sysfs_root=sys_910, soc_version="Ascend950PR_957c")
+        == "CCU_SCHED"
+    )
+
+    monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", "AIV")
+    apply_hccl_op_expansion_mode_env("CCU_SCHED")
+    assert os.environ["HCCL_OP_EXPANSION_MODE"] == "CCU_SCHED"
+    apply_hccl_op_expansion_mode_env("HOST")
+    assert "HCCL_OP_EXPANSION_MODE" not in os.environ
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    model_src = (worker_root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    dspark_src = (worker_root / "models" / "deepseek_v41_ascend_dspark.py").read_text(
+        encoding="utf-8"
+    )
+    assert "1 <= int(seq_swa_rel_i32.shape[0]) <= 16" not in model_src
+    assert "ascend_ops.dsv41_router_topk_pack_mxfp8(" in model_src
+    assert "self.dspark_main_proj_mxfp8" in model_src
+    assert "self.mtp_wkv_fused_mxfp8" in model_src
+    assert "runner.mtp_wkv_fused_mxfp8" in dspark_src
+    assert "ctx_cap = runner._local_max_r" in dspark_src
+
+    # Deterministic AST guard: every `self.<attr>` read inside `DeepSeekV41AscendStepRunner`
+    # must be defined as a method/attribute on the class so weight-loader typos fail <1s on CPU.
+    import ast
+
+    model_tree = ast.parse(model_src)
+    runner_cls = next(
+        n
+        for n in model_tree.body
+        if isinstance(n, ast.ClassDef) and n.name == "DeepSeekV41AscendStepRunner"
+    )
+    defined_attrs: set[str] = {
+        n.name for n in runner_cls.body if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
+    }
+    read_attrs: set[str] = set()
+    for node in ast.walk(runner_cls):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "self"
+        ):
+            if isinstance(node.ctx, ast.Store):
+                defined_attrs.add(node.attr)
+            elif isinstance(node.ctx, ast.Load):
+                read_attrs.add(node.attr)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Attribute)
+            and isinstance(node.target.value, ast.Name)
+            and node.target.value.id == "self"
+        ):
+            defined_attrs.add(node.target.attr)
+    missing_attrs = sorted(read_attrs - defined_attrs)
+    assert not missing_attrs, (
+        f"[Ascend-Runner-Attr] Undefined self attributes {missing_attrs} read in "
+        "DeepSeekV41AscendStepRunner | causes runtime AttributeError during NPU startup/step | "
+        "Fix: initialize `self.<attr>` in `__init__` or use the canonical attribute name."
+    )
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU not available")
+def test_ascend_950pr_wave23_fused_router_pack_mxfp8_npu_parity() -> None:
+    """Verify bit-exact `dsv41_router_topk_pack_mxfp8` across SP8, tail masking, VL bias & prefill."""
+    import torch
+    import torch_npu
+
+    from xengine_worker.ascend_config import mxfp8_router_packed_bytes
+    from xengine_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
+    from xengine_worker.kernels_ascend.triton_mhc import (
+        is_triton_mhc_available,
+        triton_dsv41_router_topk,
+        triton_dsv41_router_topk_pack_mxfp8,
+        triton_pack_mxfp8_router,
+        triton_unpack_mxfp8_router,
+    )
+
+    if not is_triton_mhc_available() or not hasattr(torch_npu, "npu_dynamic_mx_quant"):
+        pytest.skip("Triton-Ascend or npu_dynamic_mx_quant unavailable")
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    torch.manual_seed(20261216)
+
+    hidden = 5120
+    for rows, num_e, top_k, valid_rows in (
+        (20, 384, 6, None),
+        (40, 384, 6, 33),
+        (40, 128, 3, 0),
+        (512, 384, 6, 500),
+    ):
+        pbytes = mxfp8_router_packed_bytes(hidden, top_k)
+        x_sp = torch.randn((rows, hidden), dtype=torch.bfloat16, device=dev)
+        gate_w = ascend_ops.cast_weight_nz(
+            (torch.randn((num_e, hidden), dtype=torch.bfloat16, device=dev) * 0.02),
+            enable=True,
+        )
+        gate_b = torch.randn((num_e,), dtype=torch.float32, device=dev) * 0.05
+        out_ref = torch.zeros((rows, pbytes), dtype=torch.int8, device=dev)
+        out_fus = torch.zeros((rows, pbytes), dtype=torch.int8, device=dev)
+
+        logits_sp = ascend_ops.dense_bf16_gemm(x_sp, gate_w.t())
+        tw, tids = triton_dsv41_router_topk(logits_sp, gate_b, top_k=top_k, route_scale=1.5)
+        if valid_rows is not None and valid_rows < rows:
+            if valid_rows <= 0:
+                tw.zero_()
+                tids.fill_(-1)
+            else:
+                tw[valid_rows:].zero_()
+                tids[valid_rows:].fill_(-1)
+        xf, xs = torch_npu.npu_dynamic_mx_quant(x_sp, dst_type=torch.float8_e4m3fn)
+        triton_pack_mxfp8_router(xf, xs, tids, tw, out_ref)
+
+        ascend_ops.dsv41_router_topk_pack_mxfp8(
+            x_sp,
+            gate_w,
+            gate_b,
+            out_fus,
+            top_k=top_k,
+            route_scale=1.5,
+            valid_rows=valid_rows,
+        )
+        assert torch.equal(out_fus, out_ref), f"mismatch at rows={rows}, valid_rows={valid_rows}"
+
+    # Verify multimodal `gate_bias_vl_f32` + `is_image_mask` path parity against FP32 reference
+    rows_vl, num_e_vl, top_k_vl = 16, 384, 6
+    pbytes_vl = mxfp8_router_packed_bytes(hidden, top_k_vl)
+    x_vl = torch.randn((rows_vl, hidden), dtype=torch.bfloat16, device=dev)
+    gw_vl = torch.randn((num_e_vl, hidden), dtype=torch.bfloat16, device=dev) * 0.02
+    gb_txt = torch.randn((num_e_vl,), dtype=torch.float32, device=dev) * 0.05
+    gb_img = torch.randn((num_e_vl,), dtype=torch.float32, device=dev) * 0.15
+    img_mask = (torch.arange(rows_vl, device=dev) % 3) == 0
+    logits_vl = ascend_ops.dense_bf16_gemm(x_vl, gw_vl.t())
+    xf_vl, xs_vl = torch_npu.npu_dynamic_mx_quant(x_vl, dst_type=torch.float8_e4m3fn)
+    scores_vl = torch.sqrt(
+        torch.nn.functional.softplus(logits_vl.float(), beta=1.0, threshold=20.0)
+    )
+    row_bias_vl = torch.where(img_mask.unsqueeze(1), gb_img.unsqueeze(0), gb_txt.unsqueeze(0))
+    _, tids_vl_ref = torch.topk(
+        scores_vl + row_bias_vl, k=top_k_vl, dim=-1, largest=True, sorted=True
+    )
+    tw_vl_ref = torch.gather(scores_vl, 1, tids_vl_ref)
+    tw_vl_ref = (tw_vl_ref / tw_vl_ref.sum(dim=-1, keepdim=True).clamp(min=1.0e-20)) * 1.5
+    got_vl = torch.zeros((rows_vl, pbytes_vl), dtype=torch.int8, device=dev)
+    triton_dsv41_router_topk_pack_mxfp8(
+        logits_vl,
+        gb_txt,
+        xf_vl,
+        xs_vl,
+        got_vl,
+        top_k=top_k_vl,
+        route_scale=1.5,
+        gate_bias_vl_f32=gb_img,
+        is_image_mask=img_mask,
+    )
+    fp8_u = torch.empty((rows_vl, hidden), dtype=torch.int8, device=dev)
+    sf_u = torch.empty((rows_vl, hidden // 32), dtype=torch.int8, device=dev)
+    ids_u = torch.empty((rows_vl, top_k_vl), dtype=torch.int32, device=dev)
+    w_u = torch.empty((rows_vl, top_k_vl), dtype=torch.float32, device=dev)
+    triton_unpack_mxfp8_router(got_vl, fp8_u, ids_u, w_u, hidden=hidden, x_sf_out=sf_u)
+    assert torch.equal(fp8_u, xf_vl.view(torch.int8))
+    assert torch.equal(sf_u, xs_vl.view(torch.int8).reshape(rows_vl, hidden // 32))
+    assert torch.equal(ids_u, tids_vl_ref.to(torch.int32))
+    assert torch.allclose(w_u, tw_vl_ref, atol=1e-5, rtol=1e-5)

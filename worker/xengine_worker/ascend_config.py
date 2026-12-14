@@ -10,17 +10,64 @@ range-validated, and logged once at startup without scattered ``os.environ`` rea
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 import os
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 VALID_ASCEND_SPARSE_ATTN_BACKENDS = frozenset({"auto", "ascendc", "eager_bf16"})
 VALID_ASCEND_MOE_BACKENDS = frozenset({"auto", "grouped_matmul", "eager_bf16", "mix_w8a8"})
-VALID_ASCEND_HCCL_MODES = frozenset({"AIV", "AI_CPU", "HOST", "CCU_SCHED", "CCU_MS"})
+VALID_ASCEND_HCCL_MODES = frozenset({"AUTO", "AIV", "AI_CPU", "HOST", "CCU_SCHED", "CCU_MS"})
 VALID_ASCEND_P2P_BOOTSTRAP_MODES = frozenset({"auto", "file", "hccl"})
+
+ASCEND_950_PCI_VENDOR = "0x19e5"
+ASCEND_950_PCI_DEVICE = "0xd806"
+
+
+def host_has_ascend_950_npu(sysfs_root: Path | None = None) -> bool:
+    """Return True when PCI sysfs exposes an Ascend 950 (`0x19e5:0xd806`) NPU."""
+    pci_dir = (Path("/sys") if sysfs_root is None else sysfs_root) / "bus" / "pci" / "devices"
+    if not pci_dir.is_dir():
+        return False
+    for dev_dir in pci_dir.iterdir():
+        try:
+            vendor = (dev_dir / "vendor").read_text(encoding="utf-8").strip().lower()
+            if vendor != ASCEND_950_PCI_VENDOR:
+                continue
+            device = (dev_dir / "device").read_text(encoding="utf-8").strip().lower()
+            if device == ASCEND_950_PCI_DEVICE:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def resolve_default_hccl_op_expansion_mode(
+    *,
+    sysfs_root: Path | None = None,
+    soc_version: str = "",
+) -> str:
+    """Return default HCCL op-expansion mode (`CCU_SCHED` on Ascend 950, `AIV` otherwise)."""
+    if str(soc_version).startswith("Ascend950") or host_has_ascend_950_npu(sysfs_root):
+        return "CCU_SCHED"
+    return "AIV"
+
+
+def apply_hccl_op_expansion_mode_env(
+    hccl_op_expansion_mode: str,
+    *,
+    environ: MutableMapping[str, str] | None = None,
+) -> None:
+    """Synchronize `HCCL_OP_EXPANSION_MODE` in `environ` (`os.environ` by default) with policy."""
+    target = os.environ if environ is None else environ
+    mode = str(hccl_op_expansion_mode).strip().upper()
+    if mode == "HOST":
+        target.pop("HCCL_OP_EXPANSION_MODE", None)
+    elif mode:
+        target["HCCL_OP_EXPANSION_MODE"] = mode
 
 
 def _parse_int(name: str, default: int, *, environ: Mapping[str, str]) -> int:
@@ -72,8 +119,7 @@ def _parse_optional_flag(name: str, *, environ: Mapping[str, str]) -> bool | Non
     if norm in ("0", "false", "no", "off"):
         return False
     raise ValueError(
-        f"Invalid boolean/auto value for {name}: {raw!r}; "
-        "expected 0/1/true/false/auto"
+        f"Invalid boolean/auto value for {name}: {raw!r}; expected 0/1/true/false/auto"
     )
 
 
@@ -134,18 +180,20 @@ class AscendRuntimeConfig:
     def from_env(
         cls,
         environ: Mapping[str, str] | None = None,
+        *,
+        sysfs_root: Path | None = None,
     ) -> AscendRuntimeConfig:
         env = os.environ if environ is None else environ
 
         enable_npugraph = _parse_flag("XENGINE_ASCEND_ENABLE_NPUGRAPH", True, environ=env)
-        hccl_mode = (
-            env.get("XENGINE_ASCEND_HCCL_OP_EXPANSION_MODE", "AIV").strip().upper() or "AIV"
-        )
+        hccl_mode = env.get("XENGINE_ASCEND_HCCL_OP_EXPANSION_MODE", "").strip().upper() or "AUTO"
         if hccl_mode not in VALID_ASCEND_HCCL_MODES:
             raise ValueError(
                 f"Unsupported XENGINE_ASCEND_HCCL_OP_EXPANSION_MODE={hccl_mode!r}; "
                 f"expected one of {sorted(VALID_ASCEND_HCCL_MODES)}"
             )
+        if hccl_mode == "AUTO":
+            hccl_mode = resolve_default_hccl_op_expansion_mode(sysfs_root=sysfs_root)
         sparse_attn_backend = (
             env.get("XENGINE_ASCEND_SPARSE_ATTN_BACKEND", "auto").strip().lower() or "auto"
         )
@@ -176,9 +224,7 @@ class AscendRuntimeConfig:
         enable_dp_attn = _parse_flag("XENGINE_ASCEND_DP_ATTN", True, environ=env)
         dp_size = _parse_int("XENGINE_ASCEND_DP_SIZE", 0, environ=env)
         if dp_size not in (0, 1, 2, 4):
-            raise ValueError(
-                f"XENGINE_ASCEND_DP_SIZE must be one of (0, 1, 2, 4) (got {dp_size})"
-            )
+            raise ValueError(f"XENGINE_ASCEND_DP_SIZE must be one of (0, 1, 2, 4) (got {dp_size})")
         enable_mega_moe = _parse_flag(
             "XENGINE_ASCEND_MEGA_MOE",
             True,
@@ -211,9 +257,7 @@ class AscendRuntimeConfig:
             environ=env,
             aliases=("XENGINE_ASCEND_CCU_EP8_SP_MOE",),
         )
-        ep8_sp_moe_min_rows = _parse_int(
-            "XENGINE_ASCEND_EP8_SP_MOE_MIN_ROWS", 32, environ=env
-        )
+        ep8_sp_moe_min_rows = _parse_int("XENGINE_ASCEND_EP8_SP_MOE_MIN_ROWS", 32, environ=env)
         if ep8_sp_moe_min_rows < 16 or ep8_sp_moe_min_rows > 4096:
             raise ValueError(
                 "XENGINE_ASCEND_EP8_SP_MOE_MIN_ROWS must be in [16, 4096] "
@@ -230,9 +274,7 @@ class AscendRuntimeConfig:
             raise ValueError(
                 f"XENGINE_ASCEND_EP_SIZE must be one of (1, 2, 4, 8, 16) (got {ep_size})"
             )
-        flash_offload_hot_pages = _parse_int(
-            "XENGINE_ASCEND_FLASH_HOT_PAGES", 0, environ=env
-        )
+        flash_offload_hot_pages = _parse_int("XENGINE_ASCEND_FLASH_HOT_PAGES", 0, environ=env)
         if flash_offload_hot_pages < 0:
             raise ValueError(
                 f"XENGINE_ASCEND_FLASH_HOT_PAGES must be >= 0 (got {flash_offload_hot_pages})"
@@ -248,9 +290,7 @@ class AscendRuntimeConfig:
         )
         no_aclnn = _parse_flag("XENGINE_ASCEND_NO_ACLNN", False, environ=env)
         aot_ops_lib = env.get("XENGINE_ASCEND_AOT_OPS_LIB", "").strip()
-        p2p_bootstrap_mode = (
-            env.get("XENGINE_ASCEND_P2P_BOOTSTRAP", "auto").strip().lower() or "auto"
-        )
+        p2p_bootstrap_mode = env.get("XENGINE_ASCEND_P2P_BOOTSTRAP", "auto").strip().lower() or "auto"
         if p2p_bootstrap_mode not in VALID_ASCEND_P2P_BOOTSTRAP_MODES:
             raise ValueError(
                 f"Unsupported XENGINE_ASCEND_P2P_BOOTSTRAP={p2p_bootstrap_mode!r}; "

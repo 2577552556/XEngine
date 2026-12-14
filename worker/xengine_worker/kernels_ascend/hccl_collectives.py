@@ -20,6 +20,8 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from xengine_worker.ascend_config import apply_hccl_op_expansion_mode_env
+
 _P2P_SYM_SLOT_BYTES = 8 * 1024 * 1024
 _P2P_SYM_TOTAL_BYTES = 8192 + 4 * _P2P_SYM_SLOT_BYTES
 _P2P_MC_SYM_SLOT_BYTES = 32 * 1024 * 1024
@@ -56,7 +58,7 @@ class AscendHcclCollectives:
         self._enable_mc_p2p = bool(enable_mc_p2p)
         self._p2p_bootstrap = p2p_bootstrap
         if self.world_size > 1:
-            os.environ.setdefault("HCCL_OP_EXPANSION_MODE", hccl_op_expansion_mode)
+            apply_hccl_op_expansion_mode_env(hccl_op_expansion_mode)
             os.environ.setdefault("HCCL_BUFFSIZE", "128")
 
         # Static NPUGraph-safe staging buffers for distributed Top-2 greedy argmax.
@@ -80,15 +82,11 @@ class AscendHcclCollectives:
         # 32B-aligned static staging buffers for small HCCS P2P all_gather ops
         # (top1_argmax, top2_argmax, and small unaligned all_gather_i32).
         max_top2_pad = (self._max_top2_rows + 3) & ~3
-        self._top2_local_pad = torch.zeros(
-            (max_top2_pad, 4), dtype=torch.int32, device=self.device
-        )
+        self._top2_local_pad = torch.zeros((max_top2_pad, 4), dtype=torch.int32, device=self.device)
         self._top2_all_pad = torch.empty(
             (self.world_size * max_top2_pad * 4,), dtype=torch.int32, device=self.device
         )
-        self._top1_local_pad = torch.zeros(
-            (max_top2_pad, 2), dtype=torch.int32, device=self.device
-        )
+        self._top1_local_pad = torch.zeros((max_top2_pad, 2), dtype=torch.int32, device=self.device)
         self._top1_all_pad = torch.empty(
             (self.world_size * max_top2_pad * 2,), dtype=torch.int32, device=self.device
         )
@@ -178,12 +176,7 @@ class AscendHcclCollectives:
             acl.aclrtMemset(local_ptr, _P2P_SYM_TOTAL_BYTES, 0, _P2P_SYM_TOTAL_BYTES)
             key_buf = ctypes.create_string_buffer(128)
             # Flag 1 = ACL_RT_IPC_MEM_EXPORT_FLAG_DISABLE_PID_VALIDATION
-            if (
-                acl.aclrtIpcMemGetExportKey(
-                    local_ptr, _P2P_SYM_TOTAL_BYTES, key_buf, 128, 1
-                )
-                != 0
-            ):
+            if acl.aclrtIpcMemGetExportKey(local_ptr, _P2P_SYM_TOTAL_BYTES, key_buf, 128, 1) != 0:
                 acl.aclrtFree(local_ptr)
                 return
             my_key = key_buf.value
@@ -223,7 +216,9 @@ class AscendHcclCollectives:
             self._p2p_local_ptr = int(local_ptr.value or 0)
             self._p2p_export_key = my_key
             self._p2p_peer_ptrs = torch.tensor(peer_ptrs, dtype=torch.int64, device=self.device)
-            self._p2p_epoch = torch.zeros((self.world_size, 16), dtype=torch.int64, device=self.device)
+            self._p2p_epoch = torch.zeros(
+                (self.world_size, 16), dtype=torch.int64, device=self.device
+            )
             self._p2p_enabled = True
 
             if self._enable_mc_p2p and ext.has_hccs_p2p_mc() and self.world_size in (4, 8):
@@ -255,7 +250,10 @@ class AscendHcclCollectives:
                                 mc_ptrs.append(int(mc_ptr.value or 0))
                                 continue
                             pptr = ctypes.c_void_p(0)
-                            if acl.aclrtIpcMemImportByKey(ctypes.byref(pptr), mc_gathered[p], 1) != 0:
+                            if (
+                                acl.aclrtIpcMemImportByKey(ctypes.byref(pptr), mc_gathered[p], 1)
+                                != 0
+                            ):
                                 ok_mc = False
                                 break
                             mc_ptrs.append(int(pptr.value or 0))
@@ -428,9 +426,7 @@ class AscendHcclCollectives:
     @property
     def has_p2p_qx_sx(self) -> bool:
         return bool(
-            self._p2p_enabled
-            and self._p2p_ext is not None
-            and self._p2p_ext.has_hccs_p2p_qx_sx()
+            self._p2p_enabled and self._p2p_ext is not None and self._p2p_ext.has_hccs_p2p_qx_sx()
         )
 
     def all_gather_qx_sx(
@@ -675,7 +671,9 @@ class AscendHcclCollectives:
                 out_logprobs[:rows].copy_(top_vals.view(torch.int32))
                 return
 
-            local_pack = torch.cat((top_vals.view(torch.int32), top_global_idx), dim=-1).contiguous()
+            local_pack = torch.cat(
+                (top_vals.view(torch.int32), top_global_idx), dim=-1
+            ).contiguous()
             if self._p2p_enabled and rows_pad <= self._top2_local_pad.shape[0]:
                 src_pad = self._top2_local_pad[:rows_pad]
                 src_pad[:rows].copy_(local_pack)
@@ -915,7 +913,7 @@ def init_hccl_group(
         return None
     from datetime import timedelta
 
-    os.environ.setdefault("HCCL_OP_EXPANSION_MODE", hccl_op_expansion_mode)
+    apply_hccl_op_expansion_mode_env(hccl_op_expansion_mode)
     os.environ.setdefault("HCCL_BUFFSIZE", "128")
     if not dist.is_initialized():
         dist.init_process_group(

@@ -500,6 +500,93 @@ if _HAS_TRITON:
                     tl.store(out_w_ptr + r * top_k + ki, wi * inv_denom)
 
     @triton.jit
+    def _dsv41_router_topk_pack_mxfp8_i32_kernel(
+        logits_ptr,
+        bias_ptr,
+        bias_vl_ptr,
+        img_mask_ptr,
+        fp8_ptr,
+        sf_ptr,
+        out_ptr,
+        n_rows,
+        valid_rows,
+        stride_progs,
+        num_e: tl.constexpr,
+        block_e: tl.constexpr,
+        top_k: tl.constexpr,
+        h_words: tl.constexpr,
+        sf_words: tl.constexpr,
+        sf_pad: tl.constexpr,
+        k_aligned: tl.constexpr,
+        packed_words: tl.constexpr,
+        route_scale: tl.constexpr,
+        has_vl: tl.constexpr,
+    ):
+        r = tl.program_id(0)
+        offs = tl.arange(0, block_e)
+        mask = offs < num_e
+        b_txt = tl.load(bias_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        sf_offs = tl.arange(0, sf_pad)
+        sf_mask = sf_offs < sf_words
+        while r < n_rows:
+            fp8_base = fp8_ptr + r * h_words
+            out_base = out_ptr + r * packed_words
+            for c0 in tl.static_range(0, h_words, 256):
+                offs_h = c0 + tl.arange(0, 256)
+                mh = offs_h < h_words
+                tl.store(
+                    out_base + offs_h,
+                    tl.load(fp8_base + offs_h, mask=mh, other=0),
+                    mask=mh,
+                )
+            tl.store(
+                out_base + h_words + sf_offs,
+                tl.load(sf_ptr + r * sf_words + sf_offs, mask=sf_mask, other=0),
+                mask=sf_mask,
+            )
+            if r >= valid_rows:
+                for ki in tl.static_range(0, top_k):
+                    tl.store(out_base + h_words + sf_words + ki, -1)
+                    tl.store(out_base + h_words + sf_words + k_aligned + ki, 0)
+            else:
+                if has_vl:
+                    is_img = tl.load(img_mask_ptr + r).to(tl.int32) != 0
+                    b_vl = tl.load(bias_vl_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+                    b = tl.where(is_img, b_vl, b_txt)
+                else:
+                    b = b_txt
+                x = tl.load(logits_ptr + r * num_e + offs, mask=mask, other=0.0).to(tl.float32)
+                u = tl.exp(tl.minimum(x, 20.0))
+                log1p_u = tl.where(u < 1.0e-4, u * (1.0 - 0.5 * u), tl.log(1.0 + u))
+                sp = tl.where(x > 20.0, x, log1p_u)
+                sc = tl.sqrt(sp)
+                cur = tl.where(mask, sc + b, -1.0e30)
+                w_sum = 0.0
+                for ki in tl.static_range(0, top_k):
+                    idx = tl.argmax(cur, axis=0)
+                    tl.store(out_base + h_words + sf_words + ki, idx.to(tl.int32))
+                    w_k = tl.sum(tl.where(offs == idx, sc, 0.0), axis=0)
+                    tl.store(
+                        out_base + h_words + sf_words + k_aligned + ki,
+                        w_k.to(tl.int32, bitcast=True),
+                    )
+                    w_sum += w_k
+                    cur = tl.where(offs == idx, -1.0e30, cur)
+                inv_s = route_scale / tl.maximum(w_sum, 1.0e-20)
+                for ki in tl.static_range(0, top_k):
+                    wk_raw = tl.load(out_base + h_words + sf_words + k_aligned + ki).to(
+                        tl.float32, bitcast=True
+                    )
+                    tl.store(
+                        out_base + h_words + sf_words + k_aligned + ki,
+                        (wk_raw * inv_s).to(tl.int32, bitcast=True),
+                    )
+            for ki in tl.static_range(top_k, k_aligned):
+                tl.store(out_base + h_words + sf_words + ki, 0)
+                tl.store(out_base + h_words + sf_words + k_aligned + ki, 0)
+            r += stride_progs
+
+    @triton.jit
     def _qkv_norm_rope_scatter_kernel(
         qkv_ptr,
         qw_ptr,
@@ -1646,6 +1733,78 @@ def triton_pack_mxfp8_router(
         k_pad,
         k_aligned,
         packed_words,
+    )
+    return packed_out
+
+
+def triton_dsv41_router_topk_pack_mxfp8(
+    logits_bf16: torch.Tensor,
+    gate_bias_f32: torch.Tensor,
+    x_fp8: torch.Tensor,
+    x_sf: torch.Tensor,
+    packed_out: torch.Tensor,
+    *,
+    top_k: int,
+    route_scale: float,
+    valid_rows: int | None = None,
+    gate_bias_vl_f32: torch.Tensor | None = None,
+    is_image_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """1-pass fused Triton-Ascend DeepSeek-V4.1 router Top-K + 32B-aligned MXFP8 row pack."""
+    rows = int(logits_bf16.shape[0])
+    if rows <= 0:
+        return packed_out
+    num_e = int(logits_bf16.shape[1])
+    hidden = int(x_fp8.shape[1])
+    if hidden <= 0 or (hidden % 1024) != 0:
+        raise ValueError(
+            f"triton_dsv41_router_topk_pack_mxfp8 requires hidden % 1024 == 0, got {hidden}"
+        )
+    if top_k <= 0 or top_k > 16 or top_k > num_e:
+        raise ValueError(
+            "triton_dsv41_router_topk_pack_mxfp8 requires 0 < top_k <= min(16, num_e), "
+            f"got top_k={top_k}, num_e={num_e}"
+        )
+    block_e = 1
+    while block_e < num_e:
+        block_e <<= 1
+    eff_valid = rows if valid_rows is None else max(0, min(int(valid_rows), rows))
+    h_words = hidden // 4
+    sf_words = hidden // 128
+    sf_pad = 1 << max(sf_words - 1, 0).bit_length()
+    k_aligned = ((int(top_k) + 7) // 8) * 8
+    packed_words = h_words + sf_words + 2 * k_aligned
+    has_vl = gate_bias_vl_f32 is not None and is_image_mask is not None
+    bias_vl_arg = (
+        gate_bias_vl_f32.contiguous() if has_vl and gate_bias_vl_f32 is not None else gate_bias_f32
+    )
+    img_mask_arg = (
+        is_image_mask.to(torch.int8).contiguous()
+        if has_vl and is_image_mask is not None
+        else packed_out.view(-1)
+    )
+    n_progs = min(rows, 56)
+    _dsv41_router_topk_pack_mxfp8_i32_kernel[(n_progs,)](
+        logits_bf16.contiguous(),
+        gate_bias_f32.contiguous(),
+        bias_vl_arg,
+        img_mask_arg,
+        x_fp8.contiguous().view(torch.int8).reshape(rows, hidden).view(torch.int32),
+        x_sf.contiguous().view(torch.int8).reshape(rows, hidden // 32).view(torch.int32),
+        packed_out.view(torch.int32),
+        rows,
+        eff_valid,
+        56,
+        num_e,
+        block_e,
+        int(top_k),
+        h_words,
+        sf_words,
+        sf_pad,
+        k_aligned,
+        packed_words,
+        float(route_scale),
+        has_vl,
     )
     return packed_out
 

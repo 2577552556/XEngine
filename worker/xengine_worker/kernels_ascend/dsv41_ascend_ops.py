@@ -5317,6 +5317,82 @@ def dsv41_router_topk(
     return topk_w, topk_ids.to(torch.int32)
 
 
+def dsv41_router_topk_pack_mxfp8(
+    x_norm: torch.Tensor,
+    gate_weight_f32: torch.Tensor,
+    gate_bias_f32: torch.Tensor,
+    packed_out: torch.Tensor,
+    *,
+    top_k: int,
+    route_scale: float,
+    valid_rows: int | None = None,
+    gate_bias_vl: torch.Tensor | None = None,
+    is_image_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fused DeepSeek-V4.1 router GEMM + dynamic MXFP8 quant + 1-pass Triton Top-K & 32B pack."""
+    import torch_npu
+
+    from xengine_worker.kernels_ascend.triton_mhc import (
+        is_triton_mhc_available,
+        triton_dsv41_router_topk_pack_mxfp8,
+        triton_pack_mxfp8_router,
+    )
+
+    rows = int(x_norm.shape[0])
+    if rows <= 0:
+        return packed_out
+    gw_bf16 = (
+        gate_weight_f32
+        if gate_weight_f32.dtype == torch.bfloat16
+        else gate_weight_f32.to(torch.bfloat16)
+    )
+    logits_bf16 = (
+        dense_bf16_gemm(x_norm, gw_bf16)
+        if gw_bf16.shape[0] == x_norm.shape[1]
+        else dense_bf16_gemm(x_norm, gw_bf16.t())
+    )
+    num_e = int(logits_bf16.shape[1])
+    loc_x_fp8, loc_x_sf = torch_npu.npu_dynamic_mx_quant(x_norm, dst_type=torch.float8_e4m3fn)
+    use_vl_bias = gate_bias_vl is not None and is_image_mask is not None
+    if (
+        is_triton_mhc_available()
+        and logits_bf16.dtype == torch.bfloat16
+        and gate_bias_f32.dtype == torch.float32
+        and (not use_vl_bias or (gate_bias_vl is not None and gate_bias_vl.dtype == torch.float32))
+        and 0 < num_e <= 512
+        and 0 < top_k <= min(16, num_e)
+    ):
+        return triton_dsv41_router_topk_pack_mxfp8(
+            logits_bf16,
+            gate_bias_f32,
+            loc_x_fp8,
+            loc_x_sf,
+            packed_out,
+            top_k=top_k,
+            route_scale=route_scale,
+            valid_rows=valid_rows,
+            gate_bias_vl_f32=gate_bias_vl if use_vl_bias else None,
+            is_image_mask=is_image_mask if use_vl_bias else None,
+        )
+    topk_w, topk_ids = dsv41_router_topk(
+        x_norm,
+        gate_weight_f32,
+        gate_bias_f32,
+        top_k=top_k,
+        route_scale=route_scale,
+        gate_bias_vl=gate_bias_vl if use_vl_bias else None,
+        is_image_mask=is_image_mask if use_vl_bias else None,
+    )
+    if valid_rows is not None and valid_rows < rows:
+        if valid_rows <= 0:
+            topk_w.zero_()
+            topk_ids.fill_(-1)
+        else:
+            topk_w[valid_rows:].zero_()
+            topk_ids[valid_rows:].fill_(-1)
+    return triton_pack_mxfp8_router(loc_x_fp8, loc_x_sf, topk_ids, topk_w, packed_out)
+
+
 def dsv41_swiglu_limited(
     gate_up: torch.Tensor,
     *,
