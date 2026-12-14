@@ -77,16 +77,13 @@ class DeepSeekV41AscendDSparkDrafter:
         ]
         self.draft_swa_bt_npu = torch.zeros((max_b, runner.bt_width), dtype=torch.int32, device=dev)
 
-        self.ctx_positions_cpu = torch.zeros(
-            runner.max_step_tokens, dtype=torch.int32, pin_memory=True
-        )
-        self.ctx_positions_npu = torch.zeros(runner.max_step_tokens, dtype=torch.int32, device=dev)
-        self.ctx_swa_slots_cpu = torch.zeros(
-            runner.max_step_tokens, dtype=torch.int64, pin_memory=True
-        )
-        self.ctx_swa_slots_npu = torch.zeros(runner.max_step_tokens, dtype=torch.int64, device=dev)
-        self.ctx_rows_cpu = torch.zeros(runner.max_step_tokens, dtype=torch.int64, pin_memory=True)
-        self.ctx_rows_npu = torch.zeros(runner.max_step_tokens, dtype=torch.int64, device=dev)
+        ctx_cap = runner._local_max_r
+        self.ctx_positions_cpu = torch.zeros(ctx_cap, dtype=torch.int32, pin_memory=True)
+        self.ctx_positions_npu = torch.zeros(ctx_cap, dtype=torch.int32, device=dev)
+        self.ctx_swa_slots_cpu = torch.zeros(ctx_cap, dtype=torch.int64, pin_memory=True)
+        self.ctx_swa_slots_npu = torch.zeros(ctx_cap, dtype=torch.int64, device=dev)
+        self.ctx_rows_cpu = torch.zeros(ctx_cap, dtype=torch.int64, pin_memory=True)
+        self.ctx_rows_npu = torch.zeros(ctx_cap, dtype=torch.int64, device=dev)
 
         self.markov_vec_bf16_buf = torch.zeros(
             (max_b, runner.dspark_markov_rank), dtype=torch.bfloat16, device=dev
@@ -280,13 +277,20 @@ class DeepSeekV41AscendDSparkDrafter:
             )
 
             can_triton_ctx_kv = is_triton_mhc_available()
-        if (
+        kv3_ctx: torch.Tensor | None = None
+        if runner.mtp_wkv_fused_mxfp8 is not None and runner.mtp_wkv_fused_mxfp8_sf is not None:
+            kv3_ctx = ascend_ops.dense_mxfp8_gemm(
+                mx, runner.mtp_wkv_fused_mxfp8, runner.mtp_wkv_fused_mxfp8_sf
+            )
+        elif (
             runner.mtp_wkv_fused_bf16 is not None
             and runner._mtp_kv3_buf is not None
             and n_ctx <= int(runner._mtp_kv3_buf.shape[0])
         ):
-            kv3 = runner._mtp_kv3_buf[:n_ctx]
-            ascend_ops.dense_bf16_gemm(mx, runner.mtp_wkv_fused_bf16, out=kv3)
+            kv3_ctx = runner._mtp_kv3_buf[:n_ctx]
+            ascend_ops.dense_bf16_gemm(mx, runner.mtp_wkv_fused_bf16, out=kv3_ctx)
+        if kv3_ctx is not None:
+            kv3 = kv3_ctx
             for stg_i, stage in enumerate(runner.mtp_layers):
                 kv = runner.kv_buf[:n_ctx]
                 kv.copy_(kv3[:, stg_i * runner.head_dim : (stg_i + 1) * runner.head_dim])

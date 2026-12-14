@@ -1983,7 +1983,8 @@ fn should_use_spec_mixed_step(gate: SpecMixedStepGate, waiting: &VecDeque<Pendin
         || front.permit_time.elapsed().as_millis() >= u128::from(gate.max_prefill_coalesce_wait_ms)
 }
 
-const IDLE_MULTI_DP_BURST_COALESCE_CAP_US: u64 = 2_500;
+const IDLE_MULTI_DP_SINGLE_PROBE_US: u64 = 2_500;
+const IDLE_MULTI_DP_ACTIVE_BURST_CAP_US: u64 = 4_500;
 
 #[derive(Debug, Clone, Copy)]
 struct IdleBurstCoalesceState {
@@ -2010,8 +2011,13 @@ fn idle_burst_coalesce_remaining(s: IdleBurstCoalesceState) -> Option<Duration> 
         return None;
     }
     let elapsed = s.front_elapsed?;
-    let cap = Duration::from_micros(IDLE_MULTI_DP_BURST_COALESCE_CAP_US)
-        .min(Duration::from_millis(s.max_prefill_coalesce_wait_ms));
+    let tier_us = if s.waiting_len >= 2 && s.queued_prefill_tokens < (s.max_step_tokens / 2) {
+        IDLE_MULTI_DP_ACTIVE_BURST_CAP_US
+    } else {
+        IDLE_MULTI_DP_SINGLE_PROBE_US
+    };
+    let cap =
+        Duration::from_micros(tier_us).min(Duration::from_millis(s.max_prefill_coalesce_wait_ms));
     cap.checked_sub(elapsed).filter(|d| !d.is_zero())
 }
 
@@ -3602,6 +3608,27 @@ mod tests {
             }),
             None
         );
+        // Single arrival (`waiting_len == 1`) uses a 2.5 ms probe window (sufficient to cover
+        // concurrent 32K prompt tokenization without prematurely firing Request #1 alone).
+        assert_eq!(
+            idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+                waiting_len: 1,
+                front_elapsed: Some(Duration::from_micros(400)),
+                ..base
+            }),
+            Some(Duration::from_micros(2_100))
+        );
+        assert_eq!(
+            idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+                waiting_len: 1,
+                front_elapsed: Some(Duration::from_micros(2_500)),
+                ..base
+            }),
+            None
+        );
+        // Confirmed active burst (`waiting_len >= 2` with < half step budget queued) extends
+        // coalescing up to 4.5 ms so C32 bursts coalesce into one balanced DP batch, then reverts
+        // to 2.5 ms once >= half of `max_step_tokens` is queued.
         assert_eq!(
             idle_burst_coalesce_remaining(IdleBurstCoalesceState {
                 queued_prefill_tokens: 256,
@@ -3609,7 +3636,16 @@ mod tests {
                 front_elapsed: Some(Duration::from_micros(400)),
                 ..base
             }),
-            Some(Duration::from_micros(2_100))
+            Some(Duration::from_micros(4_100))
+        );
+        assert_eq!(
+            idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+                queued_prefill_tokens: 4_096,
+                waiting_len: 2,
+                front_elapsed: Some(Duration::from_micros(2_500)),
+                ..base
+            }),
+            None
         );
         assert_eq!(
             idle_burst_coalesce_remaining(IdleBurstCoalesceState {
@@ -3623,7 +3659,7 @@ mod tests {
             idle_burst_coalesce_remaining(IdleBurstCoalesceState {
                 queued_prefill_tokens: 384,
                 waiting_len: 3,
-                front_elapsed: Some(Duration::from_micros(2_500)),
+                front_elapsed: Some(Duration::from_micros(4_500)),
                 ..base
             }),
             None
