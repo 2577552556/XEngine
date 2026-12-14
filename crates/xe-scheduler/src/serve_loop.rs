@@ -355,11 +355,45 @@ struct PendingEpReplicaUpdate {
     reply: SyncSender<std::result::Result<(), String>>,
 }
 
+type SubmitReplyCallback = Box<dyn FnOnce(std::result::Result<u64, SubmitError>) + Send>;
+
+struct SubmitReplySlot {
+    callback: Option<SubmitReplyCallback>,
+    pending: Arc<AtomicU64>,
+    state: Arc<AtomicU8>,
+}
+
+impl SubmitReplySlot {
+    fn new(callback: SubmitReplyCallback, pending: Arc<AtomicU64>, state: Arc<AtomicU8>) -> Self {
+        Self {
+            callback: Some(callback),
+            pending,
+            state,
+        }
+    }
+
+    fn send(mut self, result: std::result::Result<u64, SubmitError>) {
+        if result.is_err() {
+            self.pending.fetch_sub(1, Ordering::Relaxed);
+        }
+        if let Some(cb) = self.callback.take() {
+            cb(result);
+        }
+    }
+}
+
+impl Drop for SubmitReplySlot {
+    fn drop(&mut self) {
+        if let Some(cb) = self.callback.take() {
+            self.pending.fetch_sub(1, Ordering::Relaxed);
+            let cur = EngineState::from_u8(self.state.load(Ordering::Acquire));
+            cb(Err(SubmitError::Unavailable(cur)));
+        }
+    }
+}
+
 enum LoopCommand {
-    Submit(
-        SubmitRequest,
-        SyncSender<std::result::Result<u64, SubmitError>>,
-    ),
+    Submit(SubmitRequest, SubmitReplySlot),
     Cancel(u64),
     CompleteStop(u64),
     Drain,
@@ -407,8 +441,19 @@ impl ServeLoopHandle {
         Arc::clone(&self.metrics)
     }
 
-    /// Submit a request. Returns the loop-assigned request id or a typed admission error.
-    pub fn submit(&self, request: SubmitRequest) -> std::result::Result<u64, SubmitError> {
+    /// Non-blocking submission delivering the loop-assigned request id (or typed admission error)
+    /// to `reply` as soon as the serve-loop thread drains its command queue.
+    ///
+    /// Async HTTP handlers must use this entry point paired with an async oneshot channel so Tokio
+    /// worker threads never block behind an in-flight GPU/NPU step.
+    pub fn submit_with_reply<F>(
+        &self,
+        request: SubmitRequest,
+        reply: F,
+    ) -> std::result::Result<(), SubmitError>
+    where
+        F: FnOnce(std::result::Result<u64, SubmitError>) + Send + 'static,
+    {
         let cur_state = self.state();
         if cur_state != EngineState::Ready {
             return Err(SubmitError::Unavailable(cur_state));
@@ -432,34 +477,37 @@ impl ServeLoopHandle {
                 .fetch_add(1, Ordering::Relaxed);
             return Err(SubmitError::Overloaded);
         }
-        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        {
-            let guard = self
-                .tx
-                .lock()
-                .map_err(|_| SubmitError::Unavailable(self.state()))?;
-            match guard.try_send(LoopCommand::Submit(request, reply_tx)) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => {
-                    self.pending.fetch_sub(1, Ordering::Relaxed);
-                    self.metrics
-                        .rejected_overloaded
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Err(SubmitError::Overloaded);
-                }
-                Err(TrySendError::Disconnected(_)) => {
-                    self.pending.fetch_sub(1, Ordering::Relaxed);
-                    return Err(SubmitError::Unavailable(self.state()));
-                }
+        let slot = SubmitReplySlot::new(
+            Box::new(reply),
+            Arc::clone(&self.pending),
+            Arc::clone(&self.state),
+        );
+        let guard = match self.tx.lock() {
+            Ok(g) => g,
+            Err(_) => return Err(SubmitError::Unavailable(self.state())),
+        };
+        match guard.try_send(LoopCommand::Submit(request, slot)) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_cmd)) => {
+                self.metrics
+                    .rejected_overloaded
+                    .fetch_add(1, Ordering::Relaxed);
+                Err(SubmitError::Overloaded)
             }
+            Err(TrySendError::Disconnected(_cmd)) => Err(SubmitError::Unavailable(self.state())),
         }
-        let result = reply_rx
+    }
+
+    /// Submit a request synchronously. For non-async callers and unit tests; async HTTP endpoints
+    /// use [`Self::submit_with_reply`] so Tokio worker threads never block during active steps.
+    pub fn submit(&self, request: SubmitRequest) -> std::result::Result<u64, SubmitError> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.submit_with_reply(request, move |res| {
+            let _ = reply_tx.send(res);
+        })?;
+        reply_rx
             .recv()
-            .unwrap_or_else(|_| Err(SubmitError::Unavailable(self.state())));
-        if result.is_err() {
-            self.pending.fetch_sub(1, Ordering::Relaxed);
-        }
-        result
+            .unwrap_or_else(|_| Err(SubmitError::Unavailable(self.state())))
     }
 
     /// Cancel an in-flight or queued request due to client disconnect / timeout / backpressure.
@@ -719,6 +767,10 @@ fn run_loop(
                                 .waiting
                                 .front()
                                 .map(|req| req.submit_time.elapsed()),
+                            last_elapsed: online
+                                .waiting
+                                .back()
+                                .map(|req| req.submit_time.elapsed()),
                         })
                     } else {
                         None
@@ -782,7 +834,7 @@ fn run_loop(
                         });
                         Ok(request_id)
                     };
-                    let _ = reply.send(result);
+                    reply.send(result);
                 }
                 Ok(LoopCommand::Cancel(request_id)) => {
                     online.cancelled.insert(request_id);
@@ -1984,7 +2036,8 @@ fn should_use_spec_mixed_step(gate: SpecMixedStepGate, waiting: &VecDeque<Pendin
 }
 
 const IDLE_MULTI_DP_SINGLE_PROBE_US: u64 = 2_500;
-const IDLE_MULTI_DP_ACTIVE_BURST_CAP_US: u64 = 4_500;
+const IDLE_MULTI_DP_INTER_ARRIVAL_GAP_US: u64 = 1_200;
+const IDLE_MULTI_DP_ACTIVE_BURST_CAP_US: u64 = 6_500;
 
 #[derive(Debug, Clone, Copy)]
 struct IdleBurstCoalesceState {
@@ -1997,6 +2050,7 @@ struct IdleBurstCoalesceState {
     active_empty: bool,
     waiting_len: usize,
     front_elapsed: Option<Duration>,
+    last_elapsed: Option<Duration>,
 }
 
 fn idle_burst_coalesce_remaining(s: IdleBurstCoalesceState) -> Option<Duration> {
@@ -2011,14 +2065,23 @@ fn idle_burst_coalesce_remaining(s: IdleBurstCoalesceState) -> Option<Duration> 
         return None;
     }
     let elapsed = s.front_elapsed?;
-    let tier_us = if s.waiting_len >= 2 && s.queued_prefill_tokens < (s.max_step_tokens / 2) {
-        IDLE_MULTI_DP_ACTIVE_BURST_CAP_US
+    let max_cfg = Duration::from_millis(s.max_prefill_coalesce_wait_ms);
+    let min_probe = Duration::from_micros(IDLE_MULTI_DP_SINGLE_PROBE_US).min(max_cfg);
+    if s.waiting_len == 1 {
+        return min_probe.checked_sub(elapsed).filter(|d| !d.is_zero());
+    }
+    let burst_cap = Duration::from_micros(IDLE_MULTI_DP_ACTIVE_BURST_CAP_US).min(max_cfg);
+    let rem_cap = burst_cap.checked_sub(elapsed).filter(|d| !d.is_zero())?;
+    let rem_probe = min_probe.checked_sub(elapsed).unwrap_or(Duration::ZERO);
+    let gap_cap = Duration::from_micros(IDLE_MULTI_DP_INTER_ARRIVAL_GAP_US).min(max_cfg);
+    let last_el = s.last_elapsed.unwrap_or(elapsed);
+    let rem_gap = gap_cap.checked_sub(last_el).unwrap_or(Duration::ZERO);
+    let target_wait = rem_probe.max(rem_gap).min(rem_cap);
+    if target_wait.is_zero() {
+        None
     } else {
-        IDLE_MULTI_DP_SINGLE_PROBE_US
-    };
-    let cap =
-        Duration::from_micros(tier_us).min(Duration::from_millis(s.max_prefill_coalesce_wait_ms));
-    cap.checked_sub(elapsed).filter(|d| !d.is_zero())
+        Some(target_wait)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2119,17 +2182,17 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                                 } else {
                                     cur_state
                                 };
-                                let _ = reply.send(Err(SubmitError::Unavailable(unavailable)));
+                                reply.send(Err(SubmitError::Unavailable(unavailable)));
                                 continue;
                             }
                             if waiting.len() >= max_waiting {
                                 metrics.rejected_overloaded.fetch_add(1, Ordering::Relaxed);
-                                let _ = reply.send(Err(SubmitError::Overloaded));
+                                reply.send(Err(SubmitError::Overloaded));
                                 continue;
                             }
                             let id = next_id;
                             next_id += 1;
-                            let _ = reply.send(Ok(id));
+                            reply.send(Ok(id));
                             waiting.push_back((
                                 id,
                                 request.sink,
@@ -3553,6 +3616,7 @@ mod tests {
             active_empty: true,
             waiting_len: 1,
             front_elapsed: Some(Duration::from_micros(100)),
+            last_elapsed: Some(Duration::from_micros(100)),
         };
         assert_eq!(
             idle_burst_coalesce_remaining(IdleBurstCoalesceState {
@@ -3579,6 +3643,7 @@ mod tests {
             idle_burst_coalesce_remaining(IdleBurstCoalesceState {
                 waiting_len: 0,
                 front_elapsed: None,
+                last_elapsed: None,
                 ..base
             }),
             None
@@ -3626,23 +3691,36 @@ mod tests {
             }),
             None
         );
-        // Confirmed active burst (`waiting_len >= 2` with < half step budget queued) extends
-        // coalescing up to 4.5 ms so C32 bursts coalesce into one balanced DP batch, then reverts
-        // to 2.5 ms once >= half of `max_step_tokens` is queued.
+        // Confirmed active burst (`waiting_len >= 2`) keeps extending past 2.5 ms up to 6.5 ms
+        // while inter-arrival gap `< 1.2 ms` (even past `max_step_tokens / 2 = 4096` so full C32
+        // 32x147 = 4714-token bursts coalesce into one balanced DP step), and fires immediately
+        // once inter-arrival silence reaches 1.2 ms after the 2.5 ms initial probe window.
         assert_eq!(
             idle_burst_coalesce_remaining(IdleBurstCoalesceState {
                 queued_prefill_tokens: 256,
                 waiting_len: 2,
                 front_elapsed: Some(Duration::from_micros(400)),
+                last_elapsed: Some(Duration::from_micros(100)),
                 ..base
             }),
-            Some(Duration::from_micros(4_100))
+            Some(Duration::from_micros(2_100))
+        );
+        assert_eq!(
+            idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+                queued_prefill_tokens: 4_500,
+                waiting_len: 30,
+                front_elapsed: Some(Duration::from_micros(3_000)),
+                last_elapsed: Some(Duration::from_micros(200)),
+                ..base
+            }),
+            Some(Duration::from_micros(1_000))
         );
         assert_eq!(
             idle_burst_coalesce_remaining(IdleBurstCoalesceState {
                 queued_prefill_tokens: 4_096,
                 waiting_len: 2,
-                front_elapsed: Some(Duration::from_micros(2_500)),
+                front_elapsed: Some(Duration::from_micros(2_800)),
+                last_elapsed: Some(Duration::from_micros(1_200)),
                 ..base
             }),
             None
@@ -3651,6 +3729,7 @@ mod tests {
             idle_burst_coalesce_remaining(IdleBurstCoalesceState {
                 max_prefill_coalesce_wait_ms: 1,
                 front_elapsed: Some(Duration::from_micros(400)),
+                last_elapsed: Some(Duration::from_micros(400)),
                 ..base
             }),
             Some(Duration::from_micros(600))
@@ -3659,7 +3738,8 @@ mod tests {
             idle_burst_coalesce_remaining(IdleBurstCoalesceState {
                 queued_prefill_tokens: 384,
                 waiting_len: 3,
-                front_elapsed: Some(Duration::from_micros(4_500)),
+                front_elapsed: Some(Duration::from_micros(6_500)),
+                last_elapsed: Some(Duration::from_micros(100)),
                 ..base
             }),
             None

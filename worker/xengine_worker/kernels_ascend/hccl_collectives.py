@@ -621,6 +621,20 @@ class AscendHcclCollectives:
                 src_pad = self._top2_local_pad[:rows_pad]
                 ext.bf16_top2_pack(local_logits, src_pad, vocab_offset=vocab_offset)
                 use_ascendc_pack = True
+            elif 0 < rows <= 64 and v_cols <= 65536:
+                from xengine_worker.kernels_ascend.triton_mhc import (
+                    is_triton_mhc_available,
+                    triton_bf16_top2_pack,
+                )
+
+                if is_triton_mhc_available():
+                    src_pad = self._top2_local_pad[:rows_pad]
+                    triton_bf16_top2_pack(
+                        local_logits,
+                        src_pad[:rows],
+                        vocab_offset=vocab_offset,
+                    )
+                    use_ascendc_pack = True
 
         if use_ascendc_pack:
             src_pad = self._top2_local_pad[:rows_pad]
@@ -770,6 +784,23 @@ class AscendHcclCollectives:
                     vocab_offset=self.rank * vocab_per_rank,
                 )
                 used_ascendc = True
+            elif rows > 0 and v_cols <= 65536:
+                from xengine_worker.kernels_ascend.triton_mhc import (
+                    is_triton_mhc_available,
+                    triton_bf16_add_top1_pack,
+                )
+
+                if is_triton_mhc_available():
+                    src_pad = self._top1_local_pad[:rows_pad]
+                    triton_bf16_add_top1_pack(
+                        local_a,
+                        local_b,
+                        src_pad[:rows],
+                        b_row_stride=b_row_stride,
+                        b_col_off=b_col_off,
+                        vocab_offset=self.rank * vocab_per_rank,
+                    )
+                    used_ascendc = True
         if not used_ascendc:
             b_flat = local_b.reshape(rows, b_row_stride)
             local_a.add_(b_flat[:, b_col_off : b_col_off + v_cols])

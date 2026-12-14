@@ -4075,6 +4075,86 @@ def mhc_post_pre_rmsnorm(
 # ---------------------------------------------------------------------------
 
 
+def quant_scatter_fp8_kv_rows(
+    kv_bf16: torch.Tensor,
+    slots_i64: torch.Tensor,
+    kv_arena_fp8: torch.Tensor,
+    kv_arena_scale: torch.Tensor,
+) -> None:
+    """Quantize `[rows, dim]` BF16/FP32 KV rows to per-slot `float8_e4m3fn` + `float32` scale."""
+    rows = int(kv_bf16.shape[0])
+    if rows <= 0:
+        return
+    dim = int(kv_bf16.shape[-1])
+    kv_f32 = kv_bf16.reshape(rows, dim).float()
+    sc = (kv_f32.abs().amax(dim=-1) / 448.0).clamp_min(1.0e-12)
+    q_fp8 = (kv_f32 / sc.unsqueeze(-1)).clamp(-448.0, 448.0).to(kv_arena_fp8.dtype)
+    idx = slots_i64.to(torch.int64) if slots_i64.dtype != torch.int64 else slots_i64
+    kv_arena_fp8.view(torch.uint8).view(-1, dim).index_copy_(0, idx, q_fp8.view(torch.uint8))
+    kv_arena_scale.view(-1).index_copy_(0, idx, sc)
+
+
+def _gather_kv_rows_bf16(
+    kv_arena: torch.Tensor,
+    flat_idx: torch.Tensor,
+    *,
+    kv_gather_buf: torch.Tensor | None = None,
+    kv_arena_scale: torch.Tensor | None = None,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Gather `[total_k, dim]` rows from BF16 or per-slot-scaled `float8_e4m3fn` `kv_arena`."""
+    dim = int(kv_arena.shape[-1])
+    total_k = int(flat_idx.numel())
+    is_fp8 = hasattr(torch, "float8_e4m3fn") and kv_arena.dtype == torch.float8_e4m3fn
+    if is_fp8:
+        if kv_arena_scale is None:
+            raise ValueError("FP8 kv_arena requires kv_arena_scale")
+        if kv_arena.device.type == "npu" and dim in (128, 256, 512) and out_dtype == torch.bfloat16:
+            from xengine_worker.kernels_ascend.triton_mhc import (
+                is_triton_mhc_available,
+                triton_gather_dequant_fp8_kv,
+            )
+
+            if is_triton_mhc_available():
+                if (
+                    kv_gather_buf is not None
+                    and kv_gather_buf.dtype == torch.bfloat16
+                    and int(kv_gather_buf.shape[0]) >= total_k
+                ):
+                    kv_flat = kv_gather_buf[:total_k]
+                else:
+                    kv_flat = torch.empty(
+                        (total_k, dim), dtype=torch.bfloat16, device=kv_arena.device
+                    )
+                return triton_gather_dequant_fp8_kv(kv_arena, kv_arena_scale, flat_idx, kv_flat)
+        idx_i64 = flat_idx.to(torch.int64) if flat_idx.dtype != torch.int64 else flat_idx
+        raw_u8 = kv_arena.view(torch.uint8).view(-1, dim).index_select(0, idx_i64)
+        raw_fp8 = raw_u8.view(kv_arena.dtype).float()
+        sc = kv_arena_scale.view(-1).index_select(0, idx_i64).unsqueeze(-1)
+        deq = (raw_fp8 * sc).to(out_dtype)
+        if (
+            kv_gather_buf is not None
+            and kv_gather_buf.dtype == out_dtype
+            and int(kv_gather_buf.shape[0]) >= total_k
+        ):
+            kv_flat = kv_gather_buf[:total_k]
+            kv_flat.copy_(deq)
+            return kv_flat
+        return deq
+
+    kv_2d = kv_arena.view(-1, dim)
+    idx_i64 = flat_idx.to(torch.int64) if flat_idx.dtype != torch.int64 else flat_idx
+    if (
+        kv_gather_buf is not None
+        and kv_gather_buf.dtype == kv_2d.dtype
+        and int(kv_gather_buf.shape[0]) >= total_k
+    ):
+        kv_flat = kv_gather_buf[:total_k]
+        torch.index_select(kv_2d, 0, idx_i64, out=kv_flat)
+        return kv_flat
+    return kv_2d.index_select(0, idx_i64)
+
+
 def _sparse_mla_eager_npu(
     q: torch.Tensor,
     kv_arena: torch.Tensor,
@@ -4090,6 +4170,7 @@ def _sparse_mla_eager_npu(
     out_sc: torch.Tensor | None = None,
     heads_per_group: int = 8,
     all_topk_valid: bool = False,
+    kv_arena_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, bool]:
     """Exact AI-Core-safe pure-torch_npu reference for paged sparse MLA (`D=512`)."""
     rows, hq, dim = q.shape
@@ -4174,6 +4255,7 @@ def _sparse_mla_eager_npu(
                 out_i8=out_i8[:, r0:r1, :] if out_i8 is not None else None,
                 out_sc=out_sc[:, r0:r1] if out_sc is not None else None,
                 heads_per_group=heads_per_group,
+                kv_arena_scale=kv_arena_scale,
             )
             all_inv_done = all_inv_done and done_c
         return out, all_inv_done
@@ -4184,6 +4266,7 @@ def _sparse_mla_eager_npu(
         import torch_npu
 
         ext = get_ascend_ops_extension()
+        is_fp8_kv = hasattr(torch, "float8_e4m3fn") and kv_arena.dtype == torch.float8_e4m3fn
         if (
             ext is None
             and _detect_soc_version().startswith("Ascend950")
@@ -4192,7 +4275,7 @@ def _sparse_mla_eager_npu(
             and dim == 512
             and q.dtype == torch.bfloat16
             and out.dtype == torch.bfloat16
-            and kv_arena.dtype == torch.bfloat16
+            and (kv_arena.dtype == torch.bfloat16 or (is_fp8_kv and kv_arena_scale is not None))
             and out.is_contiguous()
         ):
             from xengine_worker.kernels_ascend.triton_mhc import (
@@ -4203,12 +4286,13 @@ def _sparse_mla_eager_npu(
 
             if is_triton_mhc_available():
                 flat_idx = safe_idx.reshape(-1)
-                total_k = rows * max_topk
-                if kv_gather_buf is not None and int(kv_gather_buf.shape[0]) >= total_k:
-                    kv_flat = kv_gather_buf[:total_k]
-                    torch.index_select(kv_2d, 0, flat_idx, out=kv_flat)
-                else:
-                    kv_flat = kv_2d.index_select(0, flat_idx)
+                kv_flat = _gather_kv_rows_bf16(
+                    kv_arena,
+                    flat_idx,
+                    kv_gather_buf=kv_gather_buf,
+                    kv_arena_scale=kv_arena_scale,
+                    out_dtype=torch.bfloat16,
+                )
                 kv_3d = kv_flat.view(rows, max_topk, dim)
                 scores_bf16 = torch.bmm(q, kv_3d.transpose(1, 2))
                 triton_attn_sink_softmax_bf16(
@@ -4225,12 +4309,13 @@ def _sparse_mla_eager_npu(
 
         if hasattr(torch_npu, "npu_fused_infer_attention_score"):
             flat_idx = safe_idx.reshape(-1)
-            total_k = rows * max_topk
-            if kv_gather_buf is not None and int(kv_gather_buf.shape[0]) >= total_k:
-                kv_flat = kv_gather_buf[:total_k]
-                torch.index_select(kv_2d, 0, flat_idx, out=kv_flat)
-            else:
-                kv_flat = kv_2d.index_select(0, flat_idx)
+            kv_flat = _gather_kv_rows_bf16(
+                kv_arena,
+                flat_idx,
+                kv_gather_buf=kv_gather_buf,
+                kv_arena_scale=kv_arena_scale,
+                out_dtype=q.dtype,
+            )
             kv = kv_flat.view(rows, max_topk, 1, dim)
             has_any = valid.any(dim=-1, keepdim=True)
             mask_bool = ~valid
@@ -4317,7 +4402,13 @@ def _sparse_mla_eager_npu(
 
     # Gather [rows, max_topk, dim] BF16 and run QK^T & PV on 376 TFLOPS BF16 Cube
     # while keeping softmax + attn_sink log-sum-exp in strict FP32.
-    kv = kv_2d.index_select(0, safe_idx.reshape(-1)).view(rows, max_topk, dim)
+    kv = _gather_kv_rows_bf16(
+        kv_arena,
+        safe_idx.reshape(-1),
+        kv_gather_buf=kv_gather_buf,
+        kv_arena_scale=kv_arena_scale,
+        out_dtype=q.dtype,
+    ).view(rows, max_topk, dim)
 
     if q.device.type == "npu":
         scores = torch.bmm(q, kv.transpose(1, 2)).float() * sm_scale
@@ -4428,6 +4519,7 @@ def sparse_mla_seq_shared_npu(
     layer_swa_base: int = 0,
     use_mix_mla: bool = False,
     fuse_q_rope: bool = False,
+    kv_arena_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, bool]:
     """Sequence-shared paged sparse MLA for uniform speculative verify (`S_q = W > 1`).
 
@@ -4558,14 +4650,13 @@ def sparse_mla_seq_shared_npu(
         kv_seq = kv_seq_pre
     else:
         assert seq_slots_i32 is not None
-        kv_2d = kv_arena.view(-1, dim)
-        flat_idx = seq_slots_i32.reshape(-1).to(torch.int64)
-        total_k = num_seqs * k_seq
-        if kv_gather_buf is not None and int(kv_gather_buf.shape[0]) >= total_k:
-            kv_flat = kv_gather_buf[:total_k]
-            torch.index_select(kv_2d, 0, flat_idx, out=kv_flat)
-        else:
-            kv_flat = kv_2d.index_select(0, flat_idx)
+        kv_flat = _gather_kv_rows_bf16(
+            kv_arena,
+            seq_slots_i32.reshape(-1),
+            kv_gather_buf=kv_gather_buf,
+            kv_arena_scale=kv_arena_scale,
+            out_dtype=q.dtype,
+        )
         kv_seq = kv_flat.view(num_seqs, k_seq, 1, dim)
     if (
         ext is not None
@@ -4812,6 +4903,7 @@ def sparse_mla_forward(
     k_topk: int = 0,
     fuse_q_rope: bool = False,
     all_topk_valid: bool = False,
+    kv_arena_scale: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, bool]:
     """Paged sparse MLA (`q: [M, Hq, 512]`, `kv_arena: [S, 1, 512]`, `topk_idxs: [M, K]`).
 
@@ -4906,7 +4998,9 @@ def sparse_mla_forward(
 
     # Cube FIA (`npu_fused_infer_attention_score`) is 2.9ms across 40 layers even at B=1
     # (vs 19-57ms for AIV vector AscendC kernel), so default `auto` uses FIA for all batch sizes.
-    use_ascendc = q.device.type == "npu" and backend == "ascendc"
+    use_ascendc = (
+        q.device.type == "npu" and backend == "ascendc" and kv_arena.dtype == torch.bfloat16
+    )
     ext = get_ascend_ops_extension() if use_ascendc else None
     if ext is None:
         res_out, inv_done = _sparse_mla_eager_npu(
@@ -4923,6 +5017,7 @@ def sparse_mla_forward(
             out_sc=out_sc,
             heads_per_group=heads_per_group,
             all_topk_valid=all_topk_valid,
+            kv_arena_scale=kv_arena_scale,
         )
         if cos_sin is not None and positions_i32 is not None:
             return res_out, inv_done

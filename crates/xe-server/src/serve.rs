@@ -2054,16 +2054,21 @@ async fn chat_completions(
             })
         };
 
-        let loop_request_id = match handle.submit(SubmitRequest {
-            prompt_tokens: prompt_ids,
-            cache_key_tokens,
-            multimodal: multimodal_payload,
-            max_new_tokens,
-            sampling,
-            constraint,
-            kv_pull_hint_tokens,
-            sink,
-        }) {
+        let loop_request_id = match submit_request_async(
+            &handle,
+            SubmitRequest {
+                prompt_tokens: prompt_ids,
+                cache_key_tokens,
+                multimodal: multimodal_payload,
+                max_new_tokens,
+                sampling,
+                constraint,
+                kv_pull_hint_tokens,
+                sink,
+            },
+        )
+        .await
+        {
             Ok(id) => {
                 assigned_loop_id.store(id, Ordering::Release);
                 if overflowed.load(Ordering::Acquire) {
@@ -2325,16 +2330,21 @@ async fn chat_completions(
     let sink: xe_scheduler::EventSink = Arc::new(move |event: LoopEvent| {
         let _ = tx.send(event);
     });
-    let loop_request_id = match handle.submit(SubmitRequest {
-        prompt_tokens: prompt_ids,
-        cache_key_tokens,
-        multimodal: multimodal_payload,
-        max_new_tokens,
-        sampling,
-        constraint,
-        kv_pull_hint_tokens,
-        sink,
-    }) {
+    let loop_request_id = match submit_request_async(
+        &handle,
+        SubmitRequest {
+            prompt_tokens: prompt_ids,
+            cache_key_tokens,
+            multimodal: multimodal_payload,
+            max_new_tokens,
+            sampling,
+            constraint,
+            kv_pull_hint_tokens,
+            sink,
+        },
+    )
+    .await
+    {
         Ok(id) => id,
         Err(err) => return with_request_id(map_submit_error(err), &request_id),
     };
@@ -2655,6 +2665,19 @@ fn emit_stream_tool_events(
             }
         }
     }
+}
+
+async fn submit_request_async(
+    handle: &ServeLoopHandle,
+    request: SubmitRequest,
+) -> std::result::Result<u64, SubmitError> {
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    handle.submit_with_reply(request, move |res| {
+        let _ = reply_tx.send(res);
+    })?;
+    reply_rx
+        .await
+        .unwrap_or_else(|_| Err(SubmitError::Unavailable(handle.state())))
 }
 
 fn map_submit_error(error: SubmitError) -> Response {

@@ -163,6 +163,7 @@ class AscendRuntimeConfig:
     enable_mxfp4_gmm: bool = True
     enable_ep8_sp_moe: bool = True
     ep8_sp_moe_min_rows: int = 32
+    enable_kv_fp8: bool = False
     enable_engram_cpu_offload: bool = False
     aux_aiv_cap: int | None = None
     enable_cube_moe: bool = False
@@ -263,6 +264,12 @@ class AscendRuntimeConfig:
                 "XENGINE_ASCEND_EP8_SP_MOE_MIN_ROWS must be in [16, 4096] "
                 f"(got {ep8_sp_moe_min_rows})"
             )
+        enable_kv_fp8 = _parse_flag(
+            "XENGINE_ASCEND_KV_FP8",
+            False,
+            environ=env,
+            aliases=("XENGINE_ASCEND_KV_C8_QUANT",),
+        )
         enable_engram_cpu_offload = _parse_flag(
             "XENGINE_ASCEND_ENGRAM_CPU_OFFLOAD", False, environ=env
         )
@@ -317,6 +324,7 @@ class AscendRuntimeConfig:
             enable_mxfp4_gmm=enable_mxfp4_gmm,
             enable_ep8_sp_moe=enable_ep8_sp_moe,
             ep8_sp_moe_min_rows=ep8_sp_moe_min_rows,
+            enable_kv_fp8=enable_kv_fp8,
             enable_engram_cpu_offload=enable_engram_cpu_offload,
             aux_aiv_cap=aux_aiv_cap,
             enable_cube_moe=enable_cube_moe,
@@ -351,6 +359,7 @@ class AscendRuntimeConfig:
             f"ascend_mxfp8_dense={int(self.enable_mxfp8_dense)} "
             f"ascend_mxfp4_gmm={int(self.enable_mxfp4_gmm)} "
             f"ascend_ep8_sp_moe={int(self.enable_ep8_sp_moe)}@{self.ep8_sp_moe_min_rows} "
+            f"ascend_kv_fp8={int(self.enable_kv_fp8)} "
             f"ascend_engram_cpu={int(self.enable_engram_cpu_offload)} "
             f"ascend_aux_aiv={'auto' if self.aux_aiv_cap is None else self.aux_aiv_cap} "
             f"ascend_cube_moe={int(self.enable_cube_moe)} "

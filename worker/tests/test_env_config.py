@@ -494,6 +494,7 @@ def test_ascend_runtime_config_roundtrip_all_fields() -> None:
         "XENGINE_ASCEND_MXFP4_GMM": "0",
         "XENGINE_ASCEND_EP8_SP_MOE": "0",
         "XENGINE_ASCEND_EP8_SP_MOE_MIN_ROWS": "64",
+        "XENGINE_ASCEND_KV_FP8": "1",
         "XENGINE_ASCEND_ENGRAM_CPU_OFFLOAD": "1",
         "XENGINE_ASCEND_AUX_AIV_CAP": "32",
         "XENGINE_ASCEND_CUBE_MOE": "1",
