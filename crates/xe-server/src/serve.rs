@@ -1876,9 +1876,10 @@ async fn chat_completions(
     }
     let constraint: Option<Box<dyn TokenConstraint>> = if let Some(compiled) = compiled_schema {
         let vocab = state.tokenizer.constraint_index();
+        let shared_schema = vocab.intern_schema(compiled);
         Some(
             Box::new(StructuredTokenConstraint(StructuredOutputConstraint::new(
-                Arc::new(compiled),
+                shared_schema,
                 vocab,
                 split_thinking,
             ))) as Box<dyn TokenConstraint>,
@@ -2805,6 +2806,15 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             args.kv_cache_dtype,
             args.enable_prefix_caching,
         );
+
+        // Pre-warm `VocabConstraintIndex` in parallel with GPU/NPU worker startup so the first
+        // structured-output / JSON tool-calling request never pays multi-second cold BPE indexing.
+        let warmup_state = Arc::clone(&state);
+        std::thread::Builder::new()
+            .name("xengine-vocab-index-warmup".to_owned())
+            .spawn(move || {
+                let _ = warmup_state.tokenizer.constraint_index();
+            })?;
 
         // Launch GPU workers after HTTP listener binds so Nebula observes `Starting`
         // (`/livez == 200`, `/health == 503`, `/v1/models == 503`).

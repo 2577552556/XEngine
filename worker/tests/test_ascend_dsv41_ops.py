@@ -5469,3 +5469,192 @@ def test_ascend_950pr_wave26_swa_page_table_bounds_and_dp2_sampling_partition() 
     ]
     dp_rows = max(sum(int(q_lens[i]) for i in seqs) for seqs in dp_seqs_by_rank)
     assert dp_rows == 4096 <= local_max_r
+
+
+def test_ascend_950pr_wave27_subtiled_prefill_fp8_chunk0_and_64k_indexer() -> None:
+    """Verify Wave 27 w=256/128 sub-tiled prefill bands, FP8 Chunk-0 compaction, and 64K Indexer tiling."""
+    from pathlib import Path
+
+    torch = pytest.importorskip("torch")
+    from xengine_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    model_src = (worker_root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    dspark_src = (worker_root / "models" / "deepseek_v41_ascend_dspark.py").read_text(
+        encoding="utf-8"
+    )
+    ops_src = (worker_root / "kernels_ascend" / "dsv41_ascend_ops.py").read_text(encoding="utf-8")
+    sampler_src = (worker_root / "sampler.py").read_text(encoding="utf-8")
+
+    assert "pf_tile_w = 256 if eff_max_c_l <= 384 else 128" in model_src, (
+        "[Ascend-Wave27-SubTiledPrefill] long contiguous 950PR prefill chunks must sub-tile into "
+        "w=256 (eff_max_c_l<=384) or w=128 (384<eff_max_c_l<=512) query blocks | avoids [1, 2048, 2175+] "
+        "dense-mask FIA across all 20 SWA-128 layers | Fix: sub-tile prefill_seq_specs in prefill_cr_cache."
+    )
+    assert "max_idx_score_elems = 16_777_216" in model_src, (
+        "[Ascend-Wave27-64KIndexerTiling] _run_lightning_indexer must tile eager query rows when "
+        "q_rows * eff_max_c > 16_777_216 | prevents 4.0 GiB raw_sc HBM spikes at 64K context | "
+        "Fix: tile Indexer matmul + relu_wsum to <= 512 MiB."
+    )
+    assert "swa_blks_ub = (rows + 63) // 64 + 2 * max(eff_num_seqs, 1) + 3" in model_src, (
+        "[Ascend-Wave27-Fp8SfaHintBounds] fp8_sfa_blks_hint must sum active SWA and MLA 64-slot block "
+        "upper bounds | omitting SWA blocks under-counts 2K/4K chunks | Fix: add swa_blks_ub + mla_blks_ub."
+    )
+    assert (
+        "def _drain_in_flight_npugraph(" in model_src
+        and model_src.count("self._drain_in_flight_npugraph()") >= 4
+        and "runner._npugraph_in_flight = True" in dspark_src
+        and "runner._drain_in_flight_npugraph()" in dspark_src
+    ), (
+        "[Ascend-Wave27-NpuGraphToEagerDrain] every uncaptured collective entry point (eager launch, "
+        "_launch_dp2 eager/stochastic, _sync_kv_pages_across_dp, and uncaptured DSpark draft) must "
+        "drain any in-flight NPUGraph replay | prevents CANN 9.2.1 CCU_SCHED TaskScheduler deadlock "
+        "on L32K graph->eager transitions | Fix: track _npugraph_in_flight and call _drain_in_flight_npugraph()."
+    )
+    assert "def _warmup_fp8_sfa_kernels(" in model_src, (
+        "[Ascend-Wave27-Fp8SfaWarmup] runner must pre-warm bucketed npu_sparse_flash_attention shapes "
+        "during init when _kv_fp8_enabled is True | avoids cold ~480ms CANN SFA tiling compiles inside "
+        "live L4K/L32K TTFT | Fix: call self._warmup_fp8_sfa_kernels() before graph capture."
+    )
+    assert "all_greedy_hint: bool = False" in sampler_src and "all_greedy_hint=" in model_src, (
+        "[Ascend-Wave27-GreedyLogitMaskFastPath] sample_tp8_logits must bypass full-vocab softmax, "
+        "cumsum, and searchsorted when all_greedy_hint is True | avoids ~78ms/step dead stochastic "
+        "work on T=0 JSON tool-calling batches | Fix: pass all_greedy_hint when (temperatures <= 0).all()."
+    )
+    assert ops._FP8_SFA_BLOCK_BUCKETS == (64, 256, 384, 768, 1088)
+    assert "sub_kv_arena = kv_comp_tnd.squeeze(1)" in ops_src
+
+    # 1. Exact active-block upper-bound check across 2K, 4K, 32K (bucket 384), and 64K (bucket 768)
+    for rows_c, bound_c, cr_c, min_active, expected_bucket in (
+        (2048, 2048, 4, 43, 64),
+        (2048, 4096, 4, 51, 64),
+        (2048, 4096, 2, 67, 256),
+        (2048, 32768, 2, 291, 384),
+        (2048, 65536, 2, 547, 768),
+    ):
+        hint = (rows_c + 63) // 64 + 5 + (((bound_c // cr_c) + 63) // 64 + 2)
+        bucket = next(b for b in ops._FP8_SFA_BLOCK_BUCKETS if b >= hint)
+        assert hint >= min_active
+        assert bucket == expected_bucket
+        assert bucket * 64 <= 81920
+
+    # 2. Exact mathematical equivalence of sub-tiled SWA + MLA validity bands (uniform 2048 & ragged 537)
+    for seq_p_beg, seq_q_len, eff_max_c_l in ((0, 2048, 0), (0, 2048, 512), (1369, 537, 384)):
+        pf_tile_w = 256 if eff_max_c_l <= 384 else 128
+        p_end = seq_p_beg + seq_q_len - 1
+        seq_swa_lo = max(0, seq_p_beg - 127)
+        k_pos_t = torch.arange(seq_swa_lo, p_end + 1, dtype=torch.int32)
+        q_pos_t = torch.arange(seq_p_beg, p_end + 1, dtype=torch.int32)
+        swa_base_2d = (k_pos_t + 1000).unsqueeze(0)
+        swa_valid_3d_s = (
+            (k_pos_t[None, :] <= q_pos_t[:, None]) & (k_pos_t[None, :] > (q_pos_t[:, None] - 128))
+        ).unsqueeze(0)
+
+        for loc0 in range(0, seq_q_len, pf_tile_w):
+            loc1 = min(seq_q_len, loc0 + pf_tile_w)
+            p_sub_beg = seq_p_beg + loc0
+            p_sub_end = seq_p_beg + loc1 - 1
+            k_c0 = max(0, p_sub_beg - 127) - seq_swa_lo
+            k_c1 = (p_sub_end - seq_swa_lo) + 1
+            assert (k_c1 - k_c0) + eff_max_c_l <= 768
+            # Every SWA column outside [k_c0, k_c1) must be identically False!
+            if k_c0 > 0:
+                assert not bool(swa_valid_3d_s[0, loc0:loc1, :k_c0].any())
+            if k_c1 < int(k_pos_t.numel()):
+                assert not bool(swa_valid_3d_s[0, loc0:loc1, k_c1:].any())
+            # Retained columns must match exact [q_pos - 127, q_pos] causal SWA band
+            sub_k = swa_base_2d[0, k_c0:k_c1] - 1000
+            sub_q = q_pos_t[loc0:loc1]
+            expected_band = (sub_k[None, :] <= sub_q[:, None]) & (
+                sub_k[None, :] > (sub_q[:, None] - 128)
+            )
+            assert torch.equal(swa_valid_3d_s[0, loc0:loc1, k_c0:k_c1], expected_band)
+
+    # 3. FP8 Chunk-0 compaction parity with negative (-1) masked topk entries
+    if hasattr(torch, "float8_e4m3fn"):
+        dev = torch.device("npu:0") if _has_npu() else torch.device("cpu")
+        torch.manual_seed(20261216)
+        total_slots, dim, hq = 4096, 512, 4
+        rows_m, max_topk = 256, 384  # 256 * 384 = 98,304 > 81,920 triggers Chunk-0 pre-compaction
+        kv_arena = torch.zeros((total_slots, 1, dim), dtype=torch.uint8, device=dev).view(
+            torch.float8_e4m3fn
+        )
+        kv_scale = torch.ones((total_slots,), dtype=torch.float32, device=dev)
+        active_slots = torch.arange(64, 64 + 512, dtype=torch.int64, device=dev)
+        src_bf16 = torch.randn((512, dim), dtype=torch.bfloat16, device=dev)
+        ops.quant_scatter_fp8_kv_rows(src_bf16, active_slots, kv_arena, kv_scale)
+
+        q = torch.randn((rows_m, hq, dim), dtype=torch.bfloat16, device=dev)
+        sink = torch.randn((hq,), dtype=torch.float32, device=dev)
+        raw_pick = torch.randint(0, 512, (rows_m, max_topk), device=dev)
+        topk_idxs = (
+            active_slots.index_select(0, raw_pick.reshape(-1))
+            .view(rows_m, max_topk)
+            .to(torch.int32)
+        )
+        # Mask trailing columns to -1 (simulating Chunk-0 pos < 1536)
+        col_arange = torch.arange(max_topk, device=dev)[None, :]
+        row_lim = (torch.arange(rows_m, device=dev)[:, None] % 192) + 1
+        topk_idxs = torch.where(col_arange < row_lim, topk_idxs, torch.full_like(topk_idxs, -1))
+
+        out_got = torch.empty_like(q)
+        gather_buf = torch.empty((81920, dim), dtype=torch.bfloat16, device=dev)
+        ops._sparse_mla_eager_npu(
+            q,
+            kv_arena,
+            sink,
+            topk_idxs,
+            out=out_got,
+            sm_scale=0.125,
+            kv_gather_buf=gather_buf,
+            all_topk_valid=False,
+            kv_arena_scale=kv_scale,
+            max_active_blocks_hint=16,
+        )
+
+        # Compare against full dequantized BF16 kv_arena reference
+        all_slots = torch.arange(total_slots, dtype=torch.int64, device=dev)
+        kv_bf16_ref = ops._gather_kv_rows_bf16(
+            kv_arena, all_slots, kv_arena_scale=kv_scale, out_dtype=torch.bfloat16
+        ).unsqueeze(1)
+        out_ref = torch.empty_like(q)
+        ops._sparse_mla_eager_npu(
+            q,
+            kv_bf16_ref,
+            sink,
+            topk_idxs,
+            out=out_ref,
+            sm_scale=0.125,
+            kv_gather_buf=gather_buf,
+            all_topk_valid=False,
+            kv_arena_scale=None,
+        )
+        max_diff = float((out_got.float() - out_ref.float()).abs().max().item())
+        assert max_diff <= 1e-2, f"FP8 Chunk-0 pre-compaction max_diff={max_diff}"
+
+    # 4. 64K-scale query-row-tiled Indexer score parity (`rows * eff_max_c > 16,777,216`)
+    torch.manual_seed(20261217)
+    rows_i, h_i, d_i, eff_c = 1024, 4, 32, 18432
+    assert rows_i * eff_c > 16_777_216
+    q_idx = torch.randn((rows_i, h_i, d_i), dtype=torch.bfloat16)
+    k_seq = torch.randn((1, eff_c, d_i), dtype=torch.bfloat16)
+    w_idx = torch.randn((rows_i, h_i), dtype=torch.bfloat16)
+    w_scale = 0.25
+
+    raw_ref = torch.bmm(q_idx.view(1, rows_i * h_i, d_i), k_seq.transpose(1, 2)).view(
+        rows_i, h_i, eff_c
+    )
+    scores_ref = (raw_ref.float().relu_() * (w_idx.float() * w_scale).unsqueeze(-1)).sum(dim=1)
+
+    scores_tiled = torch.empty((rows_i, eff_c), dtype=torch.float32)
+    w_tile = max(64, ((16_777_216 // eff_c) // 64) * 64)
+    assert w_tile == 896
+    for w0 in range(0, rows_i, w_tile):
+        w1 = min(rows_i, w0 + w_tile)
+        raw_sub = torch.matmul(q_idx[w0:w1].reshape(-1, d_i), k_seq[0].t()).view(
+            w1 - w0, h_i, eff_c
+        )
+        scores_tiled[w0:w1] = (
+            raw_sub.float().relu_() * (w_idx[w0:w1].float() * w_scale).unsqueeze(-1)
+        ).sum(dim=1)
+    assert torch.equal(scores_tiled, scores_ref)

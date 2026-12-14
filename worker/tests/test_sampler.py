@@ -138,8 +138,12 @@ def test_seed_reproducibility_and_mixed_greedy_stochastic_batch() -> None:
     top_k = torch.tensor([0, 0], dtype=torch.int32)
     seeds_a = torch.tensor([0, 42], dtype=torch.int64)
 
-    run1 = sample_tp8_logits(logits, temperatures=temps, top_p=top_p, top_k=top_k, rng_seeds=seeds_a)
-    run2 = sample_tp8_logits(logits, temperatures=temps, top_p=top_p, top_k=top_k, rng_seeds=seeds_a)
+    run1 = sample_tp8_logits(
+        logits, temperatures=temps, top_p=top_p, top_k=top_k, rng_seeds=seeds_a
+    )
+    run2 = sample_tp8_logits(
+        logits, temperatures=temps, top_p=top_p, top_k=top_k, rng_seeds=seeds_a
+    )
     assert run1.tolist() == run2.tolist()
     assert run1[0].item() == 5
 
@@ -422,6 +426,64 @@ def test_apply_logit_bitmask_and_mixed_batch_sampling() -> None:
     assert ru_toks.tolist() == [3, 1, 1]
     assert ru_lps.tolist() == [1.0, 5.0, 5.0]
 
+    tokens_fast, lps_fast, ru_toks_fast, ru_lps_fast = sample_tp8_logits(
+        logits,
+        temperatures=torch.tensor([0.0, 0.0, 0.0], dtype=torch.float32),
+        top_p=torch.tensor([1.0, 1.0, 1.0], dtype=torch.float32),
+        top_k=torch.tensor([0, 0, 0], dtype=torch.int32),
+        rng_seeds=torch.tensor([0, 0, 0], dtype=torch.int64),
+        logit_mask_row_flags=row_flags,
+        logit_mask_bits=bitmask,
+        return_top2=True,
+        all_greedy_hint=True,
+    )
+    assert tokens_fast.tolist() == tokens.tolist()
+    assert lps_fast.tolist() == lps.tolist()
+    assert ru_toks_fast.tolist() == ru_toks.tolist()
+    assert ru_lps_fast.tolist() == ru_lps.tolist()
+
+    # Verify all_greedy_hint=True with return_top2=False and SlotPenaltyState records sampled tokens
+    pen_a = SlotPenaltyState(max_seqs=4, device=torch.device("cpu"), max_history=4)
+    pen_b = SlotPenaltyState(max_seqs=4, device=torch.device("cpu"), max_history=4)
+    slots = torch.tensor([0, 1, 2], dtype=torch.int64)
+    for step_idx in range(2):
+        rst = torch.tensor([1 if step_idx == 0 else 0] * 3, dtype=torch.uint8)
+        pres = torch.tensor([4.0, 6.0, 0.0], dtype=torch.float32)
+        freq = torch.tensor([1.0, 0.5, 2.0], dtype=torch.float32)
+        ref_t1 = sample_tp8_logits(
+            logits,
+            temperatures=torch.zeros(3, dtype=torch.float32),
+            top_p=torch.ones(3, dtype=torch.float32),
+            top_k=torch.zeros(3, dtype=torch.int32),
+            rng_seeds=torch.zeros(3, dtype=torch.int64),
+            penalty_state=pen_a,
+            slots=slots,
+            reset_mask=rst,
+            presence_penalties=pres,
+            frequency_penalties=freq,
+            logit_mask_row_flags=row_flags,
+            logit_mask_bits=bitmask,
+            return_top2=False,
+            all_greedy_hint=False,
+        )
+        fast_t1 = sample_tp8_logits(
+            logits,
+            temperatures=torch.zeros(3, dtype=torch.float32),
+            top_p=torch.ones(3, dtype=torch.float32),
+            top_k=torch.zeros(3, dtype=torch.int32),
+            rng_seeds=torch.zeros(3, dtype=torch.int64),
+            penalty_state=pen_b,
+            slots=slots,
+            reset_mask=rst,
+            presence_penalties=pres,
+            frequency_penalties=freq,
+            logit_mask_row_flags=row_flags,
+            logit_mask_bits=bitmask,
+            return_top2=False,
+            all_greedy_hint=True,
+        )
+        assert fast_t1.tolist() == ref_t1.tolist()
+
 
 def test_stage_and_sample_stochastic_verify_logits_expands_rows_with_independent_seeds() -> None:
     from typing import Any, cast
@@ -521,4 +583,3 @@ def test_stage_and_sample_stochastic_verify_logits_expands_rows_with_independent
         out_logprobs_gpu=out_logprobs_gpu,
     )
     assert out_tokens_gpu[:6, 0].tolist() == first_draw
-

@@ -9,8 +9,8 @@
 //! codepoints split across tokens, optional `<think>...</think>` reasoning prefixes, and
 //! fast first-byte bucketed vocabulary masking.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -189,11 +189,33 @@ enum SchemaNode {
     AnyOf(Vec<usize>),
 }
 
+/// Maximum cached `(vocab_ptr, parser_branches) -> full vocabulary bitmask` entries per schema.
+const MAX_CACHED_STATE_MASKS: usize = 512;
+
+type StateMaskCacheKey = (usize, Vec<ParserBranch>);
+type StateMaskCacheMap = HashMap<StateMaskCacheKey, Arc<[u32; MASK_WORDS]>>;
+
 /// Validated, self-contained JSON Schema graph ready for incremental constrained decoding.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone)]
 pub struct CompiledJsonSchema {
     nodes: Vec<SchemaNode>,
     root: usize,
+    mask_cache: Arc<Mutex<StateMaskCacheMap>>,
+}
+
+impl std::fmt::Debug for CompiledJsonSchema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledJsonSchema")
+            .field("nodes", &self.nodes)
+            .field("root", &self.root)
+            .finish()
+    }
+}
+
+impl PartialEq for CompiledJsonSchema {
+    fn eq(&self, other: &Self) -> bool {
+        self.root == other.root && self.nodes == other.nodes
+    }
 }
 
 const ANNOTATION_KEYWORDS: &[&str] = &[
@@ -236,6 +258,7 @@ impl CompiledJsonSchema {
                 additional_properties: AdditionalProps::Any,
             }],
             root: 0,
+            mask_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -250,6 +273,7 @@ impl CompiledJsonSchema {
         Ok(Self {
             nodes: compiler.nodes,
             root,
+            mask_cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 }
@@ -917,16 +941,30 @@ fn value_matches_type_decl(value: &Value, ty_decl: &Value) -> Result<bool> {
 // Precomputed vocabulary index for fast bitmask computation
 // ---------------------------------------------------------------------------
 
+/// Lexicographically sorted bucket entry storing `tid` and its longest common byte prefix length
+/// (`lcp >= 1` for `i > 0`) with the immediately preceding token in the same `first_byte` bucket.
+#[derive(Clone, Copy)]
+struct SortedBucketToken {
+    tid: u32,
+    lcp: u16,
+}
+
+/// Maximum interned [`CompiledJsonSchema`] graphs retained per [`VocabConstraintIndex`].
+const MAX_INTERNED_SCHEMAS: usize = 64;
+
 /// Precomputed per-tokenizer byte & first-byte bucket index for constrained decoding.
 pub struct VocabConstraintIndex {
     vocab_len: usize,
     token_bytes: Vec<Vec<u8>>,
     eos_ids: Vec<u32>,
     think_end_ids: Vec<u32>,
-    first_byte_buckets: Box<[Vec<u32>; 256]>,
+    sorted_buckets: Box<[Vec<SortedBucketToken>; 256]>,
     /// Precomputed bitmask of tokens safe to emit inside an unconstrained JSON string body
     /// (non-special, non-empty, valid ASCII/UTF-8, no control bytes `0x00..=0x1F`, no `"`, no `\`).
     safe_plain_string_mask: Vec<u32>,
+    /// Cross-request interned schemas so concurrent requests with identical `response_format`
+    /// share one `Arc<CompiledJsonSchema>` and its `mask_cache` (`O(1)` bitmask reuse).
+    interned_schemas: Mutex<Vec<Arc<CompiledJsonSchema>>>,
 }
 
 impl std::fmt::Debug for VocabConstraintIndex {
@@ -975,14 +1013,59 @@ impl VocabConstraintIndex {
             token_bytes.push(bytes);
         }
 
+        let sorted_buckets: Box<[Vec<SortedBucketToken>; 256]> =
+            Box::new(std::array::from_fn(|b| {
+                let mut tids = first_byte_buckets[b].clone();
+                tids.sort_by(|&a, &c| {
+                    token_bytes[a as usize]
+                        .cmp(&token_bytes[c as usize])
+                        .then_with(|| a.cmp(&c))
+                });
+                let mut entries = Vec::with_capacity(tids.len());
+                for (i, &tid) in tids.iter().enumerate() {
+                    let lcp = if i == 0 {
+                        0u16
+                    } else {
+                        let prev = &token_bytes[tids[i - 1] as usize];
+                        let curr = &token_bytes[tid as usize];
+                        prev.iter()
+                            .zip(curr.iter())
+                            .take_while(|(x, y)| x == y)
+                            .count()
+                            .min(usize::from(u16::MAX)) as u16
+                    };
+                    entries.push(SortedBucketToken { tid, lcp });
+                }
+                entries
+            }));
+
         Self {
             vocab_len,
             token_bytes,
             eos_ids,
             think_end_ids,
-            first_byte_buckets,
+            sorted_buckets,
             safe_plain_string_mask,
+            interned_schemas: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Intern `compiled` so concurrent/repeated requests with an identical JSON Schema graph
+    /// share the same [`CompiledJsonSchema`] and its precomputed parser-state bitmask cache.
+    pub fn intern_schema(&self, compiled: CompiledJsonSchema) -> Arc<CompiledJsonSchema> {
+        let mut guard = self
+            .interned_schemas
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.iter().find(|entry| entry.as_ref() == &compiled) {
+            return Arc::clone(existing);
+        }
+        if guard.len() >= MAX_INTERNED_SCHEMAS {
+            guard.remove(0);
+        }
+        let shared = Arc::new(compiled);
+        guard.push(Arc::clone(&shared));
+        shared
     }
 
     /// Raw decoded bytes for `token_id`, or `&[]` if special/out-of-range.
@@ -2506,9 +2589,12 @@ impl StructuredOutputConstraint {
             return false;
         }
         let words = bitmask.len().min(MASK_WORDS);
-        bitmask[..words].fill(0);
+        if words == 0 {
+            return true;
+        }
 
         if self.branches.is_empty() {
+            bitmask[..words].fill(0);
             // Fallback: allow EOS so the request terminates cleanly instead of stalling.
             for &eos in &self.vocab.eos_ids {
                 let idx = eos as usize;
@@ -2519,6 +2605,30 @@ impl StructuredOutputConstraint {
             return true;
         }
 
+        let vocab_key = Arc::as_ptr(&self.vocab) as usize;
+        if let Ok(guard) = self.schema.mask_cache.lock()
+            && let Some(cached) = guard.get(&(vocab_key, self.branches.clone()))
+        {
+            bitmask[..words].copy_from_slice(&cached[..words]);
+            return true;
+        }
+
+        let full = self.compute_full_allowed_mask();
+        bitmask[..words].copy_from_slice(&full[..words]);
+
+        if let Ok(mut guard) = self.schema.mask_cache.lock() {
+            if guard.len() >= MAX_CACHED_STATE_MASKS {
+                guard.clear();
+            }
+            guard.insert((vocab_key, self.branches.clone()), Arc::new(full));
+        }
+
+        true
+    }
+
+    fn compute_full_allowed_mask(&self) -> [u32; MASK_WORDS] {
+        let mut full = [0u32; MASK_WORDS];
+
         // Fast path: if any branch is in an unconstrained plain string body, OR the
         // precomputed safe plain-string bitmask in O(MASK_WORDS) (~2 µs).
         let has_plain_string = self
@@ -2526,9 +2636,9 @@ impl StructuredOutputConstraint {
             .iter()
             .any(ParserBranch::is_unconstrained_plain_string);
         if has_plain_string {
-            for (dst, &src) in bitmask[..words]
+            for (dst, &src) in full
                 .iter_mut()
-                .zip(self.vocab.safe_plain_string_mask[..words].iter())
+                .zip(self.vocab.safe_plain_string_mask.iter())
             {
                 *dst |= src;
             }
@@ -2539,23 +2649,78 @@ impl StructuredOutputConstraint {
             branch.mark_allowed_first_bytes(&self.schema, &mut allowed_first);
         }
 
+        let mut depth_states: Vec<Vec<ParserBranch>> = Vec::with_capacity(32);
         for (first_byte, &is_allowed) in allowed_first.iter().enumerate() {
             if !is_allowed {
                 continue;
             }
-            for &tid in &self.vocab.first_byte_buckets[first_byte] {
-                let idx = tid as usize;
+            let bucket = &self.vocab.sorted_buckets[first_byte];
+            if bucket.is_empty() {
+                continue;
+            }
+            let d1 = step_branches(&self.branches, first_byte as u8, &self.schema);
+            if d1.is_empty() {
+                continue;
+            }
+
+            depth_states.clear();
+            depth_states.push(Vec::new());
+            depth_states.push(d1);
+            let mut valid_depth = 1usize;
+            let mut dead_depth: Option<usize> = None;
+            let first_arr = [first_byte as u8];
+            let mut last_bytes: &[u8] = &first_arr;
+            let mut prev_was_skipped = true;
+
+            for entry in bucket {
+                let idx = entry.tid as usize;
                 let word = idx >> 5;
-                if word >= words {
+                if word >= MASK_WORDS {
+                    prev_was_skipped = true;
                     continue;
                 }
                 let bit = 1u32 << (idx & 31);
-                if (bitmask[word] & bit) != 0 {
+                if (full[word] & bit) != 0 {
+                    prev_was_skipped = true;
                     continue;
                 }
                 let bytes = &self.vocab.token_bytes[idx];
-                if branches_accept_bytes(&self.branches, bytes, &self.schema) {
-                    bitmask[word] |= bit;
+                let common = if prev_was_skipped {
+                    last_bytes
+                        .iter()
+                        .zip(bytes.iter())
+                        .take_while(|(x, y)| x == y)
+                        .count()
+                } else {
+                    usize::from(entry.lcp)
+                };
+                prev_was_skipped = false;
+
+                if let Some(dd) = dead_depth {
+                    if common >= dd {
+                        last_bytes = bytes;
+                        continue;
+                    }
+                    dead_depth = None;
+                }
+
+                let keep_depth = common.min(valid_depth);
+                valid_depth = keep_depth;
+                depth_states.truncate(valid_depth + 1);
+                last_bytes = bytes;
+
+                for &byte_val in &bytes[valid_depth..] {
+                    let next_b = step_branches(&depth_states[valid_depth], byte_val, &self.schema);
+                    if next_b.is_empty() {
+                        dead_depth = Some(valid_depth + 1);
+                        break;
+                    }
+                    depth_states.push(next_b);
+                    valid_depth += 1;
+                }
+
+                if dead_depth.is_none() {
+                    full[word] |= bit;
                 }
             }
         }
@@ -2563,13 +2728,13 @@ impl StructuredOutputConstraint {
         if self.can_finish() {
             for &eos in &self.vocab.eos_ids {
                 let idx = eos as usize;
-                if (idx >> 5) < words {
-                    bitmask[idx >> 5] |= 1u32 << (idx & 31);
+                if (idx >> 5) < MASK_WORDS {
+                    full[idx >> 5] |= 1u32 << (idx & 31);
                 }
             }
         }
 
-        true
+        full
     }
 }
 
@@ -2585,22 +2750,35 @@ fn step_branches(
     byte: u8,
     schema: &CompiledJsonSchema,
 ) -> Vec<ParserBranch> {
-    let mut next = Vec::new();
+    let mut next = Vec::with_capacity(branches.len().saturating_mul(2).min(MAX_BRANCHES));
     for branch in branches {
         branch.clone().step_byte(byte, schema, &mut next);
         if next.len() >= MAX_BRANCHES {
             break;
         }
     }
-    // Deduplicate surviving branches.
-    let mut seen = BTreeSet::new();
-    let mut deduped = Vec::with_capacity(next.len());
+    if next.is_empty() {
+        return Vec::new();
+    }
+    // Deduplicate surviving branches directly via `ParserBranch: Eq + Hash` (zero string formatting).
+    let mut deduped = Vec::with_capacity(next.len().min(MAX_BRANCHES));
+    let mut seen_large: Option<HashSet<ParserBranch>> = None;
+    let mut expanded = Vec::with_capacity(4);
     for b in next {
-        let mut expanded = Vec::new();
+        expanded.clear();
         b.expand_expect(schema, &mut expanded);
-        for eb in expanded {
-            let key = format!("{:?}:{}", eb.stack, eb.utf8_rem);
-            if seen.insert(key) {
+        for eb in expanded.drain(..) {
+            let is_new = if let Some(ref mut set) = seen_large {
+                set.insert(eb.clone())
+            } else if deduped.len() < 8 {
+                !deduped.contains(&eb)
+            } else {
+                let mut set: HashSet<ParserBranch> = deduped.iter().cloned().collect();
+                let inserted = set.insert(eb.clone());
+                seen_large = Some(set);
+                inserted
+            };
+            if is_new {
                 deduped.push(eb);
                 if deduped.len() >= MAX_BRANCHES {
                     return deduped;
@@ -2611,6 +2789,7 @@ fn step_branches(
     deduped
 }
 
+#[cfg(test)]
 fn branches_accept_bytes(
     branches: &[ParserBranch],
     bytes: &[u8],
@@ -3042,5 +3221,164 @@ mod tests {
                 "parity mismatch for {sample}"
             );
         }
+    }
+
+    #[test]
+    fn sorted_lcp_prefix_mask_matches_bruteforce_across_all_states() -> Result<()> {
+        let raw_tokens: Vec<&[u8]> = vec![
+            b"",
+            b"{",
+            b"{\"",
+            b"{\"tool\"",
+            b"{\"tool\":",
+            b"{\"tool\":\"",
+            b"{\"tool\":\"search\"",
+            b"{\"tool\":\"calc\"",
+            b"{\"tool\":\"unknown\"",
+            b"\"",
+            b"\"tool\"",
+            b"\"tool",
+            b"\"to",
+            b"\"query\"",
+            b"\"query",
+            b"\"limit\"",
+            b"\"limit",
+            b"\"bad_key\"",
+            b":",
+            b":\"",
+            b": ",
+            b",",
+            b",\"",
+            b"}",
+            b"}\n",
+            b"search",
+            b"search\"",
+            b"sear",
+            b"sea",
+            b"calc",
+            b"calc\"",
+            b"hello",
+            b"hello ",
+            b"hello\"",
+            b"hello\\nworld",
+            b"hello\\x",
+            b"\\\"",
+            b"\\n",
+            b"\\u0041",
+            b"\\u004G",
+            b"0",
+            b"1",
+            b"16",
+            b"16}",
+            b"16,",
+            b"-42",
+            b"3.14",
+            b"true",
+            b"false",
+            b"null",
+            "昇腾".as_bytes(),
+            &"昇腾".as_bytes()[..3],
+            &"昇腾".as_bytes()[3..],
+        ];
+        let vocab_len = raw_tokens.len();
+        let token_bytes: Vec<Vec<u8>> = raw_tokens.iter().map(|s| s.to_vec()).collect();
+        let eos_ids = vec![0u32];
+        let mut first_byte_buckets: Box<[Vec<u32>; 256]> =
+            Box::new(std::array::from_fn(|_| Vec::new()));
+        let mut safe_plain_string_mask = vec![0u32; MASK_WORDS];
+        for (id, bytes) in token_bytes.iter().enumerate() {
+            if id == 0 {
+                continue;
+            }
+            if let Some(&first) = bytes.first() {
+                first_byte_buckets[first as usize].push(id as u32);
+                if is_safe_plain_json_string_bytes(bytes) {
+                    safe_plain_string_mask[id >> 5] |= 1u32 << (id & 31);
+                }
+            }
+        }
+        let sorted_buckets: Box<[Vec<SortedBucketToken>; 256]> =
+            Box::new(std::array::from_fn(|b| {
+                let mut tids = first_byte_buckets[b].clone();
+                tids.sort_by(|&a, &c| {
+                    token_bytes[a as usize]
+                        .cmp(&token_bytes[c as usize])
+                        .then_with(|| a.cmp(&c))
+                });
+                let mut entries = Vec::with_capacity(tids.len());
+                for (i, &tid) in tids.iter().enumerate() {
+                    let lcp = if i == 0 {
+                        0u16
+                    } else {
+                        token_bytes[tids[i - 1] as usize]
+                            .iter()
+                            .zip(token_bytes[tid as usize].iter())
+                            .take_while(|(x, y)| x == y)
+                            .count() as u16
+                    };
+                    entries.push(SortedBucketToken { tid, lcp });
+                }
+                entries
+            }));
+        let vocab = Arc::new(VocabConstraintIndex {
+            vocab_len,
+            token_bytes,
+            eos_ids,
+            think_end_ids: Vec::new(),
+            sorted_buckets,
+            safe_plain_string_mask,
+            interned_schemas: Mutex::new(Vec::new()),
+        });
+
+        let schema_val = json!({
+            "type": "object",
+            "properties": {
+                "tool": {"type": "string", "enum": ["search", "calc"]},
+                "query": {"type": "string"},
+                "limit": {"type": "integer"}
+            },
+            "required": ["tool", "query", "limit"],
+            "additionalProperties": false
+        });
+        let schema = vocab.intern_schema(CompiledJsonSchema::compile(&schema_val)?);
+        let sibling_schema = vocab.intern_schema(CompiledJsonSchema::compile(&schema_val)?);
+        assert!(Arc::ptr_eq(&schema, &sibling_schema));
+        let mut constraint =
+            StructuredOutputConstraint::new(Arc::clone(&schema), Arc::clone(&vocab), false);
+        let mut sibling =
+            StructuredOutputConstraint::new(sibling_schema, Arc::clone(&vocab), false);
+
+        let valid_payload =
+            r#"{"tool":"search","query":"hello\nworld 昇腾","limit":16}"#.as_bytes();
+        let mut fast_mask = [0u32; 4];
+        let mut cached_mask = [0u32; 4];
+        for step_idx in 0..=valid_payload.len() {
+            assert!(constraint.fill_allowed_mask(&mut fast_mask));
+            // Second call hits the schema-level state bitmask cache (`O(1)` memcpy).
+            assert!(sibling.fill_allowed_mask(&mut cached_mask));
+            assert_eq!(fast_mask, cached_mask, "cache mismatch at byte {step_idx}");
+
+            for tid in 0..vocab_len {
+                let got = (fast_mask[tid >> 5] & (1u32 << (tid & 31))) != 0;
+                let expected = if tid == 0 {
+                    constraint.can_finish()
+                } else {
+                    branches_accept_bytes(&constraint.branches, &vocab.token_bytes[tid], &schema)
+                };
+                assert_eq!(
+                    got,
+                    expected,
+                    "token {tid} ({:?}) mismatch at byte {step_idx}",
+                    String::from_utf8_lossy(&vocab.token_bytes[tid])
+                );
+            }
+
+            if let Some(&b) = valid_payload.get(step_idx) {
+                constraint.advance_bytes(&[b]);
+                sibling.advance_bytes(&[b]);
+            }
+        }
+        assert!(constraint.can_finish());
+        Ok(())
     }
 }

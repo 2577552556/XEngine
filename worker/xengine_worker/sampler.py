@@ -182,27 +182,47 @@ class SlotPenaltyState:
         self.slot_counts.index_copy_(0, slots, new_counts)
 
 
+_BYTE_BITMASK_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_byte_bitmask_lut(device: torch.device) -> torch.Tensor:
+    lut = _BYTE_BITMASK_LUT_CACHE.get(device)
+    if lut is None:
+        vals = torch.arange(256, dtype=torch.int32)
+        bits = torch.arange(8, dtype=torch.int32)
+        lut = (((vals[:, None] >> bits[None, :]) & 1) != 0).to(device=device)
+        _BYTE_BITMASK_LUT_CACHE[device] = lut
+    return lut
+
+
 def apply_logit_bitmask(
     logits_f32: torch.Tensor,
     row_flags: torch.Tensor,
     bitmask_i32: torch.Tensor,
 ) -> torch.Tensor:
-    """Mask disallowed vocabulary tokens to ``-inf`` on GPU with zero host sync.
+    """Mask disallowed vocabulary tokens to ``-inf`` on GPU/NPU with zero host sync.
 
     ``row_flags`` has shape ``[M]`` (`!= 0` activates masking for that row; `0` leaves
     unconstrained rows in the same mixed batch untouched). ``bitmask_i32`` has shape
     ``[M, W]`` where bit ``t & 31`` of word ``t >> 5`` is ``1`` iff token ``t`` is allowed.
+    Expands packed little-endian bytes through a cached 2 KiB ``[256, 8]`` LUT via
+    ``index_select`` so Ascend NPU executes purely on Vector Core without AiCPU bit-shifts.
     """
-    vocab_dim = logits_f32.shape[1]
+    num_rows, vocab_dim = logits_f32.shape
     max_bits = bitmask_i32.shape[1] * 32
     covered = min(vocab_dim, max_bits)
-    tok_idx = torch.arange(covered, device=logits_f32.device, dtype=torch.int64)
-    words = bitmask_i32.index_select(1, tok_idx >> 5)
-    shifts = (tok_idx & 31).to(bitmask_i32.dtype)
-    allowed = ((words >> shifts) & 1) != 0
+    if covered > 0:
+        lut = _get_byte_bitmask_lut(logits_f32.device)
+        needed_bytes = (covered + 7) // 8
+        bytes_u8 = bitmask_i32.contiguous().view(torch.uint8)[:, :needed_bytes]
+        allowed = lut.index_select(0, bytes_u8.reshape(-1).to(torch.int64)).view(
+            num_rows, needed_bytes * 8
+        )[:, :covered]
+    else:
+        allowed = torch.zeros((num_rows, 0), dtype=torch.bool, device=logits_f32.device)
     if covered < vocab_dim:
         pad_allowed = torch.zeros(
-            (logits_f32.shape[0], vocab_dim - covered),
+            (num_rows, vocab_dim - covered),
             dtype=torch.bool,
             device=logits_f32.device,
         )
@@ -233,6 +253,7 @@ def sample_tp8_logits(
     return_top2: bool = False,
     max_top_k_hint: int = 0,
     no_truncation_hint: bool = False,
+    all_greedy_hint: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sample global token IDs from TP-sharded `[M, V_local]` logits on GPU.
 
@@ -272,6 +293,27 @@ def sample_tp8_logits(
         )
     if logit_mask_row_flags is not None and logit_mask_bits is not None:
         logits_f32 = apply_logit_bitmask(logits_f32, logit_mask_row_flags, logit_mask_bits)
+    if all_greedy_hint:
+        if return_top2:
+            if vocab_dim >= 2:
+                top2_vals, top2_ids = torch.topk(logits_f32, k=2, dim=-1, largest=True, sorted=True)
+                final_tokens = top2_ids[:, 0].to(torch.int32)
+                runner_up_tokens = top2_ids[:, 1].to(torch.int32)
+                sampled_logits = top2_vals[:, 0]
+                runner_up_logits = top2_vals[:, 1]
+            else:
+                top1_vals, top1_ids = torch.max(logits_f32, dim=-1)
+                final_tokens = top1_ids.to(torch.int32)
+                runner_up_tokens = final_tokens
+                sampled_logits = top1_vals
+                runner_up_logits = top1_vals
+            if penalty_state is not None and slots is not None:
+                penalty_state.record_sampled(slots, final_tokens)
+            return final_tokens, sampled_logits, runner_up_tokens, runner_up_logits
+        final_tokens = torch.argmax(logits_f32, dim=-1).to(torch.int32)
+        if penalty_state is not None and slots is not None:
+            penalty_state.record_sampled(slots, final_tokens)
+        return final_tokens
     safe_temp = torch.clamp(temperatures.float(), min=1e-6).unsqueeze(-1)
     scaled = logits_f32 / safe_temp
 
@@ -284,9 +326,7 @@ def sample_tp8_logits(
         u = splitmix64_uniform_f32(rng_seeds).unsqueeze(-1)
         threshold = u * total_prob
         sampled_tokens = (
-            torch.searchsorted(raw_cdf, threshold, right=False)
-            .squeeze(-1)
-            .clamp(max=vocab_dim - 1)
+            torch.searchsorted(raw_cdf, threshold, right=False).squeeze(-1).clamp(max=vocab_dim - 1)
         )
         second_greedy_tokens: torch.Tensor | None = None
         if return_top2:
@@ -331,9 +371,7 @@ def sample_tp8_logits(
         u = splitmix64_uniform_f32(rng_seeds).unsqueeze(-1)
         threshold = u * total_prob
         picked_rank = (
-            torch.searchsorted(raw_cdf, threshold, right=False)
-            .squeeze(-1)
-            .clamp(max=sort_dim - 1)
+            torch.searchsorted(raw_cdf, threshold, right=False).squeeze(-1).clamp(max=sort_dim - 1)
         )
         sampled_tokens = torch.gather(
             sorted_indices,
