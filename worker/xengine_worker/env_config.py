@@ -311,6 +311,7 @@ class WorkerRuntimeConfig:
     ascend_enable_mxfp4_gmm: bool = True
     ascend_enable_ep8_sp_moe: bool = True
     ascend_ep8_sp_moe_min_rows: int = 32
+    ascend_enable_kv_fp8: bool = False
     ascend_enable_engram_cpu_offload: bool = False
     ascend_aux_aiv_cap: int | None = None
     ascend_enable_cube_moe: bool = False
@@ -659,6 +660,7 @@ class WorkerRuntimeConfig:
             ascend_enable_mxfp4_gmm=ascend.enable_mxfp4_gmm,
             ascend_enable_ep8_sp_moe=ascend.enable_ep8_sp_moe,
             ascend_ep8_sp_moe_min_rows=ascend.ep8_sp_moe_min_rows,
+            ascend_enable_kv_fp8=ascend.enable_kv_fp8,
             ascend_enable_engram_cpu_offload=ascend.enable_engram_cpu_offload,
             ascend_aux_aiv_cap=ascend.aux_aiv_cap,
             ascend_enable_cube_moe=ascend.enable_cube_moe,
@@ -761,6 +763,7 @@ class WorkerRuntimeConfig:
             enable_mxfp4_gmm=self.ascend_enable_mxfp4_gmm,
             enable_ep8_sp_moe=self.ascend_enable_ep8_sp_moe,
             ep8_sp_moe_min_rows=self.ascend_ep8_sp_moe_min_rows,
+            enable_kv_fp8=self.ascend_enable_kv_fp8,
             enable_engram_cpu_offload=self.ascend_enable_engram_cpu_offload,
             aux_aiv_cap=self.ascend_aux_aiv_cap,
             enable_cube_moe=self.ascend_enable_cube_moe,

@@ -368,38 +368,39 @@ if _HAS_TRITON:
         out_ptr,
         n_rows,
         dp_rows,
+        stride_progs: tl.constexpr,
         top_k: tl.constexpr,
         hidden: tl.constexpr,
         hier_tp4_dp2: tl.constexpr,
     ):
         r = tl.program_id(0)
-        if r >= n_rows:
-            return
-        eri_base = eri_ptr + r * top_k
-        w_base = w_ptr + r * top_k
         block_h: tl.constexpr = 1024
         blocks_per_row: tl.constexpr = hidden // 1024
-        d_half = r // dp_rows
-        loc_r = r - d_half * dp_rows
         blks_per_tp = (dp_rows * blocks_per_row) // 4
-        for d0 in tl.static_range(0, hidden, block_h):
-            offs_blk = tl.arange(0, block_h)
-            offs = d0 + offs_blk
-            acc = tl.zeros((block_h,), dtype=tl.float32)
-            for k in tl.static_range(0, top_k):
-                idx = tl.load(eri_base + k)
-                if idx >= 0:
-                    wk = tl.load(w_base + k).to(tl.float32)
-                    yk = tl.load(y_sorted_ptr + idx * hidden + offs).to(tl.float32)
-                    acc += wk * yk
-            if hier_tp4_dp2:
-                blk = loc_r * blocks_per_row + (d0 // 1024)
-                t_dst = blk // blks_per_tp
-                blk_rem = blk - t_dst * blks_per_tp
-                dst_off = ((t_dst * 2 + d_half) * blks_per_tp + blk_rem) * block_h
-                tl.store(out_ptr + dst_off + offs_blk, acc.to(tl.bfloat16))
-            else:
-                tl.store(out_ptr + r * hidden + offs, acc.to(tl.bfloat16))
+        offs_blk = tl.arange(0, block_h)
+        while r < n_rows:
+            eri_base = eri_ptr + r * top_k
+            w_base = w_ptr + r * top_k
+            d_half = r // dp_rows
+            loc_r = r - d_half * dp_rows
+            for d0 in tl.static_range(0, hidden, block_h):
+                offs = d0 + offs_blk
+                acc = tl.zeros((block_h,), dtype=tl.float32)
+                for k in tl.static_range(0, top_k):
+                    idx = tl.load(eri_base + k)
+                    if idx >= 0:
+                        wk = tl.load(w_base + k).to(tl.float32)
+                        yk = tl.load(y_sorted_ptr + idx * hidden + offs).to(tl.float32)
+                        acc += wk * yk
+                if hier_tp4_dp2:
+                    blk = loc_r * blocks_per_row + (d0 // 1024)
+                    t_dst = blk // blks_per_tp
+                    blk_rem = blk - t_dst * blks_per_tp
+                    dst_off = ((t_dst * 2 + d_half) * blks_per_tp + blk_rem) * block_h
+                    tl.store(out_ptr + dst_off + offs_blk, acc.to(tl.bfloat16))
+                else:
+                    tl.store(out_ptr + r * hidden + offs, acc.to(tl.bfloat16))
+            r += stride_progs
 
     @triton.jit
     def _mla_sink_inv_rope_64_kernel(
@@ -596,71 +597,84 @@ if _HAS_TRITON:
         swa_rel_ptr,
         qr_ptr,
         kv_arena_ptr,
+        kv_scale_ptr,
         n_rows,
         layer_swa_base,
+        stride_progs: tl.constexpr,
         q_dim: tl.constexpr,
         kv_dim: tl.constexpr,
+        is_fp8_kv: tl.constexpr,
         eps: tl.constexpr,
     ):
         r = tl.program_id(0)
-        if r >= n_rows:
-            return
         total_dim: tl.constexpr = q_dim + kv_dim
         offs256 = tl.arange(0, 256)
         offs_kv = tl.arange(0, kv_dim)
         pair = tl.arange(0, 32)
         tail_off: tl.constexpr = kv_dim - 64
-        qkv_base = qkv_ptr + r * total_dim
-        qr_base = qr_ptr + r * q_dim
-
-        q_ss = 0.0
-        for c0 in tl.static_range(0, q_dim, 256):
-            qv = tl.load(qkv_base + c0 + offs256).to(tl.float32)
-            q_ss += tl.sum(qv * qv)
-        q_rrms = tl.rsqrt(q_ss / float(q_dim) + eps)
-        for c0 in tl.static_range(0, q_dim, 256):
-            qv = tl.load(qkv_base + c0 + offs256).to(tl.float32)
-            qw = tl.load(qw_ptr + c0 + offs256).to(tl.float32)
-            tl.store(qr_base + c0 + offs256, (qv * q_rrms * qw).to(tl.bfloat16))
-
-        kv_src = qkv_base + q_dim
-        kv = tl.load(kv_src + offs_kv).to(tl.float32)
         kvw = tl.load(kvw_ptr + offs_kv).to(tl.float32)
-        kv_rrms = tl.rsqrt(tl.sum(kv * kv) / float(kv_dim) + eps)
-        kv_n_bf16 = (kv * kv_rrms * kvw).to(tl.bfloat16)
+        kvw_t0 = tl.load(kvw_ptr + tail_off + pair * 2).to(tl.float32)
+        kvw_t1 = tl.load(kvw_ptr + tail_off + pair * 2 + 1).to(tl.float32)
+        while r < n_rows:
+            qkv_base = qkv_ptr + r * total_dim
+            qr_base = qr_ptr + r * q_dim
 
-        slot = (tl.load(swa_rel_ptr + r).to(tl.int64) + layer_swa_base) * kv_dim
-        dst = kv_arena_ptr + slot
-        tl.store(dst + offs_kv, kv_n_bf16)
+            q_ss = 0.0
+            for c0 in tl.static_range(0, q_dim, 256):
+                qv = tl.load(qkv_base + c0 + offs256).to(tl.float32)
+                q_ss += tl.sum(qv * qv)
+            q_rrms = tl.rsqrt(q_ss / float(q_dim) + eps)
+            for c0 in tl.static_range(0, q_dim, 256):
+                qv = tl.load(qkv_base + c0 + offs256).to(tl.float32)
+                qw = tl.load(qw_ptr + c0 + offs256).to(tl.float32)
+                tl.store(qr_base + c0 + offs256, (qv * q_rrms * qw).to(tl.bfloat16))
 
-        p = tl.load(pos_ptr + r).to(tl.int64)
-        p = tl.maximum(p, 0)
-        cs_base = cs_ptr + p * 64
-        cos_v = tl.load(cs_base + pair * 2).to(tl.float32)
-        sin_v = tl.load(cs_base + pair * 2 + 1).to(tl.float32)
-        tail_src = kv_src + tail_off
-        x0 = (
-            (
-                tl.load(tail_src + pair * 2).to(tl.float32)
-                * kv_rrms
-                * tl.load(kvw_ptr + tail_off + pair * 2).to(tl.float32)
+            kv_src = qkv_base + q_dim
+            kv = tl.load(kv_src + offs_kv).to(tl.float32)
+            kv_rrms = tl.rsqrt(tl.sum(kv * kv) / float(kv_dim) + eps)
+            kv_n_bf16 = (kv * kv_rrms * kvw).to(tl.bfloat16)
+
+            slot_row = tl.load(swa_rel_ptr + r).to(tl.int64) + layer_swa_base
+            dst = kv_arena_ptr + slot_row * kv_dim
+
+            p = tl.load(pos_ptr + r).to(tl.int64)
+            p = tl.maximum(p, 0)
+            cs_base = cs_ptr + p * 64
+            cos_v = tl.load(cs_base + pair * 2).to(tl.float32)
+            sin_v = tl.load(cs_base + pair * 2 + 1).to(tl.float32)
+            tail_src = kv_src + tail_off
+            x0 = (
+                (tl.load(tail_src + pair * 2).to(tl.float32) * kv_rrms * kvw_t0)
+                .to(tl.bfloat16)
+                .to(tl.float32)
             )
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
-        x1 = (
-            (
-                tl.load(tail_src + pair * 2 + 1).to(tl.float32)
-                * kv_rrms
-                * tl.load(kvw_ptr + tail_off + pair * 2 + 1).to(tl.float32)
+            x1 = (
+                (tl.load(tail_src + pair * 2 + 1).to(tl.float32) * kv_rrms * kvw_t1)
+                .to(tl.bfloat16)
+                .to(tl.float32)
             )
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
-        y0 = x0 * cos_v - x1 * sin_v
-        y1 = x0 * sin_v + x1 * cos_v
-        tl.store(dst + tail_off + pair * 2, y0.to(tl.bfloat16))
-        tl.store(dst + tail_off + pair * 2 + 1, y1.to(tl.bfloat16))
+            y0_bf = (x0 * cos_v - x1 * sin_v).to(tl.bfloat16)
+            y1_bf = (x0 * sin_v + x1 * cos_v).to(tl.bfloat16)
+            if is_fp8_kv:
+                kv_f = kv_n_bf16.to(tl.float32)
+                y0_f = y0_bf.to(tl.float32)
+                y1_f = y1_bf.to(tl.float32)
+                head_amax = tl.max(tl.where(offs_kv < tail_off, tl.abs(kv_f), 0.0), axis=0)
+                tail_amax = tl.maximum(
+                    tl.max(tl.abs(y0_f), axis=0),
+                    tl.max(tl.abs(y1_f), axis=0),
+                )
+                sc = tl.maximum(tl.maximum(head_amax, tail_amax) * (1.0 / 448.0), 1.0e-12)
+                inv_sc = 1.0 / sc
+                tl.store(dst + offs_kv, (kv_f * inv_sc).to(tl.float8e4nv))
+                tl.store(dst + tail_off + pair * 2, (y0_f * inv_sc).to(tl.float8e4nv))
+                tl.store(dst + tail_off + pair * 2 + 1, (y1_f * inv_sc).to(tl.float8e4nv))
+                tl.store(kv_scale_ptr + slot_row, sc)
+            else:
+                tl.store(dst + offs_kv, kv_n_bf16)
+                tl.store(dst + tail_off + pair * 2, y0_bf)
+                tl.store(dst + tail_off + pair * 2 + 1, y1_bf)
+            r += stride_progs
 
     @triton.jit
     def _kv_norm_rope_scatter_kernel(
@@ -670,59 +684,72 @@ if _HAS_TRITON:
         pos_ptr,
         slots_ptr,
         arena_ptr,
+        arena_scale_ptr,
         norm_out_ptr,
         n_rows,
         arena_base,
+        stride_progs: tl.constexpr,
         kv_dim: tl.constexpr,
         has_norm_out: tl.constexpr,
+        is_fp8_kv: tl.constexpr,
         eps: tl.constexpr,
     ):
         r = tl.program_id(0)
-        if r >= n_rows:
-            return
         offs = tl.arange(0, kv_dim)
         pair = tl.arange(0, 32)
         tail_off: tl.constexpr = kv_dim - 64
-        kv_src = kv_ptr + r * kv_dim
-        kv = tl.load(kv_src + offs).to(tl.float32)
         kvw = tl.load(kvw_ptr + offs).to(tl.float32)
-        kv_rrms = tl.rsqrt(tl.sum(kv * kv) / float(kv_dim) + eps)
-        kv_n_bf16 = (kv * kv_rrms * kvw).to(tl.bfloat16)
+        kvw_t0 = tl.load(kvw_ptr + tail_off + pair * 2).to(tl.float32)
+        kvw_t1 = tl.load(kvw_ptr + tail_off + pair * 2 + 1).to(tl.float32)
+        while r < n_rows:
+            kv_src = kv_ptr + r * kv_dim
+            kv = tl.load(kv_src + offs).to(tl.float32)
+            kv_rrms = tl.rsqrt(tl.sum(kv * kv) / float(kv_dim) + eps)
+            kv_n_bf16 = (kv * kv_rrms * kvw).to(tl.bfloat16)
 
-        x0 = (
-            (
-                tl.load(kv_src + tail_off + pair * 2).to(tl.float32)
-                * kv_rrms
-                * tl.load(kvw_ptr + tail_off + pair * 2).to(tl.float32)
+            x0 = (
+                (tl.load(kv_src + tail_off + pair * 2).to(tl.float32) * kv_rrms * kvw_t0)
+                .to(tl.bfloat16)
+                .to(tl.float32)
             )
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
-        x1 = (
-            (
-                tl.load(kv_src + tail_off + pair * 2 + 1).to(tl.float32)
-                * kv_rrms
-                * tl.load(kvw_ptr + tail_off + pair * 2 + 1).to(tl.float32)
+            x1 = (
+                (tl.load(kv_src + tail_off + pair * 2 + 1).to(tl.float32) * kv_rrms * kvw_t1)
+                .to(tl.bfloat16)
+                .to(tl.float32)
             )
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
-        if has_norm_out:
-            tl.store(norm_out_ptr + r * kv_dim + offs, kv_n_bf16)
+            if has_norm_out:
+                tl.store(norm_out_ptr + r * kv_dim + offs, kv_n_bf16)
 
-        slot = (tl.load(slots_ptr + r).to(tl.int64) + arena_base) * kv_dim
-        dst = arena_ptr + slot
-        tl.store(dst + offs, kv_n_bf16)
+            slot_row = tl.load(slots_ptr + r).to(tl.int64) + arena_base
+            dst = arena_ptr + slot_row * kv_dim
 
-        p = tl.load(pos_ptr + r).to(tl.int64)
-        p = tl.maximum(p, 0)
-        cs_base = cs_ptr + p * 64
-        cos_v = tl.load(cs_base + pair * 2).to(tl.float32)
-        sin_v = tl.load(cs_base + pair * 2 + 1).to(tl.float32)
-        y0 = x0 * cos_v - x1 * sin_v
-        y1 = x0 * sin_v + x1 * cos_v
-        tl.store(dst + tail_off + pair * 2, y0.to(tl.bfloat16))
-        tl.store(dst + tail_off + pair * 2 + 1, y1.to(tl.bfloat16))
+            p = tl.load(pos_ptr + r).to(tl.int64)
+            p = tl.maximum(p, 0)
+            cs_base = cs_ptr + p * 64
+            cos_v = tl.load(cs_base + pair * 2).to(tl.float32)
+            sin_v = tl.load(cs_base + pair * 2 + 1).to(tl.float32)
+            y0_bf = (x0 * cos_v - x1 * sin_v).to(tl.bfloat16)
+            y1_bf = (x0 * sin_v + x1 * cos_v).to(tl.bfloat16)
+            if is_fp8_kv:
+                kv_f = kv_n_bf16.to(tl.float32)
+                y0_f = y0_bf.to(tl.float32)
+                y1_f = y1_bf.to(tl.float32)
+                head_amax = tl.max(tl.where(offs < tail_off, tl.abs(kv_f), 0.0), axis=0)
+                tail_amax = tl.maximum(
+                    tl.max(tl.abs(y0_f), axis=0),
+                    tl.max(tl.abs(y1_f), axis=0),
+                )
+                sc = tl.maximum(tl.maximum(head_amax, tail_amax) * (1.0 / 448.0), 1.0e-12)
+                inv_sc = 1.0 / sc
+                tl.store(dst + offs, (kv_f * inv_sc).to(tl.float8e4nv))
+                tl.store(dst + tail_off + pair * 2, (y0_f * inv_sc).to(tl.float8e4nv))
+                tl.store(dst + tail_off + pair * 2 + 1, (y1_f * inv_sc).to(tl.float8e4nv))
+                tl.store(arena_scale_ptr + slot_row, sc)
+            else:
+                tl.store(dst + offs, kv_n_bf16)
+                tl.store(dst + tail_off + pair * 2, y0_bf)
+                tl.store(dst + tail_off + pair * 2 + 1, y1_bf)
+            r += stride_progs
 
     @triton.jit
     def _indexer_relu_wsum_bf16_kernel(
@@ -987,6 +1014,7 @@ if _HAS_TRITON:
         w_out_ptr,
         n_rows,
         dp_rows,
+        stride_progs: tl.constexpr,
         h_words: tl.constexpr,
         sf_words: tl.constexpr,
         sf_pad: tl.constexpr,
@@ -996,14 +1024,39 @@ if _HAS_TRITON:
         has_peer: tl.constexpr,
     ):
         r = tl.program_id(0)
-        if r >= n_rows:
-            return
-        fp8_base = fp8_out_ptr + r * h_words
-        sf_base = sf_out_ptr + r * sf_words
-        ids_base = ids_out_ptr + r * top_k
-        w_base = w_out_ptr + r * top_k
-        if has_peer:
-            if r < dp_rows:
+        while r < n_rows:
+            fp8_base = fp8_out_ptr + r * h_words
+            sf_base = sf_out_ptr + r * sf_words
+            ids_base = ids_out_ptr + r * top_k
+            w_base = w_out_ptr + r * top_k
+            if has_peer:
+                if r < dp_rows:
+                    _unpack_mxfp8_row_split_i32(
+                        in_ptr + r * packed_words,
+                        fp8_base,
+                        sf_base,
+                        ids_base,
+                        w_base,
+                        h_words,
+                        sf_words,
+                        sf_pad,
+                        top_k,
+                        k_aligned,
+                    )
+                else:
+                    _unpack_mxfp8_row_split_i32(
+                        peer_ptr + (r - dp_rows) * packed_words,
+                        fp8_base,
+                        sf_base,
+                        ids_base,
+                        w_base,
+                        h_words,
+                        sf_words,
+                        sf_pad,
+                        top_k,
+                        k_aligned,
+                    )
+            else:
                 _unpack_mxfp8_row_split_i32(
                     in_ptr + r * packed_words,
                     fp8_base,
@@ -1016,32 +1069,7 @@ if _HAS_TRITON:
                     top_k,
                     k_aligned,
                 )
-            else:
-                _unpack_mxfp8_row_split_i32(
-                    peer_ptr + (r - dp_rows) * packed_words,
-                    fp8_base,
-                    sf_base,
-                    ids_base,
-                    w_base,
-                    h_words,
-                    sf_words,
-                    sf_pad,
-                    top_k,
-                    k_aligned,
-                )
-        else:
-            _unpack_mxfp8_row_split_i32(
-                in_ptr + r * packed_words,
-                fp8_base,
-                sf_base,
-                ids_base,
-                w_base,
-                h_words,
-                sf_words,
-                sf_pad,
-                top_k,
-                k_aligned,
-            )
+            r += stride_progs
 
     @triton.jit
     def _swa_mla_kv_gather_i32_kernel(
@@ -1078,6 +1106,152 @@ if _HAS_TRITON:
                 dst_row = s * k_tot + c
                 val = tl.load(kv_i32_ptr + phys * 256 + offs)
                 tl.store(out_i32_ptr + dst_row * 256 + offs, val)
+
+    @triton.jit
+    def _swa_mla_kv_gather_fp8_kernel(
+        kv_fp8_ptr,
+        kv_scale_ptr,
+        swa_rel_ptr,
+        mla_slots_ptr,
+        out_bf16_ptr,
+        n_items,
+        w_ext,
+        k_tot,
+        layer_swa_base,
+        copy_mla: tl.constexpr,
+        rows_per_prog: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        cols = k_tot if copy_mla else w_ext
+        offs = tl.arange(0, 512)
+        for i in tl.static_range(0, rows_per_prog):
+            idx = pid * rows_per_prog + i
+            if idx < n_items:
+                s = idx // cols
+                c = idx - s * cols
+                if copy_mla:
+                    if c < w_ext:
+                        rel = tl.load(swa_rel_ptr + s * w_ext + c).to(tl.int64)
+                        phys = tl.where(rel >= 0, layer_swa_base + rel, 0)
+                    else:
+                        m = c - w_ext
+                        slot = tl.load(mla_slots_ptr + s * (k_tot - w_ext) + m).to(tl.int64)
+                        phys = tl.where(slot > 0, slot, 0)
+                else:
+                    rel = tl.load(swa_rel_ptr + idx).to(tl.int64)
+                    phys = tl.where(rel >= 0, layer_swa_base + rel, 0)
+                dst_row = s * k_tot + c
+                sc = tl.load(kv_scale_ptr + phys).to(tl.float32)
+                qf = tl.load(kv_fp8_ptr + phys * 512 + offs).to(tl.float32)
+                tl.store(out_bf16_ptr + dst_row * 512 + offs, (qf * sc).to(tl.bfloat16))
+
+    @triton.jit
+    def _gather_dequant_fp8_kv_kernel(
+        kv_fp8_ptr,
+        kv_scale_ptr,
+        idx_ptr,
+        out_bf16_ptr,
+        n_items,
+        stride_progs: tl.constexpr,
+        kv_dim: tl.constexpr,
+    ):
+        idx = tl.program_id(0)
+        offs = tl.arange(0, kv_dim)
+        while idx < n_items:
+            phys = tl.maximum(tl.load(idx_ptr + idx).to(tl.int64), 0)
+            sc = tl.load(kv_scale_ptr + phys).to(tl.float32)
+            qf = tl.load(kv_fp8_ptr + phys * kv_dim + offs).to(tl.float32)
+            tl.store(out_bf16_ptr + idx * kv_dim + offs, (qf * sc).to(tl.bfloat16))
+            idx += stride_progs
+
+    @triton.jit
+    def _bf16_top2_pack_kernel(
+        logits_ptr,
+        out_pack_ptr,
+        n_rows,
+        v_cols,
+        vocab_offset,
+        stride_progs: tl.constexpr,
+        block_v: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = tl.arange(0, block_v)
+        r = pid
+        while r < n_rows:
+            row_ptr = logits_ptr + r * v_cols
+            best1_v = -1.0e38
+            best1_i = 0
+            best2_v = -1.0e38
+            best2_i = 0
+            for c0 in tl.static_range(0, 65536, block_v):
+                if c0 < v_cols:
+                    cols = c0 + offs
+                    m = cols < v_cols
+                    x = tl.load(row_ptr + cols, mask=m, other=-1.0e38).to(tl.float32)
+                    c_idx = tl.argmax(x, axis=0)
+                    c_max = tl.max(x, axis=0)
+                    x2 = tl.where(offs == c_idx, -1.0e38, x)
+                    c2_idx = tl.argmax(x2, axis=0)
+                    c2_max = tl.max(x2, axis=0)
+                    g1 = c0 + c_idx
+                    g2 = c0 + c2_idx
+                    if c_max > best1_v:
+                        if c2_max > best1_v:
+                            best2_v = c2_max
+                            best2_i = g2
+                        else:
+                            best2_v = best1_v
+                            best2_i = best1_i
+                        best1_v = c_max
+                        best1_i = g1
+                    elif c_max > best2_v:
+                        best2_v = c_max
+                        best2_i = g1
+            base_o = out_pack_ptr + r * 4
+            tl.store(base_o + 0, best1_v.to(tl.int32, bitcast=True))
+            tl.store(base_o + 1, best2_v.to(tl.int32, bitcast=True))
+            tl.store(base_o + 2, (best1_i + vocab_offset).to(tl.int32))
+            tl.store(base_o + 3, (best2_i + vocab_offset).to(tl.int32))
+            r += stride_progs
+
+    @triton.jit
+    def _bf16_add_top1_pack_kernel(
+        a_ptr,
+        b_ptr,
+        out_pack_ptr,
+        n_rows,
+        v_cols,
+        b_row_stride,
+        b_col_off,
+        vocab_offset,
+        stride_progs: tl.constexpr,
+        block_v: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = tl.arange(0, block_v)
+        r = pid
+        while r < n_rows:
+            pa = a_ptr + r * v_cols
+            pb = b_ptr + r * b_row_stride + b_col_off
+            best_v = -1.0e38
+            best_i = 0
+            for c0 in tl.static_range(0, 65536, block_v):
+                if c0 < v_cols:
+                    cols = c0 + offs
+                    m = cols < v_cols
+                    va = tl.load(pa + cols, mask=m, other=-1.0e38).to(tl.float32)
+                    vb = tl.load(pb + cols, mask=m, other=0.0).to(tl.float32)
+                    s = (va + vb).to(tl.bfloat16).to(tl.float32)
+                    s = tl.where(m, s, -1.0e38)
+                    ci = tl.argmax(s, axis=0)
+                    cv = tl.max(s, axis=0)
+                    if cv > best_v:
+                        best_v = cv
+                        best_i = c0 + ci
+            bo = out_pack_ptr + r * 2
+            tl.store(bo + 0, best_v.to(tl.int32, bitcast=True))
+            tl.store(bo + 1, (best_i + vocab_offset).to(tl.int32))
+            r += stride_progs
 
     @triton.jit
     def _unpack_mxfp8_router_i32_kernel(
@@ -1355,13 +1529,17 @@ def triton_moe_unpermute_ep(
         dp_rows = rows // 2
     else:
         dp_rows = max(rows, 1)
-    _moe_unpermute_ep_kernel[(rows,)](
+    if rows <= 0:
+        return out
+    n_progs = min(rows, 56)
+    _moe_unpermute_ep_kernel[(n_progs,)](
         y_sorted,
         expanded_row_idx,
         topk_w,
         out,
         rows,
         dp_rows,
+        56,
         top_k,
         hidden,
         bool(hier_tp4_dp2),
@@ -1377,6 +1555,7 @@ def triton_swa_mla_kv_gather(
     *,
     layer_swa_base: int,
     copy_mla: int = 1,
+    kv_arena_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused 1-pass Triton SWA + cached-MLA paged KV gather into `out_buf` (`dim == 512`)."""
     if kv_arena.storage_offset() != 0 or out_buf.storage_offset() != 0:
@@ -1384,10 +1563,18 @@ def triton_swa_mla_kv_gather(
             "triton_swa_mla_kv_gather requires zero storage_offset on kv_arena and out_buf"
         )
     dim = int(kv_arena.shape[-1])
-    if dim != 512 or kv_arena.dtype != torch.bfloat16 or out_buf.dtype != torch.bfloat16:
+    is_fp8 = hasattr(torch, "float8_e4m3fn") and kv_arena.dtype == torch.float8_e4m3fn
+    if (
+        dim != 512
+        or out_buf.dtype != torch.bfloat16
+        or (not is_fp8 and kv_arena.dtype != torch.bfloat16)
+    ):
         raise ValueError(
-            f"triton_swa_mla_kv_gather requires BF16 dim=512, got dtype={kv_arena.dtype}, dim={dim}"
+            f"triton_swa_mla_kv_gather requires BF16/FP8 kv_arena & BF16 out_buf with dim=512, "
+            f"got kv={kv_arena.dtype}, out={out_buf.dtype}, dim={dim}"
         )
+    if is_fp8 and kv_arena_scale is None:
+        raise ValueError("triton_swa_mla_kv_gather requires kv_arena_scale when kv_arena is FP8")
     b = int(swa_rel_i32.shape[0])
     w_ext = int(swa_rel_i32.shape[1])
     c_mla = int(mla_slots_i32.shape[1]) if mla_slots_i32 is not None else 0
@@ -1402,19 +1589,118 @@ def triton_swa_mla_kv_gather(
             mla_arg = mla_slots_i32 if mla_slots_i32.is_contiguous() else mla_slots_i32.contiguous()
         else:
             mla_arg = swa_c
-        _swa_mla_kv_gather_i32_kernel[((n_items + rpp - 1) // rpp,)](
-            kv_arena.view(torch.int32),
-            swa_c,
-            mla_arg,
-            out_buf.view(torch.int32),
-            n_items,
-            w_ext,
-            k_tot,
-            int(layer_swa_base),
-            eff_copy,
-            rpp,
-        )
+        if is_fp8:
+            assert kv_arena_scale is not None
+            _swa_mla_kv_gather_fp8_kernel[((n_items + rpp - 1) // rpp,)](
+                kv_arena,
+                kv_arena_scale,
+                swa_c,
+                mla_arg,
+                out_buf,
+                n_items,
+                w_ext,
+                k_tot,
+                int(layer_swa_base),
+                eff_copy,
+                rpp,
+            )
+        else:
+            _swa_mla_kv_gather_i32_kernel[((n_items + rpp - 1) // rpp,)](
+                kv_arena.view(torch.int32),
+                swa_c,
+                mla_arg,
+                out_buf.view(torch.int32),
+                n_items,
+                w_ext,
+                k_tot,
+                int(layer_swa_base),
+                eff_copy,
+                rpp,
+            )
     return out_buf[: b * k_tot].view(b, k_tot, 1, dim)
+
+
+def triton_gather_dequant_fp8_kv(
+    kv_arena_fp8: torch.Tensor,
+    kv_arena_scale: torch.Tensor,
+    flat_idx: torch.Tensor,
+    out_bf16: torch.Tensor,
+) -> torch.Tensor:
+    """1-pass 56-AIV persistent gather + per-slot dequant of FP8 `kv_arena` into BF16 `out_bf16`."""
+    n_items = int(flat_idx.numel())
+    if n_items <= 0:
+        return out_bf16[:0]
+    dim = int(kv_arena_fp8.shape[-1])
+    if dim not in (128, 256, 512):
+        raise ValueError(f"triton_gather_dequant_fp8_kv requires dim in (128, 256, 512), got {dim}")
+    idx_c = flat_idx if flat_idx.is_contiguous() else flat_idx.contiguous()
+    n_progs = min(n_items, 56)
+    _gather_dequant_fp8_kv_kernel[(n_progs,)](
+        kv_arena_fp8,
+        kv_arena_scale,
+        idx_c,
+        out_bf16,
+        n_items,
+        56,
+        dim,
+    )
+    return out_bf16[:n_items]
+
+
+def triton_bf16_top2_pack(
+    local_logits: torch.Tensor,
+    out_pack: torch.Tensor,
+    *,
+    vocab_offset: int,
+) -> torch.Tensor:
+    """1-pass 56-AIV persistent Top-2 `(val_f32_bits, global_id)` pack over `[rows, v_cols]` BF16."""
+    rows, v_cols = int(local_logits.shape[0]), int(local_logits.shape[1])
+    if rows <= 0:
+        return out_pack
+    if v_cols <= 0 or v_cols > 65536:
+        raise ValueError(f"triton_bf16_top2_pack requires 0 < v_cols <= 65536, got {v_cols}")
+    n_progs = min(rows, 56)
+    _bf16_top2_pack_kernel[(n_progs,)](
+        local_logits,
+        out_pack,
+        rows,
+        v_cols,
+        int(vocab_offset),
+        56,
+        2048,
+    )
+    return out_pack
+
+
+def triton_bf16_add_top1_pack(
+    local_a: torch.Tensor,
+    local_b: torch.Tensor,
+    out_pack: torch.Tensor,
+    *,
+    b_row_stride: int,
+    b_col_off: int,
+    vocab_offset: int,
+) -> torch.Tensor:
+    """1-pass 56-AIV persistent `argmax(bf16(a + b_slice))` pack into `[rows, 2]` `int32`."""
+    rows, v_cols = int(local_a.shape[0]), int(local_a.shape[1])
+    if rows <= 0:
+        return out_pack
+    if v_cols <= 0 or v_cols > 65536:
+        raise ValueError(f"triton_bf16_add_top1_pack requires 0 < v_cols <= 65536, got {v_cols}")
+    n_progs = min(rows, 56)
+    _bf16_add_top1_pack_kernel[(n_progs,)](
+        local_a,
+        local_b,
+        out_pack,
+        rows,
+        v_cols,
+        int(b_row_stride),
+        int(b_col_off),
+        int(vocab_offset),
+        56,
+        2048,
+    )
+    return out_pack
 
 
 def triton_mla_sink_inv_rope_64(
@@ -1505,6 +1791,7 @@ def triton_qkv_norm_rope_scatter(
     *,
     layer_swa_base: int,
     norm_eps: float = 1.0e-20,
+    kv_arena_scale: torch.Tensor | None = None,
 ) -> None:
     """Fused Q-RMSNorm (`q_dim % 256 == 0`) + KV-RMSNorm + RoPE-64 + KV-arena scatter on NPU."""
     rows = int(qkv_in.shape[0])
@@ -1517,7 +1804,14 @@ def triton_qkv_norm_rope_scatter(
             f"triton_qkv_norm_rope_scatter requires q_dim % 256 == 0 and kv_dim in (128, 256, 512), "
             f"got q_dim={q_dim}, kv_dim={kv_dim}"
         )
-    _qkv_norm_rope_scatter_kernel[(rows,)](
+    is_fp8_kv = hasattr(torch, "float8_e4m3fn") and kv_arena.dtype == torch.float8_e4m3fn
+    if is_fp8_kv and kv_arena_scale is None:
+        raise ValueError(
+            "triton_qkv_norm_rope_scatter requires kv_arena_scale when kv_arena is FP8"
+        )
+    scale_arg = kv_arena_scale if kv_arena_scale is not None else cos_sin
+    n_progs = min(rows, 56)
+    _qkv_norm_rope_scatter_kernel[(n_progs,)](
         qkv_in,
         q_norm_weight,
         kv_norm_weight,
@@ -1526,10 +1820,13 @@ def triton_qkv_norm_rope_scatter(
         swa_write_base,
         qr_out,
         kv_arena,
+        scale_arg,
         rows,
         int(layer_swa_base),
+        56,
         q_dim,
         kv_dim,
+        is_fp8_kv,
         float(norm_eps),
     )
 
@@ -1545,6 +1842,7 @@ def triton_kv_norm_rope_scatter(
     arena_base: int = 0,
     norm_eps: float = 1.0e-20,
     norm_out: torch.Tensor | None = None,
+    arena_scale: torch.Tensor | None = None,
 ) -> None:
     """Fused KV-RMSNorm (`kv_dim in (128, 256, 512)`) + optional `norm_out` + RoPE-64 + arena scatter."""
     rows = int(kv_in.shape[0])
@@ -1555,20 +1853,28 @@ def triton_kv_norm_rope_scatter(
         raise ValueError(
             f"triton_kv_norm_rope_scatter requires kv_dim in (128, 256, 512), got {kv_dim}"
         )
+    is_fp8_kv = hasattr(torch, "float8_e4m3fn") and arena.dtype == torch.float8_e4m3fn
+    if is_fp8_kv and arena_scale is None:
+        raise ValueError("triton_kv_norm_rope_scatter requires arena_scale when arena is FP8")
     has_norm_out = norm_out is not None
     norm_arg = norm_out if norm_out is not None else kv_in
-    _kv_norm_rope_scatter_kernel[(rows,)](
+    scale_arg = arena_scale if arena_scale is not None else cos_sin
+    n_progs = min(rows, 56)
+    _kv_norm_rope_scatter_kernel[(n_progs,)](
         kv_in,
         kv_norm_weight,
         cos_sin,
         positions_i32,
         write_slots,
         arena,
+        scale_arg,
         norm_arg,
         rows,
         int(arena_base),
+        56,
         kv_dim,
         has_norm_out,
+        is_fp8_kv,
         float(norm_eps),
     )
 
@@ -1834,9 +2140,12 @@ def triton_unpack_mxfp8_router(
     k_aligned = ((top_k + 7) // 8) * 8
     packed_words = mx_words + 2 * k_aligned
     if x_sf_out is not None:
+        if tot_rows <= 0:
+            return mxfp8_packed_out, topk_ids_out, topk_w_out
         sf_pad = 1 << max(sf_words - 1, 0).bit_length()
         peer_arg = packed_peer if packed_peer is not None else packed_all
-        _unpack_mxfp8_router_split_i32_kernel[(tot_rows,)](
+        n_progs = min(tot_rows, 56)
+        _unpack_mxfp8_router_split_i32_kernel[(n_progs,)](
             packed_all.view(torch.int32),
             peer_arg.view(torch.int32),
             mxfp8_packed_out.view(torch.int8).reshape(tot_rows, int(hidden)).view(torch.int32),
@@ -1845,6 +2154,7 @@ def triton_unpack_mxfp8_router(
             topk_w_out.view(torch.int32),
             tot_rows,
             dp_rows,
+            56,
             h_words,
             sf_words,
             sf_pad,

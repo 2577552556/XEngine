@@ -264,9 +264,12 @@ class DeepSeekV41AscendDSparkDrafter:
         pos_i32 = self.ctx_positions_npu[:n_ctx]
         base_s = self.ctx_swa_slots_npu[:n_ctx]
         kv_2d = runner.kv_arena.view(-1, runner.head_dim)
+        ext_ctx_kv = (
+            ascend_ops.get_ascend_ops_extension() if runner.ascend_cfg.enable_ascendc_ops else None
+        )
         can_triton_ctx_kv = (
-            not runner.ascend_cfg.enable_ascendc_ops
-            and n_ctx <= 256
+            ext_ctx_kv is None
+            and n_ctx >= 1
             and runner.head_dim in (128, 256, 512)
             and runner.rope_dim == 64
         )
@@ -305,6 +308,7 @@ class DeepSeekV41AscendDSparkDrafter:
                         runner.kv_arena,
                         arena_base=layer_base,
                         norm_eps=runner.norm_eps,
+                        arena_scale=runner.kv_arena_scale,
                     )
                 else:
                     ascend_ops.rmsnorm_bf16(kv, stage.kv_norm_weight, eps=runner.norm_eps, out=kv)
@@ -315,7 +319,13 @@ class DeepSeekV41AscendDSparkDrafter:
                         rope_dim=runner.rope_dim,
                         inverse=False,
                     )
-                    kv_2d.index_copy_(0, (layer_base + base_s).to(torch.int64), kv)
+                    ctx_slots_i64 = (layer_base + base_s).to(torch.int64)
+                    if runner.kv_arena_scale is not None:
+                        ascend_ops.quant_scatter_fp8_kv_rows(
+                            kv, ctx_slots_i64, runner.kv_arena, runner.kv_arena_scale
+                        )
+                    else:
+                        kv_2d.index_copy_(0, ctx_slots_i64, kv)
             return
         for stage in runner.mtp_layers:
             kv = runner.kv_buf[:n_ctx]
@@ -334,6 +344,7 @@ class DeepSeekV41AscendDSparkDrafter:
                     runner.kv_arena,
                     arena_base=layer_base,
                     norm_eps=runner.norm_eps,
+                    arena_scale=runner.kv_arena_scale,
                 )
             else:
                 ascend_ops.rmsnorm_bf16(kv, stage.kv_norm_weight, eps=runner.norm_eps, out=kv)
@@ -344,7 +355,13 @@ class DeepSeekV41AscendDSparkDrafter:
                     rope_dim=runner.rope_dim,
                     inverse=False,
                 )
-                kv_2d.index_copy_(0, (layer_base + base_s).to(torch.int64), kv)
+                ctx_slots_i64 = (layer_base + base_s).to(torch.int64)
+                if runner.kv_arena_scale is not None:
+                    ascend_ops.quant_scatter_fp8_kv_rows(
+                        kv, ctx_slots_i64, runner.kv_arena, runner.kv_arena_scale
+                    )
+                else:
+                    kv_2d.index_copy_(0, ctx_slots_i64, kv)
 
     def _run_draft_forward_and_markov(self, b: int, k_override: int | None = None) -> None:
         runner = self.runner
@@ -675,7 +692,7 @@ class DeepSeekV41AscendDSparkDrafter:
             next_stage_qx = None
             next_stage_sx = None
             if qkv_in is not None:
-                if ext_attn is not None:
+                if ext_attn is not None and runner.kv_arena.dtype == torch.bfloat16:
                     want_qr_q = use_wq_b_i8 and ext_attn.has_qkv_norm_rope_scatter_v2()
                     ext_attn.qkv_norm_rope_scatter(
                         qkv_in,
@@ -723,6 +740,7 @@ class DeepSeekV41AscendDSparkDrafter:
                             runner.kv_arena,
                             layer_swa_base=scratch_base,
                             norm_eps=runner.norm_eps,
+                            kv_arena_scale=runner.kv_arena_scale,
                         )
                         fused_qkv_done = True
                     else:
@@ -807,7 +825,13 @@ class DeepSeekV41AscendDSparkDrafter:
                     rope_dim=runner.rope_dim,
                     inverse=False,
                 )
-                kv_2d.index_copy_(0, scratch_base + scratch_rel, dkv)
+                draft_slots_i64 = scratch_base + scratch_rel
+                if runner.kv_arena_scale is not None:
+                    ascend_ops.quant_scatter_fp8_kv_rows(
+                        dkv, draft_slots_i64, runner.kv_arena, runner.kv_arena_scale
+                    )
+                else:
+                    kv_2d.index_copy_(0, draft_slots_i64, dkv)
 
             attn_o = runner.attn_out_buf[:rows]
             use_wo_a_i8 = stage.wo_a_i8_groups is not None
@@ -830,6 +854,7 @@ class DeepSeekV41AscendDSparkDrafter:
                     seq_all_slots = None
                 elif (
                     ext_attn is not None
+                    and runner.kv_arena.dtype == torch.bfloat16
                     and ext_attn.has_swa_mla_kv_gather()
                     and ctx_rel_i32 is not None
                     and runner._mla_gather_kv_buf is not None
@@ -850,7 +875,10 @@ class DeepSeekV41AscendDSparkDrafter:
                         and runner._mla_gather_kv_buf is not None
                         and int(ctx_rel_i32.shape[0]) >= 1
                         and int(runner.kv_arena.shape[-1]) == 512
-                        and runner.kv_arena.dtype == torch.bfloat16
+                        and (
+                            runner.kv_arena.dtype == torch.bfloat16
+                            or (runner._kv_fp8_enabled and runner.kv_arena_scale is not None)
+                        )
                         and runner._mla_gather_kv_buf.dtype == torch.bfloat16
                         and runner.kv_arena.storage_offset() == 0
                         and runner._mla_gather_kv_buf.storage_offset() == 0
@@ -868,6 +896,7 @@ class DeepSeekV41AscendDSparkDrafter:
                                 runner._mla_gather_kv_buf,
                                 layer_swa_base=stage_swa_base,
                                 copy_mla=1,
+                                kv_arena_scale=runner.kv_arena_scale,
                             )
                             seq_all_slots = None
                             triton_kv_d = True
@@ -902,6 +931,7 @@ class DeepSeekV41AscendDSparkDrafter:
                     layer_swa_base=stage_swa_base,
                     use_mix_mla=use_mix_d,
                     fuse_q_rope=use_mix_d_pre,
+                    kv_arena_scale=runner.kv_arena_scale,
                 )
             else:
                 topk_view = self.draft_topk_buf[:rows, : 128 + k].contiguous()
@@ -930,6 +960,7 @@ class DeepSeekV41AscendDSparkDrafter:
                     out_i8=attn_o_i8,
                     out_sc=attn_o_sc,
                     heads_per_group=8,
+                    kv_arena_scale=runner.kv_arena_scale,
                 )
                 inv_done = isinstance(res_mla, tuple) and res_mla[1]
             if not inv_done:

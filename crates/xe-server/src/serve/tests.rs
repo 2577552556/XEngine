@@ -3913,3 +3913,15 @@ fn ascend_950pr_attention_dp_width_scales_default_step_tokens() {
     assert_eq!(args_910.attention_dp_width, 1);
     assert_eq!(args_910.max_step_tokens, 4_096);
 }
+
+#[test]
+fn serve_http_handlers_never_block_tokio_workers_on_sync_submit() {
+    let serve_src = include_str!("../serve.rs");
+    assert!(
+        !serve_src.contains("handle.submit("),
+        "[Server-NoBlockingSubmit] Async HTTP handlers in serve.rs must never call blocking \
+         ServeLoopHandle::submit() | Blocking std::sync::mpsc::Receiver::recv() freezes all 8 \
+         Tokio worker threads while an engine step executes, serializing C32/C64 bursts into \
+         250ms waves | Fix: call submit_request_async(&handle, ...).await via submit_with_reply."
+    );
+}

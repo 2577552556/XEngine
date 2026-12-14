@@ -4960,3 +4960,319 @@ def test_ascend_950pr_wave23_fused_router_pack_mxfp8_npu_parity() -> None:
     assert torch.equal(sf_u, xs_vl.view(torch.int8).reshape(rows_vl, hidden // 32))
     assert torch.equal(ids_u, tids_vl_ref.to(torch.int32))
     assert torch.allclose(w_u, tw_vl_ref, atol=1e-5, rtol=1e-5)
+
+
+def test_ascend_950pr_wave24_kv_fp8_config_and_persistent_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Wave 24 FP8 KV env wiring and persistent scatter boundary guards without torch."""
+    from pathlib import Path
+
+    from xengine_worker.ascend_config import AscendRuntimeConfig
+
+    for key in ("XENGINE_ASCEND_KV_FP8", "XENGINE_ASCEND_KV_C8_QUANT"):
+        monkeypatch.delenv(key, raising=False)
+    cfg_default = AscendRuntimeConfig.from_env()
+    assert cfg_default.enable_kv_fp8 is False
+    assert "ascend_kv_fp8=0" in cfg_default.format_log_fragment()
+
+    monkeypatch.setenv("XENGINE_ASCEND_KV_C8_QUANT", "1")
+    cfg_alias = AscendRuntimeConfig.from_env()
+    assert cfg_alias.enable_kv_fp8 is True
+    assert "ascend_kv_fp8=1" in cfg_alias.format_log_fragment()
+
+    monkeypatch.setenv("XENGINE_ASCEND_KV_FP8", "0")
+    assert AscendRuntimeConfig.from_env().enable_kv_fp8 is False
+    monkeypatch.setenv("XENGINE_ASCEND_KV_FP8", "1")
+    assert AscendRuntimeConfig.from_env().enable_kv_fp8 is True
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    model_src = (worker_root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    dspark_src = (worker_root / "models" / "deepseek_v41_ascend_dspark.py").read_text(
+        encoding="utf-8"
+    )
+    assert "1 <= rows <= 256" not in model_src, (
+        "[Ascend-Wave24-No256ScatterCap] Hardcoded `1 <= rows <= 256` cap found in "
+        "deepseek_v41_ascend.py | blocks 56-AIV persistent Triton QKV/KV scatter on prefill | "
+        "Fix: allow `rows >= 1` with persistent 56-AIV Triton kernels."
+    )
+    assert "n_ctx <= 256" not in dspark_src, (
+        "[Ascend-Wave24-No256CtxCap] Hardcoded `n_ctx <= 256` cap found in "
+        "deepseek_v41_ascend_dspark.py | blocks persistent Triton context KV scatter | "
+        "Fix: gate on `ext_ctx_kv is None and n_ctx >= 1`."
+    )
+    assert "not self.ascend_cfg.enable_ascendc_ops" not in model_src
+    assert "not runner.ascend_cfg.enable_ascendc_ops" not in dspark_src
+    assert "elif qsl_np is not None:" in model_src
+
+
+def test_ascend_950pr_wave24_cpu_fp8_mla_parity() -> None:
+    """Verify CPU FP8 KV quant_scatter_fp8_kv_rows + sparse_mla_forward round-trip parity."""
+    torch = pytest.importorskip("torch")
+    from xengine_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    if not hasattr(torch, "float8_e4m3fn"):
+        pytest.skip("torch.float8_e4m3fn unavailable")
+    torch.manual_seed(20261224)
+    n_slots, rows, hq, dim, k_top = 64, 6, 8, 512, 16
+    kv_bf16 = torch.randn((n_slots, 1, dim), dtype=torch.bfloat16)
+    kv_fp8 = torch.zeros((n_slots, 1, dim), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    kv_sc = torch.ones((n_slots,), dtype=torch.float32)
+    slots = torch.arange(1, n_slots, dtype=torch.int64)
+    ops.quant_scatter_fp8_kv_rows(kv_bf16[1:, 0], slots, kv_fp8, kv_sc)
+
+    q = torch.randn((rows, hq, dim), dtype=torch.bfloat16)
+    sink = torch.linspace(-1.5, 0.5, hq, dtype=torch.float32)
+    topk = torch.randint(1, n_slots, (rows, k_top), dtype=torch.int32)
+    topk[:, -2:] = -1
+
+    out_ref = torch.empty_like(q)
+    out_fp8 = torch.empty_like(q)
+    ops.sparse_mla_forward(q, kv_bf16, sink, topk, out=out_ref, sm_scale=dim**-0.5)
+    ops.sparse_mla_forward(
+        q,
+        kv_fp8,
+        sink,
+        topk,
+        out=out_fp8,
+        sm_scale=dim**-0.5,
+        kv_arena_scale=kv_sc,
+    )
+    cos = torch.nn.functional.cosine_similarity(
+        out_ref.float().flatten(), out_fp8.float().flatten(), dim=0
+    ).item()
+    assert cos > 0.999, f"CPU FP8 sparse_mla_forward cosine too low: {cos}"
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU not available")
+def test_ascend_950pr_wave24_persistent_kernels_fp8_kv_and_top2_on_npu() -> None:
+    """Verify 56-AIV persistent scatter/unpermute (>256 rows), FP8 KV gather/MLA, & bit-exact Top2/Top1."""
+    import struct
+
+    import torch
+
+    from xengine_worker.kernels_ascend import dsv41_ascend_ops as ops
+    from xengine_worker.kernels_ascend.triton_mhc import (
+        is_triton_mhc_available,
+        triton_bf16_add_top1_pack,
+        triton_bf16_top2_pack,
+        triton_gather_dequant_fp8_kv,
+        triton_kv_norm_rope_scatter,
+        triton_moe_unpermute_ep,
+        triton_qkv_norm_rope_scatter,
+        triton_swa_mla_kv_gather,
+    )
+
+    if not is_triton_mhc_available():
+        pytest.skip("Triton-Ascend unavailable")
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    torch.manual_seed(20261225)
+
+    # 1. Persistent >256-row QKV/KV norm+rope+scatter (BF16 & FP8) + SWA/MLA gather + MLA parity
+    rows, q_dim, kv_dim, n_slots = 512, 1536, 512, 2048
+    qkv = torch.randn((rows, q_dim + kv_dim), dtype=torch.bfloat16, device=dev)
+    qn_w = torch.ones((q_dim,), dtype=torch.bfloat16, device=dev) * 1.1
+    kvn_w = torch.ones((kv_dim,), dtype=torch.bfloat16, device=dev) * 0.9
+    cos_sin = torch.randn((1024, 64), dtype=torch.float32, device=dev)
+    pos_i32 = torch.arange(rows, dtype=torch.int32, device=dev)
+    slots_i64 = torch.arange(16, 16 + rows, dtype=torch.int64, device=dev)
+
+    qr_bf16 = torch.empty((rows, q_dim), dtype=torch.bfloat16, device=dev)
+    arena_bf16 = torch.zeros((n_slots, 1, kv_dim), dtype=torch.bfloat16, device=dev)
+    triton_qkv_norm_rope_scatter(
+        qkv,
+        qn_w,
+        kvn_w,
+        cos_sin,
+        pos_i32,
+        slots_i64,
+        qr_bf16,
+        arena_bf16,
+        layer_swa_base=8,
+        norm_eps=1.0e-20,
+    )
+
+    qr_ref = torch.empty_like(qr_bf16)
+    kv_ref = torch.empty((rows, kv_dim), dtype=torch.bfloat16, device=dev)
+    ops.rmsnorm_bf16(qkv[:, :q_dim], qn_w, eps=1.0e-20, out=qr_ref)
+    ops.rmsnorm_bf16(qkv[:, q_dim:], kvn_w, eps=1.0e-20, out=kv_ref)
+    ops.apply_rope_inplace(kv_ref.unsqueeze(1), cos_sin, pos_i32, rope_dim=64, inverse=False)
+    assert torch.allclose(qr_bf16.float(), qr_ref.float(), atol=2e-2, rtol=2e-2)
+    assert torch.allclose(
+        arena_bf16[24 : 24 + rows, 0].float(), kv_ref.float(), atol=2e-2, rtol=2e-2
+    )
+
+    if hasattr(torch, "float8_e4m3fn"):
+        qr_fp8 = torch.empty_like(qr_bf16)
+        arena_fp8 = torch.zeros((n_slots, 1, kv_dim), dtype=torch.uint8, device=dev).view(
+            torch.float8_e4m3fn
+        )
+        arena_sc = torch.ones((n_slots,), dtype=torch.float32, device=dev)
+        triton_qkv_norm_rope_scatter(
+            qkv,
+            qn_w,
+            kvn_w,
+            cos_sin,
+            pos_i32,
+            slots_i64,
+            qr_fp8,
+            arena_fp8,
+            layer_swa_base=8,
+            norm_eps=1.0e-20,
+            kv_arena_scale=arena_sc,
+        )
+        assert torch.equal(qr_fp8, qr_bf16)
+
+        mla_in = torch.randn((rows, kv_dim), dtype=torch.bfloat16, device=dev)
+        mla_slots = torch.arange(1024, 1024 + rows, dtype=torch.int64, device=dev)
+        norm_bf16 = torch.empty_like(mla_in)
+        norm_fp8 = torch.empty_like(mla_in)
+        triton_kv_norm_rope_scatter(
+            mla_in,
+            kvn_w,
+            cos_sin,
+            pos_i32,
+            mla_slots,
+            arena_bf16,
+            arena_base=0,
+            norm_out=norm_bf16,
+        )
+        triton_kv_norm_rope_scatter(
+            mla_in,
+            kvn_w,
+            cos_sin,
+            pos_i32,
+            mla_slots,
+            arena_fp8,
+            arena_base=0,
+            norm_out=norm_fp8,
+            arena_scale=arena_sc,
+        )
+        assert torch.equal(norm_fp8, norm_bf16)
+
+        b_seq, w_q, w_swa, c_mla, hq = 8, 5, 64, 64, 8
+        swa_rel = (
+            (torch.arange(w_swa, dtype=torch.int32, device=dev)[None, :] + 16)
+            .expand(b_seq, w_swa)
+            .contiguous()
+        )
+        mla_s_i32 = (
+            (torch.arange(c_mla, dtype=torch.int32, device=dev)[None, :] + 1024)
+            .expand(b_seq, c_mla)
+            .contiguous()
+        )
+        g_bf16 = torch.empty((b_seq * (w_swa + c_mla), kv_dim), dtype=torch.bfloat16, device=dev)
+        g_fp8 = torch.empty_like(g_bf16)
+        kv_seq_ref = triton_swa_mla_kv_gather(
+            arena_bf16, swa_rel, mla_s_i32, g_bf16, layer_swa_base=8, copy_mla=1
+        )
+        kv_seq_got = triton_swa_mla_kv_gather(
+            arena_fp8,
+            swa_rel,
+            mla_s_i32,
+            g_fp8,
+            layer_swa_base=8,
+            copy_mla=1,
+            kv_arena_scale=arena_sc,
+        )
+        cos_g = torch.nn.functional.cosine_similarity(
+            kv_seq_ref.float().flatten(), kv_seq_got.float().flatten(), dim=0
+        ).item()
+        assert cos_g > 0.999, f"FP8 SWA+MLA KV gather cosine too low: {cos_g}"
+
+        flat_idx = mla_s_i32.reshape(-1)
+        deq_buf = torch.empty((flat_idx.numel(), kv_dim), dtype=torch.bfloat16, device=dev)
+        triton_gather_dequant_fp8_kv(arena_fp8, arena_sc, flat_idx, deq_buf)
+        ref_mla = arena_bf16.view(-1, kv_dim).index_select(0, flat_idx.to(torch.int64))
+        cos_d = torch.nn.functional.cosine_similarity(
+            ref_mla.float().flatten(), deq_buf.float().flatten(), dim=0
+        ).item()
+        assert cos_d > 0.999, f"FP8 flat KV gather+dequant cosine too low: {cos_d}"
+
+        q_v = torch.randn((b_seq * w_q, hq, kv_dim), dtype=torch.bfloat16, device=dev)
+        valid_3d = torch.ones((b_seq, w_q, w_swa + c_mla), dtype=torch.bool, device=dev)
+        sink_v = torch.linspace(-1.0, 0.5, hq, dtype=torch.float32, device=dev)
+        o_ref = torch.empty_like(q_v)
+        o_got = torch.empty_like(q_v)
+        ops.sparse_mla_seq_shared_npu(
+            q_v,
+            arena_bf16,
+            sink_v,
+            None,
+            valid_3d,
+            out=o_ref,
+            sm_scale=kv_dim**-0.5,
+            kv_seq_pre=kv_seq_ref,
+        )
+        ops.sparse_mla_seq_shared_npu(
+            q_v,
+            arena_fp8,
+            sink_v,
+            None,
+            valid_3d,
+            out=o_got,
+            sm_scale=kv_dim**-0.5,
+            kv_seq_pre=kv_seq_got,
+            kv_arena_scale=arena_sc,
+        )
+        cos_mla = torch.nn.functional.cosine_similarity(
+            o_ref.float().flatten(), o_got.float().flatten(), dim=0
+        ).item()
+        assert cos_mla > 0.999, f"FP8 sparse_mla_seq_shared_npu cosine too low: {cos_mla}"
+
+    # 2. 56-AIV persistent `triton_moe_unpermute_ep` at rows = 320 (> 56 AIVs)
+    u_rows, u_hidden, u_k = 320, 5120, 6
+    y_sorted = torch.randn((u_rows * u_k, u_hidden), dtype=torch.bfloat16, device=dev)
+    exp_idx = torch.randperm(u_rows * u_k, dtype=torch.int32, device=dev)
+    exp_idx[5::17] = -1
+    topk_w = torch.softmax(torch.randn((u_rows, u_k), dtype=torch.float32, device=dev), dim=-1)
+    out_u = torch.empty((u_rows, u_hidden), dtype=torch.bfloat16, device=dev)
+    triton_moe_unpermute_ep(y_sorted, exp_idx, topk_w, out_u)
+    safe_e = exp_idx.clamp(min=0).to(torch.int64)
+    gathered = y_sorted.index_select(0, safe_e).view(u_rows, u_k, u_hidden).float()
+    mask_e = (exp_idx >= 0).view(u_rows, u_k, 1).float()
+    ref_u = (gathered * mask_e * topk_w.unsqueeze(-1)).sum(dim=1).to(torch.bfloat16)
+    assert torch.allclose(out_u.float(), ref_u.float(), atol=1e-2, rtol=1e-2)
+
+    # 3. Bit-exact 56-AIV persistent `triton_bf16_top2_pack` and `triton_bf16_add_top1_pack`
+    t_rows, vpr, v_off = 32, 32320, 64640
+    logits = torch.randn((t_rows, vpr), dtype=torch.bfloat16, device=dev)
+    logits[3, 100] = logits[3, 25000] = torch.tensor(7.5, dtype=torch.bfloat16, device=dev)
+    pack2 = torch.empty((t_rows, 4), dtype=torch.int32, device=dev)
+    triton_bf16_top2_pack(logits, pack2, vocab_offset=v_off)
+    lf = logits.float()
+    v1_ref, i1_ref = lf.max(dim=-1)
+    lf2 = lf.clone()
+    neg_inf = struct.unpack("<f", struct.pack("<I", 0xFF800000))[0]
+    lf2.scatter_(1, i1_ref.unsqueeze(1), neg_inf)
+    v2_ref, i2_ref = lf2.max(dim=-1)
+    ref_pack2 = torch.stack(
+        (
+            v1_ref.view(torch.int32),
+            v2_ref.view(torch.int32),
+            i1_ref.to(torch.int32) + v_off,
+            i2_ref.to(torch.int32) + v_off,
+        ),
+        dim=-1,
+    )
+    assert torch.equal(pack2, ref_pack2)
+
+    k_m = 4
+    base_m = torch.randn((t_rows, k_m * vpr), dtype=torch.bfloat16, device=dev)
+    step_m = torch.randn((t_rows, vpr), dtype=torch.bfloat16, device=dev)
+    for s_i in range(k_m):
+        pack1 = torch.empty((t_rows, 2), dtype=torch.int32, device=dev)
+        triton_bf16_add_top1_pack(
+            step_m,
+            base_m,
+            pack1,
+            b_row_stride=k_m * vpr,
+            b_col_off=s_i * vpr,
+            vocab_offset=v_off,
+        )
+        comb_ref = (step_m + base_m[:, s_i * vpr : (s_i + 1) * vpr]).float()
+        vm_ref, im_ref = comb_ref.max(dim=-1)
+        ref_pack1 = torch.stack((vm_ref.view(torch.int32), im_ref.to(torch.int32) + v_off), dim=-1)
+        assert torch.equal(pack1, ref_pack1), f"top1_add_pack mismatch at step {s_i}"
