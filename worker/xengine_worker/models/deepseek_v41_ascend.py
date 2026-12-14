@@ -3505,9 +3505,15 @@ class DeepSeekV41AscendStepRunner:
             if use_dp_packed
             else None
         )
-        mx_packed_cols = self.hidden_size + self.hidden_size // 32
-        self._moe_pre_mxfp8_buf: torch.Tensor | None = (
-            torch.zeros((dp_max_r, mx_packed_cols), dtype=torch.int8, device=self.device)
+        self._moe_pre_x_fp8_buf: torch.Tensor | None = (
+            torch.zeros((dp_max_r, self.hidden_size), dtype=torch.int8, device=self.device)
+            if use_dp_packed
+            else None
+        )
+        self._moe_pre_x_sf_buf: torch.Tensor | None = (
+            torch.zeros(
+                (dp_max_r, self.hidden_size // 32), dtype=torch.int8, device=self.device
+            )
             if use_dp_packed
             else None
         )
@@ -3523,6 +3529,40 @@ class DeepSeekV41AscendStepRunner:
                 (dp_max_r, self.num_experts_per_tok), dtype=torch.float32, device=self.device
             )
             if use_dp_packed
+            else None
+        )
+        use_hier_dp_bufs = (
+            use_dp_packed
+            and self.dp_size == 2
+            and self.tp_size == 4
+            and (self.hidden_size % 1024) == 0
+        )
+        loc_max_r = dp_max_r // max(self.dp_size, 1)
+        hier_q_bytes = (loc_max_r * dp_packed_cols + 3) // 4
+        hier_e_q = (loc_max_r * self.hidden_size + 3) // 4
+        self._moe_hier_dp_send_buf: torch.Tensor | None = (
+            torch.zeros((hier_q_bytes,), dtype=torch.int8, device=self.device)
+            if use_hier_dp_bufs
+            else None
+        )
+        self._moe_hier_dp_recv_buf: torch.Tensor | None = (
+            torch.zeros((2 * hier_q_bytes,), dtype=torch.int8, device=self.device)
+            if use_hier_dp_bufs
+            else None
+        )
+        self._moe_hier_tp_send_buf: torch.Tensor | None = (
+            torch.zeros((hier_q_bytes,), dtype=torch.int8, device=self.device)
+            if use_hier_dp_bufs
+            else None
+        )
+        self._moe_hier_rs_tp_buf: torch.Tensor | None = (
+            torch.zeros((2 * hier_e_q,), dtype=torch.bfloat16, device=self.device)
+            if use_hier_dp_bufs
+            else None
+        )
+        self._moe_hier_rs_dp_buf: torch.Tensor | None = (
+            torch.zeros((hier_e_q,), dtype=torch.bfloat16, device=self.device)
+            if use_hier_dp_bufs
             else None
         )
         self.engram_tok_all_buf = (
@@ -3929,16 +3969,13 @@ class DeepSeekV41AscendStepRunner:
         group_pos_i32: torch.Tensor | None = None
         mla_in_page_slots: torch.Tensor | None = None
         idx_in_page_slots: torch.Tensor | None = None
+        fused_comp_scatter_done = False
 
         if comp is not None:
             assert x_norm is not None
             if cr == 1:
                 lat_buf = self.comp_lat_buf[:rows]
                 ascend_ops.dense_bf16_gemm(x_norm, comp.wkv_weight.t(), out=lat_buf)
-                ascend_ops.rmsnorm_bf16(
-                    lat_buf, comp.norm_weight, eps=self.norm_eps, out=lat_buf
-                )
-                latent = lat_buf
                 group_pos_i32 = pos_i32
                 idx_in_page_slots = torch.where(
                     valid_write,
@@ -3954,6 +3991,39 @@ class DeepSeekV41AscendStepRunner:
                         torch.zeros_like(hot_mla_pages),
                     )
                 )
+                if (
+                    not self.ascend_cfg.enable_ascendc_ops
+                    and rows <= 256
+                    and self.head_dim in (128, 256, 512)
+                    and self.rope_dim == 64
+                    and lat_buf.dtype == torch.bfloat16
+                    and lat_buf.is_contiguous()
+                ):
+                    from xengine_worker.kernels_ascend.triton_mhc import (
+                        is_triton_mhc_available,
+                        triton_kv_norm_rope_scatter,
+                    )
+
+                    if is_triton_mhc_available():
+                        need_lat_norm = lw.indexer is not None and lw.indexer.owns_k
+                        triton_kv_norm_rope_scatter(
+                            lat_buf,
+                            comp.norm_weight,
+                            self.comp_cos_sin_npu,
+                            group_pos_i32,
+                            mla_in_page_slots,
+                            self.kv_arena,
+                            arena_base=self.mla_arena_base[kv_src],
+                            norm_eps=self.norm_eps,
+                            norm_out=lat_buf if need_lat_norm else None,
+                        )
+                        latent = lat_buf
+                        fused_comp_scatter_done = True
+                if not fused_comp_scatter_done:
+                    ascend_ops.rmsnorm_bf16(
+                        lat_buf, comp.norm_weight, eps=self.norm_eps, out=lat_buf
+                    )
+                    latent = lat_buf
             else:
                 assert comp.wgate_weight is not None and self.comp_even_state is not None
                 ext_comp = (
@@ -4157,10 +4227,38 @@ class DeepSeekV41AscendStepRunner:
                     w1 = torch.sigmoid(c_sc - prev_sc)
                     pooled = torch.lerp(prev_kv, c_kv, w1).to(torch.bfloat16)
                     lat_buf = self.comp_lat_buf[:rows]
-                    ascend_ops.rmsnorm_bf16(
-                        pooled, comp.norm_weight, eps=self.norm_eps, out=lat_buf
-                    )
-                    latent = lat_buf
+                    if (
+                        rows <= 256
+                        and self.head_dim in (128, 256, 512)
+                        and self.rope_dim == 64
+                        and pooled.is_contiguous()
+                    ):
+                        from xengine_worker.kernels_ascend.triton_mhc import (
+                            is_triton_mhc_available,
+                            triton_kv_norm_rope_scatter,
+                        )
+
+                        if is_triton_mhc_available():
+                            assert group_pos_i32 is not None and mla_in_page_slots is not None
+                            need_lat_norm = lw.indexer is not None and lw.indexer.owns_k
+                            triton_kv_norm_rope_scatter(
+                                pooled,
+                                comp.norm_weight,
+                                self.comp_cos_sin_npu,
+                                group_pos_i32,
+                                mla_in_page_slots,
+                                self.kv_arena,
+                                arena_base=self.mla_arena_base[kv_src],
+                                norm_eps=self.norm_eps,
+                                norm_out=lat_buf if need_lat_norm else None,
+                            )
+                            latent = lat_buf
+                            fused_cr2_done = True
+                    if not fused_cr2_done:
+                        ascend_ops.rmsnorm_bf16(
+                            pooled, comp.norm_weight, eps=self.norm_eps, out=lat_buf
+                        )
+                        latent = lat_buf
 
         # Store Indexer K before rotating `latent` for MLA
         idx = lw.indexer
@@ -4193,22 +4291,53 @@ class DeepSeekV41AscendStepRunner:
                     eps=self.norm_eps,
                 )
             else:
-                ascend_ops.rmsnorm_bf16(
-                    k_lat, idx.k_norm_weight, eps=self.norm_eps, out=k_lat
-                )
-                ascend_ops.apply_rope_inplace(
-                    k_lat.unsqueeze(1),
-                    self.comp_cos_sin_npu,
-                    group_pos_i32,
-                    rope_dim=self.rope_dim,
-                    inverse=False,
-                )
-                self.indexer_k_cache[kv_src].view(-1, self.index_head_dim).index_copy_(
-                    0, idx_in_page_slots, k_lat
-                )
+                fused_idx_k_done = False
+                if (
+                    rows <= 256
+                    and self.index_head_dim in (128, 256, 512)
+                    and self.rope_dim == 64
+                    and k_lat.dtype == torch.bfloat16
+                    and k_lat.is_contiguous()
+                ):
+                    from xengine_worker.kernels_ascend.triton_mhc import (
+                        is_triton_mhc_available,
+                        triton_kv_norm_rope_scatter,
+                    )
+
+                    if is_triton_mhc_available():
+                        triton_kv_norm_rope_scatter(
+                            k_lat,
+                            idx.k_norm_weight,
+                            self.comp_cos_sin_npu,
+                            group_pos_i32,
+                            idx_in_page_slots,
+                            self.indexer_k_cache[kv_src],
+                            arena_base=0,
+                            norm_eps=self.norm_eps,
+                        )
+                        fused_idx_k_done = True
+                if not fused_idx_k_done:
+                    ascend_ops.rmsnorm_bf16(
+                        k_lat, idx.k_norm_weight, eps=self.norm_eps, out=k_lat
+                    )
+                    ascend_ops.apply_rope_inplace(
+                        k_lat.unsqueeze(1),
+                        self.comp_cos_sin_npu,
+                        group_pos_i32,
+                        rope_dim=self.rope_dim,
+                        inverse=False,
+                    )
+                    self.indexer_k_cache[kv_src].view(-1, self.index_head_dim).index_copy_(
+                        0, idx_in_page_slots, k_lat
+                    )
 
         # Rotate `latent` and store into unified `kv_arena`
-        if comp is not None and latent is not None and not (cr > 1 and fused_cr2_done):
+        if (
+            comp is not None
+            and latent is not None
+            and not fused_comp_scatter_done
+            and not (cr > 1 and fused_cr2_done)
+        ):
             assert group_pos_i32 is not None and mla_in_page_slots is not None
             ascend_ops.apply_rope_inplace(
                 latent.unsqueeze(1),
@@ -5208,8 +5337,10 @@ class DeepSeekV41AscendStepRunner:
                     fused_qkv_done = True
                     fused_qr_quant_done = want_qr_q
                 elif (
-                    self.q_lora_rank == 1536
-                    and self.head_dim == 512
+                    self.q_lora_rank > 0
+                    and (self.q_lora_rank % 256) == 0
+                    and rows <= 256
+                    and self.head_dim in (128, 256, 512)
                     and self.rope_dim == 64
                     and qkv_in.is_contiguous()
                     and qr.is_contiguous()
@@ -5725,18 +5856,52 @@ class DeepSeekV41AscendStepRunner:
                         live_mla_buf_key = mla_key
                         seq_all_slots = None
                     else:
-                        kv_seq_ss = None
-                        live_mla_buf_key = None
-                        seq_swa_safe = torch.where(
-                            seq_valid_swa,
-                            seq_base_swa_slots + layer_swa_base,
-                            zero_i32_scalar,
-                        )
-                        seq_all_slots = (
-                            torch.cat((seq_swa_safe, seq_mla_safe), dim=-1)
-                            if seq_mla_safe is not None
-                            else seq_swa_safe
-                        )
+                        triton_kv_done = False
+                        if (
+                            seq_swa_rel_i32 is not None
+                            and self._mla_gather_kv_buf is not None
+                            and int(seq_swa_rel_i32.shape[0]) <= 16
+                            and int(self.kv_arena.shape[-1]) == 512
+                            and self.kv_arena.dtype == torch.bfloat16
+                            and self._mla_gather_kv_buf.dtype == torch.bfloat16
+                            and self.kv_arena.storage_offset() == 0
+                            and self._mla_gather_kv_buf.storage_offset() == 0
+                        ):
+                            from xengine_worker.kernels_ascend.triton_mhc import (
+                                is_triton_mhc_available,
+                                triton_swa_mla_kv_gather,
+                            )
+
+                            if is_triton_mhc_available():
+                                need_mla_copy = (
+                                    1
+                                    if (seq_mla_safe is not None and live_mla_buf_key != mla_key)
+                                    else 0
+                                )
+                                kv_seq_ss = triton_swa_mla_kv_gather(
+                                    self.kv_arena,
+                                    seq_swa_rel_i32,
+                                    seq_mla_safe,
+                                    self._mla_gather_kv_buf,
+                                    layer_swa_base=layer_swa_base,
+                                    copy_mla=need_mla_copy,
+                                )
+                                live_mla_buf_key = mla_key
+                                seq_all_slots = None
+                                triton_kv_done = True
+                        if not triton_kv_done:
+                            kv_seq_ss = None
+                            live_mla_buf_key = None
+                            seq_swa_safe = torch.where(
+                                seq_valid_swa,
+                                seq_base_swa_slots + layer_swa_base,
+                                zero_i32_scalar,
+                            )
+                            seq_all_slots = (
+                                torch.cat((seq_swa_safe, seq_mla_safe), dim=-1)
+                                if seq_mla_safe is not None
+                                else seq_swa_safe
+                            )
                     _, inv_rope_done = ascend_ops.sparse_mla_seq_shared_npu(
                         q,
                         self.kv_arena,
@@ -7131,6 +7296,66 @@ class DeepSeekV41AscendStepRunner:
                 dtype=torch.bfloat16,
                 device=self.device,
             )
+        if self._gmm_mxfp4_enabled and (self.hidden_size % 64) == 0:
+            from xengine_worker.ascend_config import mxfp8_router_packed_bytes
+
+            dp_packed_cols = mxfp8_router_packed_bytes(
+                self.hidden_size, self.num_experts_per_tok
+            )
+            if self._moe_dp_packed_loc_buf is None:
+                self._moe_dp_packed_loc_buf = torch.zeros(
+                    (dp_max_r // max(self.dp_size, 1), dp_packed_cols),
+                    dtype=torch.int8,
+                    device=self.device,
+                )
+            if self._moe_dp_packed_all_buf is None:
+                self._moe_dp_packed_all_buf = torch.zeros(
+                    (dp_max_r, dp_packed_cols), dtype=torch.int8, device=self.device
+                )
+            if self._moe_pre_x_fp8_buf is None:
+                self._moe_pre_x_fp8_buf = torch.zeros(
+                    (dp_max_r, self.hidden_size), dtype=torch.int8, device=self.device
+                )
+            if self._moe_pre_x_sf_buf is None:
+                self._moe_pre_x_sf_buf = torch.zeros(
+                    (dp_max_r, self.hidden_size // 32), dtype=torch.int8, device=self.device
+                )
+            if self._moe_pre_topk_ids_buf is None:
+                self._moe_pre_topk_ids_buf = torch.zeros(
+                    (dp_max_r, self.num_experts_per_tok),
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+            if self._moe_pre_topk_w_buf is None:
+                self._moe_pre_topk_w_buf = torch.zeros(
+                    (dp_max_r, self.num_experts_per_tok),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+            if self.dp_size == 2 and self.tp_size == 4 and (self.hidden_size % 1024) == 0:
+                loc_max_r = dp_max_r // 2
+                hier_q_bytes = (loc_max_r * dp_packed_cols + 3) // 4
+                hier_e_q = (loc_max_r * self.hidden_size + 3) // 4
+                if self._moe_hier_dp_send_buf is None:
+                    self._moe_hier_dp_send_buf = torch.zeros(
+                        (hier_q_bytes,), dtype=torch.int8, device=self.device
+                    )
+                if self._moe_hier_dp_recv_buf is None:
+                    self._moe_hier_dp_recv_buf = torch.zeros(
+                        (2 * hier_q_bytes,), dtype=torch.int8, device=self.device
+                    )
+                if self._moe_hier_tp_send_buf is None:
+                    self._moe_hier_tp_send_buf = torch.zeros(
+                        (hier_q_bytes,), dtype=torch.int8, device=self.device
+                    )
+                if self._moe_hier_rs_tp_buf is None:
+                    self._moe_hier_rs_tp_buf = torch.zeros(
+                        (2 * hier_e_q,), dtype=torch.bfloat16, device=self.device
+                    )
+                if self._moe_hier_rs_dp_buf is None:
+                    self._moe_hier_rs_dp_buf = torch.zeros(
+                        (hier_e_q,), dtype=torch.bfloat16, device=self.device
+                    )
 
     def _run_dp_ep_moe_block(
         self,
@@ -7303,13 +7528,15 @@ class DeepSeekV41AscendStepRunner:
             self._gmm_mxfp4_enabled
             and self._moe_dp_packed_loc_buf is not None
             and self._moe_dp_packed_all_buf is not None
-            and rows >= 64
+            and rows >= 16
             and 0 < top_k <= self.num_experts_per_tok
             and (self.hidden_size % 64) == 0
         )
-        pre_mxfp8_packed_fb: torch.Tensor | None = None
+        pre_x_fp8_fb: torch.Tensor | None = None
+        pre_x_sf_fb: torch.Tensor | None = None
         pre_topk_ids_fb: torch.Tensor | None = None
         pre_topk_w_fb: torch.Tensor | None = None
+        use_hier_sys = False
         if use_fp8_dp_ag:
             import torch_npu
 
@@ -7334,40 +7561,99 @@ class DeepSeekV41AscendStepRunner:
             use_triton_pack = (
                 is_triton_mhc_available()
                 and is_mxfp8_triton_aligned(self.hidden_size)
-                and self._moe_pre_mxfp8_buf is not None
+                and self._moe_pre_x_fp8_buf is not None
+                and self._moe_pre_x_sf_buf is not None
                 and self._moe_pre_topk_ids_buf is not None
                 and self._moe_pre_topk_w_buf is not None
             )
             if use_triton_pack:
                 assert (
-                    self._moe_pre_mxfp8_buf is not None
+                    self._moe_pre_x_fp8_buf is not None
+                    and self._moe_pre_x_sf_buf is not None
                     and self._moe_pre_topk_ids_buf is not None
                     and self._moe_pre_topk_w_buf is not None
                 )
                 packed_bytes = mxfp8_router_packed_bytes(self.hidden_size, top_k)
-                packed_loc = self._moe_dp_packed_loc_buf.view(-1)[: rows * packed_bytes].view(
+                n_loc_bytes = rows * packed_bytes
+                packed_loc = self._moe_dp_packed_loc_buf.view(-1)[:n_loc_bytes].view(
                     rows, packed_bytes
                 )
                 triton_pack_mxfp8_router(
                     loc_x_fp8, loc_x_sf, loc_topk_ids, loc_topk_w, packed_loc
                 )
-                packed_all = self._moe_dp_packed_all_buf.view(-1)[
-                    : tot_moe_rows * packed_bytes
-                ].view(tot_moe_rows, packed_bytes)
-                self.dp_comm.all_gather_bytes(packed_loc, output=packed_all)
-                pre_mxfp8_packed_fb = self._moe_pre_mxfp8_buf[:tot_moe_rows]
+                use_hier_sys = (
+                    rows >= 512
+                    and (rows % 16) == 0
+                    and not torch.npu.is_current_stream_capturing()
+                    and self.dp_size == 2
+                    and self.tp_size == 4
+                    and expert_end_id > expert_start_id
+                    and ((rows * self.hidden_size) % 4096) == 0
+                    and ((n_loc_bytes // 4) % 32) == 0
+                    and self._moe_hier_dp_send_buf is not None
+                    and self._moe_hier_dp_recv_buf is not None
+                    and self._moe_hier_tp_send_buf is not None
+                    and self._moe_hier_rs_tp_buf is not None
+                    and self._moe_hier_rs_dp_buf is not None
+                )
+                fp8_i8 = self._moe_pre_x_fp8_buf[:tot_moe_rows]
+                sf_i8 = self._moe_pre_x_sf_buf[:tot_moe_rows]
                 pre_topk_ids_fb = self._moe_pre_topk_ids_buf.view(-1)[
                     : tot_moe_rows * top_k
                 ].view(tot_moe_rows, top_k)
                 pre_topk_w_fb = self._moe_pre_topk_w_buf.view(-1)[
                     : tot_moe_rows * top_k
                 ].view(tot_moe_rows, top_k)
-                triton_unpack_mxfp8_router(
-                    packed_all,
-                    pre_mxfp8_packed_fb,
-                    pre_topk_ids_fb,
-                    pre_topk_w_fb,
-                    hidden=self.hidden_size,
+                if use_hier_sys:
+                    assert (
+                        self._moe_hier_dp_send_buf is not None
+                        and self._moe_hier_dp_recv_buf is not None
+                        and self._moe_hier_tp_send_buf is not None
+                    )
+                    q_bytes = n_loc_bytes // 4
+                    t_idx = self.tp_rank
+                    dp_q_send = self._moe_hier_dp_send_buf[:q_bytes]
+                    dp_q_send.copy_(
+                        packed_loc.view(-1)[t_idx * q_bytes : (t_idx + 1) * q_bytes]
+                    )
+                    dp_q_recv = self._moe_hier_dp_recv_buf[: 2 * q_bytes]
+                    self.dp_comm.all_gather_bytes(dp_q_send, output=dp_q_recv)
+                    if self.dp_rank == 1:
+                        tp_q_src = dp_q_recv[:q_bytes]
+                    else:
+                        tp_q_src = self._moe_hier_tp_send_buf[:q_bytes]
+                        tp_q_src.copy_(dp_q_recv[q_bytes : 2 * q_bytes])
+                    peer_packed = self._moe_dp_packed_all_buf.view(-1)[:n_loc_bytes].view(
+                        rows, packed_bytes
+                    )
+                    self.tp_comm.all_gather_bytes(tp_q_src, output=peer_packed.view(-1))
+                    p0 = packed_loc if self.dp_rank == 0 else peer_packed
+                    p1 = peer_packed if self.dp_rank == 0 else packed_loc
+                    triton_unpack_mxfp8_router(
+                        p0,
+                        fp8_i8,
+                        pre_topk_ids_fb,
+                        pre_topk_w_fb,
+                        hidden=self.hidden_size,
+                        x_sf_out=sf_i8,
+                        packed_peer=p1,
+                    )
+                else:
+                    packed_all = self._moe_dp_packed_all_buf.view(-1)[
+                        : tot_moe_rows * packed_bytes
+                    ].view(tot_moe_rows, packed_bytes)
+                    self.dp_comm.all_gather_bytes(packed_loc, output=packed_all)
+                    triton_unpack_mxfp8_router(
+                        packed_all,
+                        fp8_i8,
+                        pre_topk_ids_fb,
+                        pre_topk_w_fb,
+                        hidden=self.hidden_size,
+                        x_sf_out=sf_i8,
+                    )
+                pre_x_fp8_fb = fp8_i8.view(torch.float8_e4m3fn)
+                pre_x_sf_fb = sf_i8.view(tot_moe_rows, self.hidden_size // 64, 2).view(
+                    torch.float8_e8m0fnu
                 )
             else:
                 h_dim = self.hidden_size
@@ -7391,7 +7677,13 @@ class DeepSeekV41AscendStepRunner:
                     : tot_moe_rows * w_end
                 ].view(tot_moe_rows, w_end)
                 self.dp_comm.all_gather_bytes(packed_loc, output=packed_all)
-                pre_mxfp8_packed_fb = packed_all[:, :sf_end].contiguous()
+                pre_x_fp8_fb = packed_all[:, :h_dim].contiguous().view(torch.float8_e4m3fn)
+                pre_x_sf_fb = (
+                    packed_all[:, h_dim:sf_end]
+                    .contiguous()
+                    .view(tot_moe_rows, h_dim // 64, 2)
+                    .view(torch.float8_e8m0fnu)
+                )
                 pre_topk_ids_fb = (
                     packed_all[:, sf_end:ids_end]
                     .contiguous()
@@ -7440,10 +7732,29 @@ class DeepSeekV41AscendStepRunner:
             y_pad_buf=self._moe_y_pad_buf,
             gate_bias_vl=gate_bias_vl_f32 if is_image_mask is not None else None,
             is_image_mask=None,
-            pre_mxfp8_packed=pre_mxfp8_packed_fb,
+            pre_x_fp8=pre_x_fp8_fb,
+            pre_x_sf=pre_x_sf_fb,
             pre_topk_ids=pre_topk_ids_fb,
             pre_topk_w=pre_topk_w_fb,
+            hier_tp4_dp2=use_hier_sys,
         )
+        if use_hier_sys:
+            assert (
+                self._moe_hier_rs_tp_buf is not None
+                and self._moe_hier_rs_dp_buf is not None
+            )
+            e_q = (rows * self.hidden_size) // 4
+            rs_tp_out = self._moe_hier_rs_tp_buf[: 2 * e_q]
+            self.tp_comm.reduce_scatter_bf16(moe_local_all.view(-1), output=rs_tp_out)
+            rs_dp_out = self._moe_hier_rs_dp_buf[:e_q]
+            self.dp_comm.reduce_scatter_bf16(rs_tp_out, output=rs_dp_out)
+            if self._aux_stream is not None and self._aux_ev_done is not None:
+                torch.npu.current_stream(self.device).wait_event(self._aux_ev_done)
+            t_idx = self.tp_rank
+            rs_dp_out.add_(sh_out.view(-1)[t_idx * e_q : (t_idx + 1) * e_q])
+            moe_red = self.sub_red_buf[:rows]
+            self.tp_comm.all_gather_bf16(rs_dp_out, output=moe_red.view(-1))
+            return moe_red
         if self._gmm_mxfp4_enabled and self.dp_size == 2 and rows >= 64:
             moe_red = self.sub_red_buf[:rows]
             self.dp_comm.reduce_scatter_bf16(moe_local_all, output=moe_red)

@@ -5184,7 +5184,8 @@ def dsv41_router_topk(
             and gate_bias_f32.dtype == torch.float32
             and gate_bias_f32.is_contiguous()
             and 0 < num_e <= 512
-            and top_k in (4, 8, 16)
+            and 0 < top_k <= min(16, num_e)
+            and int(logits_bf16.shape[0]) <= 256
         ):
             from xengine_worker.kernels_ascend.triton_mhc import (
                 is_triton_mhc_available,
@@ -5292,8 +5293,11 @@ def dsv41_moe_forward(
     gate_bias_vl: torch.Tensor | None = None,
     is_image_mask: torch.Tensor | None = None,
     pre_mxfp8_packed: torch.Tensor | None = None,
+    pre_x_fp8: torch.Tensor | None = None,
+    pre_x_sf: torch.Tensor | None = None,
     pre_topk_ids: torch.Tensor | None = None,
     pre_topk_w: torch.Tensor | None = None,
+    hier_tp4_dp2: bool = False,
 ) -> torch.Tensor:
     """Sparse MoE forward on Ascend 910C (shared expert + routed experts).
 
@@ -5361,7 +5365,30 @@ def dsv41_moe_forward(
         n_total_exp = int(gate_bias_f32.shape[0])
         ep_lo = int(expert_start_id) if use_ep_slice else 0
         ep_hi = int(expert_end_id) if use_ep_slice else n_total_exp
-        if pre_mxfp8_packed is not None:
+        if pre_x_fp8 is not None and pre_x_sf is not None:
+            sf_3d = (
+                pre_x_sf
+                if pre_x_sf.ndim == 3
+                else pre_x_sf.view(rows, hidden // 64, 2)
+            )
+            x_fp8, expanded_row_idx, group_list, x_sf = (
+                torch_npu.npu_moe_init_routing_v2(
+                    pre_x_fp8,
+                    topk_ids,
+                    scale=sf_3d,
+                    active_num=rows * top_k,
+                    expert_capacity=0,
+                    expert_num=n_total_exp,
+                    drop_pad_mode=0,
+                    expert_tokens_num_type=1,
+                    expert_tokens_num_flag=True,
+                    active_expert_range=[ep_lo, ep_hi],
+                    quant_mode=-1,
+                    row_idx_type=0,
+                    x_dtype=torch.float8_e4m3fn,
+                )
+            )
+        elif pre_mxfp8_packed is not None:
             expanded_packed, expanded_row_idx, group_list, _ = (
                 torch_npu.npu_moe_init_routing_v2(
                     pre_mxfp8_packed,
@@ -5401,6 +5428,27 @@ def dsv41_moe_forward(
                     .view(m_ex, hidden // 64, 2)
                     .view(torch.float8_e8m0fnu)
                 )
+        elif hasattr(torch_npu, "float8_e8m0fnu") and (hidden % 64) == 0:
+            x_fp8_in, x_sf_in = torch_npu.npu_dynamic_mx_quant(
+                x_norm, dst_type=torch.float8_e4m3fn
+            )
+            x_fp8, expanded_row_idx, group_list, x_sf = (
+                torch_npu.npu_moe_init_routing_v2(
+                    x_fp8_in,
+                    topk_ids,
+                    scale=x_sf_in,
+                    active_num=rows * top_k,
+                    expert_capacity=0,
+                    expert_num=n_total_exp,
+                    drop_pad_mode=0,
+                    expert_tokens_num_type=1,
+                    expert_tokens_num_flag=True,
+                    active_expert_range=[ep_lo, ep_hi],
+                    quant_mode=-1,
+                    row_idx_type=0,
+                    x_dtype=torch.float8_e4m3fn,
+                )
+            )
         else:
             expanded_x, expanded_row_idx, group_list, _ = (
                 torch_npu.npu_moe_init_routing_v2(
@@ -5492,6 +5540,7 @@ def dsv41_moe_forward(
                         expanded_row_idx,
                         topk_w,
                         out,
+                        hier_tp4_dp2=hier_tp4_dp2,
                     )
                     return out
             local_mask = (topk_ids >= expert_start_id) & (topk_ids < expert_end_id)
@@ -5528,6 +5577,11 @@ def dsv41_moe_forward(
             )
         if run_shared:
             torch.add(acc.to(x_norm.dtype), y_routed, out=out)
+        elif hier_tp4_dp2:
+            e_q = ((rows // 2) * hidden) // 4
+            out.copy_(
+                y_routed.view(2, 4, e_q).transpose(0, 1).contiguous().view(rows, hidden)
+            )
         else:
             out.copy_(y_routed)
         return out
@@ -5663,6 +5717,7 @@ def dsv41_moe_forward(
                         expanded_row_idx,
                         topk_w,
                         out,
+                        hier_tp4_dp2=hier_tp4_dp2,
                     )
                     return out
             local_mask = (topk_ids >= expert_start_id) & (topk_ids < expert_end_id)

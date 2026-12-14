@@ -623,8 +623,10 @@ class DeepSeekV41AscendDSparkDrafter:
                     fused_qkv_done = True
                     fused_qr_quant_done = want_qr_q
                 elif (
-                    runner.q_lora_rank == 1536
-                    and runner.head_dim == 512
+                    runner.q_lora_rank > 0
+                    and (runner.q_lora_rank % 256) == 0
+                    and rows <= 256
+                    and runner.head_dim in (128, 256, 512)
                     and runner.rope_dim == 64
                     and qkv_in.is_contiguous()
                     and qr.is_contiguous()
@@ -774,13 +776,41 @@ class DeepSeekV41AscendDSparkDrafter:
                     )
                     seq_all_slots = None
                 else:
-                    kv_seq_d = None
-                    ctx_slots_safe = torch.where(
-                        valid_ctx,
-                        stage_swa_base + base_ctx_slots,
-                        zero_i32,
-                    )
-                    seq_all_slots = torch.cat((ctx_slots_safe, draft_s2d), dim=-1)
+                    triton_kv_d = False
+                    if (
+                        ctx_rel_i32 is not None
+                        and runner._mla_gather_kv_buf is not None
+                        and int(ctx_rel_i32.shape[0]) <= 16
+                        and int(runner.kv_arena.shape[-1]) == 512
+                        and runner.kv_arena.dtype == torch.bfloat16
+                        and runner._mla_gather_kv_buf.dtype == torch.bfloat16
+                        and runner.kv_arena.storage_offset() == 0
+                        and runner._mla_gather_kv_buf.storage_offset() == 0
+                    ):
+                        from xengine_worker.kernels_ascend.triton_mhc import (
+                            is_triton_mhc_available,
+                            triton_swa_mla_kv_gather,
+                        )
+
+                        if is_triton_mhc_available():
+                            kv_seq_d = triton_swa_mla_kv_gather(
+                                runner.kv_arena,
+                                ctx_rel_i32,
+                                draft_s2d,
+                                runner._mla_gather_kv_buf,
+                                layer_swa_base=stage_swa_base,
+                                copy_mla=1,
+                            )
+                            seq_all_slots = None
+                            triton_kv_d = True
+                    if not triton_kv_d:
+                        kv_seq_d = None
+                        ctx_slots_safe = torch.where(
+                            valid_ctx,
+                            stage_swa_base + base_ctx_slots,
+                            zero_i32,
+                        )
+                        seq_all_slots = torch.cat((ctx_slots_safe, draft_s2d), dim=-1)
                 _, inv_done = ascend_ops.sparse_mla_seq_shared_npu(
                     q,
                     runner.kv_arena,
