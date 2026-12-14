@@ -699,14 +699,27 @@ fn run_loop(
                         && pending_hot_reloads.is_empty()
                         && pending_ep_updates.is_empty();
                     let rem = if can_coalesce {
-                        idle_burst_coalesce_remaining(
-                            engine.coordinator.config().geometry.world_size,
-                            engine.max_prefill_coalesce_wait_ms,
+                        let cfg = engine.coordinator.config();
+                        let chunk_cap = cfg.max_prefill_chunk.max(1);
+                        let queued_prefill_tokens: usize = online
+                            .waiting
+                            .iter()
+                            .map(|req| req.prompt_tokens.len().clamp(1, chunk_cap))
+                            .sum();
+                        idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+                            attention_dp_width: engine.attention_dp_width(),
+                            max_prefill_coalesce_wait_ms: engine.max_prefill_coalesce_wait_ms,
                             max_seqs,
-                            online.active.is_empty(),
-                            online.waiting.len(),
-                            online.waiting.front().map(|req| req.submit_time.elapsed()),
-                        )
+                            max_waiting: online.max_waiting,
+                            queued_prefill_tokens,
+                            max_step_tokens: (cfg.geometry.max_step_tokens as usize).max(1),
+                            active_empty: online.active.is_empty(),
+                            waiting_len: online.waiting.len(),
+                            front_elapsed: online
+                                .waiting
+                                .front()
+                                .map(|req| req.submit_time.elapsed()),
+                        })
                     } else {
                         None
                     };
@@ -1972,25 +1985,33 @@ fn should_use_spec_mixed_step(gate: SpecMixedStepGate, waiting: &VecDeque<Pendin
 
 const IDLE_MULTI_DP_BURST_COALESCE_CAP_US: u64 = 2_500;
 
-fn idle_burst_coalesce_remaining(
-    world_size: u32,
+#[derive(Debug, Clone, Copy)]
+struct IdleBurstCoalesceState {
+    attention_dp_width: usize,
     max_prefill_coalesce_wait_ms: u64,
     max_seqs: usize,
+    max_waiting: usize,
+    queued_prefill_tokens: usize,
+    max_step_tokens: usize,
     active_empty: bool,
     waiting_len: usize,
     front_elapsed: Option<Duration>,
-) -> Option<Duration> {
-    if world_size < 8
-        || max_prefill_coalesce_wait_ms == 0
-        || !active_empty
-        || waiting_len == 0
-        || waiting_len >= max_seqs
+}
+
+fn idle_burst_coalesce_remaining(s: IdleBurstCoalesceState) -> Option<Duration> {
+    if s.attention_dp_width < 2
+        || s.max_prefill_coalesce_wait_ms == 0
+        || !s.active_empty
+        || s.waiting_len == 0
+        || s.waiting_len >= s.max_waiting
+        || s.waiting_len >= s.max_seqs
+        || s.queued_prefill_tokens >= s.max_step_tokens
     {
         return None;
     }
-    let elapsed = front_elapsed?;
+    let elapsed = s.front_elapsed?;
     let cap = Duration::from_micros(IDLE_MULTI_DP_BURST_COALESCE_CAP_US)
-        .min(Duration::from_millis(max_prefill_coalesce_wait_ms));
+        .min(Duration::from_millis(s.max_prefill_coalesce_wait_ms));
     cap.checked_sub(elapsed).filter(|d| !d.is_zero())
 }
 
@@ -3516,36 +3537,95 @@ mod tests {
 
     #[test]
     fn idle_burst_coalesce_remaining_bounds_multi_dp_step1_window() {
+        let base = IdleBurstCoalesceState {
+            attention_dp_width: 2,
+            max_prefill_coalesce_wait_ms: 25,
+            max_seqs: 64,
+            max_waiting: 64,
+            queued_prefill_tokens: 128,
+            max_step_tokens: 8192,
+            active_empty: true,
+            waiting_len: 1,
+            front_elapsed: Some(Duration::from_micros(100)),
+        };
         assert_eq!(
-            idle_burst_coalesce_remaining(4, 25, 64, true, 1, Some(Duration::from_micros(100))),
+            idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+                attention_dp_width: 1,
+                ..base
+            }),
             None
         );
         assert_eq!(
-            idle_burst_coalesce_remaining(8, 0, 64, true, 1, Some(Duration::from_micros(100))),
+            idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+                max_prefill_coalesce_wait_ms: 0,
+                ..base
+            }),
             None
         );
         assert_eq!(
-            idle_burst_coalesce_remaining(8, 25, 64, false, 1, Some(Duration::from_micros(100))),
+            idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+                active_empty: false,
+                ..base
+            }),
             None
         );
         assert_eq!(
-            idle_burst_coalesce_remaining(8, 25, 64, true, 0, None),
+            idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+                waiting_len: 0,
+                front_elapsed: None,
+                ..base
+            }),
+            None
+        );
+        // Never wait when waiting queue is already at max_waiting (prevents spurious HTTP 429).
+        assert_eq!(
+            idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+                max_waiting: 1,
+                waiting_len: 1,
+                ..base
+            }),
+            None
+        );
+        // Never wait when queued prefill tokens already saturate max_step_tokens.
+        assert_eq!(
+            idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+                queued_prefill_tokens: 8192,
+                waiting_len: 4,
+                ..base
+            }),
             None
         );
         assert_eq!(
-            idle_burst_coalesce_remaining(8, 25, 64, true, 64, Some(Duration::from_micros(100))),
+            idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+                waiting_len: 64,
+                ..base
+            }),
             None
         );
         assert_eq!(
-            idle_burst_coalesce_remaining(8, 25, 64, true, 2, Some(Duration::from_micros(400))),
+            idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+                queued_prefill_tokens: 256,
+                waiting_len: 2,
+                front_elapsed: Some(Duration::from_micros(400)),
+                ..base
+            }),
             Some(Duration::from_micros(2_100))
         );
         assert_eq!(
-            idle_burst_coalesce_remaining(8, 1, 64, true, 1, Some(Duration::from_micros(400))),
+            idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+                max_prefill_coalesce_wait_ms: 1,
+                front_elapsed: Some(Duration::from_micros(400)),
+                ..base
+            }),
             Some(Duration::from_micros(600))
         );
         assert_eq!(
-            idle_burst_coalesce_remaining(8, 25, 64, true, 3, Some(Duration::from_micros(2_500))),
+            idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+                queued_prefill_tokens: 384,
+                waiting_len: 3,
+                front_elapsed: Some(Duration::from_micros(2_500)),
+                ..base
+            }),
             None
         );
     }

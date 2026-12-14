@@ -2913,7 +2913,7 @@ fn launch_engine(
     let mixed = match args.max_mixed_step_tokens {
         Some(0) => None,
         Some(explicit) => Some(explicit),
-        None if is_dsv41 => Some(3072),
+        None if is_dsv41 => Some(3072usize.saturating_mul(args.attention_dp_width.max(1))),
         None if is_qwen4 && is_sail => Some(4096),
         None => None,
     };
@@ -3015,6 +3015,7 @@ fn launch_engine(
             }
             engine.set_prefill_scheduling_policy(args.prefill_policy);
             engine.set_prefill_chunk_align(if is_dsv41 || is_hy4 { 4 } else { 1 });
+            engine.set_attention_dp_width(args.attention_dp_width);
             engine.set_device_token_overlap(
                 std::env::var("XENGINE_DECODE_DEVICE_TOKENS").map_or(true, |v| v != "0"),
             );

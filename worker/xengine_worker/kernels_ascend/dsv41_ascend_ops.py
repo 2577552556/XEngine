@@ -527,16 +527,12 @@ class _AscendCOpsBridge:
 
         if hasattr(lib, "xengine_launch_mix_w8a8_moe"):
             lib.xengine_launch_mix_w8a8_moe.argtypes = (
-                [ctypes.c_void_p] * 25
-                + [ctypes.c_int32] * 9
-                + [ctypes.c_float, ctypes.c_void_p]
+                [ctypes.c_void_p] * 25 + [ctypes.c_int32] * 9 + [ctypes.c_float, ctypes.c_void_p]
             )
             lib.xengine_launch_mix_w8a8_moe.restype = None
         if hasattr(lib, "xengine_launch_mix_w4a8_moe"):
             lib.xengine_launch_mix_w4a8_moe.argtypes = (
-                [ctypes.c_void_p] * 25
-                + [ctypes.c_int32] * 9
-                + [ctypes.c_float, ctypes.c_void_p]
+                [ctypes.c_void_p] * 25 + [ctypes.c_int32] * 9 + [ctypes.c_float, ctypes.c_void_p]
             )
             lib.xengine_launch_mix_w4a8_moe.restype = None
         if hasattr(lib, "xengine_launch_swa_mla_kv_gather"):
@@ -662,13 +658,13 @@ class _AscendCOpsBridge:
                 ctypes.c_void_p,  # positions
                 ctypes.c_void_p,  # out
                 ctypes.c_void_p,  # workspace
-                ctypes.c_int32,   # B
-                ctypes.c_int32,   # W
-                ctypes.c_int32,   # H
-                ctypes.c_int32,   # W_ext
-                ctypes.c_int32,   # C_mla
-                ctypes.c_int64,   # layer_swa_base
-                ctypes.c_float,   # sm_scale
+                ctypes.c_int32,  # B
+                ctypes.c_int32,  # W
+                ctypes.c_int32,  # H
+                ctypes.c_int32,  # W_ext
+                ctypes.c_int32,  # C_mla
+                ctypes.c_int64,  # layer_swa_base
+                ctypes.c_float,  # sm_scale
                 ctypes.c_void_p,  # stream
             ]
             lib.xengine_launch_mix_seq_shared_mla.restype = None
@@ -684,14 +680,14 @@ class _AscendCOpsBridge:
                 ctypes.c_void_p,  # positions
                 ctypes.c_void_p,  # out
                 ctypes.c_void_p,  # workspace
-                ctypes.c_int32,   # B
-                ctypes.c_int32,   # W
-                ctypes.c_int32,   # H
-                ctypes.c_int32,   # W_ext
-                ctypes.c_int32,   # C_mla
-                ctypes.c_int64,   # layer_swa_base
-                ctypes.c_float,   # sm_scale
-                ctypes.c_int32,   # apply_q_rope
+                ctypes.c_int32,  # B
+                ctypes.c_int32,  # W
+                ctypes.c_int32,  # H
+                ctypes.c_int32,  # W_ext
+                ctypes.c_int32,  # C_mla
+                ctypes.c_int64,  # layer_swa_base
+                ctypes.c_float,  # sm_scale
+                ctypes.c_int32,  # apply_q_rope
                 ctypes.c_void_p,  # stream
             ]
             lib.xengine_launch_mix_seq_shared_mla_v2.restype = None
@@ -705,10 +701,10 @@ class _AscendCOpsBridge:
                 ctypes.c_void_p,  # positions
                 ctypes.c_void_p,  # out
                 ctypes.c_void_p,  # workspace
-                ctypes.c_int32,   # S
-                ctypes.c_int32,   # H
-                ctypes.c_int32,   # K_topk
-                ctypes.c_float,   # sm_scale
+                ctypes.c_int32,  # S
+                ctypes.c_int32,  # H
+                ctypes.c_int32,  # K_topk
+                ctypes.c_float,  # sm_scale
                 ctypes.c_void_p,  # stream
             ]
             lib.xengine_launch_mix_sparse_prefill_mla.restype = None
@@ -723,14 +719,14 @@ class _AscendCOpsBridge:
                 ctypes.c_void_p,  # out
                 ctypes.c_void_p,  # workspace
                 ctypes.c_void_p,  # swa_base
-                ctypes.c_int32,   # S
-                ctypes.c_int32,   # H
-                ctypes.c_int32,   # K_topk
-                ctypes.c_int32,   # swa_len
-                ctypes.c_int32,   # mla_stride
-                ctypes.c_int64,   # layer_swa_base
-                ctypes.c_float,   # sm_scale
-                ctypes.c_int32,   # apply_q_rope
+                ctypes.c_int32,  # S
+                ctypes.c_int32,  # H
+                ctypes.c_int32,  # K_topk
+                ctypes.c_int32,  # swa_len
+                ctypes.c_int32,  # mla_stride
+                ctypes.c_int64,  # layer_swa_base
+                ctypes.c_float,  # sm_scale
+                ctypes.c_int32,  # apply_q_rope
                 ctypes.c_void_p,  # stream
             ]
             lib.xengine_launch_mix_sparse_prefill_mla_v2.restype = None
@@ -739,10 +735,10 @@ class _AscendCOpsBridge:
                 ctypes.c_void_p,  # raw_sc
                 ctypes.c_void_p,  # w_idx
                 ctypes.c_void_p,  # out_scores
-                ctypes.c_int32,   # rows
-                ctypes.c_int32,   # H_loc
-                ctypes.c_int32,   # N_c
-                ctypes.c_float,   # weight_scale
+                ctypes.c_int32,  # rows
+                ctypes.c_int32,  # H_loc
+                ctypes.c_int32,  # N_c
+                ctypes.c_float,  # weight_scale
                 ctypes.c_void_p,  # stream
             ]
             lib.xengine_launch_indexer_relu_wsum_bf16.restype = None
@@ -754,15 +750,15 @@ class _AscendCOpsBridge:
                 ctypes.c_void_p,  # row_seq_ids
                 ctypes.c_void_p,  # mla_bt
                 ctypes.c_void_p,  # out_topk
-                ctypes.c_int32,   # rows
-                ctypes.c_int32,   # N_c
-                ctypes.c_int32,   # cand_stride
-                ctypes.c_int32,   # bt_width
-                ctypes.c_int32,   # lat_pp
-                ctypes.c_int32,   # mla_arena_base
-                ctypes.c_int32,   # out_stride
-                ctypes.c_int32,   # out_col_off
-                ctypes.c_int32,   # K
+                ctypes.c_int32,  # rows
+                ctypes.c_int32,  # N_c
+                ctypes.c_int32,  # cand_stride
+                ctypes.c_int32,  # bt_width
+                ctypes.c_int32,  # lat_pp
+                ctypes.c_int32,  # mla_arena_base
+                ctypes.c_int32,  # out_stride
+                ctypes.c_int32,  # out_col_off
+                ctypes.c_int32,  # K
                 ctypes.c_void_p,  # stream
             ]
             lib.xengine_launch_indexer_topk_slots_f32.restype = None
@@ -905,7 +901,10 @@ class _AscendCOpsBridge:
                     lib.xengine_rt_get_core_counts.restype = ctypes.c_int32
                     aic_c = ctypes.c_int32(0)
                     aiv_c = ctypes.c_int32(0)
-                    if lib.xengine_rt_get_core_counts(0, ctypes.byref(aic_c), ctypes.byref(aiv_c)) == 0:
+                    if (
+                        lib.xengine_rt_get_core_counts(0, ctypes.byref(aic_c), ctypes.byref(aiv_c))
+                        == 0
+                    ):
                         vec_cores = int(aiv_c.value)
             if vec_cores > 0:
                 self._aiv_cores = vec_cores
@@ -3270,7 +3269,11 @@ def dense_w8a8_gemm(
             else:
                 w_raw = w_i8.transpose(0, 1).contiguous()
                 trans_b = True
-            xs_c = x_scale if (x_scale.is_contiguous() and x_scale.dtype == torch.float32) else x_scale.to(torch.float32).contiguous()
+            xs_c = (
+                x_scale
+                if (x_scale.is_contiguous() and x_scale.dtype == torch.float32)
+                else x_scale.to(torch.float32).contiguous()
+            )
             ws_is_bf16 = w_scale.dtype == torch.bfloat16
             wsc_c = w_scale if w_scale.is_contiguous() else w_scale.contiguous()
             c = (
@@ -3314,7 +3317,11 @@ def dense_w8a8_gemm(
             return out
         return res
 
-    acc = torch.matmul(x_i8.float(), w_i8.float()) * x_scale.float().unsqueeze(-1) * w_scale.float().unsqueeze(0)
+    acc = (
+        torch.matmul(x_i8.float(), w_i8.float())
+        * x_scale.float().unsqueeze(-1)
+        * w_scale.float().unsqueeze(0)
+    )
     res = acc.to(torch.bfloat16)
     if out is not None:
         out.copy_(res)
@@ -3695,9 +3702,7 @@ def mhc_mixes_sinkhorn(
                 if rows <= 32:
                     ext.mhc_gemv_bf16_f32(flat_bf16, hc_fn_f32, rstd_in, proj_f32)
                 else:
-                    proj_f32.copy_(
-                        torch.matmul(flat_bf16, hc_fn_f32.t()).float() * rstd_in[:, :1]
-                    )
+                    proj_f32.copy_(torch.matmul(flat_bf16, hc_fn_f32.t()).float() * rstd_in[:, :1])
                 return ext.mhc_sinkhorn(
                     proj_f32,
                     hc_scale,
@@ -3769,9 +3774,7 @@ def mhc_mixes_sinkhorn(
                     hc_eps=hc_eps,
                 )
         # Fallback path when rstd_in is not pre-computed
-        l2 = torch.linalg.vector_norm(
-            flat_bf16, dim=-1, keepdim=True, dtype=torch.float32
-        )
+        l2 = torch.linalg.vector_norm(flat_bf16, dim=-1, keepdim=True, dtype=torch.float32)
         rstd = torch.rsqrt((l2 * l2) * (1.0 / float(dim)) + norm_eps)
         proj = torch.matmul(flat_bf16, w_kn[:, :24]).float() * rstd
     else:
@@ -3955,11 +3958,7 @@ def mhc_post_pre_rmsnorm(
     ):
         ext = get_ascend_ops_extension()
         if ext is not None:
-            use_q = (
-                qx_out is not None
-                and sx_out is not None
-                and ext.has_mhc_post_pre_rmsnorm_v2()
-            )
+            use_q = qx_out is not None and sx_out is not None and ext.has_mhc_post_pre_rmsnorm_v2()
             if normed_out is not None or use_q:
                 ext.mhc_post_pre_rmsnorm(
                     sub_out,
@@ -3977,7 +3976,12 @@ def mhc_post_pre_rmsnorm(
                     sx_out=sx_out if use_q else None,
                     sub2_out=sub2_out,
                 )
-                if qx_out is not None and sx_out is not None and not use_q and normed_out is not None:
+                if (
+                    qx_out is not None
+                    and sx_out is not None
+                    and not use_q
+                    and normed_out is not None
+                ):
                     dense_dynamic_quant_i8(normed_out, qx_out=qx_out, scale_out=sx_out)
                 return h_out, normed_out
     eff_norm_out = (
@@ -4179,6 +4183,46 @@ def _sparse_mla_eager_npu(
     if q.device.type == "npu":
         import torch_npu
 
+        ext = get_ascend_ops_extension()
+        if (
+            ext is None
+            and _detect_soc_version().startswith("Ascend950")
+            and 1 <= rows <= 64
+            and 0 < max_topk <= 768
+            and dim == 512
+            and q.dtype == torch.bfloat16
+            and out.dtype == torch.bfloat16
+            and kv_arena.dtype == torch.bfloat16
+            and out.is_contiguous()
+        ):
+            from xengine_worker.kernels_ascend.triton_mhc import (
+                is_triton_mhc_available,
+                triton_attn_sink_softmax_bf16,
+                triton_inv_rope_64_inplace,
+            )
+
+            if is_triton_mhc_available():
+                flat_idx = safe_idx.reshape(-1)
+                total_k = rows * max_topk
+                if kv_gather_buf is not None and int(kv_gather_buf.shape[0]) >= total_k:
+                    kv_flat = kv_gather_buf[:total_k]
+                    torch.index_select(kv_2d, 0, flat_idx, out=kv_flat)
+                else:
+                    kv_flat = kv_2d.index_select(0, flat_idx)
+                kv_3d = kv_flat.view(rows, max_topk, dim)
+                scores_bf16 = torch.bmm(q, kv_3d.transpose(1, 2))
+                triton_attn_sink_softmax_bf16(
+                    scores_bf16,
+                    valid.unsqueeze(1),
+                    attn_sink,
+                    sm_scale=sm_scale,
+                )
+                torch.bmm(scores_bf16, kv_3d, out=out)
+                if cos_sin is not None and positions_i32 is not None:
+                    triton_inv_rope_64_inplace(out, cos_sin, positions_i32)
+                    return out, True
+                return out, False
+
         if hasattr(torch_npu, "npu_fused_infer_attention_score"):
             flat_idx = safe_idx.reshape(-1)
             total_k = rows * max_topk
@@ -4204,7 +4248,6 @@ def _sparse_mla_eager_npu(
                 softmax_lse_flag=True,
             )
             if cos_sin is not None and positions_i32 is not None and dim == 512 and hq <= 16:
-                ext = get_ascend_ops_extension()
                 if ext is not None:
                     if (
                         out_i8 is not None
@@ -4239,6 +4282,33 @@ def _sparse_mla_eager_npu(
                         width=1,
                     )
                     return out, True
+            if (
+                ao.dtype == torch.bfloat16
+                and out.dtype == torch.bfloat16
+                and dim == 512
+                and ao.is_contiguous()
+                and lse.is_contiguous()
+                and out.is_contiguous()
+                and attn_sink.is_contiguous()
+            ):
+                from xengine_worker.kernels_ascend.triton_mhc import (
+                    is_triton_mhc_available,
+                    triton_mla_sink_inv_rope_64,
+                )
+
+                if is_triton_mhc_available():
+                    has_any_u8 = has_any.squeeze(-1).contiguous().to(torch.int8)
+                    triton_mla_sink_inv_rope_64(
+                        ao,
+                        lse,
+                        attn_sink,
+                        has_any_u8,
+                        out,
+                        width=1,
+                        cos_sin=cos_sin,
+                        positions_i32=positions_i32,
+                    )
+                    return out, (cos_sin is not None and positions_i32 is not None)
             lse_2d = lse.squeeze(-1).squeeze(-1).float()
             sink_scale = torch.sigmoid(lse_2d - attn_sink.float().unsqueeze(0))
             sink_scale = torch.where(has_any, sink_scale, torch.zeros_like(sink_scale))
@@ -4304,9 +4374,7 @@ def _should_use_bmm_sink_softmax(
     return bwh <= (4096 if want_quant else 6144)
 
 
-def mix_seq_shared_mla_ws_bytes(
-    num_seqs: int, k_seq: int, *, n_aic: int | None = None
-) -> int:
+def mix_seq_shared_mla_ws_bytes(num_seqs: int, k_seq: int, *, n_aic: int | None = None) -> int:
     """Minimum 512B-aligned workspace size in bytes for `dsv41_mix_seq_shared_mla`."""
     k_pad = ((int(k_seq) + 63) // 64) * 64
     if n_aic is None:
@@ -4429,7 +4497,12 @@ def sparse_mla_seq_shared_npu(
             swa_base_arg = 0
         fuse_rope = (not want_quant) and (cos_sin is not None) and (positions_i32 is not None)
         q_rope_mode = 0
-        if fuse_q_rope and cos_sin is not None and positions_i32 is not None and ext.has_mix_seq_shared_mla_v2():
+        if (
+            fuse_q_rope
+            and cos_sin is not None
+            and positions_i32 is not None
+            and ext.has_mix_seq_shared_mla_v2()
+        ):
             q_rope_mode = 1 if fuse_rope else 2
         elif fuse_q_rope and cos_sin is not None and positions_i32 is not None:
             apply_rope_inplace(q, cos_sin, positions_i32, rope_dim=64, inverse=False)
@@ -4454,7 +4527,13 @@ def sparse_mla_seq_shared_npu(
             positions_i32=positions_i32 if pass_cs_pos else None,
             apply_q_rope=q_rope_mode,
         )
-        if want_quant and out_i8 is not None and out_sc is not None and cos_sin is not None and positions_i32 is not None:
+        if (
+            want_quant
+            and out_i8 is not None
+            and out_sc is not None
+            and cos_sin is not None
+            and positions_i32 is not None
+        ):
             ext.inv_rope_quant(
                 out, cos_sin, positions_i32, out_i8, out_sc, heads_per_group=heads_per_group
             )
@@ -4517,7 +4596,13 @@ def sparse_mla_seq_shared_npu(
         )
         out_3d = out.view(num_seqs, width * hq, dim)
         torch.bmm(scores_bf16, kv_3d, out=out_3d)
-        if want_quant and out_i8 is not None and out_sc is not None and cos_sin is not None and positions_i32 is not None:
+        if (
+            want_quant
+            and out_i8 is not None
+            and out_sc is not None
+            and cos_sin is not None
+            and positions_i32 is not None
+        ):
             ext.inv_rope_quant(
                 out, cos_sin, positions_i32, out_i8, out_sc, heads_per_group=heads_per_group
             )
@@ -4697,12 +4782,8 @@ def sparse_mla_seq_shared_npu(
             return out, (cos_sin is not None and positions_i32 is not None)
     lse_2d = lse_seq.squeeze(-1).transpose(1, 2).reshape(rows, hq).float()
     sink_scale = torch.sigmoid(lse_2d - attn_sink.float().unsqueeze(0))
-    sink_scale = torch.where(
-        has_any.reshape(rows, 1), sink_scale, torch.zeros_like(sink_scale)
-    )
-    out.copy_(
-        (ao_seq.reshape(rows, hq, dim).float() * sink_scale.unsqueeze(-1)).to(q.dtype)
-    )
+    sink_scale = torch.where(has_any.reshape(rows, 1), sink_scale, torch.zeros_like(sink_scale))
+    out.copy_((ao_seq.reshape(rows, hq, dim).float() * sink_scale.unsqueeze(-1)).to(q.dtype))
     return out, False
 
 
@@ -4742,7 +4823,9 @@ def sparse_mla_forward(
     if k_topk > 0:
         max_topk = int(k_topk)
     elif swa_base_i32 is not None:
-        max_topk = int(swa_base_i32.shape[1]) + (int(topk_idxs.shape[1]) if topk_idxs is not None else 0)
+        max_topk = int(swa_base_i32.shape[1]) + (
+            int(topk_idxs.shape[1]) if topk_idxs is not None else 0
+        )
     else:
         assert topk_idxs is not None
         max_topk = int(topk_idxs.shape[1])
@@ -4778,7 +4861,12 @@ def sparse_mla_forward(
             )
             fuse_rope = (not want_quant) and (cos_sin is not None) and (positions_i32 is not None)
             q_rope_mode = 0
-            if fuse_q_rope and cos_sin is not None and positions_i32 is not None and ext_mix.has_mix_sparse_prefill_mla_v2():
+            if (
+                fuse_q_rope
+                and cos_sin is not None
+                and positions_i32 is not None
+                and ext_mix.has_mix_sparse_prefill_mla_v2()
+            ):
                 q_rope_mode = 1 if fuse_rope else 2
             elif fuse_q_rope and cos_sin is not None and positions_i32 is not None:
                 apply_rope_inplace(q, cos_sin, positions_i32, rope_dim=64, inverse=False)
@@ -4798,7 +4886,13 @@ def sparse_mla_forward(
                 k_topk=max_topk,
                 apply_q_rope=q_rope_mode,
             )
-            if want_quant and out_i8 is not None and out_sc is not None and cos_sin is not None and positions_i32 is not None:
+            if (
+                want_quant
+                and out_i8 is not None
+                and out_sc is not None
+                and cos_sin is not None
+                and positions_i32 is not None
+            ):
                 ext_mix.inv_rope_quant(
                     out, cos_sin, positions_i32, out_i8, out_sc, heads_per_group=heads_per_group
                 )
@@ -5130,11 +5224,7 @@ def engram_gated_residual_npu(
     rstd = torch.rsqrt(orig_f32.square().mean(-1) + norm_eps) * torch.rsqrt(
         key_f32.square().mean(-1) + norm_eps
     )
-    dot = (
-        (orig_f32 * qk_prod_f32.unsqueeze(0) * key_f32).sum(-1)
-        * rstd
-        * (float(hidden) ** -0.5)
-    )
+    dot = (orig_f32 * qk_prod_f32.unsqueeze(0) * key_f32).sum(-1) * rstd * (float(hidden) ** -0.5)
     sign = torch.where(dot >= 0.0, torch.ones_like(dot), -torch.ones_like(dot))
     gate = torch.sigmoid(sign * dot.abs().clamp_min(1.0e-6).sqrt())
     h_stream.copy_((h_f32 + gate.unsqueeze(-1) * val_f32).to(h_stream.dtype))
@@ -5374,43 +5464,35 @@ def dsv41_moe_forward(
         ep_lo = int(expert_start_id) if use_ep_slice else 0
         ep_hi = int(expert_end_id) if use_ep_slice else n_total_exp
         if pre_x_fp8 is not None and pre_x_sf is not None:
-            sf_3d = (
-                pre_x_sf
-                if pre_x_sf.ndim == 3
-                else pre_x_sf.view(rows, hidden // 64, 2)
-            )
-            x_fp8, expanded_row_idx, group_list, x_sf = (
-                torch_npu.npu_moe_init_routing_v2(
-                    pre_x_fp8,
-                    topk_ids,
-                    scale=sf_3d,
-                    active_num=rows * top_k,
-                    expert_capacity=0,
-                    expert_num=n_total_exp,
-                    drop_pad_mode=0,
-                    expert_tokens_num_type=1,
-                    expert_tokens_num_flag=True,
-                    active_expert_range=[ep_lo, ep_hi],
-                    quant_mode=-1,
-                    row_idx_type=0,
-                    x_dtype=torch.float8_e4m3fn,
-                )
+            sf_3d = pre_x_sf if pre_x_sf.ndim == 3 else pre_x_sf.view(rows, hidden // 64, 2)
+            x_fp8, expanded_row_idx, group_list, x_sf = torch_npu.npu_moe_init_routing_v2(
+                pre_x_fp8,
+                topk_ids,
+                scale=sf_3d,
+                active_num=rows * top_k,
+                expert_capacity=0,
+                expert_num=n_total_exp,
+                drop_pad_mode=0,
+                expert_tokens_num_type=1,
+                expert_tokens_num_flag=True,
+                active_expert_range=[ep_lo, ep_hi],
+                quant_mode=-1,
+                row_idx_type=0,
+                x_dtype=torch.float8_e4m3fn,
             )
         elif pre_mxfp8_packed is not None:
-            expanded_packed, expanded_row_idx, group_list, _ = (
-                torch_npu.npu_moe_init_routing_v2(
-                    pre_mxfp8_packed,
-                    topk_ids,
-                    active_num=rows * top_k,
-                    expert_capacity=0,
-                    expert_num=n_total_exp,
-                    drop_pad_mode=0,
-                    expert_tokens_num_type=1,
-                    expert_tokens_num_flag=True,
-                    active_expert_range=[ep_lo, ep_hi],
-                    quant_mode=-1,
-                    row_idx_type=0,
-                )
+            expanded_packed, expanded_row_idx, group_list, _ = torch_npu.npu_moe_init_routing_v2(
+                pre_mxfp8_packed,
+                topk_ids,
+                active_num=rows * top_k,
+                expert_capacity=0,
+                expert_num=n_total_exp,
+                drop_pad_mode=0,
+                expert_tokens_num_type=1,
+                expert_tokens_num_flag=True,
+                active_expert_range=[ep_lo, ep_hi],
+                quant_mode=-1,
+                row_idx_type=0,
             )
             m_ex = int(expanded_packed.shape[0])
             from xengine_worker.ascend_config import is_mxfp8_triton_aligned
@@ -5437,45 +5519,37 @@ def dsv41_moe_forward(
                     .view(torch.float8_e8m0fnu)
                 )
         elif hasattr(torch_npu, "float8_e8m0fnu") and (hidden % 64) == 0:
-            x_fp8_in, x_sf_in = torch_npu.npu_dynamic_mx_quant(
-                x_norm, dst_type=torch.float8_e4m3fn
-            )
-            x_fp8, expanded_row_idx, group_list, x_sf = (
-                torch_npu.npu_moe_init_routing_v2(
-                    x_fp8_in,
-                    topk_ids,
-                    scale=x_sf_in,
-                    active_num=rows * top_k,
-                    expert_capacity=0,
-                    expert_num=n_total_exp,
-                    drop_pad_mode=0,
-                    expert_tokens_num_type=1,
-                    expert_tokens_num_flag=True,
-                    active_expert_range=[ep_lo, ep_hi],
-                    quant_mode=-1,
-                    row_idx_type=0,
-                    x_dtype=torch.float8_e4m3fn,
-                )
+            x_fp8_in, x_sf_in = torch_npu.npu_dynamic_mx_quant(x_norm, dst_type=torch.float8_e4m3fn)
+            x_fp8, expanded_row_idx, group_list, x_sf = torch_npu.npu_moe_init_routing_v2(
+                x_fp8_in,
+                topk_ids,
+                scale=x_sf_in,
+                active_num=rows * top_k,
+                expert_capacity=0,
+                expert_num=n_total_exp,
+                drop_pad_mode=0,
+                expert_tokens_num_type=1,
+                expert_tokens_num_flag=True,
+                active_expert_range=[ep_lo, ep_hi],
+                quant_mode=-1,
+                row_idx_type=0,
+                x_dtype=torch.float8_e4m3fn,
             )
         else:
-            expanded_x, expanded_row_idx, group_list, _ = (
-                torch_npu.npu_moe_init_routing_v2(
-                    x_norm,
-                    topk_ids,
-                    active_num=rows * top_k,
-                    expert_capacity=0,
-                    expert_num=n_total_exp,
-                    drop_pad_mode=0,
-                    expert_tokens_num_type=1,
-                    expert_tokens_num_flag=True,
-                    active_expert_range=[ep_lo, ep_hi],
-                    quant_mode=-1,
-                    row_idx_type=0,
-                )
+            expanded_x, expanded_row_idx, group_list, _ = torch_npu.npu_moe_init_routing_v2(
+                x_norm,
+                topk_ids,
+                active_num=rows * top_k,
+                expert_capacity=0,
+                expert_num=n_total_exp,
+                drop_pad_mode=0,
+                expert_tokens_num_type=1,
+                expert_tokens_num_flag=True,
+                active_expert_range=[ep_lo, ep_hi],
+                quant_mode=-1,
+                row_idx_type=0,
             )
-            x_fp8, x_sf = torch_npu.npu_dynamic_mx_quant(
-                expanded_x, dst_type=torch.float8_e4m3fn
-            )
+            x_fp8, x_sf = torch_npu.npu_dynamic_mx_quant(expanded_x, dst_type=torch.float8_e4m3fn)
         gu = torch_npu.npu_grouped_matmul(
             x=[x_fp8],
             weight=[experts_w13_mxfp4_nz],
@@ -5559,23 +5633,15 @@ def dsv41_moe_forward(
                 y_pad[:n_act].copy_(y_sorted)
                 y_pad[n_act:].zero_()
             else:
-                zero_row = torch.zeros(
-                    (1, hidden), dtype=y_sorted.dtype, device=y_sorted.device
-                )
+                zero_row = torch.zeros((1, hidden), dtype=y_sorted.dtype, device=y_sorted.device)
                 y_pad = torch.cat((y_sorted, zero_row), dim=0)
             safe_eri = torch.where(expanded_row_idx >= 0, expanded_row_idx, n_act)
-            y_sel = y_pad.index_select(0, safe_eri.to(torch.int64)).view(
-                rows, top_k, hidden
-            )
+            y_sel = y_pad.index_select(0, safe_eri.to(torch.int64)).view(rows, top_k, hidden)
             if rows >= 64:
-                y_routed = torch.bmm(
-                    local_topk_w.to(x_norm.dtype).unsqueeze(1), y_sel
-                ).squeeze(1)
+                y_routed = torch.bmm(local_topk_w.to(x_norm.dtype).unsqueeze(1), y_sel).squeeze(1)
             else:
                 y_routed = (
-                    (y_sel.float() * local_topk_w.float().unsqueeze(-1))
-                    .sum(dim=1)
-                    .to(x_norm.dtype)
+                    (y_sel.float() * local_topk_w.float().unsqueeze(-1)).sum(dim=1).to(x_norm.dtype)
                 )
         else:
             y_routed = torch_npu.npu_moe_token_unpermute(
@@ -5587,9 +5653,7 @@ def dsv41_moe_forward(
             torch.add(acc.to(x_norm.dtype), y_routed, out=out)
         elif hier_tp4_dp2:
             e_q = ((rows // 2) * hidden) // 4
-            out.copy_(
-                y_routed.view(2, 4, e_q).transpose(0, 1).contiguous().view(rows, hidden)
-            )
+            out.copy_(y_routed.view(2, 4, e_q).transpose(0, 1).contiguous().view(rows, hidden))
         else:
             out.copy_(y_routed)
         return out
@@ -5615,9 +5679,9 @@ def dsv41_moe_forward(
         # 33.69->28.60ms at rows=32) and avoids the CANN 9.0.1 W8A16 6x perf cliff
         # at active_num >= 2048. Fused quant_mode=1 in npu_moe_init_routing_v2
         # eliminates the separate input npu_dynamic_quant kernel (cos_sim=0.99999).
-        use_w8a8 = (
-            rows >= 4 or experts_w13_i8_scale_f32 is not None
-        ) and hasattr(torch_npu, "npu_dynamic_quant")
+        use_w8a8 = (rows >= 4 or experts_w13_i8_scale_f32 is not None) and hasattr(
+            torch_npu, "npu_dynamic_quant"
+        )
         if use_w8a8:
             x_i8, expanded_row_idx, group_list, x_sc = torch_npu.npu_moe_init_routing_v2(
                 x_norm,
@@ -5632,9 +5696,8 @@ def dsv41_moe_forward(
                 quant_mode=1,
                 row_idx_type=0,
             )
-            if (
-                experts_w13_i8_scale_f32 is not None
-                and hasattr(torch_npu, "npu_grouped_matmul_swiglu_quant")
+            if experts_w13_i8_scale_f32 is not None and hasattr(
+                torch_npu, "npu_grouped_matmul_swiglu_quant"
             ):
                 inter_i8, inter_sc, _ = torch_npu.npu_grouped_matmul_swiglu_quant(
                     x_i8,
@@ -5748,14 +5811,10 @@ def dsv41_moe_forward(
             safe_eri = torch.where(expanded_row_idx >= 0, expanded_row_idx, n_act)
             y_sel = y_pad.index_select(0, safe_eri.to(torch.int64)).view(rows, top_k, hidden)
             if rows >= 64:
-                y_routed = torch.bmm(
-                    local_topk_w.to(x_norm.dtype).unsqueeze(1), y_sel
-                ).squeeze(1)
+                y_routed = torch.bmm(local_topk_w.to(x_norm.dtype).unsqueeze(1), y_sel).squeeze(1)
             else:
                 y_routed = (
-                    (y_sel.float() * local_topk_w.float().unsqueeze(-1))
-                    .sum(dim=1)
-                    .to(x_norm.dtype)
+                    (y_sel.float() * local_topk_w.float().unsqueeze(-1)).sum(dim=1).to(x_norm.dtype)
                 )
             if run_shared:
                 torch.add(acc.to(x_norm.dtype), y_routed, out=out)
@@ -5780,10 +5839,7 @@ def dsv41_moe_forward(
     if experts_w13_bf16 is not None and experts_w2_bf16 is not None:
         # Use torch_npu.npu_grouped_matmul for ALL batch sizes (B >= 1):
         # zero index_select weight copies, 100% AI Core sort (float32), NPUGraph-safe!
-        if (
-            moe_backend in ("auto", "grouped_matmul")
-            and x_norm.device.type == "npu"
-        ):
+        if moe_backend in ("auto", "grouped_matmul") and x_norm.device.type == "npu":
             with suppress(Exception):
                 import torch_npu
 
@@ -5801,20 +5857,18 @@ def dsv41_moe_forward(
                 if hasattr(torch_npu, "npu_moe_init_routing_v2") and hasattr(
                     torch_npu, "npu_moe_token_unpermute"
                 ):
-                    expanded_x, expanded_row_idx, group_list, _ = (
-                        torch_npu.npu_moe_init_routing_v2(
-                            x_norm,
-                            topk_ids,
-                            active_num=rows * top_k,
-                            expert_capacity=0,
-                            expert_num=n_exp,
-                            drop_pad_mode=0,
-                            expert_tokens_num_type=0,
-                            expert_tokens_num_flag=True,
-                            active_expert_range=[0, n_exp],
-                            quant_mode=-1,
-                            row_idx_type=0,
-                        )
+                    expanded_x, expanded_row_idx, group_list, _ = torch_npu.npu_moe_init_routing_v2(
+                        x_norm,
+                        topk_ids,
+                        active_num=rows * top_k,
+                        expert_capacity=0,
+                        expert_num=n_exp,
+                        drop_pad_mode=0,
+                        expert_tokens_num_type=0,
+                        expert_tokens_num_flag=True,
+                        active_expert_range=[0, n_exp],
+                        quant_mode=-1,
+                        row_idx_type=0,
                     )
                     gu = torch_npu.npu_grouped_matmul(
                         [expanded_x],
@@ -6003,9 +6057,7 @@ def pack_mega_moe_w4a8_expert(
     q_kn_i32 = q_nk_i4.to(torch.int32).t().contiguous()
     sc_f32 = scale_n_f32.to(torch.float32).contiguous()
     bias_f32 = (8.0 * q_kn_i32.float().sum(dim=0) * sc_f32).contiguous()
-    w_packed = torch_npu.npu_convert_weight_to_int4pack(
-        cast_weight_nz(q_kn_i32, enable=True)
-    )
+    w_packed = torch_npu.npu_convert_weight_to_int4pack(cast_weight_nz(q_kn_i32, enable=True))
     sc_i64 = sc_f32.view(torch.int32).to(torch.int64).contiguous()
     return w_packed, sc_i64, bias_f32
 
@@ -6033,10 +6085,7 @@ def pack_mega_moe_mxfp4_expert(
         scale_u8 = torch.nn.functional.pad(scale_u8, (0, 1), mode="constant", value=0)
         k_groups += 1
     sf_e8m0 = (
-        scale_u8.reshape(n_rows, k_groups // 2, 2)
-        .contiguous()
-        .clone()
-        .view(torch.float8_e8m0fnu)
+        scale_u8.reshape(n_rows, k_groups // 2, 2).contiguous().clone().view(torch.float8_e8m0fnu)
     )
     return w_nz, sf_e8m0
 
@@ -6080,9 +6129,7 @@ def pack_mxfp8_dense_weight(
     """
     import torch_npu
 
-    w_fp8, w_sf = torch_npu.npu_dynamic_mx_quant(
-        w_bf16.contiguous(), dst_type=torch.float8_e4m3fn
-    )
+    w_fp8, w_sf = torch_npu.npu_dynamic_mx_quant(w_bf16.contiguous(), dst_type=torch.float8_e4m3fn)
     w_fp8_nz_t = torch_npu.npu_format_cast(w_fp8.contiguous(), 29).t()
     w_sf_t = w_sf.transpose(-3, -2) if w_sf.ndim == 3 else w_sf.t()
     return w_fp8_nz_t, w_sf_t
@@ -6094,19 +6141,14 @@ def dense_mxfp8_gemm(
     w_sf_t: torch.Tensor,
     *,
     out: torch.Tensor | None = None,
-    pre_x_fp8: torch.Tensor | None = None,
-    pre_x_sf: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Native Ascend 950 W8A8-MXFP8 dense GEMM (`[M, K] @ [K, N]` -> BF16)."""
     import torch_npu
 
-    if pre_x_fp8 is not None and pre_x_sf is not None:
-        x_fp8, x_sf = pre_x_fp8, pre_x_sf
-    else:
-        x_fp8, x_sf = torch_npu.npu_dynamic_mx_quant(
-            x_bf16 if x_bf16.is_contiguous() else x_bf16.contiguous(),
-            dst_type=torch.float8_e4m3fn,
-        )
+    x_fp8, x_sf = torch_npu.npu_dynamic_mx_quant(
+        x_bf16 if x_bf16.is_contiguous() else x_bf16.contiguous(),
+        dst_type=torch.float8_e4m3fn,
+    )
     res = torch_npu.npu_quant_matmul(
         x_fp8,
         w_fp8_nz_t,

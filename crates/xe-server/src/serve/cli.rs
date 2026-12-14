@@ -15,6 +15,7 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --allow-remote-metrics         Allow unauthenticated non-loopback GET /metrics (default: enabled)\n\
   --no-allow-remote-metrics      Restrict unauthenticated GET /metrics to loopback (or XENGINE_ALLOW_REMOTE_METRICS=0)\n\
   --world-size N                 GPU TP workers, 1..=16 (default: 8)\n\
+  --attention-dp-width N         Attention DP group width, 1|2|4 (auto on Ascend DP2xTP4)\n\
   --gpu-memory-utilization F     KV page calibration factor in (0.0, 1.0] (default: 0.95)\n\
   --max-model-len N              Max total prompt + output tokens (default: 32768)\n\
   --max-seqs N                   Max concurrent sequences, 1..=128 (default: 128)\n\
@@ -100,6 +101,7 @@ pub struct ServeArgs {
     pub enable_hot_reload: bool,
     pub allow_remote_metrics: bool,
     pub world_size: u32,
+    pub attention_dp_width: usize,
     pub gpu_memory_utilization: f64,
     pub max_model_len: usize,
     pub max_seqs: u32,
@@ -176,6 +178,7 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--api-key",
         "--admin-port",
         "--world-size",
+        "--attention-dp-width",
         "--gpu-memory-utilization",
         "--max-model-len",
         "--max-seqs",
@@ -356,13 +359,29 @@ impl ServeArgs {
             std::env::var("XENGINE_BACKEND").ok().as_deref(),
             host_has_ascend_npu(),
         );
-        Self::parse_with_runtime_env(
+        let env_ascend_dp_attn = std::env::var("XENGINE_ASCEND_DP_ATTN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .is_none_or(|v| {
+                !matches!(
+                    v.trim(),
+                    "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
+                )
+            });
+        let env_ascend_dp_size = std::env::var("XENGINE_ASCEND_DP_SIZE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        Self::parse_with_ascend_dp_env(
             argv,
             env_api_key.as_deref(),
             env_remote_metrics,
             env_swa_kv_pages.as_deref(),
             env_disable_vision,
             env_backend.as_deref(),
+            env_ascend_dp_attn,
+            env_ascend_dp_size,
+            host_has_ascend_950_npu(),
         )
     }
 
@@ -392,6 +411,7 @@ impl ServeArgs {
         )
     }
 
+    #[cfg(test)]
     pub fn parse_with_runtime_env(
         argv: &[String],
         env_api_key: Option<&str>,
@@ -399,6 +419,34 @@ impl ServeArgs {
         env_swa_kv_pages: Option<&str>,
         env_disable_vision: Option<bool>,
         env_backend: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::parse_with_ascend_dp_env(
+            argv,
+            env_api_key,
+            env_remote_metrics,
+            env_swa_kv_pages,
+            env_disable_vision,
+            env_backend,
+            true,
+            0,
+            false,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "CLI runtime environment bundle for deterministic test injection"
+    )]
+    pub(crate) fn parse_with_ascend_dp_env(
+        argv: &[String],
+        env_api_key: Option<&str>,
+        env_remote_metrics: Option<bool>,
+        env_swa_kv_pages: Option<&str>,
+        env_disable_vision: Option<bool>,
+        env_backend: Option<&str>,
+        env_ascend_dp_attn: bool,
+        env_ascend_dp_size: usize,
+        is_ascend_950_host: bool,
     ) -> Result<Self, String> {
         let values = validate_known_flags(argv)?;
         let model_dir_raw = values
@@ -436,11 +484,37 @@ impl ServeArgs {
                 "--max-seqs {max_seqs} is outside supported decode CUDA Graph range 1..={MAX_DECODE_GRAPH_SEQS}"
             ));
         }
+        let normalized_backend = env_backend
+            .map(|b| b.trim().to_ascii_lowercase())
+            .filter(|b| !b.is_empty());
+        let is_ascend_backend = normalized_backend
+            .as_deref()
+            .is_some_and(|b| matches!(b, "ascend" | "npu"));
+        let auto_dp_width = if is_dsv41 && is_ascend_backend {
+            resolve_ascend_attention_dp_width(
+                env_ascend_dp_size,
+                world_size,
+                env_ascend_dp_attn,
+                is_ascend_950_host,
+            )
+        } else {
+            1usize
+        };
+        let attention_dp_width: usize =
+            parse_map_number(&values, "--attention-dp-width", auto_dp_width)?;
+        if !matches!(attention_dp_width, 1 | 2 | 4)
+            || (world_size as usize) % attention_dp_width != 0
+        {
+            return Err(format!(
+                "--attention-dp-width ({attention_dp_width}) must be 1, 2, or 4 and divide --world-size ({world_size})"
+            ));
+        }
         let max_prefill_chunk: usize = parse_map_number(&values, "--max-prefill-chunk", 2048usize)?;
         if max_prefill_chunk == 0 {
             return Err("--max-prefill-chunk must be positive".to_owned());
         }
-        let default_step_tokens = 4096u32.max(max_prefill_chunk.min(u32::MAX as usize) as u32);
+        let per_dp_default_step = 4096u32.max(max_prefill_chunk.min(u32::MAX as usize) as u32);
+        let default_step_tokens = per_dp_default_step.saturating_mul(attention_dp_width as u32);
         let max_step_tokens: u32 =
             parse_map_number(&values, "--max-step-tokens", default_step_tokens)?;
         if max_step_tokens < max_seqs {
@@ -494,12 +568,6 @@ impl ServeArgs {
         let explicit_enable_apc =
             values.get("--enable-prefix-caching").map(String::as_str) == Some("true");
         let is_qwen4 = is_qwen4_exp_dir(&model_dir);
-        let normalized_backend = env_backend
-            .map(|b| b.trim().to_ascii_lowercase())
-            .filter(|b| !b.is_empty());
-        let is_ascend_backend = normalized_backend
-            .as_deref()
-            .is_some_and(|b| matches!(b, "ascend" | "npu"));
         let apc_unsupported_reason: Option<&'static str> = if is_hy4 {
             Some(
                 "--enable-prefix-caching is not supported on hy_v4_flash (decoupled SWA ring + Indexed MLA pools); omit it or pass --no-enable-prefix-caching",
@@ -948,6 +1016,7 @@ impl ServeArgs {
             enable_hot_reload,
             allow_remote_metrics,
             world_size,
+            attention_dp_width,
             gpu_memory_utilization,
             max_model_len,
             max_seqs,
@@ -1285,6 +1354,49 @@ pub(super) fn model_has_vision_tower(model_dir: &Path) -> bool {
 
 pub(super) fn host_has_ascend_npu() -> bool {
     Path::new("/dev/davinci_manager").exists() || Path::new("/dev/davinci0").exists()
+}
+
+pub(super) fn host_has_ascend_950_npu() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let vendor_ok = std::fs::read_to_string(dir.join("vendor"))
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("0x19e5"));
+        if !vendor_ok {
+            continue;
+        }
+        let device_ok = std::fs::read_to_string(dir.join("device"))
+            .is_ok_and(|d| d.trim().eq_ignore_ascii_case("0xd806"));
+        if device_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Mirror Python `ascend_config.resolve_ascend_dp_size` so scheduler per-DP step budgets
+/// match the worker's actual `dp_size` (`DP=2 x TP=4` on 8-NPU Ascend 950PR, `DP=1` on 8-NPU 910C).
+pub(crate) fn resolve_ascend_attention_dp_width(
+    requested_dp: usize,
+    world_size: u32,
+    enable_dp_attn: bool,
+    is_ascend_950: bool,
+) -> usize {
+    if !enable_dp_attn || requested_dp == 1 {
+        return 1;
+    }
+    if world_size == 16 {
+        return if requested_dp == 4 { 4 } else { 2 };
+    }
+    if world_size == 8 {
+        if requested_dp == 2 || (requested_dp == 0 && is_ascend_950) {
+            return 2;
+        }
+        return 1;
+    }
+    1
 }
 
 pub(super) fn resolve_runtime_backend(

@@ -93,6 +93,27 @@ impl SlotPool {
     }
 
     pub fn allocate(&self) -> Option<SlotLease> {
+        self.allocate_with_dp_filter(1, |_| true)
+    }
+
+    pub fn available_by_dp(&self, dp_width: usize) -> [usize; 4] {
+        let dp_w = dp_width.clamp(1, 4);
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut counts = [0usize; 4];
+        for r in 0..4 {
+            counts[r % dp_w] += guard.free_by_mod4[r].len();
+        }
+        counts
+    }
+
+    pub fn allocate_with_dp_filter<F>(&self, dp_width: usize, allow_dp: F) -> Option<SlotLease>
+    where
+        F: Fn(usize) -> bool,
+    {
+        let dp_w = dp_width.clamp(1, 4);
         let mut guard = self
             .inner
             .lock()
@@ -100,6 +121,9 @@ impl SlotPool {
         // Balance `slot % 2` first (DP2), then `slot % 4` (DP4), tie-breaking by lowest slot ID.
         let mut best: Option<(usize, usize, u32, usize)> = None;
         for r in 0..4 {
+            if !allow_dp(r % dp_w) {
+                continue;
+            }
             if let Some(&cand_slot) = guard.free_by_mod4[r].last() {
                 let mod2_cnt = guard.active_by_mod4[r & 1] + guard.active_by_mod4[(r & 1) + 2];
                 let mod4_cnt = guard.active_by_mod4[r];
@@ -832,6 +856,7 @@ pub struct ServingEngine {
     spec_mixed_prefill: bool,
     pub(crate) max_prefill_coalesce_wait_ms: u64,
     prefill_chunk_align: usize,
+    attention_dp_width: usize,
     prefill_policy: PrefillSchedulingPolicy,
     optimistic_kv_admission: bool,
     device_token_overlap: bool,
@@ -1794,6 +1819,7 @@ impl ServingEngine {
             spec_mixed_prefill: false,
             max_prefill_coalesce_wait_ms: DEFAULT_PREFILL_COALESCE_WAIT_MS,
             prefill_chunk_align: 4,
+            attention_dp_width: 1,
             prefill_policy: PrefillSchedulingPolicy::default(),
             optimistic_kv_admission,
             device_token_overlap: false,
@@ -3052,6 +3078,17 @@ impl ServingEngine {
         self.prefill_chunk_align = align.max(1);
     }
 
+    /// Configure Attention Data-Parallel group count (`1`, `2`, or `4`) so prefill/mixed
+    /// steps enforce `max_step_tokens.div_ceil(dp_width)` per `slot % dp_width` group while
+    /// scheduling up to `max_step_tokens` global tokens concurrently across DP groups.
+    pub fn set_attention_dp_width(&mut self, dp_width: usize) {
+        self.attention_dp_width = dp_width.clamp(1, 4);
+    }
+
+    pub fn attention_dp_width(&self) -> usize {
+        self.attention_dp_width
+    }
+
     /// Attach a non-blocking [`xe_kv::KvCacheEventSink`] to the active `PrefixTree` and
     /// `DramPrefixCache` (if enabled).
     pub fn set_prefix_event_sink(&mut self, sink: Option<xe_kv::KvCacheEventSink>) {
@@ -4024,6 +4061,12 @@ impl ServingEngine {
         let geometry = self.coordinator.config().geometry;
         let max_seqs = geometry.max_seqs as usize;
         let max_step_tokens = geometry.max_step_tokens as usize;
+        let dp_width = self.attention_dp_width.clamp(1, 4);
+        let per_dp_step_tokens = if dp_width > 1 {
+            max_step_tokens.div_ceil(dp_width)
+        } else {
+            max_step_tokens
+        };
         let page_block_tokens = geometry.page_block_tokens as usize;
         let max_pages_per_seq = geometry.max_pages_per_seq as usize;
         let decode_active_count = active
@@ -4036,10 +4079,11 @@ impl ServingEngine {
             decode_active_count,
             pending_prefill_seqs,
             self.coordinator.config().max_prefill_chunk,
-            max_step_tokens,
+            per_dp_step_tokens,
         );
 
         let mut token_cursor = 0usize;
+        let mut dp_tokens = [0usize; 4];
         let mut num_seqs = 0usize;
         let mut num_sample_rows = 0usize;
         let mut any_sampling = false;
@@ -4083,7 +4127,9 @@ impl ServingEngine {
 
         for active_idx in partial_indices {
             let seq = &mut active[active_idx];
-            let step_budget = max_step_tokens - token_cursor;
+            let dp_r = (seq.slot_lease.id() as usize) % dp_width;
+            let step_budget = (max_step_tokens - token_cursor)
+                .min(per_dp_step_tokens.saturating_sub(dp_tokens[dp_r]));
             let normal_range = prefill_chunk_range_aligned(
                 seq.prompt_tokens.len(),
                 seq.prefilled_tokens,
@@ -4152,11 +4198,23 @@ impl ServingEngine {
                 any_sampling = true;
             }
             staged_active_indices.push(active_idx);
-            token_cursor += chunk_end - chunk_start;
+            let staged_len = chunk_end - chunk_start;
+            token_cursor += staged_len;
+            dp_tokens[dp_r] += staged_len;
             num_seqs += 1;
         }
 
         while active.len() < max_seqs && token_cursor < max_step_tokens {
+            let avail_by_dp = self.slot_pool.available_by_dp(dp_width);
+            let max_dp_rem = (0..dp_width)
+                .filter(|&d| avail_by_dp[d] > 0)
+                .map(|d| per_dp_step_tokens.saturating_sub(dp_tokens[d]))
+                .max()
+                .unwrap_or(0);
+            let max_rem_budget = (max_step_tokens - token_cursor).min(max_dp_rem);
+            if max_rem_budget == 0 {
+                break;
+            }
             let Some(sel) = select_next_waiting_candidate(
                 active,
                 waiting_permitted,
@@ -4170,7 +4228,7 @@ impl ServingEngine {
                 self.prefill_policy,
                 self.optimistic_kv_admission,
                 now,
-                Some((max_step_tokens - token_cursor, max_prefill_chunk, 0)),
+                Some((max_rem_budget, max_prefill_chunk, 0)),
             ) else {
                 break;
             };
@@ -4183,22 +4241,36 @@ impl ServingEngine {
                     "prompt length must be positive".to_owned(),
                 ));
             }
+            let chunk_align = self.prefill_chunk_align;
+            let rem_global = max_step_tokens - token_cursor;
+            let Some(slot_lease) = self.slot_pool.allocate_with_dp_filter(dp_width, |d| {
+                let dp_rem = rem_global.min(per_dp_step_tokens.saturating_sub(dp_tokens[d]));
+                prefill_chunk_range_aligned(
+                    prompt_len,
+                    sel.cached_tokens,
+                    dp_rem,
+                    max_prefill_chunk,
+                    chunk_align,
+                )
+                .is_some()
+            }) else {
+                break;
+            };
+            let slot_id = slot_lease.id() as usize;
+            let dp_r = slot_id % dp_width;
+            let dp_budget = rem_global.min(per_dp_step_tokens.saturating_sub(dp_tokens[dp_r]));
             let Some((chunk_start, chunk_end)) = prefill_chunk_range_aligned(
                 prompt_len,
                 sel.cached_tokens,
-                max_step_tokens - token_cursor,
+                dp_budget,
                 max_prefill_chunk,
-                self.prefill_chunk_align,
+                chunk_align,
             ) else {
                 break;
             };
             let req = waiting_permitted.remove(sel.index).ok_or_else(|| {
                 EngineError::Protocol("waiting queue unexpectedly empty".to_owned())
             })?;
-            let slot_lease = self.slot_pool.allocate().ok_or_else(|| {
-                EngineError::Protocol("SlotPool unexpectedly exhausted".to_owned())
-            })?;
-            let slot_id = slot_lease.id() as usize;
             let mut seq = admit_request_into_sequence(
                 req,
                 slot_lease,
@@ -4238,7 +4310,9 @@ impl ServingEngine {
             slot_to_active[slot_id] = active.len();
             staged_active_indices.push(active.len());
             active.push(seq);
-            token_cursor += chunk_end - chunk_start;
+            let staged_len = chunk_end - chunk_start;
+            token_cursor += staged_len;
+            dp_tokens[dp_r] += staged_len;
             num_seqs += 1;
         }
 
@@ -4312,6 +4386,12 @@ impl ServingEngine {
         let max_pages_per_seq = geometry.max_pages_per_seq as usize;
         let max_seqs = geometry.max_seqs as usize;
         let max_step_tokens = geometry.max_step_tokens as usize;
+        let dp_width = self.attention_dp_width.clamp(1, 4);
+        let per_dp_step_tokens = if dp_width > 1 {
+            max_step_tokens.div_ceil(dp_width)
+        } else {
+            max_step_tokens
+        };
         let decode_active_count = active
             .iter()
             .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
@@ -4322,7 +4402,7 @@ impl ServingEngine {
             decode_active_count,
             pending_prefill_seqs,
             self.coordinator.config().max_prefill_chunk,
-            max_step_tokens,
+            per_dp_step_tokens,
         );
         let continued_chunk = active.iter().any(|seq| {
             seq.prefilled_tokens > seq.cached_prefix_tokens
@@ -4408,6 +4488,7 @@ impl ServingEngine {
         }
 
         let mut token_cursor = 0usize;
+        let mut dp_tokens = [0usize; 4];
         let mut num_seqs = 0usize;
         let mut num_sample_rows = 0usize;
         let mut any_sampling = false;
@@ -4498,6 +4579,7 @@ impl ServingEngine {
                 }
                 seq.current_seq_len = next_len as usize;
                 token_cursor += width;
+                dp_tokens[(slot_i32 as usize) % dp_width] += width;
                 num_seqs += 1;
                 num_sample_rows += width;
             }
@@ -4538,12 +4620,15 @@ impl ServingEngine {
             if token_cursor >= step_budget {
                 break;
             }
+            let dp_r = (active[active_idx].slot_lease.id() as usize) % dp_width;
+            let seq_budget = (step_budget - token_cursor)
+                .min(per_dp_step_tokens.saturating_sub(dp_tokens[dp_r]));
             let prompt_len = active[active_idx].prompt_tokens.len();
             let prefilled = active[active_idx].prefilled_tokens;
             let Some((chunk_start, chunk_end)) = prefill_chunk_range_aligned(
                 prompt_len,
                 prefilled,
-                step_budget - token_cursor,
+                seq_budget,
                 max_prefill_chunk,
                 self.prefill_chunk_align,
             ) else {
@@ -4582,14 +4667,25 @@ impl ServingEngine {
                 any_logit_mask = true;
                 any_sampling = true;
             }
-            token_cursor += chunk_end - chunk_start;
+            let staged_len = chunk_end - chunk_start;
+            token_cursor += staged_len;
+            dp_tokens[dp_r] += staged_len;
             num_seqs += 1;
             prefill_seqs_staged += 1;
         }
 
         // Pass 3 (Region 3 / 1): Admit new waiting requests.
         while active.len() < max_seqs && token_cursor < step_budget {
-            let remaining_budget = step_budget - token_cursor;
+            let avail_by_dp = self.slot_pool.available_by_dp(dp_width);
+            let max_dp_rem = (0..dp_width)
+                .filter(|&d| avail_by_dp[d] > 0)
+                .map(|d| per_dp_step_tokens.saturating_sub(dp_tokens[d]))
+                .max()
+                .unwrap_or(0);
+            let remaining_budget = (step_budget - token_cursor).min(max_dp_rem);
+            if remaining_budget == 0 {
+                break;
+            }
             let Some(sel) = select_next_waiting_candidate(
                 active,
                 waiting_permitted,
@@ -4616,25 +4712,51 @@ impl ServingEngine {
                     "prompt length must be positive".to_owned(),
                 ));
             }
-            let Some((chunk_start, chunk_end)) = prefill_chunk_range_aligned(
+            let chunk_align = self.prefill_chunk_align;
+            let rem_global = step_budget - token_cursor;
+            let Some((best_start, best_end)) = prefill_chunk_range_aligned(
                 prompt_len,
                 sel.cached_tokens,
                 remaining_budget,
                 max_prefill_chunk,
-                self.prefill_chunk_align,
+                chunk_align,
             ) else {
                 break;
             };
-            if spec_active && prefill_seqs_staged > 0 && chunk_end < prompt_len {
+            let _ = best_start;
+            if spec_active && prefill_seqs_staged > 0 && best_end < prompt_len {
                 break;
             }
+            let Some(slot_lease) = self.slot_pool.allocate_with_dp_filter(dp_width, |d| {
+                let dp_rem = rem_global.min(per_dp_step_tokens.saturating_sub(dp_tokens[d]));
+                let Some((_, c_end)) = prefill_chunk_range_aligned(
+                    prompt_len,
+                    sel.cached_tokens,
+                    dp_rem,
+                    max_prefill_chunk,
+                    chunk_align,
+                ) else {
+                    return false;
+                };
+                !(spec_active && prefill_seqs_staged > 0 && c_end < prompt_len)
+            }) else {
+                break;
+            };
+            let slot_id = slot_lease.id() as usize;
+            let dp_r = slot_id % dp_width;
+            let dp_budget = rem_global.min(per_dp_step_tokens.saturating_sub(dp_tokens[dp_r]));
+            let Some((chunk_start, chunk_end)) = prefill_chunk_range_aligned(
+                prompt_len,
+                sel.cached_tokens,
+                dp_budget,
+                max_prefill_chunk,
+                chunk_align,
+            ) else {
+                break;
+            };
             let req = waiting_permitted.remove(sel.index).ok_or_else(|| {
                 EngineError::Protocol("waiting queue unexpectedly empty".to_owned())
             })?;
-            let slot_lease = self.slot_pool.allocate().ok_or_else(|| {
-                EngineError::Protocol("SlotPool unexpectedly exhausted".to_owned())
-            })?;
-            let slot_id = slot_lease.id() as usize;
             let mut seq = admit_request_into_sequence(
                 req,
                 slot_lease,
@@ -4673,7 +4795,9 @@ impl ServingEngine {
             }
             slot_to_active[slot_id] = active.len();
             active.push(seq);
-            token_cursor += chunk_end - chunk_start;
+            let staged_len = chunk_end - chunk_start;
+            token_cursor += staged_len;
+            dp_tokens[dp_r] += staged_len;
             num_seqs += 1;
             prefill_seqs_staged += 1;
         }

@@ -3016,3 +3016,25 @@ fn speculative_config_batch_bypass_and_dspark_ctx_guard() {
     seq.refresh_draft_tokens(&[11, 12, 13, 14, 15], &dspark_adaptive);
     assert!(seq.pending_draft_tokens.is_empty());
 }
+
+#[test]
+fn slot_pool_dp_filter_balances_and_routes_to_fitting_dp_group() {
+    let pool = SlotPool::new(8);
+    assert_eq!(pool.available_by_dp(2), [4, 4, 0, 0]);
+
+    // Default unconstrained allocation alternates DP0 (even) and DP1 (odd).
+    let s0 = pool.allocate_with_dp_filter(2, |_| true).expect("s0");
+    let s1 = pool.allocate_with_dp_filter(2, |_| true).expect("s1");
+    assert_eq!(s0.id() % 2, 0);
+    assert_eq!(s1.id() % 2, 1);
+
+    // When DP0's per-step token budget is full (`allow_dp(0) == false`), allocation
+    // skips remaining free even slots and assigns an odd DP1 slot instead of stalling.
+    let s2 = pool
+        .allocate_with_dp_filter(2, |d| d == 1)
+        .expect("s2 on dp1");
+    assert_eq!(s2.id() % 2, 1);
+    assert_eq!(pool.available_by_dp(2), [3, 2, 0, 0]);
+    drop((s0, s1, s2));
+    assert_eq!(pool.available_by_dp(2), [4, 4, 0, 0]);
+}
