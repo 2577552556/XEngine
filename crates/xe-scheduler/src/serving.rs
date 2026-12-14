@@ -830,7 +830,7 @@ pub struct ServingEngine {
     worker_numa_nodes: Vec<i32>,
     max_mixed_step_tokens: Option<usize>,
     spec_mixed_prefill: bool,
-    max_prefill_coalesce_wait_ms: u64,
+    pub(crate) max_prefill_coalesce_wait_ms: u64,
     prefill_chunk_align: usize,
     prefill_policy: PrefillSchedulingPolicy,
     optimistic_kv_admission: bool,

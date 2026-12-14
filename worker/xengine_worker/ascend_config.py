@@ -115,6 +115,8 @@ class AscendRuntimeConfig:
     enable_mega_shared_fusion: bool = True
     enable_mxfp8_dense: bool = True
     enable_mxfp4_gmm: bool = True
+    enable_ep8_sp_moe: bool = True
+    ep8_sp_moe_min_rows: int = 32
     enable_engram_cpu_offload: bool = False
     aux_aiv_cap: int | None = None
     enable_cube_moe: bool = False
@@ -203,6 +205,20 @@ class AscendRuntimeConfig:
         )
         enable_mxfp8_dense = _parse_flag("XENGINE_ASCEND_MXFP8_DENSE", True, environ=env)
         enable_mxfp4_gmm = _parse_flag("XENGINE_ASCEND_MXFP4_GMM", True, environ=env)
+        enable_ep8_sp_moe = _parse_flag(
+            "XENGINE_ASCEND_EP8_SP_MOE",
+            True,
+            environ=env,
+            aliases=("XENGINE_ASCEND_CCU_EP8_SP_MOE",),
+        )
+        ep8_sp_moe_min_rows = _parse_int(
+            "XENGINE_ASCEND_EP8_SP_MOE_MIN_ROWS", 32, environ=env
+        )
+        if ep8_sp_moe_min_rows < 16 or ep8_sp_moe_min_rows > 4096:
+            raise ValueError(
+                "XENGINE_ASCEND_EP8_SP_MOE_MIN_ROWS must be in [16, 4096] "
+                f"(got {ep8_sp_moe_min_rows})"
+            )
         enable_engram_cpu_offload = _parse_flag(
             "XENGINE_ASCEND_ENGRAM_CPU_OFFLOAD", False, environ=env
         )
@@ -259,6 +275,8 @@ class AscendRuntimeConfig:
             enable_mega_shared_fusion=enable_mega_shared_fusion,
             enable_mxfp8_dense=enable_mxfp8_dense,
             enable_mxfp4_gmm=enable_mxfp4_gmm,
+            enable_ep8_sp_moe=enable_ep8_sp_moe,
+            ep8_sp_moe_min_rows=ep8_sp_moe_min_rows,
             enable_engram_cpu_offload=enable_engram_cpu_offload,
             aux_aiv_cap=aux_aiv_cap,
             enable_cube_moe=enable_cube_moe,
@@ -292,6 +310,7 @@ class AscendRuntimeConfig:
             f"ascend_mega_sh={int(self.enable_mega_shared_fusion)} "
             f"ascend_mxfp8_dense={int(self.enable_mxfp8_dense)} "
             f"ascend_mxfp4_gmm={int(self.enable_mxfp4_gmm)} "
+            f"ascend_ep8_sp_moe={int(self.enable_ep8_sp_moe)}@{self.ep8_sp_moe_min_rows} "
             f"ascend_engram_cpu={int(self.enable_engram_cpu_offload)} "
             f"ascend_aux_aiv={'auto' if self.aux_aiv_cap is None else self.aux_aiv_cap} "
             f"ascend_cube_moe={int(self.enable_cube_moe)} "

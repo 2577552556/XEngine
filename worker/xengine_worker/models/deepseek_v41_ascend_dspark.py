@@ -288,22 +288,84 @@ class DeepSeekV41AscendDSparkDrafter:
         pos_i32 = self.ctx_positions_npu[:n_ctx]
         base_s = self.ctx_swa_slots_npu[:n_ctx]
         kv_2d = runner.kv_arena.view(-1, runner.head_dim)
+        can_triton_ctx_kv = (
+            not runner.ascend_cfg.enable_ascendc_ops
+            and n_ctx <= 256
+            and runner.head_dim in (128, 256, 512)
+            and runner.rope_dim == 64
+        )
+        if can_triton_ctx_kv:
+            from xengine_worker.kernels_ascend.triton_mhc import (
+                is_triton_mhc_available,
+                triton_kv_norm_rope_scatter,
+            )
+
+            can_triton_ctx_kv = is_triton_mhc_available()
+        if (
+            runner.mtp_wkv_fused_bf16 is not None
+            and runner._mtp_kv3_buf is not None
+            and n_ctx <= int(runner._mtp_kv3_buf.shape[0])
+        ):
+            kv3 = runner._mtp_kv3_buf[:n_ctx]
+            ascend_ops.dense_bf16_gemm(mx, runner.mtp_wkv_fused_bf16, out=kv3)
+            for stg_i, stage in enumerate(runner.mtp_layers):
+                kv = runner.kv_buf[:n_ctx]
+                kv.copy_(kv3[:, stg_i * runner.head_dim : (stg_i + 1) * runner.head_dim])
+                layer_base = runner.swa_arena_base[stage.arena_swa_layer_idx]
+                if can_triton_ctx_kv and kv.dtype == torch.bfloat16 and kv.is_contiguous():
+                    triton_kv_norm_rope_scatter(
+                        kv,
+                        stage.kv_norm_weight,
+                        runner.swa_cos_sin_npu,
+                        pos_i32,
+                        base_s,
+                        runner.kv_arena,
+                        arena_base=layer_base,
+                        norm_eps=runner.norm_eps,
+                    )
+                else:
+                    ascend_ops.rmsnorm_bf16(
+                        kv, stage.kv_norm_weight, eps=runner.norm_eps, out=kv
+                    )
+                    ascend_ops.apply_rope_inplace(
+                        kv.unsqueeze(1),
+                        runner.swa_cos_sin_npu,
+                        pos_i32,
+                        rope_dim=runner.rope_dim,
+                        inverse=False,
+                    )
+                    kv_2d.index_copy_(0, (layer_base + base_s).to(torch.int64), kv)
+            return
         for stage in runner.mtp_layers:
             kv = runner.kv_buf[:n_ctx]
             if stage.wkv_bf16.shape[0] == runner.hidden_size:
                 ascend_ops.dense_bf16_gemm(mx, stage.wkv_bf16, out=kv)
             else:
                 ascend_ops.dense_bf16_gemm(mx, stage.wkv_bf16.t(), out=kv)
-            ascend_ops.rmsnorm_bf16(kv, stage.kv_norm_weight, eps=runner.norm_eps, out=kv)
-            ascend_ops.apply_rope_inplace(
-                kv.unsqueeze(1),
-                runner.swa_cos_sin_npu,
-                pos_i32,
-                rope_dim=runner.rope_dim,
-                inverse=False,
-            )
             layer_base = runner.swa_arena_base[stage.arena_swa_layer_idx]
-            kv_2d.index_copy_(0, (layer_base + base_s).to(torch.int64), kv)
+            if can_triton_ctx_kv and kv.dtype == torch.bfloat16 and kv.is_contiguous():
+                triton_kv_norm_rope_scatter(
+                    kv,
+                    stage.kv_norm_weight,
+                    runner.swa_cos_sin_npu,
+                    pos_i32,
+                    base_s,
+                    runner.kv_arena,
+                    arena_base=layer_base,
+                    norm_eps=runner.norm_eps,
+                )
+            else:
+                ascend_ops.rmsnorm_bf16(
+                    kv, stage.kv_norm_weight, eps=runner.norm_eps, out=kv
+                )
+                ascend_ops.apply_rope_inplace(
+                    kv.unsqueeze(1),
+                    runner.swa_cos_sin_npu,
+                    pos_i32,
+                    rope_dim=runner.rope_dim,
+                    inverse=False,
+                )
+                kv_2d.index_copy_(0, (layer_base + base_s).to(torch.int64), kv)
 
     def _run_draft_forward_and_markov(self, b: int, k_override: int | None = None) -> None:
         runner = self.runner
@@ -319,7 +381,17 @@ class DeepSeekV41AscendDSparkDrafter:
         rows_pad = m_chunk * tp_sz
         tok_beg = runner.tp_rank * m_chunk
         tok_end = tok_beg + m_chunk
-        use_sp8 = (
+        use_sp8_ep8 = (
+            runner._ep8_sp_moe_enabled
+            and rows >= runner.ascend_cfg.ep8_sp_moe_min_rows
+            and (rows % tp_sz) == 0
+            and runner._mm_x_pad_buf is not None
+            and runner._mm_out_ag_buf is not None
+            and bool(runner.mtp_layers)
+            and runner.mtp_layers[0].shared_w13_sp_bf16 is not None
+            and runner.mtp_layers[0].shared_w2_sp_bf16 is not None
+        )
+        use_sp8 = use_sp8_ep8 or (
             (runner._mega_moe_enabled or runner._cube_moe_enabled)
             and runner._mega_moe_op is not None
             and runner._dspark_mega_moe_sym_buf is not None
@@ -398,8 +470,13 @@ class DeepSeekV41AscendDSparkDrafter:
             assert (
                 runner._mm_x_pad_buf is not None
                 and runner._mm_out_ag_buf is not None
-                and runner._mega_moe_op is not None
-                and runner._dspark_mega_moe_sym_buf is not None
+                and (
+                    use_sp8_ep8
+                    or (
+                        runner._mega_moe_op is not None
+                        and runner._dspark_mega_moe_sym_buf is not None
+                    )
+                )
             )
             if tok_end <= rows:
                 toks_sp = toks_i64[tok_beg:tok_end]
@@ -592,9 +669,8 @@ class DeepSeekV41AscendDSparkDrafter:
                     qkv_sx_m,
                 )
             elif stage.wq_kv_mxfp8 is not None and stage.wq_kv_mxfp8_sf is not None:
-                qkv_in = runner.qkv_in_buf[:rows]
-                ascend_ops.dense_mxfp8_gemm(
-                    x_norm, stage.wq_kv_mxfp8, stage.wq_kv_mxfp8_sf, out=qkv_in
+                qkv_in = ascend_ops.dense_mxfp8_gemm(
+                    x_norm, stage.wq_kv_mxfp8, stage.wq_kv_mxfp8_sf
                 )
             elif stage.wq_kv_t_bf16 is not None:
                 qkv_in = runner.qkv_in_buf[:rows]
@@ -700,9 +776,8 @@ class DeepSeekV41AscendDSparkDrafter:
                 )
                 q = q_out.view(rows, runner.local_heads, runner.head_dim)
             elif stage.wq_b_mxfp8 is not None and stage.wq_b_mxfp8_sf is not None:
-                q_flat = runner.q_buf[:rows].view(rows, -1)
-                ascend_ops.dense_mxfp8_gemm(
-                    qr, stage.wq_b_mxfp8, stage.wq_b_mxfp8_sf, out=q_flat
+                q_flat = ascend_ops.dense_mxfp8_gemm(
+                    qr, stage.wq_b_mxfp8, stage.wq_b_mxfp8_sf
                 )
                 q = q_flat.view(rows, runner.local_heads, runner.head_dim)
             else:
@@ -933,8 +1008,8 @@ class DeepSeekV41AscendDSparkDrafter:
                 n_og = len(stage.wo_a_mxfp8_groups)
                 if n_og == 1:
                     wg_mx, wg_sf = stage.wo_a_mxfp8_groups[0]
-                    ascend_ops.dense_mxfp8_gemm(
-                        attn_o.view(rows, -1), wg_mx, wg_sf, out=o_lora
+                    o_lora = ascend_ops.dense_mxfp8_gemm(
+                        attn_o.view(rows, -1), wg_mx, wg_sf
                     )
                 else:
                     heads_per_og = runner.local_heads // n_og
@@ -1003,8 +1078,8 @@ class DeepSeekV41AscendDSparkDrafter:
                     ascend_ops.dense_bf16_gemm(o_flat, stage.wo_a_bf16.t(), out=o_lora)
             attn_local = runner.sub_local_buf[:rows]
             if stage.wo_b_mxfp8 is not None and stage.wo_b_mxfp8_sf is not None:
-                ascend_ops.dense_mxfp8_gemm(
-                    o_lora, stage.wo_b_mxfp8, stage.wo_b_mxfp8_sf, out=attn_local
+                attn_local = ascend_ops.dense_mxfp8_gemm(
+                    o_lora, stage.wo_b_mxfp8, stage.wo_b_mxfp8_sf
                 )
             elif stage.wo_b_bf16.shape[1] == runner.hidden_size:
                 ascend_ops.dense_bf16_gemm(o_lora, stage.wo_b_bf16, out=attn_local)
@@ -1013,14 +1088,8 @@ class DeepSeekV41AscendDSparkDrafter:
 
             if use_sp8:
                 assert (
-                    runner._mega_moe_op is not None
-                    and runner._dspark_mega_moe_sym_buf is not None
-                    and runner._mm_x_pad_buf is not None
+                    runner._mm_x_pad_buf is not None
                     and runner._mm_out_ag_buf is not None
-                    and stage.mega_moe_w13_list is not None
-                    and stage.mega_moe_w2_list is not None
-                    and stage.mega_moe_w13_sc_i64_list is not None
-                    and stage.mega_moe_w2_sc_i64_list is not None
                 )
                 if rows_pad > rows:
                     rs_in = runner._mm_x_pad_buf[:rows_pad]
@@ -1036,7 +1105,8 @@ class DeepSeekV41AscendDSparkDrafter:
                 ffn_post_sp = runner.tmp_post_buf[:m_chunk]
                 ffn_comb_sp = runner.tmp_comb_buf[:m_chunk]
                 use_fused_w8a8_m = (
-                    stage.shared_w13_i8 is not None
+                    not use_sp8_ep8
+                    and stage.shared_w13_i8 is not None
                     and stage.shared_w13_i8_scale is not None
                     and stage.shared_w2_i8 is not None
                     and stage.shared_w2_i8_scale is not None
@@ -1058,16 +1128,28 @@ class DeepSeekV41AscendDSparkDrafter:
                     qx_out=qx_sp,
                     sx_out=sx_sp,
                 )
-                if can_aux_overlap_ffn:
+                if use_sp8_ep8:
                     assert (
-                        runner._aux_stream is not None
-                        and runner._aux_ev_start is not None
-                        and runner._aux_ev_done is not None
+                        stage.shared_w13_sp_bf16 is not None
+                        and stage.shared_w2_sp_bf16 is not None
                     )
-                    cur_s = torch.npu.current_stream(runner.device)
-                    runner._aux_ev_start.record(cur_s)
-                    with torch.npu.stream(runner._aux_stream):
-                        runner._aux_stream.wait_event(runner._aux_ev_start)
+                    aux_ffn_d_sp = (
+                        (
+                            h_mid_sp,
+                            stage.hc_ffn_fn_f32,
+                            stage.hc_ffn_scale_f32,
+                            stage.hc_ffn_base_f32,
+                            pm_nxt_sp,
+                            ffn_post_sp,
+                            ffn_comb_sp,
+                            mhc_rstd_sp,
+                            mhc_proj_sp,
+                            stage.hc_ffn_fn_kn_nd,
+                        )
+                        if can_aux_overlap_ffn
+                        else None
+                    )
+                    if not can_aux_overlap_ffn:
                         ascend_ops.mhc_mixes_sinkhorn(
                             h_mid_sp,
                             stage.hc_ffn_fn_f32,
@@ -1082,152 +1164,205 @@ class DeepSeekV41AscendDSparkDrafter:
                             rstd_in=mhc_rstd_sp,
                             proj_out=mhc_proj_sp,
                             hc_fn_kn_nd=stage.hc_ffn_fn_kn_nd,
-                            aiv_max_rows=runner._aux_mhc_aiv_max_rows,
-                            allow_split=runner._aux_mhc_allow_split,
                         )
-                        runner._aux_ev_done.record(runner._aux_stream)
-                else:
-                    ascend_ops.mhc_mixes_sinkhorn(
-                        h_mid_sp,
-                        stage.hc_ffn_fn_f32,
-                        stage.hc_ffn_scale_f32,
-                        stage.hc_ffn_base_f32,
-                        pre_out=pm_nxt_sp,
-                        post_out=ffn_post_sp,
-                        comb_out=ffn_comb_sp,
-                        norm_eps=runner.norm_eps,
-                        hc_eps=runner.hc_eps,
-                        sinkhorn_iters=runner.hc_sinkhorn_iters,
-                        rstd_in=mhc_rstd_sp,
-                        proj_out=mhc_proj_sp,
-                        hc_fn_kn_nd=stage.hc_ffn_fn_kn_nd,
-                    )
-                sh_sp = runner.shared_out_buf[:m_chunk]
-                valid_sp_rows = max(0, min(m_chunk, rows - tok_beg))
-                router_done_m = False
-                if (
-                    use_fused_w8a8_m
-                    and ext_attn is not None
-                    and ext_attn.has_swiglu_quant_router_topk()
-                    and qx_sp is not None
-                    and sx_sp is not None
-                    and stage.shared_w2_i8 is not None
-                    and stage.shared_w2_i8_scale is not None
-                ):
-                    qa_sh = runner._sh_qa_buf[:m_chunk]
-                    sa_sh = runner._sh_sa_buf[:m_chunk]
-                    topk_w_s = runner._dspark_sh_topk_w_buf[:m_chunk]
-                    topk_ids_s = runner._dspark_sh_topk_ids_buf[:m_chunk]
-                    assert (
-                        stage.shared_w13_i8 is not None
-                        and stage.shared_w13_i8_scale is not None
-                    )
-                    sh_gu = ascend_ops.dense_w8a8_gemm(
-                        qx_sp,
-                        stage.shared_w13_i8,
-                        stage.shared_w13_i8_scale,
-                        sx_sp,
-                    )
-                    r_logits = ascend_ops.dense_bf16_gemm(x_norm_sp, stage.gate_weight_f32)
-                    ext_attn.swiglu_quant_router_topk(
-                        sh_gu,
-                        qa_sh,
-                        sa_sh,
-                        inter_dim=runner.moe_inter_size,
-                        swiglu_limit=runner.swiglu_limit,
-                        logits=r_logits,
-                        bias=stage.gate_bias_f32,
-                        topk_w=topk_w_s,
-                        topk_ids=topk_ids_s,
-                        logits_col_off=0,
-                        num_experts=runner.dspark_n_experts,
+                    moe_slice, sh_sp = runner._run_sp8_ep8_moe_block(
+                        x_norm_sp,
+                        m_chunk=m_chunk,
+                        moe_backend=moe_backend,
+                        gate_weight_f32=stage.gate_weight_f32,
+                        gate_bias_f32=stage.gate_bias_f32,
+                        gate_bias_vl_f32=None,
+                        shared_w13_sp_bf16=stage.shared_w13_sp_bf16,
+                        shared_w2_sp_bf16=stage.shared_w2_sp_bf16,
+                        experts_w13_mxfp4_nz=stage.experts_w13_mxfp4_nz,
+                        experts_w13_mxfp4_sf=stage.experts_w13_mxfp4_sf,
+                        experts_w2_mxfp4_nz=stage.experts_w2_mxfp4_nz,
+                        experts_w2_mxfp4_sf=stage.experts_w2_mxfp4_sf,
                         top_k=stage.top_k,
-                        valid_rows=valid_sp_rows,
-                        route_scale=runner.routed_scaling_factor,
+                        expert_start_id=runner.dspark_expert_start_id,
+                        expert_end_id=runner.dspark_expert_end_id,
+                        sh_buf=runner.shared_out_buf,
+                        aux_ffn_sinkhorn=aux_ffn_d_sp,
                     )
-                    sh_sp = ascend_ops.dense_w8a8_gemm(
-                        qa_sh,
-                        stage.shared_w2_i8,
-                        stage.shared_w2_i8_scale,
-                        sa_sh,
-                    )
-                    router_done_m = True
-                elif stage.shared_w13_bf16.numel() > 0:
-                    sh_gu = (
-                        ascend_ops.dense_bf16_gemm(x_norm_sp, stage.shared_w13_bf16)
-                        if stage.shared_w13_bf16.shape[0] == runner.hidden_size
-                        else ascend_ops.dense_bf16_gemm(x_norm_sp, stage.shared_w13_bf16.t())
-                    )
-                    sh_act = ascend_ops.dsv41_swiglu_limited(
-                        sh_gu, swiglu_limit=runner.swiglu_limit
-                    )
-                    if stage.shared_w2_bf16.shape[1] == runner.hidden_size:
-                        ascend_ops.dense_bf16_gemm(sh_act, stage.shared_w2_bf16, out=sh_sp)
-                    else:
-                        ascend_ops.dense_bf16_gemm(sh_act, stage.shared_w2_bf16.t(), out=sh_sp)
                 else:
                     assert (
-                        stage.shared_w13_i8 is not None
-                        and stage.shared_w13_i8_scale is not None
+                        runner._mega_moe_op is not None
+                        and runner._dspark_mega_moe_sym_buf is not None
+                        and stage.mega_moe_w13_list is not None
+                        and stage.mega_moe_w2_list is not None
+                        and stage.mega_moe_w13_sc_i64_list is not None
+                        and stage.mega_moe_w2_sc_i64_list is not None
+                    )
+                    if can_aux_overlap_ffn:
+                        assert (
+                            runner._aux_stream is not None
+                            and runner._aux_ev_start is not None
+                            and runner._aux_ev_done is not None
+                        )
+                        cur_s = torch.npu.current_stream(runner.device)
+                        runner._aux_ev_start.record(cur_s)
+                        with torch.npu.stream(runner._aux_stream):
+                            runner._aux_stream.wait_event(runner._aux_ev_start)
+                            ascend_ops.mhc_mixes_sinkhorn(
+                                h_mid_sp,
+                                stage.hc_ffn_fn_f32,
+                                stage.hc_ffn_scale_f32,
+                                stage.hc_ffn_base_f32,
+                                pre_out=pm_nxt_sp,
+                                post_out=ffn_post_sp,
+                                comb_out=ffn_comb_sp,
+                                norm_eps=runner.norm_eps,
+                                hc_eps=runner.hc_eps,
+                                sinkhorn_iters=runner.hc_sinkhorn_iters,
+                                rstd_in=mhc_rstd_sp,
+                                proj_out=mhc_proj_sp,
+                                hc_fn_kn_nd=stage.hc_ffn_fn_kn_nd,
+                                aiv_max_rows=runner._aux_mhc_aiv_max_rows,
+                                allow_split=runner._aux_mhc_allow_split,
+                            )
+                            runner._aux_ev_done.record(runner._aux_stream)
+                    else:
+                        ascend_ops.mhc_mixes_sinkhorn(
+                            h_mid_sp,
+                            stage.hc_ffn_fn_f32,
+                            stage.hc_ffn_scale_f32,
+                            stage.hc_ffn_base_f32,
+                            pre_out=pm_nxt_sp,
+                            post_out=ffn_post_sp,
+                            comb_out=ffn_comb_sp,
+                            norm_eps=runner.norm_eps,
+                            hc_eps=runner.hc_eps,
+                            sinkhorn_iters=runner.hc_sinkhorn_iters,
+                            rstd_in=mhc_rstd_sp,
+                            proj_out=mhc_proj_sp,
+                            hc_fn_kn_nd=stage.hc_ffn_fn_kn_nd,
+                        )
+                    sh_sp = runner.shared_out_buf[:m_chunk]
+                    valid_sp_rows = max(0, min(m_chunk, rows - tok_beg))
+                    router_done_m = False
+                    if (
+                        use_fused_w8a8_m
+                        and ext_attn is not None
+                        and ext_attn.has_swiglu_quant_router_topk()
+                        and qx_sp is not None
+                        and sx_sp is not None
                         and stage.shared_w2_i8 is not None
                         and stage.shared_w2_i8_scale is not None
+                    ):
+                        qa_sh = runner._sh_qa_buf[:m_chunk]
+                        sa_sh = runner._sh_sa_buf[:m_chunk]
+                        topk_w_s = runner._dspark_sh_topk_w_buf[:m_chunk]
+                        topk_ids_s = runner._dspark_sh_topk_ids_buf[:m_chunk]
+                        assert (
+                            stage.shared_w13_i8 is not None
+                            and stage.shared_w13_i8_scale is not None
+                        )
+                        sh_gu = ascend_ops.dense_w8a8_gemm(
+                            qx_sp,
+                            stage.shared_w13_i8,
+                            stage.shared_w13_i8_scale,
+                            sx_sp,
+                        )
+                        r_logits = ascend_ops.dense_bf16_gemm(x_norm_sp, stage.gate_weight_f32)
+                        ext_attn.swiglu_quant_router_topk(
+                            sh_gu,
+                            qa_sh,
+                            sa_sh,
+                            inter_dim=runner.moe_inter_size,
+                            swiglu_limit=runner.swiglu_limit,
+                            logits=r_logits,
+                            bias=stage.gate_bias_f32,
+                            topk_w=topk_w_s,
+                            topk_ids=topk_ids_s,
+                            logits_col_off=0,
+                            num_experts=runner.dspark_n_experts,
+                            top_k=stage.top_k,
+                            valid_rows=valid_sp_rows,
+                            route_scale=runner.routed_scaling_factor,
+                        )
+                        sh_sp = ascend_ops.dense_w8a8_gemm(
+                            qa_sh,
+                            stage.shared_w2_i8,
+                            stage.shared_w2_i8_scale,
+                            sa_sh,
+                        )
+                        router_done_m = True
+                    elif stage.shared_w13_bf16.numel() > 0:
+                        sh_gu = (
+                            ascend_ops.dense_bf16_gemm(x_norm_sp, stage.shared_w13_bf16)
+                            if stage.shared_w13_bf16.shape[0] == runner.hidden_size
+                            else ascend_ops.dense_bf16_gemm(x_norm_sp, stage.shared_w13_bf16.t())
+                        )
+                        sh_act = ascend_ops.dsv41_swiglu_limited(
+                            sh_gu, swiglu_limit=runner.swiglu_limit
+                        )
+                        if stage.shared_w2_bf16.shape[1] == runner.hidden_size:
+                            ascend_ops.dense_bf16_gemm(sh_act, stage.shared_w2_bf16, out=sh_sp)
+                        else:
+                            ascend_ops.dense_bf16_gemm(sh_act, stage.shared_w2_bf16.t(), out=sh_sp)
+                    else:
+                        assert (
+                            stage.shared_w13_i8 is not None
+                            and stage.shared_w13_i8_scale is not None
+                            and stage.shared_w2_i8 is not None
+                            and stage.shared_w2_i8_scale is not None
+                        )
+                        qx_sh, sx_sh = ascend_ops.dense_dynamic_quant_i8(x_norm_sp)
+                        sh_gu = ascend_ops.dense_w8a8_gemm(
+                            qx_sh,
+                            stage.shared_w13_i8,
+                            stage.shared_w13_i8_scale,
+                            sx_sh,
+                        )
+                        sh_act = ascend_ops.dsv41_swiglu_limited(
+                            sh_gu, swiglu_limit=runner.swiglu_limit
+                        )
+                        qa_sh, sa_sh = ascend_ops.dense_dynamic_quant_i8(sh_act)
+                        sh_sp = ascend_ops.dense_w8a8_gemm(
+                            qa_sh,
+                            stage.shared_w2_i8,
+                            stage.shared_w2_i8_scale,
+                            sa_sh,
+                        )
+                    if not router_done_m:
+                        topk_w_s, topk_ids_s = ascend_ops.dsv41_router_topk(
+                            x_norm_sp,
+                            stage.gate_weight_f32,
+                            stage.gate_bias_f32,
+                            top_k=stage.top_k,
+                            route_scale=runner.routed_scaling_factor,
+                        )
+                        if tok_beg >= rows:
+                            topk_w_s = torch.zeros_like(topk_w_s)
+                        elif tok_end > rows:
+                            topk_w_s = topk_w_s.clone()
+                            topk_w_s[rows - tok_beg :].zero_()
+                    if can_aux_overlap_ffn:
+                        assert runner._aux_ev_done is not None
+                        torch.npu.current_stream(runner.device).wait_event(runner._aux_ev_done)
+                    wt_mm = (
+                        296
+                        if runner._mega_mxfp4_enabled
+                        else (None if stage.mega_moe_b13_list is not None else 258)
                     )
-                    qx_sh, sx_sh = ascend_ops.dense_dynamic_quant_i8(x_norm_sp)
-                    sh_gu = ascend_ops.dense_w8a8_gemm(
-                        qx_sh,
-                        stage.shared_w13_i8,
-                        stage.shared_w13_i8_scale,
-                        sx_sh,
-                    )
-                    sh_act = ascend_ops.dsv41_swiglu_limited(
-                        sh_gu, swiglu_limit=runner.swiglu_limit
-                    )
-                    qa_sh, sa_sh = ascend_ops.dense_dynamic_quant_i8(sh_act)
-                    sh_sp = ascend_ops.dense_w8a8_gemm(
-                        qa_sh,
-                        stage.shared_w2_i8,
-                        stage.shared_w2_i8_scale,
-                        sa_sh,
-                    )
-                if not router_done_m:
-                    topk_w_s, topk_ids_s = ascend_ops.dsv41_router_topk(
+                    mm_active_mask = None if runner._mega_mxfp4_enabled else sp_active_mask_i8
+                    moe_slice, _ = runner._mega_moe_op(
                         x_norm_sp,
-                        stage.gate_weight_f32,
-                        stage.gate_bias_f32,
-                        top_k=stage.top_k,
-                        route_scale=runner.routed_scaling_factor,
+                        topk_ids_s,
+                        topk_w_s,
+                        stage.mega_moe_w13_list,
+                        stage.mega_moe_w2_list,
+                        runner._dspark_mega_moe_sym_buf,
+                        l1_weights_sf=stage.mega_moe_w13_sc_i64_list,
+                        l2_weights_sf=stage.mega_moe_w2_sc_i64_list,
+                        l1_bias=stage.mega_moe_b13_list,
+                        l2_bias=stage.mega_moe_b2_list,
+                        x_active_mask=mm_active_mask,
+                        weight1_type=wt_mm,
+                        weight2_type=wt_mm,
+                        activation="swiglu",
+                        activation_clamp=runner.swiglu_limit,
                     )
-                    if tok_beg >= rows:
-                        topk_w_s = torch.zeros_like(topk_w_s)
-                    elif tok_end > rows:
-                        topk_w_s = topk_w_s.clone()
-                        topk_w_s[rows - tok_beg :].zero_()
-                if can_aux_overlap_ffn:
-                    assert runner._aux_ev_done is not None
-                    torch.npu.current_stream(runner.device).wait_event(runner._aux_ev_done)
-                wt_mm = (
-                    296
-                    if runner._mega_mxfp4_enabled
-                    else (None if stage.mega_moe_b13_list is not None else 258)
-                )
-                mm_active_mask = None if runner._mega_mxfp4_enabled else sp_active_mask_i8
-                moe_slice, _ = runner._mega_moe_op(
-                    x_norm_sp,
-                    topk_ids_s,
-                    topk_w_s,
-                    stage.mega_moe_w13_list,
-                    stage.mega_moe_w2_list,
-                    runner._dspark_mega_moe_sym_buf,
-                    l1_weights_sf=stage.mega_moe_w13_sc_i64_list,
-                    l2_weights_sf=stage.mega_moe_w2_sc_i64_list,
-                    l1_bias=stage.mega_moe_b13_list,
-                    l2_bias=stage.mega_moe_b2_list,
-                    x_active_mask=mm_active_mask,
-                    weight1_type=wt_mm,
-                    weight2_type=wt_mm,
-                    activation="swiglu",
-                    activation_clamp=runner.swiglu_limit,
-                )
                 if stage_idx + 1 < n_mtp:
                     nxt_stage = runner.mtp_layers[stage_idx + 1]
                     nxt_use_wq_kv_i8 = bool(
