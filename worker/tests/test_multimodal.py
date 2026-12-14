@@ -299,6 +299,7 @@ def test_all_multimodal_capable_runners_define_encode_multimodal() -> None:
     models_dir = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
     runner_files = {
         "DeepSeekV41SailStepRunner": models_dir / "deepseek_v41_sail.py",
+        "Qwen35DenseSailStepRunner": models_dir / "qwen35_dense_sail.py",
         "Qwen4ExpSailStepRunner": models_dir / "qwen4_exp_sail.py",
         "DeepSeekV41Sm120StepRunner": models_dir / "deepseek_v41_sm120.py",
         "Qwen4StepRunner": models_dir / "qwen4_sm120.py",
