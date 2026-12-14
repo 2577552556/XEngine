@@ -1259,9 +1259,7 @@ fn speculative_cli_validation_rejects_mismatched_knobs() {
     assert_eq!(dspark.speculative.num_speculative_tokens, 5);
     assert_eq!(dspark.speculative.effective_num_tokens(1), 5);
     assert_eq!(dspark.speculative.effective_num_tokens(12), 5);
-    let is_ascend_env = std::env::var("XENGINE_BACKEND")
-        .ok()
-        .is_some_and(|b| matches!(b.trim().to_ascii_lowercase().as_str(), "ascend" | "npu"));
+    let is_ascend_env = xe_scheduler::is_effective_ascend_backend_from_env();
     assert_eq!(
         dspark.speculative.effective_num_tokens(64),
         if is_ascend_env { 5 } else { 0 }

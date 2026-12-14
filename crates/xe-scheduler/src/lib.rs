@@ -93,6 +93,111 @@ pub fn compute_ced_decoder_rows(
     }
 }
 
+pub fn host_has_ascend_npu() -> bool {
+    std::path::Path::new("/dev/davinci_manager").exists()
+        || std::path::Path::new("/dev/davinci0").exists()
+}
+
+pub fn host_has_ascend_950_npu() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let vendor_ok = std::fs::read_to_string(dir.join("vendor"))
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("0x19e5"));
+        if !vendor_ok {
+            continue;
+        }
+        let device_ok = std::fs::read_to_string(dir.join("device"))
+            .is_ok_and(|d| d.trim().eq_ignore_ascii_case("0xd806"));
+        if device_ok {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn resolve_runtime_backend(env_backend: Option<&str>, has_ascend_npu: bool) -> Option<String> {
+    match env_backend.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if !v.eq_ignore_ascii_case("auto") => Some(v.to_owned()),
+        other => {
+            if has_ascend_npu {
+                Some("ascend".to_owned())
+            } else {
+                other.map(str::to_owned)
+            }
+        }
+    }
+}
+
+pub fn is_ascend_backend_name(backend: Option<&str>) -> bool {
+    backend
+        .map(str::trim)
+        .is_some_and(|b| b.eq_ignore_ascii_case("ascend") || b.eq_ignore_ascii_case("npu"))
+}
+
+pub fn is_effective_ascend_backend_from_env() -> bool {
+    let resolved = resolve_runtime_backend(
+        std::env::var("XENGINE_BACKEND").ok().as_deref(),
+        host_has_ascend_npu(),
+    );
+    is_ascend_backend_name(resolved.as_deref())
+}
+
+pub fn parse_ascend_dp_env_vars(
+    raw_dp_attn: Option<&str>,
+    raw_dp_size: Option<&str>,
+) -> (bool, usize) {
+    let enable_dp_attn = raw_dp_attn
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .is_none_or(|v| {
+            !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        });
+    let requested_dp = raw_dp_size
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    (enable_dp_attn, requested_dp)
+}
+
+pub fn parse_ascend_dp_env_from_process() -> (bool, usize) {
+    let dp_attn = std::env::var("XENGINE_ASCEND_DP_ATTN").ok();
+    let dp_size = std::env::var("XENGINE_ASCEND_DP_SIZE").ok();
+    parse_ascend_dp_env_vars(dp_attn.as_deref(), dp_size.as_deref())
+}
+
+/// Mirror Python `ascend_config.resolve_ascend_dp_size` so scheduler per-DP step budgets
+/// match the worker's actual `dp_size` (`DP=2 x TP=4` on 8-NPU Ascend 950PR, `DP=1` on 8-NPU 910C).
+pub fn resolve_ascend_attention_dp_width(
+    requested_dp: usize,
+    world_size: u32,
+    enable_dp_attn: bool,
+    is_ascend_950: bool,
+) -> usize {
+    if !enable_dp_attn || requested_dp == 1 {
+        return 1;
+    }
+    if world_size == 16 {
+        return if requested_dp == 4 { 4 } else { 2 };
+    }
+    if world_size == 8 {
+        if requested_dp == 2 || (requested_dp == 0 && is_ascend_950) {
+            return 2;
+        }
+        return 1;
+    }
+    1
+}
+
+pub fn default_step_tokens_for_dp(max_prefill_chunk: usize, attention_dp_width: usize) -> u32 {
+    let per_dp_default_step = 4096u32.max(max_prefill_chunk.min(u32::MAX as usize) as u32);
+    per_dp_default_step.saturating_mul(attention_dp_width as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +218,25 @@ mod tests {
         assert_eq!(select_graph_bucket(48, &ladder), 48);
         assert_eq!(select_graph_bucket(49, &ladder), 96);
         assert_eq!(select_graph_bucket(512, &ladder), 0);
+    }
+
+    #[test]
+    fn ascend_backend_and_dp_step_budget_helpers_are_consistent() {
+        assert_eq!(
+            resolve_runtime_backend(None, true).as_deref(),
+            Some("ascend")
+        );
+        assert_eq!(
+            resolve_runtime_backend(Some("auto"), true).as_deref(),
+            Some("ascend")
+        );
+        assert!(is_ascend_backend_name(Some("ascend")));
+        assert!(is_ascend_backend_name(Some("NPU")));
+        assert!(!is_ascend_backend_name(Some("cuda")));
+        assert_eq!(parse_ascend_dp_env_vars(None, None), (true, 0));
+        assert_eq!(parse_ascend_dp_env_vars(Some("OFF"), Some("2")), (false, 2));
+        assert_eq!(resolve_ascend_attention_dp_width(0, 8, true, true), 2);
+        assert_eq!(default_step_tokens_for_dp(2048, 1), 4096);
+        assert_eq!(default_step_tokens_for_dp(2048, 2), 8192);
     }
 }
