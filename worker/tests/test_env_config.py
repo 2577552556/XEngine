@@ -191,8 +191,7 @@ def test_worker_runtime_config_sail_policy_and_env_precedence(tmp_path) -> None:
     assert (
         "sail=sail(ar=24x128,os=131072,pccl=67108864,moe_gemv<=64@256,"
         "bm=32w4:dequant_acblas,attn=hggc_tp8,mhc=1r16,"
-        "qkv=fused_qkv_epilogue,ei=fused_hggc,head=bf16)"
-        in cfg.format_log_line()
+        "qkv=fused_qkv_epilogue,ei=fused_hggc,head=bf16)" in cfg.format_log_line()
     )
     assert "sail_v4=(fmp=0,rtr=fp32,mhc_bk=legacy_2pass)" in cfg.format_log_line()
     assert "sail_v5=(lcg=0,ar_algo=flat)" in cfg.format_log_line()
@@ -228,9 +227,7 @@ def test_worker_runtime_config_sail_policy_and_env_precedence(tmp_path) -> None:
         ({"XENGINE_EP_ACTIVE_EXTRA_REPLICAS": "-1"}, "XENGINE_EP_ACTIVE_EXTRA_REPLICAS"),
     ],
 )
-def test_worker_runtime_config_rejects_invalid_values(
-    env: dict[str, str], match: str
-) -> None:
+def test_worker_runtime_config_rejects_invalid_values(env: dict[str, str], match: str) -> None:
     with pytest.raises(ValueError, match=match):
         WorkerRuntimeConfig.from_env(env)
 
@@ -333,11 +330,7 @@ def test_sail_cuda_kernel_sources_assemble_cleanly() -> None:
     from pathlib import Path
 
     kernels_dir = (
-        Path(__file__).resolve().parents[1]
-        / "xengine_worker"
-        / "kernels_sail"
-        / "csrc"
-        / "kernels"
+        Path(__file__).resolve().parents[1] / "xengine_worker" / "kernels_sail" / "csrc" / "kernels"
     )
     expected_files = (
         "00_common.cuh",
@@ -507,6 +500,7 @@ def test_ascend_runtime_config_roundtrip_all_fields() -> None:
         "XENGINE_ASCEND_NO_ACLNN": "1",
         "XENGINE_ASCEND_AOT_OPS_LIB": "/opt/xengine/libxengine_ascend_ops.so",
         "XENGINE_ASCEND_P2P_BOOTSTRAP": "file",
+        "XENGINE_SCHEDULER_ATTENTION_DP_WIDTH": "2",
     }
     defaults = AscendRuntimeConfig()
     direct = AscendRuntimeConfig.from_env(non_default_env)
@@ -673,6 +667,3 @@ def test_disable_vision_env_flag_parsing() -> None:
     assert WorkerRuntimeConfig.from_env({"XENGINE_DISABLE_VISION": "true"}).disable_vision is True
     assert WorkerRuntimeConfig.from_env({"XENGINE_DISABLE_VISION": "0"}).disable_vision is False
     assert WorkerRuntimeConfig.from_env({"XENGINE_DISABLE_VISION": "off"}).disable_vision is False
-
-
-

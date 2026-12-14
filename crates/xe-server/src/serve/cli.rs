@@ -1275,6 +1275,7 @@ impl ServeArgs {
                 ep_placement_scope: self.ep_placement_scope.clone(),
                 ep_active_extra_replicas: self.ep_active_extra_replicas,
                 shared_l2: self.shared_l2.clone(),
+                attention_dp_width: self.attention_dp_width,
                 cancel_flag,
             },
             ready_timeout: self.ready_timeout,
@@ -1356,7 +1357,7 @@ pub(super) fn host_has_ascend_npu() -> bool {
     Path::new("/dev/davinci_manager").exists() || Path::new("/dev/davinci0").exists()
 }
 
-pub(super) fn host_has_ascend_950_npu() -> bool {
+pub(crate) fn host_has_ascend_950_npu() -> bool {
     let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") else {
         return false;
     };

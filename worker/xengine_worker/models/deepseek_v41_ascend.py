@@ -502,6 +502,14 @@ class DeepSeekV41AscendStepRunner:
         )
         self.max_graph_bucket = min(self.max_seqs, int(bridge.superblock.max_decode_graph_seqs))
         self._local_max_r: int = ((max(raw_local_step, self.max_graph_bucket, 128) + 15) // 16) * 16
+        expected_dp = self.ascend_cfg.scheduler_attention_dp_width
+        if expected_dp > 0:
+            actual_dp = self.dp_size if self.use_dp_attn else 1
+            if actual_dp != expected_dp:
+                raise RuntimeError(
+                    f"Scheduler/worker DP topology mismatch: scheduler attention_dp_width={expected_dp} "
+                    f"!= worker effective dp_size={actual_dp} (use_dp_attn={self.use_dp_attn})"
+                )
         self.num_kv_pages = int(num_kv_pages)
         self.max_model_len = min(
             int(self.runtime_config.max_model_len),
@@ -924,7 +932,8 @@ class DeepSeekV41AscendStepRunner:
             )
             max_sp_top_k = max(
                 self.num_experts_per_tok,
-                getattr(self, "mtp_num_experts_per_tok", self.num_experts_per_tok),
+                self.dspark_top_k,
+                *(m.top_k for m in self.mtp_layers),
             )
             sp_packed_cols = mxfp8_router_packed_bytes(self.hidden_size, max_sp_top_k)
             self._ep8_sp_packed_dp2_buf = torch.zeros(
@@ -3935,7 +3944,7 @@ class DeepSeekV41AscendStepRunner:
         self._captured_buckets: tuple[int, ...] = ()
         self._captured_verify_buckets: tuple[int, ...] = ()
 
-        # Stochastic sampling staging buffers
+        # Stochastic sampling & repetition-penalty staging buffers
         self._temp_cpu = torch.zeros(max_r, dtype=torch.float32, pin_memory=True)
         self._top_p_cpu = torch.ones(max_r, dtype=torch.float32, pin_memory=True)
         self._top_k_cpu = torch.zeros(max_r, dtype=torch.int32, pin_memory=True)
@@ -3948,6 +3957,18 @@ class DeepSeekV41AscendStepRunner:
         self._top_p_np = self._top_p_cpu.numpy()
         self._top_k_np = self._top_k_cpu.numpy()
         self._seed_np = self._seed_cpu.numpy()
+        self._pen_slots_cpu = torch.zeros(max_r, dtype=torch.int64, pin_memory=True)
+        self._pen_pres_cpu = torch.zeros(max_r, dtype=torch.float32, pin_memory=True)
+        self._pen_freq_cpu = torch.zeros(max_r, dtype=torch.float32, pin_memory=True)
+        self._pen_reset_cpu = torch.zeros(max_r, dtype=torch.uint8, pin_memory=True)
+        self._pen_slots_npu = torch.zeros(max_r, dtype=torch.int64, device=self.device)
+        self._pen_pres_npu = torch.zeros(max_r, dtype=torch.float32, device=self.device)
+        self._pen_freq_npu = torch.zeros(max_r, dtype=torch.float32, device=self.device)
+        self._pen_reset_npu = torch.zeros(max_r, dtype=torch.uint8, device=self.device)
+        self._pen_slots_np = self._pen_slots_cpu.numpy()
+        self._pen_pres_np = self._pen_pres_cpu.numpy()
+        self._pen_freq_np = self._pen_freq_cpu.numpy()
+        self._pen_reset_np = self._pen_reset_cpu.numpy()
 
         # Double-buffered pinned CPU staging buffers for async non_blocking=True H2D copies.
         # Prevents use-after-free when depth-1 runahead queues step t+1 H2D DMA behind
@@ -5049,10 +5070,12 @@ class DeepSeekV41AscendStepRunner:
             p_b = p_2d[:, 0]
             s_ids = self.row_seq_ids_npu[row_beg:r_end:w_s]
             s_win_p = p_b[:, None] - 127 + self._w_offs_ext[:w_ext][None, :]
-            s_val_win = s_win_p >= 0
             s_safe_wp = s_win_p.clamp(min=0)
+            s_bt_cols = max(1, int(self.swa_bt_npu.shape[1]))
+            s_col_i64 = (s_safe_wp // 128).to(torch.int64)
+            s_val_win = (s_win_p >= 0) & (s_col_i64 < s_bt_cols)
             s_phys = ascend_ops.gather_bt_2d(
-                self.swa_bt_npu, s_ids[:, None], (s_safe_wp // 128).to(torch.int64)
+                self.swa_bt_npu, s_ids[:, None], s_col_i64.clamp(max=s_bt_cols - 1)
             )
             s_val_swa = s_val_win & (s_phys > 0)
             s_base = (s_phys * 128 + (s_safe_wp % 128)).to(torch.int32)
@@ -5109,11 +5132,13 @@ class DeepSeekV41AscendStepRunner:
             seq_swa_valid_3d = None
         if not use_seq_shared and not use_mixed_shared:
             win_p = pos_i32[:, None] - 127 + self._w_offs_128[None, :]
-            valid_win = win_p >= 0
             safe_wp = win_p.clamp(min=0)
+            bt_cols = max(1, int(self.swa_bt_npu.shape[1]))
+            col_i64 = (safe_wp // 128).to(torch.int64)
+            valid_win = (win_p >= 0) & (col_i64 < bt_cols)
             seq_ids_2d = self.row_seq_ids_npu[:rows, None]
             phys_swa_p = ascend_ops.gather_bt_2d(
-                self.swa_bt_npu, seq_ids_2d, (safe_wp // 128).to(torch.int64)
+                self.swa_bt_npu, seq_ids_2d, col_i64.clamp(max=bt_cols - 1)
             )
             valid_swa = valid_win & (phys_swa_p > 0)
             base_swa_win_slots = (phys_swa_p * 128 + (safe_wp % 128)).to(torch.int32)
@@ -5158,10 +5183,12 @@ class DeepSeekV41AscendStepRunner:
                 swa_lo = max(0, p_beg - 127)
                 k_pos_t = torch.arange(swa_lo, p_end + 1, dtype=torch.int32, device=self.device)
                 q_pos_t = torch.arange(p_beg, p_end + 1, dtype=torch.int32, device=self.device)
+                bt_cols_pf = max(1, int(self.swa_bt_npu.shape[1]))
+                k_col_i64 = (k_pos_t // 128).to(torch.int64)
                 phys_p = ascend_ops.gather_bt_2d(
-                    self.swa_bt_npu, s_i, (k_pos_t // 128).to(torch.int64)
+                    self.swa_bt_npu, s_i, k_col_i64.clamp(max=bt_cols_pf - 1)
                 )
-                swa_valid_1d = phys_p > 0
+                swa_valid_1d = (k_col_i64 < bt_cols_pf) & (phys_p > 0)
                 swa_base_1d = (phys_p * 128 + (k_pos_t % 128)).to(torch.int32)
                 band_2d = (k_pos_t[None, :] <= q_pos_t[:, None]) & (
                     k_pos_t[None, :] > (q_pos_t[:, None] - 128)
@@ -6784,11 +6811,13 @@ class DeepSeekV41AscendStepRunner:
                     live_mixed_mla_keys[0] = None
                 if valid_swa is None or base_swa_win_slots is None:
                     win_p = pos_i32[:, None] - 127 + self._w_offs_128[None, :]
-                    valid_win = win_p >= 0
                     safe_wp = win_p.clamp(min=0)
+                    bt_cols_fb = max(1, int(self.swa_bt_npu.shape[1]))
+                    col_fb_i64 = (safe_wp // 128).to(torch.int64)
+                    valid_win = (win_p >= 0) & (col_fb_i64 < bt_cols_fb)
                     seq_ids_2d = self.row_seq_ids_npu[:rows, None]
                     phys_swa_p = ascend_ops.gather_bt_2d(
-                        self.swa_bt_npu, seq_ids_2d, (safe_wp // 128).to(torch.int64)
+                        self.swa_bt_npu, seq_ids_2d, col_fb_i64.clamp(max=bt_cols_fb - 1)
                     )
                     valid_swa = valid_win & (phys_swa_p > 0)
                     base_swa_win_slots = (phys_swa_p * 128 + (safe_wp % 128)).to(torch.int32)
@@ -6838,6 +6867,15 @@ class DeepSeekV41AscendStepRunner:
                         attn_topk_arg = self.swa_topk_buf[:rows]
                     swa_base_arg = None
 
+                fp8_sfa_blks_hint = (
+                    max(
+                        1,
+                        eff_num_seqs
+                        * (((max_seq_len_bound // max(lw.compress_ratio, 1)) + 63) // 64 + 4),
+                    )
+                    if self.kv_arena_scale is not None
+                    else None
+                )
                 res_mla = ascend_ops.sparse_mla_forward(
                     q,
                     self.kv_arena,
@@ -6863,6 +6901,7 @@ class DeepSeekV41AscendStepRunner:
                     fuse_q_rope=defer_q_rope,
                     all_topk_valid=_all_topk_valid_prefill,
                     kv_arena_scale=self.kv_arena_scale,
+                    max_active_blocks_hint=fp8_sfa_blks_hint,
                 )
                 if isinstance(res_mla, tuple):
                     inv_rope_done = res_mla[1]
@@ -7885,6 +7924,131 @@ class DeepSeekV41AscendStepRunner:
                                     kv_2d.index_copy_(0, mtp_slots_i64, mkv)
         return final_h
 
+    def _gather_tp_logits_for_sampler(self, local_logits: torch.Tensor) -> torch.Tensor:
+        if self.tp_size <= 1:
+            return local_logits
+        num_rows, local_v = local_logits.shape
+        gathered = torch.empty(
+            (self.tp_size, num_rows, local_v),
+            dtype=local_logits.dtype,
+            device=local_logits.device,
+        )
+        self.tp_comm.all_gather_bf16(
+            local_logits.contiguous(),
+            output=gathered.view(self.tp_size * num_rows, local_v),
+        )
+        return gathered.permute(1, 0, 2).reshape(num_rows, self.tp_size * local_v)
+
+    def _sample_dp2_stochastic_post_logits(
+        self,
+        *,
+        plan: StepPlanView,
+        logits: torch.Tensor,
+        num_sample: int,
+        local_num_sample: int,
+        dp_stride: int,
+        parity: int,
+        loc_sample_plan_idxs: list[int],
+        loc_sample_slots_list: list[int],
+        use_penalty: bool,
+        use_logit_mask: bool,
+    ) -> None:
+        ag_rows = max(local_num_sample, 1)
+        gathered_full = self._gather_tp_logits_for_sampler(logits[:ag_rows])
+        if local_num_sample > 0:
+            from xengine_worker.sampler import sample_tp8_logits
+
+            p_idxs = np.asarray(loc_sample_plan_idxs, dtype=np.intp)
+            self._temp_np[:local_num_sample] = plan.temperatures(num_sample)[p_idxs]
+            self._top_p_np[:local_num_sample] = plan.top_p(num_sample)[p_idxs]
+            self._top_k_np[:local_num_sample] = plan.top_k(num_sample)[p_idxs]
+            self._seed_np[:local_num_sample] = plan.rng_seeds(num_sample).view(np.int64)[p_idxs]
+            self._temp_npu[:local_num_sample].copy_(
+                self._temp_cpu[:local_num_sample], non_blocking=True
+            )
+            self._top_p_npu[:local_num_sample].copy_(
+                self._top_p_cpu[:local_num_sample], non_blocking=True
+            )
+            self._top_k_npu[:local_num_sample].copy_(
+                self._top_k_cpu[:local_num_sample], non_blocking=True
+            )
+            self._seed_npu[:local_num_sample].copy_(
+                self._seed_cpu[:local_num_sample], non_blocking=True
+            )
+
+            active_pen_state: SlotPenaltyState | None = None
+            slots_t: torch.Tensor | None = None
+            reset_t: torch.Tensor | None = None
+            pres_t: torch.Tensor | None = None
+            freq_t: torch.Tensor | None = None
+            if use_penalty:
+                if self._penalty_state is None:
+                    self._penalty_state = SlotPenaltyState(self.max_seqs + 1, device=self.device)
+                active_pen_state = self._penalty_state
+                self._pen_pres_np[:local_num_sample] = plan.presence_penalties(num_sample)[p_idxs]
+                self._pen_freq_np[:local_num_sample] = plan.frequency_penalties(num_sample)[p_idxs]
+                self._pen_reset_np[:local_num_sample] = plan.penalty_reset_mask(num_sample)[p_idxs]
+                self._pen_slots_np[:local_num_sample] = np.asarray(
+                    loc_sample_slots_list, dtype=np.int64
+                )
+                pres_t = self._pen_pres_npu[:local_num_sample]
+                freq_t = self._pen_freq_npu[:local_num_sample]
+                reset_t = self._pen_reset_npu[:local_num_sample]
+                slots_t = self._pen_slots_npu[:local_num_sample]
+                pres_t.copy_(self._pen_pres_cpu[:local_num_sample], non_blocking=True)
+                freq_t.copy_(self._pen_freq_cpu[:local_num_sample], non_blocking=True)
+                reset_t.copy_(self._pen_reset_cpu[:local_num_sample], non_blocking=True)
+                slots_t.copy_(self._pen_slots_cpu[:local_num_sample], non_blocking=True)
+
+            mask_flags_t: torch.Tensor | None = None
+            mask_bits_t: torch.Tensor | None = None
+            if use_logit_mask:
+                mask_flags_t = torch.from_numpy(
+                    plan.logit_mask_row_flags(num_sample)[p_idxs].copy()
+                ).to(self.device, non_blocking=True)
+                mask_bits_t = torch.from_numpy(
+                    plan.logit_mask_bits(num_sample).view(np.int32)[p_idxs].copy()
+                ).to(self.device, non_blocking=True)
+
+            active_tk = self._top_k_np[:local_num_sample]
+            active_tp = self._top_p_np[:local_num_sample]
+            max_top_k_hint = int(active_tk.max()) if bool((active_tk > 0).all()) else 0
+            no_trunc_hint = bool((active_tk <= 0).all()) and bool((active_tp >= 1.0).all())
+            full_logits = gathered_full[:local_num_sample]
+            sampled, sampled_lps, ru_toks, ru_lps = sample_tp8_logits(
+                full_logits,
+                temperatures=self._temp_npu[:local_num_sample],
+                top_p=self._top_p_npu[:local_num_sample],
+                top_k=self._top_k_npu[:local_num_sample],
+                rng_seeds=self._seed_npu[:local_num_sample],
+                tp_group=None,
+                world_size=1,
+                vocab_size=self.vocab_size,
+                penalty_state=active_pen_state,
+                slots=slots_t,
+                reset_mask=reset_t,
+                presence_penalties=pres_t,
+                frequency_penalties=freq_t,
+                logit_mask_row_flags=mask_flags_t,
+                logit_mask_bits=mask_bits_t,
+                return_top2=True,
+                max_top_k_hint=max_top_k_hint,
+                no_truncation_hint=no_trunc_hint,
+            )
+            self.dp_out_tokens_local[parity][:local_num_sample, 0].copy_(sampled)
+            self.dp_out_tokens_local[parity][:local_num_sample, 1].copy_(ru_toks)
+            self.dp_out_logprobs_local[parity][:local_num_sample, 0].copy_(
+                sampled_lps.view(torch.int32)
+            )
+            self.dp_out_logprobs_local[parity][:local_num_sample, 1].copy_(ru_lps.view(torch.int32))
+            self.dp_out_packed_local[parity][:local_num_sample, :2].copy_(
+                self.dp_out_tokens_local[parity][:local_num_sample]
+            )
+            self.dp_out_packed_local[parity][:local_num_sample, 2:].copy_(
+                self.dp_out_logprobs_local[parity][:local_num_sample]
+            )
+        self._dp_allgather_top2(dp_stride, parity)
+
     def _dp_allgather_top2(self, n_rows: int, parity: int) -> None:
         packed_all = self.dp_out_packed_all[parity][: self.dp_size * n_rows]
         self.dp_comm.all_gather_i32(self.dp_out_packed_local[parity][:n_rows], output=packed_all)
@@ -8077,7 +8241,8 @@ class DeepSeekV41AscendStepRunner:
             )
         max_moe_top_k = max(
             self.num_experts_per_tok,
-            getattr(self, "mtp_num_experts_per_tok", self.num_experts_per_tok),
+            self.dspark_top_k,
+            *(m.top_k for m in self.mtp_layers),
         )
         if self._moe_y_pad_buf is None:
             self._moe_y_pad_buf = torch.zeros(
@@ -8959,17 +9124,13 @@ class DeepSeekV41AscendStepRunner:
             # prefill steps interleaved with decode.
             short_tiers = tuple(t for t in self.decode_graph_tiers if t in (256, 512))
             if short_tiers:
-                is_ascend_950 = ascend_ops._detect_soc_version().startswith("Ascend950")
-                max_m_chunk_graph = (
-                    min(1024, (self._local_max_r + self.tp_size - 1) // self.tp_size)
-                    if is_ascend_950
-                    else 512
-                )
+                max_m_chunk_graph = 512
                 prefill_specs: list[tuple[int, int, int]] = []
                 for ptier in short_tiers:
                     p_candidates = (
                         (
                             (1, 128),
+                            (1, 168),
                             (1, 192),
                             (2, 128),
                             (1, 256),
@@ -8978,19 +9139,14 @@ class DeepSeekV41AscendStepRunner:
                             (2, 256),
                             (5, 128),
                             (6, 128),
+                            (6, 168),
                             (8, 128),
                             (4, 256),
                             (6, 192),
-                            (6, 256),
                             (8, 168),
+                            (8, 192),
+                            (6, 256),
                             (8, 256),
-                            (12, 192),
-                            (16, 168),
-                            (16, 192),
-                            (20, 168),
-                            (20, 192),
-                            (24, 168),
-                            (16, 256),
                         )
                         if ptier == 256
                         else (
@@ -9249,10 +9405,13 @@ class DeepSeekV41AscendStepRunner:
         use_logit_mask = (header.flags & STEP_FLAG_LOGIT_MASK) != 0
         is_multimodal = (header.flags & STEP_FLAG_MULTIMODAL) != 0
 
-        if self.use_dp_attn and not (
-            use_sampling or use_penalty or use_logit_mask or is_multimodal
-        ):
+        if self.use_dp_attn and not is_multimodal:
             return self._launch_dp2(plan, header, parity)
+        if total_tokens > self._local_max_r:
+            raise RuntimeError(
+                f"Non-DP step received total_tokens={total_tokens} exceeding local workspace "
+                f"capacity _local_max_r={self._local_max_r} (is_multimodal={is_multimodal})"
+            )
 
         tok_np = plan.token_ids(total_tokens)
         pos_np = plan.positions(total_tokens)
@@ -9607,14 +9766,17 @@ class DeepSeekV41AscendStepRunner:
                 logits = self._compute_lm_head(sample_h, out=self.logits_buf[:num_sample])
                 if use_sampling or use_penalty or use_logit_mask:
                     if use_penalty and self._penalty_state is None:
-                        self._penalty_state = SlotPenaltyState(self.max_seqs, device=self.device)
+                        self._penalty_state = SlotPenaltyState(
+                            self.max_seqs + 1, device=self.device
+                        )
+                    full_logits = self._gather_tp_logits_for_sampler(logits[:num_sample])
                     stage_and_sample_stochastic_logits(
                         plan=plan,
-                        logits=logits,
+                        logits=full_logits,
                         count=num_sample,
                         vocab_size=self.vocab_size,
-                        world_size=self.tp_size,
-                        tp_group=self.tp_group,
+                        world_size=1,
+                        tp_group=None,
                         temp_np=self._temp_np,
                         top_p_np=self._top_p_np,
                         top_k_np=self._top_k_np,
@@ -9632,6 +9794,18 @@ class DeepSeekV41AscendStepRunner:
                         use_penalty=use_penalty,
                         penalty_state=self._penalty_state,
                         sample_slots_np=sample_slots_np,
+                        slots_stage_np=self._pen_slots_np,
+                        pres_stage_np=self._pen_pres_np,
+                        freq_stage_np=self._pen_freq_np,
+                        reset_stage_np=self._pen_reset_np,
+                        slots_cpu=self._pen_slots_cpu,
+                        pres_cpu=self._pen_pres_cpu,
+                        freq_cpu=self._pen_freq_cpu,
+                        reset_cpu=self._pen_reset_cpu,
+                        slots_gpu=self._pen_slots_npu,
+                        pres_gpu=self._pen_pres_npu,
+                        freq_gpu=self._pen_freq_npu,
+                        reset_gpu=self._pen_reset_npu,
                         use_logit_mask=use_logit_mask,
                     )
                 else:
@@ -9712,6 +9886,10 @@ class DeepSeekV41AscendStepRunner:
         )
         is_decode_only = (header.flags & STEP_FLAG_DECODE_ONLY) != 0 and not is_spec_step
         use_dev_tok = is_decode_only and (header.flags & STEP_FLAG_DEVICE_TOKENS) != 0
+        use_sampling = (header.flags & STEP_FLAG_SAMPLING) != 0
+        use_penalty = (header.flags & STEP_FLAG_PENALTY) != 0
+        use_logit_mask = (header.flags & STEP_FLAG_LOGIT_MASK) != 0
+        need_stochastic = use_sampling or use_penalty or use_logit_mask
 
         tok_np = plan.token_ids(total_tokens)
         pos_np = plan.positions(total_tokens)
@@ -9804,11 +9982,15 @@ class DeepSeekV41AscendStepRunner:
                 for idx, gr in enumerate(sample_rows_np)
                 if int(gr) in global_to_local_row
             ]
+            loc_sample_plan_idxs = [
+                idx for idx, gr in enumerate(sample_rows_np) if int(gr) in global_to_local_row
+            ]
         else:
             loc_seq_slots = np.empty(0, dtype=np.int32)
             local_rows = 0
             loc_sample_rows_list = []
             loc_sample_slots_list = []
+            loc_sample_plan_idxs = []
 
         local_num_sample = len(loc_sample_rows_list)
         dp_sample_rows = max(
@@ -9902,6 +10084,7 @@ class DeepSeekV41AscendStepRunner:
         max_vb = self._captured_verify_buckets[-1] if self._captured_verify_buckets else 0
         use_verify_graph = (
             is_spec_step
+            and not need_stochastic
             and num_seqs > 0
             and dp_seqs <= max_vb
             and not self._has_cpu_engram
@@ -9988,6 +10171,7 @@ class DeepSeekV41AscendStepRunner:
                         break
         elif (
             is_spec_step
+            and not need_stochastic
             and not is_decode_only
             and not self._has_cpu_engram
             and num_seqs > 1
@@ -10050,6 +10234,7 @@ class DeepSeekV41AscendStepRunner:
                         break
         if (
             graph is None
+            and not need_stochastic
             and not is_decode_only
             and not self._has_cpu_engram
             and num_seqs > 0
@@ -10257,7 +10442,26 @@ class DeepSeekV41AscendStepRunner:
             graph_out_stride = (
                 mixed_out_stride if is_mixed_graph else (graph_seqs if is_prefill_graph else bucket)
             )
-            if parity != 0:
+            if (
+                need_stochastic
+                and not is_verify_graph
+                and not is_prefill_graph
+                and not is_mixed_graph
+            ):
+                torch.npu.current_stream(self.device).synchronize()
+                self._sample_dp2_stochastic_post_logits(
+                    plan=plan,
+                    logits=self.logits_buf,
+                    num_sample=num_sample,
+                    local_num_sample=local_num_sample,
+                    dp_stride=graph_out_stride,
+                    parity=parity,
+                    loc_sample_plan_idxs=loc_sample_plan_idxs,
+                    loc_sample_slots_list=loc_sample_slots_list,
+                    use_penalty=use_penalty,
+                    use_logit_mask=use_logit_mask,
+                )
+            elif parity != 0:
                 if (
                     local_num_sample > 0
                     and not is_spec_step
@@ -10314,14 +10518,28 @@ class DeepSeekV41AscendStepRunner:
             sample_idx.copy_(h2d_sidx, non_blocking=True)
             sample_h = final_h.index_select(0, sample_idx)
             logits = self._compute_lm_head(sample_h, out=self.logits_buf[:dp_sample_rows])
-            self.tp_comm.top2_argmax(
-                logits,
-                vocab_per_rank=self.vocab_per_rank,
-                out_tokens=self.dp_out_tokens_local[parity],
-                out_logprobs=self.dp_out_logprobs_local[parity],
-                out_packed=self.dp_out_packed_local[parity],
-            )
-            self._dp_allgather_top2(dp_sample_rows, parity)
+            if need_stochastic:
+                self._sample_dp2_stochastic_post_logits(
+                    plan=plan,
+                    logits=logits,
+                    num_sample=num_sample,
+                    local_num_sample=local_num_sample,
+                    dp_stride=dp_sample_rows,
+                    parity=parity,
+                    loc_sample_plan_idxs=loc_sample_plan_idxs,
+                    loc_sample_slots_list=loc_sample_slots_list,
+                    use_penalty=use_penalty,
+                    use_logit_mask=use_logit_mask,
+                )
+            else:
+                self.tp_comm.top2_argmax(
+                    logits,
+                    vocab_per_rank=self.vocab_per_rank,
+                    out_tokens=self.dp_out_tokens_local[parity],
+                    out_logprobs=self.dp_out_logprobs_local[parity],
+                    out_packed=self.dp_out_packed_local[parity],
+                )
+                self._dp_allgather_top2(dp_sample_rows, parity)
             dp_stride = dp_sample_rows
 
         if self.flash_offload is not None:

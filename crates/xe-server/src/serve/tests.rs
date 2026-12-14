@@ -1259,7 +1259,13 @@ fn speculative_cli_validation_rejects_mismatched_knobs() {
     assert_eq!(dspark.speculative.num_speculative_tokens, 5);
     assert_eq!(dspark.speculative.effective_num_tokens(1), 5);
     assert_eq!(dspark.speculative.effective_num_tokens(12), 5);
-    assert_eq!(dspark.speculative.effective_num_tokens(64), 0);
+    let is_ascend_env = std::env::var("XENGINE_BACKEND")
+        .ok()
+        .is_some_and(|b| matches!(b.trim().to_ascii_lowercase().as_str(), "ascend" | "npu"));
+    assert_eq!(
+        dspark.speculative.effective_num_tokens(64),
+        if is_ascend_env { 5 } else { 0 }
+    );
 
     // Dynamic high-batch speculative width CLI parsing, effective_num_tokens, and validation.
     let dspark_dyn = parse(
@@ -3897,6 +3903,7 @@ fn ascend_950pr_attention_dp_width_scales_default_step_tokens() {
     .expect("950pr dp2 default parse");
     assert_eq!(args_950.attention_dp_width, 2);
     assert_eq!(args_950.max_step_tokens, 8_192);
+    assert_eq!(args_950.engine_config(None).launch.attention_dp_width, 2);
 
     let args_910 = ServeArgs::parse_with_ascend_dp_env(
         &["--model-dir".to_owned(), model_path],
@@ -3912,6 +3919,7 @@ fn ascend_950pr_attention_dp_width_scales_default_step_tokens() {
     .expect("910c dp1 default parse");
     assert_eq!(args_910.attention_dp_width, 1);
     assert_eq!(args_910.max_step_tokens, 4_096);
+    assert_eq!(args_910.engine_config(None).launch.attention_dp_width, 1);
 }
 
 #[test]
@@ -3924,4 +3932,93 @@ fn serve_http_handlers_never_block_tokio_workers_on_sync_submit() {
          Tokio worker threads while an engine step executes, serializing C32/C64 bursts into \
          250ms waves | Fix: call submit_request_async(&handle, ...).await via submit_with_reply."
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_submit_disconnect_before_admission_auto_cancels_request() {
+    let handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript {
+        tokens: vec![1, 2],
+        per_token_delay: Duration::from_millis(1),
+        ..Default::default()
+    });
+    let (started1_tx, started1_rx) = tokio::sync::oneshot::channel();
+    let started1_tx = std::sync::Mutex::new(Some(started1_tx));
+    let (unblock1_tx, unblock1_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let unblock1_rx = std::sync::Mutex::new(Some(unblock1_rx));
+    let (done1_tx, done1_rx) = tokio::sync::oneshot::channel();
+    let done1_tx = std::sync::Mutex::new(Some(done1_tx));
+
+    let req1 = xe_scheduler::SubmitRequest {
+        prompt_tokens: vec![10, 11],
+        cache_key_tokens: None,
+        multimodal: None,
+        max_new_tokens: 2,
+        sampling: xe_scheduler::SamplingParams::default(),
+        constraint: None,
+        kv_pull_hint_tokens: 0,
+        sink: Arc::new(move |ev| match ev {
+            xe_scheduler::LoopEvent::Token { .. } => {
+                if let Some(tx) = started1_tx.lock().expect("lock").take() {
+                    let _ = tx.send(());
+                    if let Some(rx) = unblock1_rx.lock().expect("lock").take() {
+                        let _ = rx.recv();
+                    }
+                }
+            }
+            xe_scheduler::LoopEvent::Finished { .. } | xe_scheduler::LoopEvent::Failed { .. } => {
+                if let Some(tx) = done1_tx.lock().expect("lock").take() {
+                    let _ = tx.send(());
+                }
+            }
+        }),
+    };
+    let (_id1, _guard1) = super::submit_request_async(&handle, req1)
+        .await
+        .expect("admit req1");
+    started1_rx
+        .await
+        .expect("mock loop paused inside req1 step");
+
+    // Enqueue req2 while the serve loop thread is paused inside req1's step, then drop the
+    // submit future before unblocking the serve loop (deterministic pre-admission disconnect).
+    let leaked_tokens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let leaked_tokens_sink = Arc::clone(&leaked_tokens);
+    let req2 = xe_scheduler::SubmitRequest {
+        prompt_tokens: vec![20, 21],
+        cache_key_tokens: None,
+        multimodal: None,
+        max_new_tokens: 4,
+        sampling: xe_scheduler::SamplingParams::default(),
+        constraint: None,
+        kv_pull_hint_tokens: 0,
+        sink: Arc::new(move |ev| {
+            if matches!(ev, xe_scheduler::LoopEvent::Token { .. }) {
+                leaked_tokens_sink.fetch_add(1, Ordering::Relaxed);
+            }
+        }),
+    };
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(5),
+        super::submit_request_async(&handle, req2),
+    )
+    .await;
+    assert!(
+        timed_out.is_err(),
+        "req2 must remain queued while loop thread is paused"
+    );
+
+    let _ = unblock1_tx.send(());
+    done1_rx.await.expect("req1 finished");
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(
+        leaked_tokens.load(Ordering::Relaxed),
+        0,
+        "disconnected async submission must be auto-cancelled before generating tokens"
+    );
+    assert_eq!(
+        handle.metrics().cancelled.load(Ordering::Relaxed),
+        1,
+        "CancelGuard dropped inside unconsumed oneshot must record cancellation"
+    );
+    handle.shutdown();
 }

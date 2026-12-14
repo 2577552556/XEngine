@@ -748,9 +748,38 @@ fn run_engine(args: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
-    let max_step_tokens = args
-        .max_step_tokens
-        .unwrap_or(if has_model { 4096 } else { 192 });
+    let is_ascend_env = std::env::var("XENGINE_BACKEND")
+        .ok()
+        .is_some_and(|b| matches!(b.trim().to_ascii_lowercase().as_str(), "ascend" | "npu"));
+    let attention_dp_width = if has_model && is_dsv41 && is_ascend_env {
+        let env_dp = std::env::var("XENGINE_ASCEND_DP_SIZE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let env_dp_attn = !matches!(
+            std::env::var("XENGINE_ASCEND_DP_ATTN")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "false" | "no" | "off"
+        );
+        crate::serve::cli::resolve_ascend_attention_dp_width(
+            env_dp,
+            args.world_size,
+            env_dp_attn,
+            crate::serve::cli::host_has_ascend_950_npu(),
+        )
+    } else {
+        1usize
+    };
+    let default_step_tokens = if has_model {
+        (4096u32.max(args.max_prefill_chunk.min(u32::MAX as usize) as u32))
+            .saturating_mul(attention_dp_width as u32)
+    } else {
+        192
+    };
+    let max_step_tokens = args.max_step_tokens.unwrap_or(default_step_tokens);
     let max_decoder_rows =
         args.max_decoder_rows
             .unwrap_or(if has_model { max_step_tokens } else { 192 });
@@ -822,6 +851,7 @@ fn run_engine(args: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             ep_placement_scope: "group".to_owned(),
             ep_active_extra_replicas: 0,
             shared_l2: xe_scheduler::SharedL2Config::default(),
+            attention_dp_width,
             cancel_flag: None,
         },
         ready_timeout: Duration::from_secs(args.ready_timeout_secs),
@@ -841,10 +871,11 @@ fn run_engine(args: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         let mixed_step_tokens = match args.max_mixed_step_tokens {
             Some(0) => None,
             Some(explicit) => Some(explicit),
-            None if is_dsv41 => Some(3072),
+            None if is_dsv41 => Some(3072usize.saturating_mul(attention_dp_width.max(1))),
             None => None,
         };
         let mut engine = ServingEngine::launch(config)?;
+        engine.set_attention_dp_width(attention_dp_width);
         engine.set_max_mixed_step_tokens(mixed_step_tokens);
         engine.set_device_token_overlap(
             std::env::var("XENGINE_DECODE_DEVICE_TOKENS").map_or(true, |v| v != "0"),

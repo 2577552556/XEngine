@@ -320,10 +320,11 @@ class WorkerRuntimeConfig:
     ascend_flash_offload_hot_pages: int = 0
     ascend_allow_synthetic_weights: bool = False
     ascend_observe_path: str = ""
-    ascend_graph_tiers: tuple[int, ...] = (256, 384, 512, 2048, 4096, 8192, 16384, 32768, 65536)
+    ascend_graph_tiers: tuple[int, ...] = (256, 512, 2048, 4096, 8192, 16384, 32768, 65536)
     ascend_no_aclnn: bool = False
     ascend_aot_ops_lib: str = ""
     ascend_p2p_bootstrap_mode: str = "auto"
+    ascend_scheduler_attention_dp_width: int = 0
 
     @classmethod
     def from_env(
@@ -386,7 +387,9 @@ class WorkerRuntimeConfig:
         enable_driver_batch_memcpy = env_flag(
             "XENGINE_ENABLE_DRIVER_BATCH_MEMCPY", default=True, environ=env
         )
-        enable_vmm_peer_arena = env_flag("XENGINE_ENABLE_VMM_PEER_ARENA", default=False, environ=env)
+        enable_vmm_peer_arena = env_flag(
+            "XENGINE_ENABLE_VMM_PEER_ARENA", default=False, environ=env
+        )
         prefill_runahead_depth = env_int("XENGINE_PREFILL_RUNAHEAD_DEPTH", 2, environ=env)
         if prefill_runahead_depth < 0:
             raise ValueError(
@@ -464,7 +467,9 @@ class WorkerRuntimeConfig:
             raise ValueError(
                 f"XENGINE_QWEN4_MTP_MAX_BATCH_SIZE must be >= 0 (got {qwen4_mtp_max_batch_size})"
             )
-        ep_placement_scope = env.get("XENGINE_EP_PLACEMENT_SCOPE", "group").strip().lower() or "group"
+        ep_placement_scope = (
+            env.get("XENGINE_EP_PLACEMENT_SCOPE", "group").strip().lower() or "group"
+        )
         if ep_placement_scope not in VALID_EP_PLACEMENT_SCOPES:
             raise ValueError(
                 f"Unsupported XENGINE_EP_PLACEMENT_SCOPE={ep_placement_scope!r}; "
@@ -494,7 +499,9 @@ class WorkerRuntimeConfig:
             disable_verify_graphs=env_flag(
                 "XENGINE_DISABLE_VERIFY_GRAPHS", default=False, environ=env
             ),
-            disable_draft_graphs=env_flag("XENGINE_DISABLE_DRAFT_GRAPHS", default=False, environ=env),
+            disable_draft_graphs=env_flag(
+                "XENGINE_DISABLE_DRAFT_GRAPHS", default=False, environ=env
+            ),
             enable_fused_spec_graph=env_flag(
                 "XENGINE_ENABLE_FUSED_SPEC_GRAPH", default=True, environ=env
             ),
@@ -573,7 +580,9 @@ class WorkerRuntimeConfig:
             hy4_engram_host_offload=env_flag(
                 "XENGINE_HY4_ENGRAM_HOST_OFFLOAD", default=True, environ=env
             ),
-            hy4_enable_fused_ihc=env_flag("XENGINE_HY4_ENABLE_FUSED_IHC", default=True, environ=env),
+            hy4_enable_fused_ihc=env_flag(
+                "XENGINE_HY4_ENABLE_FUSED_IHC", default=True, environ=env
+            ),
             shared_l2_backend=env.get("XENGINE_SHARED_L2_BACKEND", "").strip().lower(),
             shared_l2_master=env.get("XENGINE_SHARED_L2_MASTER", "").strip(),
             shared_l2_metadata_server=env.get("XENGINE_SHARED_L2_METADATA_SERVER", "").strip(),
@@ -583,11 +592,15 @@ class WorkerRuntimeConfig:
             shared_l2_rdma_devices=env.get("XENGINE_SHARED_L2_RDMA_DEVICES", "").strip(),
             shared_l2_local_hostname=env.get("XENGINE_SHARED_L2_LOCAL_HOSTNAME", "").strip(),
             shared_l2_segment_mb=env_int("XENGINE_SHARED_L2_SEGMENT_MB", 4096, environ=env),
-            shared_l2_local_buffer_mb=env_int("XENGINE_SHARED_L2_LOCAL_BUFFER_MB", 512, environ=env),
+            shared_l2_local_buffer_mb=env_int(
+                "XENGINE_SHARED_L2_LOCAL_BUFFER_MB", 512, environ=env
+            ),
             shared_l2_model_key=(
                 env.get("XENGINE_SHARED_L2_MODEL_KEY", "default").strip() or "default"
             ),
-            shared_l2_min_pull_tokens=env_int("XENGINE_SHARED_L2_MIN_PULL_TOKENS", 512, environ=env),
+            shared_l2_min_pull_tokens=env_int(
+                "XENGINE_SHARED_L2_MIN_PULL_TOKENS", 512, environ=env
+            ),
             exec_audit_path=exec_audit_path,
             step_trace_path=step_trace_path,
             policy_strict_source=policy_strict_source,
@@ -625,6 +638,7 @@ class WorkerRuntimeConfig:
             ascend_no_aclnn=ascend.no_aclnn,
             ascend_aot_ops_lib=ascend.aot_ops_lib,
             ascend_p2p_bootstrap_mode=ascend.p2p_bootstrap_mode,
+            ascend_scheduler_attention_dp_width=ascend.scheduler_attention_dp_width,
         )
 
     @property
@@ -728,6 +742,7 @@ class WorkerRuntimeConfig:
             no_aclnn=self.ascend_no_aclnn,
             aot_ops_lib=self.ascend_aot_ops_lib,
             p2p_bootstrap_mode=self.ascend_p2p_bootstrap_mode,
+            scheduler_attention_dp_width=self.ascend_scheduler_attention_dp_width,
         )
 
     def is_ascend_backend(self, *, npu_available: bool | None = None) -> bool:

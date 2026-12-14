@@ -4155,36 +4155,55 @@ def _gather_kv_rows_bf16(
     return kv_2d.index_select(0, idx_i64)
 
 
+_FP8_SFA_BLOCK_BUCKETS: tuple[int, ...] = (16, 32, 64, 128, 256, 512, 768)
+
+
 def _compact_fp8_kv_for_sfa(
     kv_arena: torch.Tensor,
     kv_arena_scale: torch.Tensor,
     topk_idxs: torch.Tensor,
     *,
     kv_gather_buf: torch.Tensor | None = None,
+    max_active_blocks_hint: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compact active 64-slot FP8 KV blocks into BF16 `TND` `[U*64, 1, D]` and remap `topk_idxs`.
+    """Zero-sync static-bucketed 64-slot FP8 KV compaction into BF16 `TND` `[B*64, 1, D]`.
 
-    Enables gather-free hardware AICube `torch_npu.npu_sparse_flash_attention` on `float8_e4m3fn`
-    paged KV arenas during `>= 1024`-row eager prefill chunks while dequantizing only the
-    `U <= ~550` referenced 64-slot blocks (`<= 35,200` rows, fitting inside static `kv_gather_buf`).
+    Uses pure device-side `torch.topk(used, k=u_bucket)` over fixed block buckets
+    `(16, 32, 64, 128, 256, 512, 768)` with zero host-device sync and zero variable-shape
+    compaction, eliminating per-chunk CANN 9.2+ `aclnnSparseFlashAttention` tiling compiles.
     """
     total_slots = int(kv_arena.shape[0])
     dim = int(kv_arena.shape[-1])
     rows, max_topk = int(topk_idxs.shape[0]), int(topk_idxs.shape[1])
-    n_blks = (total_slots + 63) // 64
-    blk_flat = (topk_idxs >> 6).reshape(-1).to(torch.int64)
+    n_blks = max(1, (total_slots + 63) // 64)
+    blk_flat = (topk_idxs >> 6).reshape(-1).to(torch.int64).clamp(min=0, max=n_blks - 1)
     used = torch.zeros((n_blks,), dtype=torch.int32, device=topk_idxs.device)
     used.index_fill_(0, blk_flat, 1)
-    uniq_blks = torch.nonzero(used).reshape(-1)
-    u_cnt = int(uniq_blks.numel())
-    if u_cnt == 0:
-        empty_kv = torch.zeros((64, 1, dim), dtype=torch.bfloat16, device=topk_idxs.device)
-        return empty_kv, (topk_idxs & 63).contiguous()
-    remap = torch.cumsum(used, dim=0, dtype=torch.int32) - 1
+    u_upper = n_blks if max_active_blocks_hint is None else max(1, int(max_active_blocks_hint))
+    u_upper = min(u_upper, n_blks, max(1, rows * max_topk))
+    u_bucket = next(
+        (b for b in _FP8_SFA_BLOCK_BUCKETS if b >= u_upper),
+        ((u_upper + 63) // 64) * 64,
+    )
+    u_bucket = min(u_bucket, n_blks)
+    if kv_gather_buf is not None:
+        buf_blks = int(kv_gather_buf.shape[0]) // 64
+        if buf_blks >= u_upper:
+            u_bucket = min(u_bucket, buf_blks)
+    _, sel_blks_i64 = torch.topk(used, k=u_bucket, largest=True, sorted=False)
+    sel_blks_i64 = sel_blks_i64.to(torch.int64)
+    remap = torch.zeros((n_blks,), dtype=torch.int32, device=topk_idxs.device)
+    remap.index_copy_(
+        0,
+        sel_blks_i64,
+        torch.arange(u_bucket, dtype=torch.int32, device=topk_idxs.device),
+    )
     remapped_blk = remap.index_select(0, blk_flat).view(rows, max_topk)
     remapped_topk = ((remapped_blk << 6) | (topk_idxs & 63)).contiguous()
     offs_64 = torch.arange(64, dtype=torch.int64, device=topk_idxs.device)
-    slot_ids = (uniq_blks[:, None] * 64 + offs_64[None, :]).reshape(-1).clamp(max=total_slots - 1)
+    slot_ids = (
+        (sel_blks_i64[:, None] * 64 + offs_64[None, :]).reshape(-1).clamp(max=total_slots - 1)
+    )
     kv_flat = _gather_kv_rows_bf16(
         kv_arena,
         slot_ids,
@@ -4192,7 +4211,7 @@ def _compact_fp8_kv_for_sfa(
         kv_arena_scale=kv_arena_scale,
         out_dtype=torch.bfloat16,
     )
-    return kv_flat.view(u_cnt * 64, 1, dim), remapped_topk
+    return kv_flat.view(u_bucket * 64, 1, dim), remapped_topk
 
 
 def _sparse_mla_eager_npu(
@@ -4211,6 +4230,7 @@ def _sparse_mla_eager_npu(
     heads_per_group: int = 8,
     all_topk_valid: bool = False,
     kv_arena_scale: torch.Tensor | None = None,
+    max_active_blocks_hint: int | None = None,
 ) -> tuple[torch.Tensor, bool]:
     """Exact AI-Core-safe pure-torch_npu reference for paged sparse MLA (`D=512`)."""
     rows, hq, dim = q.shape
@@ -4241,6 +4261,7 @@ def _sparse_mla_eager_npu(
                     kv_arena_scale,
                     topk_idxs,
                     kv_gather_buf=kv_gather_buf,
+                    max_active_blocks_hint=max_active_blocks_hint,
                 )
             else:
                 kv_tnd = kv_2d.unsqueeze(1)
@@ -4953,6 +4974,7 @@ def sparse_mla_forward(
     fuse_q_rope: bool = False,
     all_topk_valid: bool = False,
     kv_arena_scale: torch.Tensor | None = None,
+    max_active_blocks_hint: int | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, bool]:
     """Paged sparse MLA (`q: [M, Hq, 512]`, `kv_arena: [S, 1, 512]`, `topk_idxs: [M, K]`).
 
@@ -5067,6 +5089,7 @@ def sparse_mla_forward(
             heads_per_group=heads_per_group,
             all_topk_valid=all_topk_valid,
             kv_arena_scale=kv_arena_scale,
+            max_active_blocks_hint=max_active_blocks_hint,
         )
         if cos_sin is not None and positions_i32 is not None:
             return res_out, inv_done

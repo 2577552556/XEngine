@@ -1766,6 +1766,7 @@ impl ServingEngine {
         let num_kv_pages = config.launch.num_kv_pages as usize;
         let dummy_page = config.launch.num_kv_pages as i32;
         let speculative = config.speculative.clone();
+        let attention_dp_width = config.launch.attention_dp_width.clamp(1, 4);
         let mut coordinator = WorkerCoordinator::launch(config)?;
         let (init_wall_us, worker_numa_nodes) = coordinator.wait_workers_ready()?;
 
@@ -1819,7 +1820,7 @@ impl ServingEngine {
             spec_mixed_prefill: false,
             max_prefill_coalesce_wait_ms: DEFAULT_PREFILL_COALESCE_WAIT_MS,
             prefill_chunk_align: 4,
-            attention_dp_width: 1,
+            attention_dp_width,
             prefill_policy: PrefillSchedulingPolicy::default(),
             optimistic_kv_admission,
             device_token_overlap: false,
@@ -4060,12 +4061,20 @@ impl ServingEngine {
     ) -> Result<()> {
         let geometry = self.coordinator.config().geometry;
         let max_seqs = geometry.max_seqs as usize;
-        let max_step_tokens = geometry.max_step_tokens as usize;
+        let raw_max_step_tokens = geometry.max_step_tokens as usize;
         let dp_width = self.attention_dp_width.clamp(1, 4);
         let per_dp_step_tokens = if dp_width > 1 {
-            max_step_tokens.div_ceil(dp_width)
+            raw_max_step_tokens.div_ceil(dp_width)
         } else {
-            max_step_tokens
+            raw_max_step_tokens
+        };
+        let has_pending_multimodal = active
+            .iter()
+            .any(|seq| seq.prefilled_tokens < seq.prompt_tokens.len() && seq.multimodal.is_some());
+        let max_step_tokens = if has_pending_multimodal {
+            per_dp_step_tokens
+        } else {
+            raw_max_step_tokens
         };
         let page_block_tokens = geometry.page_block_tokens as usize;
         let max_pages_per_seq = geometry.max_pages_per_seq as usize;
@@ -4325,8 +4334,18 @@ impl ServingEngine {
         let spec_bypassed = self
             .speculative
             .is_batch_bypassed(active.len().saturating_add(waiting_permitted.len()));
-        let is_dspark_verify =
-            self.speculative.method.is_neural() && !any_logit_mask && !spec_bypassed;
+        let non_greedy_blocks_spec = !self.speculative.allow_stochastic_verify
+            && (any_sampling
+                || any_penalty
+                || any_logit_mask
+                || staged_active_indices.iter().any(|&idx| {
+                    let s = &active[idx];
+                    s.sampling.needs_sampler() || s.sampling.has_penalty() || s.constraint.is_some()
+                }));
+        let is_dspark_verify = self.speculative.method.is_neural()
+            && !any_logit_mask
+            && !non_greedy_blocks_spec
+            && !spec_bypassed;
         if self.speculative.method == SpeculativeMethod::Dspark && !is_dspark_verify {
             for idx in staged_active_indices {
                 active[idx].dspark_ctx_valid = false;
@@ -4385,12 +4404,20 @@ impl ServingEngine {
         let page_block_tokens = geometry.page_block_tokens as usize;
         let max_pages_per_seq = geometry.max_pages_per_seq as usize;
         let max_seqs = geometry.max_seqs as usize;
-        let max_step_tokens = geometry.max_step_tokens as usize;
+        let raw_max_step_tokens = geometry.max_step_tokens as usize;
         let dp_width = self.attention_dp_width.clamp(1, 4);
         let per_dp_step_tokens = if dp_width > 1 {
-            max_step_tokens.div_ceil(dp_width)
+            raw_max_step_tokens.div_ceil(dp_width)
         } else {
-            max_step_tokens
+            raw_max_step_tokens
+        };
+        let has_pending_multimodal = active
+            .iter()
+            .any(|seq| seq.prefilled_tokens < seq.prompt_tokens.len() && seq.multimodal.is_some());
+        let max_step_tokens = if has_pending_multimodal {
+            per_dp_step_tokens
+        } else {
+            raw_max_step_tokens
         };
         let decode_active_count = active
             .iter()
@@ -4441,7 +4468,13 @@ impl ServingEngine {
         let spec_bypassed = self
             .speculative
             .is_batch_bypassed(active.len().saturating_add(waiting_permitted.len()));
-        let spec_active = self.speculative.enabled() && !spec_bypassed;
+        let any_non_greedy_mix = !self.speculative.allow_stochastic_verify
+            && (active.iter().any(|s| {
+                s.sampling.needs_sampler() || s.sampling.has_penalty() || s.constraint.is_some()
+            }) || waiting_permitted.iter().any(|r| {
+                r.sampling.needs_sampler() || r.sampling.has_penalty() || r.constraint.is_some()
+            }));
+        let spec_active = self.speculative.enabled() && !spec_bypassed && !any_non_greedy_mix;
         let max_ctx = self
             .coordinator
             .config()
@@ -4845,8 +4878,10 @@ impl ServingEngine {
         let mixed_spec_bypassed = self
             .speculative
             .is_batch_bypassed(active.len().saturating_add(waiting_permitted.len()));
-        let mixed_is_dspark_verify =
-            self.speculative.method.is_neural() && !any_logit_mask && !mixed_spec_bypassed;
+        let mixed_is_dspark_verify = self.speculative.method.is_neural()
+            && !any_logit_mask
+            && !any_non_greedy_mix
+            && !mixed_spec_bypassed;
         if self.speculative.method == SpeculativeMethod::Dspark && !mixed_is_dspark_verify {
             for seq in active.iter_mut() {
                 seq.dspark_ctx_valid = false;
