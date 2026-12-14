@@ -59,6 +59,8 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --shared-l2-min-pull-tokens N  Min uncached tokens before Shared L2 pull probe (default: 512)\n\
   --speculative-method METHOD    none | ngram | mtp | dspark | dfly2 (default: none)\n\
   --num-speculative-tokens K     Draft tokens per verify step, 1..=7\n\
+  --spec-high-batch-threshold N  Active batch threshold for reduced speculative width (default: 0 = off)\n\
+  --spec-high-batch-tokens K     Draft tokens per step when batch >= threshold (default: 0 = off)\n\
   --prompt-lookup-max N          Maximum ngram suffix window (default: 5)\n\
   --prompt-lookup-min N          Minimum ngram suffix window (default: 2)\n";
 
@@ -217,6 +219,8 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--speculative-method",
         "--num-speculative-tokens",
         "--max-spec-batch-size",
+        "--spec-high-batch-threshold",
+        "--spec-high-batch-tokens",
         "--prompt-lookup-max",
         "--prompt-lookup-min",
     ];
@@ -675,6 +679,15 @@ impl ServeArgs {
                     .to_owned(),
             );
         }
+        if speculative_method == SpeculativeMethod::None
+            && (values.contains_key("--spec-high-batch-threshold")
+                || values.contains_key("--spec-high-batch-tokens"))
+        {
+            return Err(
+                "--spec-high-batch-threshold and --spec-high-batch-tokens require --speculative-method"
+                    .to_owned(),
+            );
+        }
         if speculative_method != SpeculativeMethod::Ngram
             && (values.contains_key("--prompt-lookup-max")
                 || values.contains_key("--prompt-lookup-min"))
@@ -720,6 +733,8 @@ impl ServeArgs {
                 "--max-spec-batch-size",
                 default_max_spec_batch,
             )?,
+            high_batch_threshold: parse_map_number(&values, "--spec-high-batch-threshold", 0usize)?,
+            high_batch_num_tokens: parse_map_number(&values, "--spec-high-batch-tokens", 0usize)?,
             allow_stochastic_verify,
         };
         speculative.validate()?;

@@ -178,6 +178,8 @@ class WorkerRuntimeConfig:
     # Serving / Speculative Decoding / Context / APC
     spec_method: str = "none"
     num_spec_tokens: int = 0
+    spec_high_batch_threshold: int = 0
+    spec_high_batch_tokens: int = 0
     max_model_len: int = 32768
     num_recurrent_checkpoints: int = 0
     dram_kv_blocks: int = 0
@@ -304,6 +306,11 @@ class WorkerRuntimeConfig:
     ascend_dp_size: int = 0
     ascend_enable_mega_moe: bool = True
     ascend_enable_mega_w4a8: bool = True
+    ascend_enable_mega_shared_fusion: bool = True
+    ascend_enable_mxfp8_dense: bool = True
+    ascend_enable_mxfp4_gmm: bool = True
+    ascend_enable_engram_cpu_offload: bool = False
+    ascend_aux_aiv_cap: int | None = None
     ascend_enable_cube_moe: bool = False
     ascend_enable_cube_w4a8_moe: bool = False
     ascend_ep_size: int = 1
@@ -337,6 +344,22 @@ class WorkerRuntimeConfig:
             raise ValueError("XENGINE_NUM_SPEC_TOKENS must be in 1..=7")
         if spec_method == "none" and not 0 <= num_spec_tokens <= 7:
             raise ValueError("XENGINE_NUM_SPEC_TOKENS must be in 0..=7")
+        spec_high_batch_threshold = env_int(
+            "XENGINE_SPEC_HIGH_BATCH_THRESHOLD", 0, environ=env
+        )
+        if spec_high_batch_threshold < 0:
+            raise ValueError(
+                "XENGINE_SPEC_HIGH_BATCH_THRESHOLD must be >= 0 "
+                f"(got {spec_high_batch_threshold})"
+            )
+        spec_high_batch_tokens = env_int(
+            "XENGINE_SPEC_HIGH_BATCH_TOKENS", 0, environ=env
+        )
+        if not 0 <= spec_high_batch_tokens <= 7:
+            raise ValueError(
+                "XENGINE_SPEC_HIGH_BATCH_TOKENS must be in 0..=7 "
+                f"(got {spec_high_batch_tokens})"
+            )
 
         max_model_len = env_int("XENGINE_MAX_MODEL_LEN", 32768, environ=env)
         if max_model_len <= 0:
@@ -493,6 +516,8 @@ class WorkerRuntimeConfig:
         return cls(
             spec_method=spec_method,
             num_spec_tokens=num_spec_tokens,
+            spec_high_batch_threshold=spec_high_batch_threshold,
+            spec_high_batch_tokens=spec_high_batch_tokens,
             max_model_len=max_model_len,
             num_recurrent_checkpoints=num_recurrent_checkpoints,
             dram_kv_blocks=dram_kv_blocks,
@@ -627,6 +652,11 @@ class WorkerRuntimeConfig:
             ascend_dp_size=ascend.dp_size,
             ascend_enable_mega_moe=ascend.enable_mega_moe,
             ascend_enable_mega_w4a8=ascend.enable_mega_w4a8,
+            ascend_enable_mega_shared_fusion=ascend.enable_mega_shared_fusion,
+            ascend_enable_mxfp8_dense=ascend.enable_mxfp8_dense,
+            ascend_enable_mxfp4_gmm=ascend.enable_mxfp4_gmm,
+            ascend_enable_engram_cpu_offload=ascend.enable_engram_cpu_offload,
+            ascend_aux_aiv_cap=ascend.aux_aiv_cap,
             ascend_enable_cube_moe=ascend.enable_cube_moe,
             ascend_enable_cube_w4a8_moe=ascend.enable_cube_w4a8_moe,
             ascend_ep_size=ascend.ep_size,
@@ -722,6 +752,11 @@ class WorkerRuntimeConfig:
             dp_size=self.ascend_dp_size,
             enable_mega_moe=self.ascend_enable_mega_moe,
             enable_mega_w4a8=self.ascend_enable_mega_w4a8,
+            enable_mega_shared_fusion=self.ascend_enable_mega_shared_fusion,
+            enable_mxfp8_dense=self.ascend_enable_mxfp8_dense,
+            enable_mxfp4_gmm=self.ascend_enable_mxfp4_gmm,
+            enable_engram_cpu_offload=self.ascend_enable_engram_cpu_offload,
+            aux_aiv_cap=self.ascend_aux_aiv_cap,
             enable_cube_moe=self.ascend_enable_cube_moe,
             enable_cube_w4a8_moe=self.ascend_enable_cube_w4a8_moe,
             ep_size=self.ascend_ep_size,

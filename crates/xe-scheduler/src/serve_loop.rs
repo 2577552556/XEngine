@@ -1382,7 +1382,7 @@ fn online_step(
         let spec_active_for_step = engine.speculative.enabled()
             && !engine.speculative.is_batch_bypassed(online.active.len());
         let step_tokens_per_seq = if spec_active_for_step {
-            1 + 2 * engine.speculative.num_speculative_tokens
+            1 + 2 * engine.speculative.effective_num_tokens(online.active.len())
         } else {
             1
         };
@@ -1425,7 +1425,7 @@ fn online_step(
                 SpecMixedStepGate {
                     spec_enabled: engine.speculative.enabled(),
                     spec_mixed_prefill: engine.spec_mixed_prefill,
-                    num_spec_tokens: engine.speculative.num_speculative_tokens,
+                    num_spec_tokens: engine.speculative.effective_num_tokens(decode_active_count),
                     decode_active_count,
                     total_active_count: online.active.len(),
                     has_partial_prefill,

@@ -3522,3 +3522,61 @@ def test_ascend950_wave17_ccu_ep8_sp_moe_and_pack_alignment() -> None:
     assert "for ki in tl.static_range(0, top_k):" in triton_src
     assert "runner._run_dp_ep_moe_block(" in dspark_src
 
+
+def test_ascend_950pr_wave19_dyn_spec_blockdiag_woa_and_aux_mhc() -> None:
+    """Verify Wave 19 dynamic speculative config, block-diagonal wo_a algebra, & B>=1 sinkhorn/MLA."""
+    from pathlib import Path
+
+    import numpy as np
+
+    from xengine_worker.env_config import WorkerRuntimeConfig
+
+    cfg_def = WorkerRuntimeConfig.from_env({})
+    assert cfg_def.spec_high_batch_threshold == 0
+    assert cfg_def.spec_high_batch_tokens == 0
+
+    cfg_dyn = WorkerRuntimeConfig.from_env(
+        {
+            "XENGINE_SPEC_METHOD": "dspark",
+            "XENGINE_NUM_SPEC_TOKENS": "4",
+            "XENGINE_SPEC_HIGH_BATCH_THRESHOLD": "32",
+            "XENGINE_SPEC_HIGH_BATCH_TOKENS": "3",
+        }
+    )
+    assert cfg_dyn.spec_method == "dspark"
+    assert cfg_dyn.num_spec_tokens == 4
+    assert cfg_dyn.spec_high_batch_threshold == 32
+    assert cfg_dyn.spec_high_batch_tokens == 3
+
+    # Exact algebraic equivalence of 2-group block-diagonal MXFP8 wo_a packing ([1536, 8192] on TP=4)
+    # including 32-element MX block alignment along K (4096 % 32 == 0 -> zero cross-group scale leakage).
+    rng = np.random.default_rng(20261214)
+    rows, local_og, o_lora_rank, o_group_dim = 12, 2, 768, 4096
+    assert (o_group_dim % 32) == 0
+    attn_o = rng.standard_normal((rows, local_og * 8, 512)).astype(np.float32)
+    wo_a_3d = rng.standard_normal((local_og, o_lora_rank, o_group_dim)).astype(np.float32)
+
+    grp_outs = []
+    for g in range(local_og):
+        o_g = attn_o[:, g * 8 : (g + 1) * 8, :].reshape(rows, o_group_dim)
+        grp_outs.append(o_g @ wo_a_3d[g].T)
+    ref_cat = np.concatenate(grp_outs, axis=-1)
+
+    wo_a_bd = np.zeros((local_og * o_lora_rank, local_og * o_group_dim), dtype=np.float32)
+    for g in range(local_og):
+        r0 = g * o_lora_rank
+        c0 = g * o_group_dim
+        wo_a_bd[r0 : r0 + o_lora_rank, c0 : c0 + o_group_dim] = wo_a_3d[g]
+    bd_out = attn_o.reshape(rows, local_og * o_group_dim) @ wo_a_bd.T
+    assert np.allclose(bd_out, ref_cat, atol=1e-4, rtol=1e-4)
+
+    root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    ops_src = (root / "kernels_ascend" / "dsv41_ascend_ops.py").read_text(encoding="utf-8")
+    backbone_src = (root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    dspark_src = (root / "models" / "deepseek_v41_ascend_dspark.py").read_text(encoding="utf-8")
+    assert "num_seqs >= 1" in ops_src
+    assert "self.verify_graphs_high_batch" in backbone_src
+    assert "self.draft_graphs_high_batch" in dspark_src
+    assert "aux_ffn_sinkhorn=" in backbone_src
+    assert "aux_ffn_sinkhorn=" in dspark_src
+
