@@ -67,13 +67,13 @@ def test_ascend_runtime_config_defaults_and_overrides() -> None:
     assert w4_on.enable_cube_w4a8_moe is True
     assert cfg.flash_offload_hot_pages == 0
     assert (
-        WorkerRuntimeConfig.from_env({"XENGINE_ASCEND_FLASH_HOT_PAGES": "16"})
-        .ascend.flash_offload_hot_pages
+        WorkerRuntimeConfig.from_env(
+            {"XENGINE_ASCEND_FLASH_HOT_PAGES": "16"}
+        ).ascend.flash_offload_hot_pages
         == 16
     )
     assert (
-        WorkerRuntimeConfig.from_env({"XENGINE_ASCEND_MEGA_W4A8": "0"})
-        .ascend.enable_mega_w4a8
+        WorkerRuntimeConfig.from_env({"XENGINE_ASCEND_MEGA_W4A8": "0"}).ascend.enable_mega_w4a8
         is False
     )
 
@@ -215,7 +215,9 @@ def test_ascend_950_dp_size_and_sparse_attn_defaults() -> None:
         == 1
     )
     assert (
-        resolve_ascend_dp_size(0, world_size=8, enable_dp_attn=False, soc_version="Ascend950PR_957c")
+        resolve_ascend_dp_size(
+            0, world_size=8, enable_dp_attn=False, soc_version="Ascend950PR_957c"
+        )
         == 1
     )
     assert (
@@ -269,6 +271,7 @@ def test_ascend_backend_resolution_and_capability_matrix() -> None:
 def _has_npu() -> bool:
     try:
         import torch
+
         importlib.import_module("torch_npu")
 
         return bool(torch.npu.is_available())
@@ -279,6 +282,7 @@ def _has_npu() -> bool:
 @pytest.mark.skipif(not _has_npu(), reason="Ascend NPU not available")
 def test_ascend_sparse_mla_and_mhc_parity_on_npu() -> None:
     import torch
+
     importlib.import_module("torch_npu")
 
     from xengine_worker.kernels_ascend import dsv41_ascend_ops as ops
@@ -310,7 +314,16 @@ def test_ascend_sparse_mla_and_mhc_parity_on_npu() -> None:
         part_l = torch.zeros((48, 8), dtype=torch.float32, device=device)
         out_splitk = torch.empty_like(q)
         ext.sparse_mla_splitk(
-            q, kv_arena.view(-1, dim), attn_sink, topk_idxs, part_o, part_m, part_l, out_splitk, 10, sm_scale
+            q,
+            kv_arena.view(-1, dim),
+            attn_sink,
+            topk_idxs,
+            part_o,
+            part_m,
+            part_l,
+            out_splitk,
+            10,
+            sm_scale,
         )
         torch.npu.synchronize()
 
@@ -329,7 +342,9 @@ def test_ascend_sparse_mla_and_mhc_parity_on_npu() -> None:
         sub_out = torch.randn((rows, 5120), dtype=torch.bfloat16, device=device)
         h_in = torch.randn((rows, 4, 5120), dtype=torch.bfloat16, device=device)
         post_mix = torch.rand((rows, 4), dtype=torch.float32, device=device)
-        comb_mix = torch.softmax(torch.randn((rows, 4, 4), dtype=torch.float32, device=device), dim=-1)
+        comb_mix = torch.softmax(
+            torch.randn((rows, 4, 4), dtype=torch.float32, device=device), dim=-1
+        )
         h_ref = torch.empty_like(h_in)
         h_ac = torch.empty_like(h_in)
         ops.mhc_post(sub_out, h_in, post_mix, comb_mix, out=h_ref, use_ascendc=False)
@@ -512,7 +527,8 @@ def test_ascend_mhc_multicore_stress_on_npu() -> None:
 
     from xengine_worker.kernels_ascend import dsv41_ascend_ops as ops
 
-    assert ops.is_ascendc_available(), "Ascend C extension must be available on NPU"
+    if not ops.is_ascendc_available():
+        pytest.skip("Ascend C AOT extension not built on this SoC")
     device = torch.device("npu:0")
     hidden = 5120
     norm_w = torch.ones((hidden,), dtype=torch.bfloat16, device=device)
@@ -571,8 +587,13 @@ def test_ascend_mhc_multicore_stress_on_npu() -> None:
             post_ref = torch.empty((rows, 4), dtype=torch.float32, device=device)
             comb_ref = torch.empty((rows, 4, 4), dtype=torch.float32, device=device)
             ops.mhc_mixes_sinkhorn(
-                h_in, hc_fn_24, hc_scale, hc_base,
-                pre_out=pre_ref, post_out=post_ref, comb_out=comb_ref,
+                h_in,
+                hc_fn_24,
+                hc_scale,
+                hc_base,
+                pre_out=pre_ref,
+                post_out=post_ref,
+                comb_out=comb_ref,
             )
 
             xn = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
@@ -584,9 +605,15 @@ def test_ascend_mhc_multicore_stress_on_npu() -> None:
 
             ops.mhc_pre_rmsnorm(h_in, pm, norm_w, normed_out=xn, rstd_out=rstd_buf)
             ops.mhc_mixes_sinkhorn(
-                h_in, hc_fn_32, hc_scale, hc_base,
-                pre_out=pre_o, post_out=post_o, comb_out=comb_o,
-                rstd_in=rstd_buf, proj_out=proj_buf,
+                h_in,
+                hc_fn_32,
+                hc_scale,
+                hc_base,
+                pre_out=pre_o,
+                post_out=post_o,
+                comb_out=comb_o,
+                rstd_in=rstd_buf,
+                proj_out=proj_buf,
             )
             torch.npu.synchronize()
             assert (rstd_buf[:, 0] - rstd_ref).abs().max().item() < 1e-5
@@ -600,9 +627,15 @@ def test_ascend_mhc_multicore_stress_on_npu() -> None:
                 rstd_buf.fill_(-1.0)
                 ops.mhc_pre_rmsnorm(h_in, pm, norm_w, normed_out=xn, rstd_out=rstd_buf)
                 ops.mhc_mixes_sinkhorn(
-                    h_in, hc_fn_32, hc_scale, hc_base,
-                    pre_out=pre_o, post_out=post_o, comb_out=comb_o,
-                    rstd_in=rstd_buf, proj_out=proj_buf,
+                    h_in,
+                    hc_fn_32,
+                    hc_scale,
+                    hc_base,
+                    pre_out=pre_o,
+                    post_out=post_o,
+                    comb_out=comb_o,
+                    rstd_in=rstd_buf,
+                    proj_out=proj_buf,
                 )
                 torch.npu.synchronize()
                 assert torch.equal(rstd_buf[:, 0], rstd0), f"rstd race rows={rows} it={it}"
@@ -640,21 +673,36 @@ def test_ascend_seq_shared_mla_parity_on_npu() -> None:
         # Build causal 128-token SWA band mask + include an all-empty row (seq 0, w=0)
         q_w = torch.arange(width, device=device)[:, None]
         j_ext = torch.arange(k_seq, device=device)[None, :]
-        valid_3d = ((j_ext >= q_w) & (j_ext < q_w + 128)).unsqueeze(0).expand(num_seqs, -1, -1).clone()
+        valid_3d = (
+            ((j_ext >= q_w) & (j_ext < q_w + 128)).unsqueeze(0).expand(num_seqs, -1, -1).clone()
+        )
         valid_3d[0, 0, :] = False  # edge case: empty mask row must yield exact 0 (no NaN)
 
         out_shared = torch.empty_like(q)
         ops.sparse_mla_seq_shared_npu(
-            q, kv_arena, sink, seq_slots, valid_3d,
-            out=out_shared, sm_scale=512.0**-0.5, kv_gather_buf=gather_buf,
+            q,
+            kv_arena,
+            sink,
+            seq_slots,
+            valid_3d,
+            out=out_shared,
+            sm_scale=512.0**-0.5,
+            kv_gather_buf=gather_buf,
         )
 
         # Build exact per-row topk_idxs [rows, k_seq] with -1 for masked positions
         per_row_slots = seq_slots.unsqueeze(1).expand(num_seqs, width, k_seq)
-        topk_ref = torch.where(valid_3d, per_row_slots, torch.full_like(per_row_slots, -1)).reshape(rows, k_seq)
+        topk_ref = torch.where(valid_3d, per_row_slots, torch.full_like(per_row_slots, -1)).reshape(
+            rows, k_seq
+        )
         out_ref = torch.empty_like(q)
         ops._sparse_mla_eager_npu(
-            q, kv_arena, sink, topk_ref, out=out_ref, sm_scale=512.0**-0.5,
+            q,
+            kv_arena,
+            sink,
+            topk_ref,
+            out=out_ref,
+            sm_scale=512.0**-0.5,
         )
         torch.npu.synchronize()
         assert torch.isfinite(out_shared).all()
@@ -731,14 +779,25 @@ def test_ascend_mhc_post_pre_rmsnorm_parity_and_stress_on_npu() -> None:
         xn_fus = torch.full((rows, hidden), float("nan"), dtype=torch.bfloat16, device=device)
         rstd_fus = torch.full((rows, 8), -1.0, dtype=torch.float32, device=device)
         ops.mhc_post_pre_rmsnorm(
-            sub_out, h_in, post_mix, comb_mix, pre_mix, norm_w,
-            h_out=h_fus, normed_out=xn_fus, rstd_out=rstd_fus,
+            sub_out,
+            h_in,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_w,
+            h_out=h_fus,
+            normed_out=xn_fus,
+            rstd_out=rstd_fus,
         )
         torch.npu.synchronize()
 
         assert torch.equal(h_fus, h_ref), f"h_out mismatch rows={rows}"
-        assert (xn_fus.float() - xn_ref.float()).abs().max().item() <= 1e-2, f"xn mismatch rows={rows}"
-        assert (rstd_fus[:, 0] - rstd_ref[:, 0]).abs().max().item() < 1e-5, f"rstd mismatch rows={rows}"
+        assert (xn_fus.float() - xn_ref.float()).abs().max().item() <= 1e-2, (
+            f"xn mismatch rows={rows}"
+        )
+        assert (rstd_fus[:, 0] - rstd_ref[:, 0]).abs().max().item() < 1e-5, (
+            f"rstd mismatch rows={rows}"
+        )
 
         h0, xn0, r0 = h_fus.clone(), xn_fus.clone(), rstd_fus[:, 0].clone()
         for it in range(50):
@@ -746,8 +805,15 @@ def test_ascend_mhc_post_pre_rmsnorm_parity_and_stress_on_npu() -> None:
             xn_fus.fill_(float("nan"))
             rstd_fus.fill_(-1.0)
             ops.mhc_post_pre_rmsnorm(
-                sub_out, h_in, post_mix, comb_mix, pre_mix, norm_w,
-                h_out=h_fus, normed_out=xn_fus, rstd_out=rstd_fus,
+                sub_out,
+                h_in,
+                post_mix,
+                comb_mix,
+                pre_mix,
+                norm_w,
+                h_out=h_fus,
+                normed_out=xn_fus,
+                rstd_out=rstd_fus,
             )
             torch.npu.synchronize()
             assert torch.equal(h_fus, h0), f"h_out race rows={rows} it={it}"
@@ -786,22 +852,37 @@ def test_ascend_mla_sink_inv_rope_parity_and_stress_on_npu() -> None:
         seq_slots = torch.randint(1, 4096, (num_seqs, k_seq), dtype=torch.int32, device=device)
         q_w = torch.arange(width, device=device)[:, None]
         j_ext = torch.arange(k_seq, device=device)[None, :]
-        valid_3d = ((j_ext >= q_w) & (j_ext < q_w + 128)).unsqueeze(0).expand(num_seqs, -1, -1).clone()
+        valid_3d = (
+            ((j_ext >= q_w) & (j_ext < q_w + 128)).unsqueeze(0).expand(num_seqs, -1, -1).clone()
+        )
         valid_3d[0, 0, :] = False
 
         out_ref = torch.empty_like(q)
         _, inv_done_ref = ops.sparse_mla_seq_shared_npu(
-            q, kv_arena, sink, seq_slots, valid_3d,
-            out=out_ref, sm_scale=512.0**-0.5, kv_gather_buf=gather_buf,
+            q,
+            kv_arena,
+            sink,
+            seq_slots,
+            valid_3d,
+            out=out_ref,
+            sm_scale=512.0**-0.5,
+            kv_gather_buf=gather_buf,
         )
         assert inv_done_ref is False
         ops.apply_rope_inplace(out_ref, cos_sin, pos_i32, rope_dim=64, inverse=True)
 
         out_fus = torch.full_like(q, float("nan"))
         _, inv_done_fus = ops.sparse_mla_seq_shared_npu(
-            q, kv_arena, sink, seq_slots, valid_3d,
-            out=out_fus, sm_scale=512.0**-0.5, kv_gather_buf=gather_buf,
-            cos_sin=cos_sin, positions_i32=pos_i32,
+            q,
+            kv_arena,
+            sink,
+            seq_slots,
+            valid_3d,
+            out=out_fus,
+            sm_scale=512.0**-0.5,
+            kv_gather_buf=gather_buf,
+            cos_sin=cos_sin,
+            positions_i32=pos_i32,
         )
         assert inv_done_fus is True
         torch.npu.synchronize()
@@ -814,9 +895,16 @@ def test_ascend_mla_sink_inv_rope_parity_and_stress_on_npu() -> None:
         for it in range(30):
             out_fus.fill_(float("nan"))
             ops.sparse_mla_seq_shared_npu(
-                q, kv_arena, sink, seq_slots, valid_3d,
-                out=out_fus, sm_scale=512.0**-0.5, kv_gather_buf=gather_buf,
-                cos_sin=cos_sin, positions_i32=pos_i32,
+                q,
+                kv_arena,
+                sink,
+                seq_slots,
+                valid_3d,
+                out=out_fus,
+                sm_scale=512.0**-0.5,
+                kv_gather_buf=gather_buf,
+                cos_sin=cos_sin,
+                positions_i32=pos_i32,
             )
             torch.npu.synchronize()
             assert torch.equal(out_fus, out0), f"sink_inv_rope race B={num_seqs} it={it}"
@@ -860,8 +948,15 @@ def test_ascend_prefill_seq_shared_mla_parity_on_npu() -> None:
 
         out_seq = torch.empty_like(q)
         _, inv_done = ops.sparse_mla_seq_shared_npu(
-            q, kv_arena, sink, all_slots, all_valid,
-            out=out_seq, sm_scale=512.0**-0.5, cos_sin=cos_sin, positions_i32=pos_i32,
+            q,
+            kv_arena,
+            sink,
+            all_slots,
+            all_valid,
+            out=out_seq,
+            sm_scale=512.0**-0.5,
+            cos_sin=cos_sin,
+            positions_i32=pos_i32,
         )
         assert inv_done is True
 
@@ -876,9 +971,14 @@ def test_ascend_prefill_seq_shared_mla_parity_on_npu() -> None:
         )
         out_ref = torch.empty((len(sample_rows), 8, 512), dtype=torch.bfloat16, device=device)
         ops._sparse_mla_eager_npu(
-            q[sample_rows], kv_arena, sink, topk_ref,
-            out=out_ref, sm_scale=512.0**-0.5,
-            cos_sin=cos_sin, positions_i32=pos_i32[sample_rows],
+            q[sample_rows],
+            kv_arena,
+            sink,
+            topk_ref,
+            out=out_ref,
+            sm_scale=512.0**-0.5,
+            cos_sin=cos_sin,
+            positions_i32=pos_i32[sample_rows],
         )
         torch.npu.synchronize()
         cos_sim = torch.nn.functional.cosine_similarity(
@@ -916,7 +1016,9 @@ def test_ascend_mega_moe_w4a8_bitsplit_bias_and_pack() -> None:
     xh = (x_i8 >> 4).float()
     xl = ((x_i8 & 0xF) - 8).float()
 
-    y_bitsplit = ((16.0 * (xh @ q_kn.float()) + (xl @ q_kn.float())) * sc_n.unsqueeze(0) + bias_n.unsqueeze(0)) * s_x
+    y_bitsplit = (
+        (16.0 * (xh @ q_kn.float()) + (xl @ q_kn.float())) * sc_n.unsqueeze(0) + bias_n.unsqueeze(0)
+    ) * s_x
     y_exact = (x_i8.float() @ q_kn.float()) * sc_n.unsqueeze(0) * s_x
     assert (y_bitsplit - y_exact).abs().max().item() < 1e-4
 
@@ -943,7 +1045,7 @@ def test_ascend_mega_moe_w4a8_bitsplit_bias_and_pack() -> None:
             assert tuple(w_pk.shape) == (k, n // 8)
             assert sc_i64.dtype == torch.int64 and tuple(sc_i64.shape) == (n,)
             assert b_f32.dtype == torch.float32 and tuple(b_f32.shape) == (n,)
-            assert torch_npu.get_npu_format(w_pk) == 29  # ACL_FORMAT_FRACTAL_NZ
+            assert torch_npu.get_npu_format(w_pk) in (29, 52)  # FRACTAL_NZ / FRACTAL_NZ_C0_2
             w_rec = q_dev.float() * sc_dev.unsqueeze(-1)
             cos = torch.nn.functional.cosine_similarity(
                 d_f32.flatten(), w_rec.flatten(), dim=0
@@ -1704,9 +1806,16 @@ def test_ascend_aux_mhc_no_split_concurrent_mix24_stress() -> None:
             with torch.npu.stream(aux_s):
                 aux_s.wait_event(ev1)
                 ascend_ops.mhc_mixes_sinkhorn(
-                    xm, w_hc, scale, base,
-                    pre_out=pre, post_out=post, comb_out=comb,
-                    rstd_in=rstd, aiv_max_rows=48, allow_split=False,
+                    xm,
+                    w_hc,
+                    scale,
+                    base,
+                    pre_out=pre,
+                    post_out=post,
+                    comb_out=comb,
+                    rstd_in=rstd,
+                    aiv_max_rows=48,
+                    allow_split=False,
                 )
                 ev2.record(aux_s)
             _ = torch_npu.npu_quant_matmul(
@@ -1726,8 +1835,13 @@ def test_ascend_sparse_mla_bmm_vs_fia_crossover_thresholds() -> None:
     assert _should_use_bmm_sink_softmax(num_seqs=16, width=5, hq=8, k_seq=220) is True
     assert _should_use_bmm_sink_softmax(num_seqs=32, width=5, hq=8, k_seq=220) is False
     # Decode / verify (w=3, TP=4 hq=16): B=1..16 use BMM, B=32 uses FIA
-    assert _should_use_bmm_sink_softmax(num_seqs=1, width=3, hq=16, k_seq=130, want_quant=True) is True
-    assert _should_use_bmm_sink_softmax(num_seqs=16, width=3, hq=16, k_seq=220, want_quant=True) is True
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=1, width=3, hq=16, k_seq=130, want_quant=True) is True
+    )
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=16, width=3, hq=16, k_seq=220, want_quant=True)
+        is True
+    )
     assert _should_use_bmm_sink_softmax(num_seqs=32, width=5, hq=16, k_seq=132) is False
     # Prefill BF16 (w=128, TP=8 hq=8): B=1..6 (bwh<=6144) use BMM, B=8 uses FIA
     assert _should_use_bmm_sink_softmax(num_seqs=1, width=128, hq=8, k_seq=255) is True
@@ -1735,10 +1849,22 @@ def test_ascend_sparse_mla_bmm_vs_fia_crossover_thresholds() -> None:
     assert _should_use_bmm_sink_softmax(num_seqs=6, width=128, hq=8, k_seq=383) is True
     assert _should_use_bmm_sink_softmax(num_seqs=8, width=128, hq=8, k_seq=255) is False
     # Prefill W8A8 (w=128, TP=4 hq=16): B=1..2 (bwh<=4096) use BMM, B=3..4 use FIA+quant
-    assert _should_use_bmm_sink_softmax(num_seqs=1, width=128, hq=16, k_seq=383, want_quant=True) is True
-    assert _should_use_bmm_sink_softmax(num_seqs=2, width=128, hq=16, k_seq=383, want_quant=True) is True
-    assert _should_use_bmm_sink_softmax(num_seqs=3, width=128, hq=16, k_seq=255, want_quant=True) is False
-    assert _should_use_bmm_sink_softmax(num_seqs=4, width=128, hq=16, k_seq=255, want_quant=True) is False
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=1, width=128, hq=16, k_seq=383, want_quant=True)
+        is True
+    )
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=2, width=128, hq=16, k_seq=383, want_quant=True)
+        is True
+    )
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=3, width=128, hq=16, k_seq=255, want_quant=True)
+        is False
+    )
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=4, width=128, hq=16, k_seq=255, want_quant=True)
+        is False
+    )
     # hq=32 (>16) always routes to FIA
     assert _should_use_bmm_sink_softmax(num_seqs=1, width=5, hq=32, k_seq=132) is False
     assert _should_use_bmm_sink_softmax(num_seqs=1, width=128, hq=32, k_seq=255) is False
@@ -1903,7 +2029,9 @@ def test_ascend_aux_mhc_split_concurrent_mix24_stress() -> None:
             )
             cur.wait_event(ev2)
         torch.npu.synchronize(dev)
-        assert torch.isfinite(pre).all() and torch.isfinite(post).all() and torch.isfinite(comb).all()
+        assert (
+            torch.isfinite(pre).all() and torch.isfinite(post).all() and torch.isfinite(comb).all()
+        )
         assert (pre - pre_ref).abs().max().item() < 1e-5
         assert (post - post_ref).abs().max().item() < 1e-5
         assert (comb - comb_ref).abs().max().item() < 1e-5
@@ -1935,16 +2063,36 @@ def test_ascend_qkv_norm_rope_scatter_quant_parity_on_npu() -> None:
         qr_ref = torch.empty((rows, q_dim), dtype=torch.bfloat16, device=dev)
         kv_ref = torch.zeros((rows + 4, kv_dim), dtype=torch.bfloat16, device=dev)
         ext.qkv_norm_rope_scatter(
-            qkv, q_nw, kv_nw, cos_sin, pos, slots, qr_ref, kv_ref,
-            q_dim=q_dim, kv_dim=kv_dim, layer_swa_base=0,
+            qkv,
+            q_nw,
+            kv_nw,
+            cos_sin,
+            pos,
+            slots,
+            qr_ref,
+            kv_ref,
+            q_dim=q_dim,
+            kv_dim=kv_dim,
+            layer_swa_base=0,
         )
 
         qr_i8 = torch.empty((rows, q_dim), dtype=torch.int8, device=dev)
         qr_sc = torch.empty((rows,), dtype=torch.float32, device=dev)
         kv_null = torch.zeros((rows + 4, kv_dim), dtype=torch.bfloat16, device=dev)
         ext.qkv_norm_rope_scatter(
-            qkv, q_nw, kv_nw, cos_sin, pos, slots, None, kv_null,
-            q_dim=q_dim, kv_dim=kv_dim, layer_swa_base=0, qr_i8=qr_i8, qr_sc=qr_sc,
+            qkv,
+            q_nw,
+            kv_nw,
+            cos_sin,
+            pos,
+            slots,
+            None,
+            kv_null,
+            q_dim=q_dim,
+            kv_dim=kv_dim,
+            layer_swa_base=0,
+            qr_i8=qr_i8,
+            qr_sc=qr_sc,
         )
 
         qr_both = torch.empty((rows, q_dim), dtype=torch.bfloat16, device=dev)
@@ -1952,8 +2100,19 @@ def test_ascend_qkv_norm_rope_scatter_quant_parity_on_npu() -> None:
         qr_sc_b = torch.empty((rows,), dtype=torch.float32, device=dev)
         kv_both = torch.zeros((rows + 4, kv_dim), dtype=torch.bfloat16, device=dev)
         ext.qkv_norm_rope_scatter(
-            qkv, q_nw, kv_nw, cos_sin, pos, slots, qr_both, kv_both,
-            q_dim=q_dim, kv_dim=kv_dim, layer_swa_base=0, qr_i8=qr_i8_b, qr_sc=qr_sc_b,
+            qkv,
+            q_nw,
+            kv_nw,
+            cos_sin,
+            pos,
+            slots,
+            qr_both,
+            kv_both,
+            q_dim=q_dim,
+            kv_dim=kv_dim,
+            layer_swa_base=0,
+            qr_i8=qr_i8_b,
+            qr_sc=qr_sc_b,
         )
         torch.npu.synchronize(dev)
 
@@ -2070,16 +2229,30 @@ def test_ascend_sparse_mla_bmm_vs_fia_crossover_48aiv() -> None:
     assert _should_use_bmm_sink_softmax(num_seqs=16, width=5, hq=8, k_seq=388, aiv_cores=48) is True
     assert _should_use_bmm_sink_softmax(num_seqs=32, width=5, hq=8, k_seq=388, aiv_cores=48) is True
     assert _should_use_bmm_sink_softmax(num_seqs=8, width=5, hq=16, k_seq=388, aiv_cores=48) is True
-    assert _should_use_bmm_sink_softmax(num_seqs=16, width=5, hq=16, k_seq=388, aiv_cores=48) is True
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=16, width=5, hq=16, k_seq=388, aiv_cores=48) is True
+    )
     # Prefill chunks up to b8 @ w256 (hq=8) / b4 @ w256 (hq=16) route to BMM on 48-AIV
-    assert _should_use_bmm_sink_softmax(num_seqs=4, width=256, hq=16, k_seq=256, aiv_cores=48) is True
-    assert _should_use_bmm_sink_softmax(num_seqs=8, width=256, hq=8, k_seq=256, aiv_cores=48) is True
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=4, width=256, hq=16, k_seq=256, aiv_cores=48) is True
+    )
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=8, width=256, hq=8, k_seq=256, aiv_cores=48) is True
+    )
     # Long context (k_seq > 512) and TP=2 (hq=32) still route to FIA
-    assert _should_use_bmm_sink_softmax(num_seqs=1, width=5, hq=8, k_seq=1024, aiv_cores=48) is False
-    assert _should_use_bmm_sink_softmax(num_seqs=1, width=5, hq=32, k_seq=132, aiv_cores=48) is False
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=1, width=5, hq=8, k_seq=1024, aiv_cores=48) is False
+    )
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=1, width=5, hq=32, k_seq=132, aiv_cores=48) is False
+    )
     # 40-AIV (9362) thresholds remain unchanged
-    assert _should_use_bmm_sink_softmax(num_seqs=32, width=5, hq=16, k_seq=132, aiv_cores=40) is False
-    assert _should_use_bmm_sink_softmax(num_seqs=4, width=128, hq=16, k_seq=255, aiv_cores=40) is False
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=32, width=5, hq=16, k_seq=132, aiv_cores=40) is False
+    )
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=4, width=128, hq=16, k_seq=255, aiv_cores=40) is False
+    )
 
 
 def test_ascend_aux_mhc_no_split_npugraph_mix24_stress() -> None:
@@ -2165,9 +2338,7 @@ def test_ascend_aux_mhc_no_split_npugraph_mix24_stress() -> None:
             g.replay()
         torch.npu.synchronize(dev)
         assert (
-            torch.isfinite(pre).all()
-            and torch.isfinite(post).all()
-            and torch.isfinite(comb).all()
+            torch.isfinite(pre).all() and torch.isfinite(post).all() and torch.isfinite(comb).all()
         )
         assert (pre - pre_ref).abs().max().item() < 1e-5
         assert (post - post_ref).abs().max().item() < 1e-5
@@ -2180,17 +2351,29 @@ def test_ascend_sparse_mla_bmm_vs_fia_crossover_40aiv() -> None:
     from xengine_worker.kernels_ascend.dsv41_ascend_ops import _should_use_bmm_sink_softmax
 
     # DP4 verify:b16 SWA & MLA (k<=256, bwh*k <= 220_000) route to BMM
-    assert _should_use_bmm_sink_softmax(num_seqs=16, width=3, hq=16, k_seq=130, aiv_cores=40) is True
-    assert _should_use_bmm_sink_softmax(num_seqs=16, width=3, hq=16, k_seq=255, aiv_cores=40) is True
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=16, width=3, hq=16, k_seq=130, aiv_cores=40) is True
+    )
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=16, width=3, hq=16, k_seq=255, aiv_cores=40) is True
+    )
     # DP4 verify:b16 MLA512 (k=512, bwh*k = 393_216) routes to FIA
-    assert _should_use_bmm_sink_softmax(num_seqs=16, width=3, hq=16, k_seq=512, aiv_cores=40) is False
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=16, width=3, hq=16, k_seq=512, aiv_cores=40) is False
+    )
     # DP2 verify:b16 & verify:b5 route to BMM
     assert _should_use_bmm_sink_softmax(num_seqs=16, width=5, hq=8, k_seq=256, aiv_cores=40) is True
     assert _should_use_bmm_sink_softmax(num_seqs=5, width=5, hq=8, k_seq=256, aiv_cores=40) is True
     # DP2 verify:b32 & draft:b32 (num_seqs=32) route to FIA on 40-AIV
-    assert _should_use_bmm_sink_softmax(num_seqs=32, width=5, hq=8, k_seq=132, aiv_cores=40) is False
-    assert _should_use_bmm_sink_softmax(num_seqs=32, width=4, hq=8, k_seq=132, aiv_cores=40) is False
-    assert _should_use_bmm_sink_softmax(num_seqs=32, width=5, hq=8, k_seq=256, aiv_cores=40) is False
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=32, width=5, hq=8, k_seq=132, aiv_cores=40) is False
+    )
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=32, width=4, hq=8, k_seq=132, aiv_cores=40) is False
+    )
+    assert (
+        _should_use_bmm_sink_softmax(num_seqs=32, width=5, hq=8, k_seq=256, aiv_cores=40) is False
+    )
 
 
 def test_ascend_tp_top1_and_top2_reduce_parity_on_npu() -> None:
@@ -2359,12 +2542,8 @@ def test_ascend_engram_lookup_dequant_parity_and_graph_on_npu() -> None:
     token_map_cpu = torch.randint(0, 200, (vocab_map_len,), dtype=torch.int64)
     token_map_cpu[0] = -1
     token_map_cpu[7] = -1
-    mult_cpu = torch.tensor(
-        [1000003, 1000033, 1000037, 1000039], dtype=torch.int64
-    )
-    primes_cpu = torch.tensor(
-        [997 + 14 * i for i in range(24)], dtype=torch.int64
-    )
+    mult_cpu = torch.tensor([1000003, 1000033, 1000037, 1000039], dtype=torch.int64)
+    primes_cpu = torch.tensor([997 + 14 * i for i in range(24)], dtype=torch.int64)
     offsets_cpu = torch.arange(24, dtype=torch.int64) * 2048
     total_vocab = int((offsets_cpu + primes_cpu).max().item()) + 16
     v_start = total_vocab // 4
@@ -2537,17 +2716,13 @@ def test_ascend_engram_gated_residual_parity_and_graph_on_npu() -> None:
     kv_g = torch.randn(16, 5 * hidden, dtype=torch.bfloat16, device=dev) * 0.5
     qk_g = torch.randn(4, hidden, dtype=torch.float32, device=dev) * 0.25
     h_eager = h_init.clone()
-    ops.engram_gated_residual_npu(
-        h_eager, kv_g, qk_g, norm_eps=1.0e-20, rotation_block_f32=rot_npu
-    )
+    ops.engram_gated_residual_npu(h_eager, kv_g, qk_g, norm_eps=1.0e-20, rotation_block_f32=rot_npu)
     torch.npu.synchronize()
 
     h_g = h_init.clone()
     g = torch.npu.NPUGraph()
     with torch.npu.graph(g):
-        ops.engram_gated_residual_npu(
-            h_g, kv_g, qk_g, norm_eps=1.0e-20, rotation_block_f32=rot_npu
-        )
+        ops.engram_gated_residual_npu(h_g, kv_g, qk_g, norm_eps=1.0e-20, rotation_block_f32=rot_npu)
     h_g.copy_(h_init)
     g.replay()
     torch.npu.synchronize()
@@ -2654,14 +2829,14 @@ def test_ascend_comp_cr2_vec_gate_512_parity_on_npu() -> None:
         lat_err = (lat_npu.cpu().float() - lat_ref.float()).abs().max().item()
         st_kv_err = (state_npu.cpu()[:, :, 0] - state_ref[:, :, 0]).abs().max().item()
         st_sc_err = (
-            state_npu.cpu()[:, :, 1, :sc_dim] - state_ref[:, :, 1, :sc_dim]
-        ).abs().max().item()
+            (state_npu.cpu()[:, :, 1, :sc_dim] - state_ref[:, :, 1, :sc_dim]).abs().max().item()
+        )
         odd_slots = [
             arena_base + int(mla_slots_cpu[r].item()) for r in range(rows) if is_odd_list[r]
         ]
         ar_err = (
-            arena_npu.cpu()[odd_slots].float() - arena_ref[odd_slots].float()
-        ).abs().max().item()
+            (arena_npu.cpu()[odd_slots].float() - arena_ref[odd_slots].float()).abs().max().item()
+        )
         assert lat_err < 2e-2, f"cr2 sc_dim={sc_dim} lat_err={lat_err}"
         assert st_kv_err < 1e-4, f"cr2 sc_dim={sc_dim} st_kv_err={st_kv_err}"
         assert st_sc_err < 1e-4, f"cr2 sc_dim={sc_dim} st_sc_err={st_sc_err}"
@@ -2730,9 +2905,7 @@ def test_ascend_mix_seq_shared_mla_parity_and_graph_on_npu() -> None:
         sink = torch.randn((h,), dtype=torch.float32, device=dev) * 0.5
         swa_rel = torch.randint(-1, 2000, (b, w_ext), dtype=torch.int32, device=dev)
         mla_sl = (
-            torch.randint(0, 2000, (b, c_mla), dtype=torch.int32, device=dev)
-            if c_mla > 0
-            else None
+            torch.randint(0, 2000, (b, c_mla), dtype=torch.int32, device=dev) if c_mla > 0 else None
         )
         valid = torch.rand((b, w, k_seq), device=dev) > 0.25
         valid[0, 0, :] = False  # Exercise all-invalid query row
@@ -2990,7 +3163,9 @@ def test_ascend_multi_iter_event_drain_stress_on_npu() -> None:
         )
         torch.npu.synchronize(dev)
         assert (h_out.float() - h_ref.float()).abs().max().item() < 2.5e-2, f"post_add iter={it}"
-        assert (pre_out.float() - pre_ref.float()).abs().max().item() < 2.5e-2, f"pre_norm iter={it}"
+        assert (pre_out.float() - pre_ref.float()).abs().max().item() < 2.5e-2, (
+            f"pre_norm iter={it}"
+        )
         assert (rstd_out[:, 0] - rstd_ref).abs().max().item() < 1e-4, f"rstd iter={it}"
         assert (s_pre - s_pre_ref).abs().max().item() < 1e-4, f"sinkhorn pre iter={it}"
         assert (s_post - s_post_ref).abs().max().item() < 1e-4, f"sinkhorn post iter={it}"
@@ -3060,9 +3235,9 @@ def test_ascend_wave9_fused_kernels_parity_on_npu() -> None:
 
         # Reference FP32 RMSNorm + interleaved RoPE on last 64 dims
         q_f = qkv[:, :q_dim].float()
-        qr_ref = (q_f * torch.rsqrt((q_f * q_f).mean(dim=-1, keepdim=True) + 1e-6) * q_w.float()).to(
-            torch.bfloat16
-        )
+        qr_ref = (
+            q_f * torch.rsqrt((q_f * q_f).mean(dim=-1, keepdim=True) + 1e-6) * q_w.float()
+        ).to(torch.bfloat16)
         kv_f = qkv[:, q_dim:].float()
         kv_n = kv_f * torch.rsqrt((kv_f * kv_f).mean(dim=-1, keepdim=True) + 1e-6) * kv_w.float()
         c = cos_sin[pos_i32.long(), 0::2]
@@ -3207,7 +3382,9 @@ def test_ascend_wave9_fused_kernels_parity_on_npu() -> None:
         apply_q_rope=1,
     )
     torch.npu.synchronize(dev)
-    assert (out_fused.float() - out_sep.float()).abs().max().item() < 2e-2, "mix_seq_shared v2 mode=1"
+    assert (out_fused.float() - out_sep.float()).abs().max().item() < 2e-2, (
+        "mix_seq_shared v2 mode=1"
+    )
 
     # mode=2: forward Q-RoPE only, no InvRoPE on output
     out_sep_noinv = torch.empty_like(q_raw)
@@ -3322,9 +3499,7 @@ def test_triton_attn_sink_softmax_and_inv_rope_exports() -> None:
     root = Path(__file__).resolve().parents[1] / "xengine_worker" / "kernels_ascend"
     triton_src = (root / "triton_mhc.py").read_text(encoding="utf-8")
     triton_funcs = {
-        node.name
-        for node in ast.walk(ast.parse(triton_src))
-        if isinstance(node, ast.FunctionDef)
+        node.name for node in ast.walk(ast.parse(triton_src)) if isinstance(node, ast.FunctionDef)
     }
     assert "triton_attn_sink_softmax_bf16" in triton_funcs
     assert "triton_inv_rope_64_inplace" in triton_funcs
@@ -3369,10 +3544,7 @@ def test_ascend950_wo_a_mxfp8_groups_guard() -> None:
     from pathlib import Path
 
     model_src = (
-        Path(__file__).resolve().parents[1]
-        / "xengine_worker"
-        / "models"
-        / "deepseek_v41_ascend.py"
+        Path(__file__).resolve().parents[1] / "xengine_worker" / "models" / "deepseek_v41_ascend.py"
     ).read_text(encoding="utf-8")
     assert "wo_a_mxfp8_groups" in model_src
     assert "pack_mxfp8_dense_weight(wo_a_3d[g].contiguous())" in model_src
@@ -3386,10 +3558,7 @@ def test_ascend950_moe_dp2_rs_then_tp4_ar_order_guard() -> None:
     from pathlib import Path
 
     model_src = (
-        Path(__file__).resolve().parents[1]
-        / "xengine_worker"
-        / "models"
-        / "deepseek_v41_ascend.py"
+        Path(__file__).resolve().parents[1] / "xengine_worker" / "models" / "deepseek_v41_ascend.py"
     ).read_text(encoding="utf-8")
     assert "self.dp_size == 2 and rows >= 64" in model_src
     assert "self.dp_comm.reduce_scatter_bf16(moe_local_all, output=moe_red)" in model_src
@@ -3469,9 +3638,7 @@ def test_ascend950_wave17_ccu_ep8_sp_moe_and_pack_alignment() -> None:
         )
         ref_per_dp.append(dp_sum + (x_dp[d] @ sh_w))
 
-    sp_slices = [
-        x_dp[d][t * m_sp : (t + 1) * m_sp] for d in range(dp_sz) for t in range(tp_sz)
-    ]
+    sp_slices = [x_dp[d][t * m_sp : (t + 1) * m_sp] for d in range(dp_sz) for t in range(tp_sz)]
     x_all_ep8 = np.concatenate(sp_slices, axis=0)
     assert np.array_equal(x_all_ep8, x_all_ref)
 
@@ -3509,10 +3676,7 @@ def test_ascend950_wave17_ccu_ep8_sp_moe_and_pack_alignment() -> None:
 
     models_dir = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
     triton_src = (
-        Path(__file__).resolve().parents[1]
-        / "xengine_worker"
-        / "kernels_ascend"
-        / "triton_mhc.py"
+        Path(__file__).resolve().parents[1] / "xengine_worker" / "kernels_ascend" / "triton_mhc.py"
     ).read_text(encoding="utf-8")
     backbone_src = (models_dir / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
     dspark_src = (models_dir / "deepseek_v41_ascend_dspark.py").read_text(encoding="utf-8")
@@ -3662,9 +3826,7 @@ def test_ascend_950pr_wave20_qkv1280_1pass_router_and_native_moe_scale_contract(
         e_q = (dp_rows * h_dim) // 4
         blks_per_row = h_dim // 1024
         blks_per_tp = (dp_rows * blks_per_row) // 4
-        y_ranks = [
-            rng.standard_normal((2 * dp_rows, h_dim)).astype(np.float32) for _ in range(8)
-        ]
+        y_ranks = [rng.standard_normal((2 * dp_rows, h_dim)).astype(np.float32) for _ in range(8)]
         sh_dp = [rng.standard_normal((dp_rows, h_dim)).astype(np.float32) for _ in range(2)]
         ref_z = [
             sum(y_ranks[r][d * dp_rows : (d + 1) * dp_rows] for r in range(8)) + sh_dp[d]
@@ -3687,10 +3849,7 @@ def test_ascend_950pr_wave20_qkv1280_1pass_router_and_native_moe_scale_contract(
 
         rs_tp_all = [
             [
-                sum(
-                    hier_bufs[d * 4 + t2][t * 2 * e_q : (t + 1) * 2 * e_q]
-                    for t2 in range(4)
-                )
+                sum(hier_bufs[d * 4 + t2][t * 2 * e_q : (t + 1) * 2 * e_q] for t2 in range(4))
                 for t in range(4)
             ]
             for d in range(2)
@@ -3845,9 +4004,7 @@ def test_ascend_950pr_wave20_npu_bit_exact_kernels() -> None:
         x = torch.randn((rows, 4096), dtype=torch.bfloat16, device=dev)
         gw = torch.randn((num_e, 4096), dtype=torch.float32, device=dev) * 0.02
         gb = torch.randn((num_e,), dtype=torch.float32, device=dev) * 0.05
-        w_got, ids_got = ascend_ops.dsv41_router_topk(
-            x, gw, gb, top_k=top_k, route_scale=2.5
-        )
+        w_got, ids_got = ascend_ops.dsv41_router_topk(x, gw, gb, top_k=top_k, route_scale=2.5)
         logits_ref = torch.matmul(x, gw.to(torch.bfloat16).t()).float()
         sc_ref = torch.sqrt(F.softplus(logits_ref, beta=1.0, threshold=20.0))
         _, ids_ref = torch.topk(
@@ -3883,13 +4040,9 @@ def test_ascend_950pr_wave20_npu_bit_exact_kernels() -> None:
             quant_mode=-1,
             row_idx_type=0,
         )
-        fp8_ref, sf_ref = torch_npu.npu_dynamic_mx_quant(
-            exp_x_ref, dst_type=torch.float8_e4m3fn
-        )
+        fp8_ref, sf_ref = torch_npu.npu_dynamic_mx_quant(exp_x_ref, dst_type=torch.float8_e4m3fn)
 
-        loc_fp8, loc_sf = torch_npu.npu_dynamic_mx_quant(
-            x_norm, dst_type=torch.float8_e4m3fn
-        )
+        loc_fp8, loc_sf = torch_npu.npu_dynamic_mx_quant(x_norm, dst_type=torch.float8_e4m3fn)
         pb = mxfp8_router_packed_bytes(hidden, top_k)
         packed = torch.empty((rows, pb), dtype=torch.int8, device=dev)
         triton_pack_mxfp8_router(loc_fp8, loc_sf, topk_ids, topk_w, packed)
@@ -3897,9 +4050,7 @@ def test_ascend_950pr_wave20_npu_bit_exact_kernels() -> None:
         u_sf_i8 = torch.empty((rows, hidden // 32), dtype=torch.int8, device=dev)
         u_ids = torch.empty_like(topk_ids)
         u_w = torch.empty_like(topk_w)
-        triton_unpack_mxfp8_router(
-            packed, u_fp8_i8, u_ids, u_w, hidden=hidden, x_sf_out=u_sf_i8
-        )
+        triton_unpack_mxfp8_router(packed, u_fp8_i8, u_ids, u_w, hidden=hidden, x_sf_out=u_sf_i8)
         assert torch.equal(u_ids, topk_ids)
         assert torch.equal(u_w, topk_w)
         fp8_got, eri_got, gl_got, sf_got = torch_npu.npu_moe_init_routing_v2(
@@ -3920,12 +4071,8 @@ def test_ascend_950pr_wave20_npu_bit_exact_kernels() -> None:
         active = int(gl_ref.sum().item())
         assert torch.equal(gl_got, gl_ref)
         assert torch.equal(eri_got, eri_ref)
-        assert torch.equal(
-            fp8_got[:active].view(torch.uint8), fp8_ref[:active].view(torch.uint8)
-        )
-        assert torch.equal(
-            sf_got[:active].view(torch.uint8), sf_ref[:active].view(torch.uint8)
-        )
+        assert torch.equal(fp8_got[:active].view(torch.uint8), fp8_ref[:active].view(torch.uint8))
+        assert torch.equal(sf_got[:active].view(torch.uint8), sf_ref[:active].view(torch.uint8))
 
         # 5. Dual-peer unpack + hier_tp4_dp2 triton_moe_unpermute_ep + triton_swa_mla_kv_gather
         from xengine_worker.kernels_ascend.triton_mhc import (
@@ -3971,7 +4118,10 @@ def test_ascend_950pr_wave20_npu_bit_exact_kernels() -> None:
         assert torch.equal(g_tri, g_ref)
         swa_safe2 = torch.where(v_swa, swa_b + 512, torch.zeros((), dtype=torch.int32, device=dev))
         torch.index_select(
-            kv_arena, 0, torch.cat((swa_safe2, mla_s), dim=-1).reshape(-1).to(torch.int64), out=g_ref
+            kv_arena,
+            0,
+            torch.cat((swa_safe2, mla_s), dim=-1).reshape(-1).to(torch.int64),
+            out=g_ref,
         )
         triton_swa_mla_kv_gather(kv_arena, swa_rel, mla_s, g_tri, layer_swa_base=512, copy_mla=0)
         assert torch.equal(g_tri, g_ref)
@@ -4047,9 +4197,10 @@ def test_ascend_950pr_wave21_ep8_sp_moe_config_and_algebra_contract() -> None:
             moe_peer = _expert_slice_forward(x_dp_ag, ids_dp_ag, w_dp_ag, peer_rank)
             dp_lo = dp_r * rows_per_dp
             moe_dp_rs = (moe_all + moe_peer)[dp_lo : dp_lo + rows_per_dp]
-            sh_tp = np.tanh(
-                x_dp[dp_r] @ sh_w1[:, tp_r * ipr : (tp_r + 1) * ipr]
-            ) @ sh_w2[tp_r * ipr : (tp_r + 1) * ipr, :]
+            sh_tp = (
+                np.tanh(x_dp[dp_r] @ sh_w1[:, tp_r * ipr : (tp_r + 1) * ipr])
+                @ sh_w2[tp_r * ipr : (tp_r + 1) * ipr, :]
+            )
             tp_partials.append(moe_dp_rs + sh_tp)
         tp_ar = sum(tp_partials)
         for _ in range(tp_size):
@@ -4113,15 +4264,11 @@ def test_ascend_950pr_wave21_ep8_sp_moe_config_and_algebra_contract() -> None:
                 for t in range(tp_size)
             )
             peer_tp_rs_01 = sum(
-                moe_2d_partials[(1 - dp_r) * tp_size + t][
-                    tp_r * dp2_rows : (tp_r + 1) * dp2_rows
-                ]
+                moe_2d_partials[(1 - dp_r) * tp_size + t][tp_r * dp2_rows : (tp_r + 1) * dp2_rows]
                 for t in range(tp_size)
             )
             # DP2 ReduceScatter across dp={0,1} selects half dp_r of size (m_chunk, hidden)
-            moe_2d_slice = (tp_rs_01 + peer_tp_rs_01)[
-                dp_r * m_chunk : (dp_r + 1) * m_chunk
-            ]
+            moe_2d_slice = (tp_rs_01 + peer_tp_rs_01)[dp_r * m_chunk : (dp_r + 1) * m_chunk]
             sh_sp = np.tanh(sp_x_shards[g_rank] @ sh_w1) @ sh_w2
             p3_shard = moe_2d_slice + sh_sp
             p1_expected_shard = p1_rank_full[g_rank][tp_r * m_chunk : (tp_r + 1) * m_chunk]
@@ -4251,4 +4398,349 @@ def test_ascend_950pr_wave21_npu_kernels() -> None:
         assert (p_got[0, :hq, :] == 0).all()
 
 
+def test_ascend_950pr_wave22_unaligned_sp8_ep8_moe_contract() -> None:
+    """Verify Wave 22 non-4-divisible `SP8-EP8 MoE` tail-masking algebra (`rows % 4 != 0`)."""
+    import numpy as np
 
+    rng = np.random.default_rng(20261215)
+    dp_size, tp_size, world_size = 2, 4, 8
+    rows_per_dp, hidden, inter, num_experts, top_k = 37, 32, 24, 16, 3
+    m_chunk = (rows_per_dp + tp_size - 1) // tp_size
+    pad_rows = m_chunk * tp_size
+    assert m_chunk == 10 and pad_rows == 40
+    exp_per_rank = num_experts // world_size
+
+    x_dp = rng.standard_normal((dp_size, rows_per_dp, hidden)).astype(np.float64)
+    topk_ids_dp = rng.integers(0, num_experts, size=(dp_size, rows_per_dp, top_k))
+    topk_w_dp = rng.uniform(0.1, 1.0, size=(dp_size, rows_per_dp, top_k))
+    exp_w1 = rng.standard_normal((num_experts, hidden, inter)).astype(np.float64) * 0.2
+    exp_w2 = rng.standard_normal((num_experts, inter, hidden)).astype(np.float64) * 0.2
+    sh_w1 = rng.standard_normal((hidden, inter)).astype(np.float64) * 0.2
+    sh_w2 = rng.standard_normal((inter, hidden)).astype(np.float64) * 0.2
+
+    def _expert_slice_forward(
+        x_all: np.ndarray, ids_all: np.ndarray, w_all: np.ndarray, rank: int
+    ) -> np.ndarray:
+        e_lo = rank * exp_per_rank
+        e_hi = e_lo + exp_per_rank
+        out = np.zeros_like(x_all)
+        for r_i in range(x_all.shape[0]):
+            for k_i in range(top_k):
+                e_id = int(ids_all[r_i, k_i])
+                if e_lo <= e_id < e_hi:
+                    h = np.tanh(x_all[r_i] @ exp_w1[e_id])
+                    out[r_i] += w_all[r_i, k_i] * (h @ exp_w2[e_id])
+        return out
+
+    # Reference unpadded DP2 x TP4 + EP8 output on [dp_size, rows_per_dp, hidden]
+    x_dp_ag = x_dp.reshape(dp_size * rows_per_dp, hidden)
+    ids_dp_ag = topk_ids_dp.reshape(dp_size * rows_per_dp, top_k)
+    w_dp_ag = topk_w_dp.reshape(dp_size * rows_per_dp, top_k)
+    ref_out = [np.zeros((rows_per_dp, hidden), dtype=np.float64) for _ in range(dp_size)]
+    moe_full = sum(_expert_slice_forward(x_dp_ag, ids_dp_ag, w_dp_ag, r) for r in range(world_size))
+    for dp_r in range(dp_size):
+        dp_lo = dp_r * rows_per_dp
+        sh_full = np.tanh(x_dp[dp_r] @ sh_w1) @ sh_w2
+        ref_out[dp_r] = moe_full[dp_lo : dp_lo + rows_per_dp] + sh_full
+
+    # Padded 2D SP8-EP8 path with polluted garbage in padded tail x_pad[rows_per_dp:pad_rows]
+    # that MUST be suppressed by valid_sp_rows router tail masking (ids=-1, w=0).
+    x_pad = rng.standard_normal((dp_size, pad_rows, hidden)).astype(np.float64) * 50.0
+    x_pad[:, :rows_per_dp, :] = x_dp
+    ids_pad = rng.integers(0, num_experts, size=(dp_size, pad_rows, top_k))
+    ids_pad[:, :rows_per_dp, :] = topk_ids_dp
+    w_pad = rng.uniform(5.0, 10.0, size=(dp_size, pad_rows, top_k))
+    w_pad[:, :rows_per_dp, :] = topk_w_dp
+
+    dp2_ag_x: list[np.ndarray] = []
+    dp2_ag_ids: list[np.ndarray] = []
+    dp2_ag_w: list[np.ndarray] = []
+    for tp_r in range(tp_size):
+        s_lo = tp_r * m_chunk
+        s_hi = s_lo + m_chunk
+        valid_sp = max(0, min(rows_per_dp, s_hi) - s_lo)
+        x_pair, id_pair, w_pair = [], [], []
+        for dp_r in range(dp_size):
+            id_loc = ids_pad[dp_r, s_lo:s_hi].copy()
+            w_loc = w_pad[dp_r, s_lo:s_hi].copy()
+            if valid_sp < m_chunk:
+                id_loc[valid_sp:] = -1
+                w_loc[valid_sp:] = 0.0
+            x_pair.append(x_pad[dp_r, s_lo:s_hi])
+            id_pair.append(id_loc)
+            w_pair.append(w_loc)
+        dp2_ag_x.append(np.concatenate(x_pair, axis=0))
+        dp2_ag_ids.append(np.concatenate(id_pair, axis=0))
+        dp2_ag_w.append(np.concatenate(w_pair, axis=0))
+
+    x_2d = np.concatenate(dp2_ag_x, axis=0)
+    ids_2d = np.concatenate(dp2_ag_ids, axis=0)
+    w_2d = np.concatenate(dp2_ag_w, axis=0)
+    partials = [_expert_slice_forward(x_2d, ids_2d, w_2d, r) for r in range(world_size)]
+    dp2_rows = dp_size * m_chunk
+    for dp_r in range(dp_size):
+        gathered_tp: list[np.ndarray] = []
+        for tp_r in range(tp_size):
+            tp_rs = sum(
+                partials[dp_r * tp_size + t][tp_r * dp2_rows : (tp_r + 1) * dp2_rows]
+                for t in range(tp_size)
+            )
+            peer_rs = sum(
+                partials[(1 - dp_r) * tp_size + t][tp_r * dp2_rows : (tp_r + 1) * dp2_rows]
+                for t in range(tp_size)
+            )
+            moe_sp = (tp_rs + peer_rs)[dp_r * m_chunk : (dp_r + 1) * m_chunk]
+            sh_sp = np.tanh(x_pad[dp_r, tp_r * m_chunk : (tp_r + 1) * m_chunk] @ sh_w1) @ sh_w2
+            gathered_tp.append(moe_sp + sh_sp)
+        got_dp = np.concatenate(gathered_tp, axis=0)[:rows_per_dp]
+        assert np.allclose(got_dp, ref_out[dp_r], rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU required")
+def test_ascend_950pr_wave22_npu_kernels() -> None:
+    """Verify Wave 22 persistent B=32 KV gather, rows=1024 QKV/KV scatter, 2-seg softmax & per-row MLA."""
+    import math
+
+    import torch
+
+    from xengine_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
+    from xengine_worker.kernels_ascend.triton_mhc import (
+        is_triton_mhc_available,
+        triton_attn_sink_softmax_bf16,
+        triton_inv_rope_64_inplace,
+        triton_kv_norm_rope_scatter,
+        triton_qkv_norm_rope_scatter,
+        triton_swa_mla_kv_gather,
+    )
+
+    if not is_triton_mhc_available():
+        pytest.skip("Triton-Ascend unavailable")
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    torch.manual_seed(20261215)
+
+    # 1. Persistent 56-AIV triton_swa_mla_kv_gather at B=32 (copy_mla=1 and copy_mla=0)
+    kv_arena = torch.randn((32768, 1, 512), dtype=torch.bfloat16, device=dev)
+    kv_2d = kv_arena.view(-1, 512)
+    b, w_ext, c_mla = 32, 132, 512
+    k_tot = w_ext + c_mla
+    swa_rel = torch.randint(-4, 4096, (b, w_ext), dtype=torch.int32, device=dev)
+    mla_slots = torch.randint(0, 16384, (b, c_mla), dtype=torch.int32, device=dev)
+    out_buf = torch.zeros((b * k_tot, 512), dtype=torch.bfloat16, device=dev)
+    layer_base_0, layer_base_1 = 2048, 8192
+
+    kv_got_0 = triton_swa_mla_kv_gather(
+        kv_arena, swa_rel, mla_slots, out_buf, layer_swa_base=layer_base_0, copy_mla=1
+    )
+    swa_safe_0 = torch.where(swa_rel >= 0, layer_base_0 + swa_rel, 0)
+    mla_safe = torch.where(mla_slots > 0, mla_slots, 0)
+    ref_0 = kv_2d.index_select(
+        0, torch.cat((swa_safe_0, mla_safe), dim=-1).reshape(-1).to(torch.int64)
+    ).view(b, k_tot, 1, 512)
+    assert torch.equal(kv_got_0, ref_0)
+
+    kv_got_1 = triton_swa_mla_kv_gather(
+        kv_arena, swa_rel, mla_slots, out_buf, layer_swa_base=layer_base_1, copy_mla=0
+    )
+    swa_safe_1 = torch.where(swa_rel >= 0, layer_base_1 + swa_rel, 0)
+    ref_1 = kv_2d.index_select(
+        0, torch.cat((swa_safe_1, mla_safe), dim=-1).reshape(-1).to(torch.int64)
+    ).view(b, k_tot, 1, 512)
+    assert torch.equal(kv_got_1, ref_1)
+
+    # 2. Persistent 56-AIV QKV & KV norm+RoPE+scatter at rows=1024 (> 256)
+    rows_pf = 1024
+    q_dim, kv_dim = 1280, 512
+    qkv_in = torch.randn((rows_pf, q_dim + kv_dim), dtype=torch.bfloat16, device=dev)
+    q_nw = torch.randn((q_dim,), dtype=torch.bfloat16, device=dev)
+    kv_nw = torch.randn((kv_dim,), dtype=torch.bfloat16, device=dev)
+    cs = torch.randn((2048, 64), dtype=torch.float32, device=dev)
+    pos = torch.randint(0, 2000, (rows_pf,), dtype=torch.int32, device=dev)
+    write_slots = torch.arange(rows_pf, dtype=torch.int64, device=dev) + 64
+    qr_got = torch.empty((rows_pf, q_dim), dtype=torch.bfloat16, device=dev)
+    arena_got = torch.zeros((4096, 1, kv_dim), dtype=torch.bfloat16, device=dev)
+    triton_qkv_norm_rope_scatter(
+        qkv_in, q_nw, kv_nw, cs, pos, write_slots, qr_got, arena_got, layer_swa_base=128
+    )
+    qr_ref = torch.empty_like(qr_got)
+    kv_ref = torch.empty((rows_pf, kv_dim), dtype=torch.bfloat16, device=dev)
+    ascend_ops.rmsnorm_bf16(qkv_in[:, :q_dim], q_nw, eps=1.0e-20, out=qr_ref)
+    ascend_ops.rmsnorm_bf16(qkv_in[:, q_dim:], kv_nw, eps=1.0e-20, out=kv_ref)
+    kv_norm_only_ref = kv_ref.clone()
+    ascend_ops.apply_rope_inplace(kv_ref.unsqueeze(1), cs, pos, rope_dim=64, inverse=False)
+    assert (qr_got.float() - qr_ref.float()).abs().max().item() <= 2e-2
+    arena_rows = arena_got.view(-1, kv_dim).index_select(0, write_slots + 128)
+    assert (arena_rows.float() - kv_ref.float()).abs().max().item() <= 2e-2
+
+    arena_kv = torch.zeros((4096, 1, kv_dim), dtype=torch.bfloat16, device=dev)
+    norm_out_got = torch.empty((rows_pf, kv_dim), dtype=torch.bfloat16, device=dev)
+    kv_in_c = qkv_in[:, q_dim:].contiguous()
+    triton_kv_norm_rope_scatter(
+        kv_in_c, kv_nw, cs, pos, write_slots, arena_kv, arena_base=64, norm_out=norm_out_got
+    )
+    assert (norm_out_got.float() - kv_norm_only_ref.float()).abs().max().item() <= 2e-2
+    arena_kv_rows = arena_kv.view(-1, kv_dim).index_select(0, write_slots + 64)
+    assert (arena_kv_rows.float() - kv_ref.float()).abs().max().item() <= 2e-2
+
+    # 3. 2-segment 8h sink-softmax at B=32 (k_seq=260 -> 256+32, k_seq=644 -> 512+256)
+    hq = 16
+    sm_scale = 1.0 / math.sqrt(512.0)
+    sink = torch.randn((hq,), dtype=torch.float32, device=dev) * 0.5
+    for k_seq in (260, 644):
+        sc = torch.randn((32, 5 * hq, k_seq), dtype=torch.bfloat16, device=dev) * 4.0
+        val = torch.rand((32, 5, k_seq), device=dev) > 0.15
+        val[3, 2, :] = False
+        s_ref = sc.view(32, 5, hq, k_seq).float() * sm_scale
+        s_ref = s_ref.masked_fill(~val.unsqueeze(2), -1.0e30)
+        sk = sink.view(1, 1, hq, 1)
+        m = torch.maximum(s_ref.amax(dim=-1, keepdim=True), sk)
+        p_ref = torch.where(val.unsqueeze(2), torch.exp(s_ref - m), 0.0)
+        denom = p_ref.sum(dim=-1, keepdim=True) + torch.exp(sk - m)
+        p_ref_bf = (p_ref / denom.clamp(min=1.0e-30)).to(torch.bfloat16).view(32, 5 * hq, k_seq)
+        p_got = sc.clone()
+        triton_attn_sink_softmax_bf16(p_got, val, sink, sm_scale=sm_scale)
+        assert (p_got.float() - p_ref_bf.float()).abs().max().item() <= 1e-2
+        assert (p_got[3, 2 * hq : 3 * hq, :] == 0).all()
+
+    # 4. Per-row _sparse_mla_eager_npu BMM+Triton fast path (rows=10, max_topk=640)
+    rows_mla = 10
+    q_mla = torch.randn((rows_mla, hq, 512), dtype=torch.bfloat16, device=dev)
+    topk_idx = torch.randint(0, 16384, (rows_mla, 640), dtype=torch.int32, device=dev)
+    topk_idx[:, -25:] = -1
+    topk_idx[4, :] = -1
+    pos_mla = torch.randint(0, 1000, (rows_mla,), dtype=torch.int32, device=dev)
+    out_got = torch.empty_like(q_mla)
+    _, inv_done = ascend_ops._sparse_mla_eager_npu(
+        q_mla,
+        kv_arena,
+        sink,
+        topk_idx,
+        out=out_got,
+        sm_scale=sm_scale,
+        kv_gather_buf=out_buf,
+        cos_sin=cs,
+        positions_i32=pos_mla,
+    )
+    assert inv_done is True
+
+    valid_m = topk_idx >= 0
+    safe_m = torch.where(valid_m, topk_idx, 0).to(torch.int64)
+    kv_m = kv_2d.index_select(0, safe_m.reshape(-1)).view(rows_mla, 640, 512)
+    sc_m = (torch.bmm(q_mla.float(), kv_m.float().transpose(1, 2)) * sm_scale).masked_fill(
+        ~valid_m.unsqueeze(1), -1.0e30
+    )
+    sk_m = sink.view(1, hq, 1)
+    mm = torch.maximum(sc_m.amax(dim=-1, keepdim=True), sk_m)
+    pr_m = torch.where(valid_m.unsqueeze(1), torch.exp(sc_m - mm), 0.0)
+    pr_m = pr_m / (pr_m.sum(dim=-1, keepdim=True) + torch.exp(sk_m - mm)).clamp(min=1.0e-30)
+    out_ref = torch.bmm(pr_m, kv_m.float()).to(torch.bfloat16)
+    triton_inv_rope_64_inplace(out_ref, cs, pos_mla)
+    assert (out_got.float() - out_ref.float()).abs().max().item() <= 3e-2
+    assert (out_got[4] == 0).all()
+
+    # 5. Router negative-tail FP32 softplus precision (`logits = -17.0` -> sum == 1.0, never 0.0)
+    from xengine_worker.ascend_config import mxfp8_router_packed_bytes
+    from xengine_worker.kernels_ascend.triton_mhc import (
+        triton_dsv41_router_topk,
+        triton_pack_mxfp8_router,
+        triton_unpack_mxfp8_router,
+    )
+
+    neg_logits = torch.full((17, 256), -17.0, dtype=torch.float32, device=dev)
+    zero_bias = torch.zeros((256,), dtype=torch.float32, device=dev)
+    for tk in (3, 6):
+        w_neg, id_neg = triton_dsv41_router_topk(neg_logits, zero_bias, top_k=tk, route_scale=1.0)
+        assert id_neg.shape == (17, tk)
+        assert torch.allclose(
+            w_neg.sum(dim=-1), torch.ones(17, dtype=torch.float32, device=dev), atol=1e-5
+        )
+
+    # 6. `triton_unpack_mxfp8_router` with `packed_peer != None` and `x_sf_out=None`
+    h_unp, tk_unp, r_unp = 5120, 6, 8
+    pb_unp = mxfp8_router_packed_bytes(h_unp, tk_unp)
+    mx_cols = h_unp + h_unp // 32
+    fp8_a = torch.randint(-100, 100, (r_unp, h_unp), dtype=torch.int8, device=dev).view(
+        torch.float8_e4m3fn
+    )
+    sf_a = torch.randint(10, 120, (r_unp, h_unp // 32), dtype=torch.uint8, device=dev)
+    ids_a = torch.randint(0, 256, (r_unp, tk_unp), dtype=torch.int32, device=dev)
+    w_a = torch.rand((r_unp, tk_unp), dtype=torch.float32, device=dev)
+    p_a = torch.empty((r_unp, pb_unp), dtype=torch.int8, device=dev)
+    triton_pack_mxfp8_router(fp8_a, sf_a, ids_a, w_a, p_a)
+
+    fp8_b = torch.randint(-100, 100, (r_unp, h_unp), dtype=torch.int8, device=dev).view(
+        torch.float8_e4m3fn
+    )
+    sf_b = torch.randint(10, 120, (r_unp, h_unp // 32), dtype=torch.uint8, device=dev)
+    ids_b = torch.randint(0, 256, (r_unp, tk_unp), dtype=torch.int32, device=dev)
+    w_b = torch.rand((r_unp, tk_unp), dtype=torch.float32, device=dev)
+    p_b = torch.empty((r_unp, pb_unp), dtype=torch.int8, device=dev)
+    triton_pack_mxfp8_router(fp8_b, sf_b, ids_b, w_b, p_b)
+
+    mx_out = torch.zeros((2 * r_unp, mx_cols), dtype=torch.int8, device=dev)
+    ids_out = torch.zeros((2 * r_unp, tk_unp), dtype=torch.int32, device=dev)
+    w_out = torch.zeros((2 * r_unp, tk_unp), dtype=torch.float32, device=dev)
+    triton_unpack_mxfp8_router(
+        p_a, mx_out, ids_out, w_out, hidden=h_unp, x_sf_out=None, packed_peer=p_b
+    )
+    assert torch.equal(ids_out[:r_unp], ids_a)
+    assert torch.equal(ids_out[r_unp:], ids_b)
+    assert torch.equal(w_out[:r_unp], w_a)
+    assert torch.equal(w_out[r_unp:], w_b)
+    assert torch.equal(mx_out[:r_unp, :h_unp], fp8_a.view(torch.int8))
+    assert torch.equal(mx_out[r_unp:, :h_unp], fp8_b.view(torch.int8))
+
+
+def test_ascend_950pr_wave22_hier_sys_shared_reduction_and_fallback_contracts() -> None:
+    """Verify 4-TP shared-expert reduction in `use_hier_sys`, Triton guards, and cache hygiene."""
+    from pathlib import Path
+
+    import numpy as np
+
+    # 1. Exact 4-TP x 2-DP algebraic model for `use_hier_sys` (`rows=512, hidden=5120`):
+    # TP shards [0, 1, 2, 3] contribute sh_out = [1.0, 2.0, 3.0, 4.0] across all 512 rows;
+    # after `tp_comm.reduce_scatter_bf16(sh_out) -> +rs_dp_out -> tp_comm.all_gather_bf16`,
+    # every rank and every row/col must receive 1+2+3+4 = 10.0 (plus routed MoE sum).
+    rows, hidden = 512, 5120
+    e_q = (rows * hidden) // 4
+    routed_dp_reduced = np.arange(rows * hidden, dtype=np.float64) * 1e-4
+    sh_tp_partials = [
+        np.full((rows * hidden,), float(tp_r + 1), dtype=np.float64) for tp_r in range(4)
+    ]
+    rs_dp_quarters = [routed_dp_reduced[t * e_q : (t + 1) * e_q].copy() for t in range(4)]
+    sh_rs_quarters = [
+        sum(sh_tp_partials[src][t * e_q : (t + 1) * e_q] for src in range(4)) for t in range(4)
+    ]
+    combined_quarters = [rs_dp_quarters[t] + sh_rs_quarters[t] for t in range(4)]
+    moe_red = np.concatenate(combined_quarters, axis=0)
+    expected = routed_dp_reduced + 10.0
+    assert np.allclose(moe_red, expected, rtol=0.0, atol=1e-12)
+
+    # 2. Source contract checks on `deepseek_v41_ascend.py`, `triton_mhc.py`, and `dsv41_ascend_ops.py`
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    model_src = (worker_root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    dspark_src = (worker_root / "models" / "deepseek_v41_ascend_dspark.py").read_text(
+        encoding="utf-8"
+    )
+    triton_src = (worker_root / "kernels_ascend" / "triton_mhc.py").read_text(encoding="utf-8")
+
+    assert "self.tp_comm.reduce_scatter_bf16(sh_out.view(-1), output=sh_rs_tp)" in model_src
+    assert "rs_dp_out.add_(sh_out.view(-1)[t_idx * e_q" not in model_src
+    assert "and is_triton_mhc_available()" in model_src
+    assert "and is_triton_mhc_available()" in dspark_src
+    assert "experts_w13_mxfp4_nz=w13_mxfp4_nz" in model_src
+    assert "n_progs: tl.constexpr" not in triton_src
+
+    import ast
+
+    ops_src = (worker_root / "kernels_ascend" / "dsv41_ascend_ops.py").read_text(encoding="utf-8")
+    ops_tree = ast.parse(ops_src)
+    dense_fn = next(
+        node
+        for node in ops_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "dense_mxfp8_gemm"
+    )
+    kwonly_names = {arg.arg for arg in dense_fn.args.kwonlyargs}
+    assert "pre_x_fp8" not in kwonly_names
+    assert "pre_x_sf" not in kwonly_names

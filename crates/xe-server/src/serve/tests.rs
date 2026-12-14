@@ -3856,3 +3856,60 @@ async fn admin_pd_role_hot_switches_node_scoped_ep_lut_via_serve_loop() {
     handle.shutdown();
     let _ = handle.join(Duration::from_secs(2));
 }
+
+#[test]
+fn ascend_950pr_attention_dp_width_scales_default_step_tokens() {
+    assert_eq!(cli::resolve_ascend_attention_dp_width(0, 8, true, true), 2);
+    assert_eq!(cli::resolve_ascend_attention_dp_width(0, 8, true, false), 1);
+    assert_eq!(cli::resolve_ascend_attention_dp_width(1, 8, true, true), 1);
+    assert_eq!(cli::resolve_ascend_attention_dp_width(0, 8, false, true), 1);
+    assert_eq!(
+        cli::resolve_ascend_attention_dp_width(0, 16, true, false),
+        2
+    );
+    assert_eq!(
+        cli::resolve_ascend_attention_dp_width(4, 16, true, false),
+        4
+    );
+
+    let dsv41_dir = TempModelDir(
+        std::env::temp_dir().join(format!("xengine_dsv41_dp2_{}", std::process::id())),
+    );
+    std::fs::create_dir_all(&dsv41_dir.0).expect("dsv41 temp dir");
+    std::fs::write(
+        dsv41_dir.0.join("config.json"),
+        r#"{"model_type":"deepseek_v41"}"#,
+    )
+    .expect("write dsv41 config");
+    let model_path = dsv41_dir.0.to_str().expect("utf8 path").to_owned();
+
+    let args_950 = ServeArgs::parse_with_ascend_dp_env(
+        &["--model-dir".to_owned(), model_path.clone()],
+        None,
+        None,
+        None,
+        None,
+        Some("ascend"),
+        true,
+        0,
+        true,
+    )
+    .expect("950pr dp2 default parse");
+    assert_eq!(args_950.attention_dp_width, 2);
+    assert_eq!(args_950.max_step_tokens, 8_192);
+
+    let args_910 = ServeArgs::parse_with_ascend_dp_env(
+        &["--model-dir".to_owned(), model_path],
+        None,
+        None,
+        None,
+        None,
+        Some("ascend"),
+        true,
+        0,
+        false,
+    )
+    .expect("910c dp1 default parse");
+    assert_eq!(args_910.attention_dp_width, 1);
+    assert_eq!(args_910.max_step_tokens, 4_096);
+}

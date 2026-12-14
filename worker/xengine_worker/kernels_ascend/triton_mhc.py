@@ -49,14 +49,12 @@ if _HAS_TRITON:
 
         off4 = tl.arange(0, 4)
         p_base = proj_ptr + row * proj_stride
-        pre_raw = (
-            tl.load(p_base + off4).to(tl.float32) * rstd * s0
-            + tl.load(base_ptr + off4).to(tl.float32)
+        pre_raw = tl.load(p_base + off4).to(tl.float32) * rstd * s0 + tl.load(base_ptr + off4).to(
+            tl.float32
         )
-        post_raw = (
-            tl.load(p_base + 4 + off4).to(tl.float32) * rstd * s1
-            + tl.load(base_ptr + 4 + off4).to(tl.float32)
-        )
+        post_raw = tl.load(p_base + 4 + off4).to(tl.float32) * rstd * s1 + tl.load(
+            base_ptr + 4 + off4
+        ).to(tl.float32)
 
         tl.store(pre_ptr + row * 4 + off4, tl.sigmoid(pre_raw))
         tl.store(post_ptr + row * 4 + off4, 2.0 * tl.sigmoid(post_raw))
@@ -64,10 +62,9 @@ if _HAS_TRITON:
         offs_r = tl.arange(0, 4)[:, None]
         offs_c = tl.arange(0, 4)[None, :]
         idx16 = offs_r * 4 + offs_c
-        comb_raw = (
-            tl.load(p_base + 8 + idx16).to(tl.float32) * rstd * s2
-            + tl.load(base_ptr + 8 + idx16).to(tl.float32)
-        )
+        comb_raw = tl.load(p_base + 8 + idx16).to(tl.float32) * rstd * s2 + tl.load(
+            base_ptr + 8 + idx16
+        ).to(tl.float32)
         m = tl.exp(comb_raw - tl.max(comb_raw))
         for _ in tl.static_range(sinkhorn_iters):
             m = m / (tl.sum(m, axis=1, keep_dims=True) + hc_eps)
@@ -334,7 +331,7 @@ if _HAS_TRITON:
         cs_ptr,
         pos_ptr,
         n_rows,
-        n_progs: tl.constexpr,
+        stride_progs: tl.constexpr,
         n_heads: tl.constexpr,
         head_dim: tl.constexpr,
         stride_r: tl.constexpr,
@@ -361,7 +358,7 @@ if _HAS_TRITON:
             y1 = (x0 * sin_v + x1 * cos_v).to(tl.bfloat16)
             tl.store(rb + p2, y0)
             tl.store(rb + p2 + 1, y1)
-            r += n_progs
+            r += stride_progs
 
     @triton.jit
     def _moe_unpermute_ep_kernel(
@@ -484,7 +481,9 @@ if _HAS_TRITON:
             if r < n_rows:
                 base = r * num_e
                 x = tl.load(logits_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
-                sp = tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(tl.minimum(x, 20.0))))
+                u = tl.exp(tl.minimum(x, 20.0))
+                log1p_u = tl.where(u < 1.0e-4, u * (1.0 - 0.5 * u), tl.log(1.0 + u))
+                sp = tl.where(x > 20.0, x, log1p_u)
                 sc = tl.sqrt(sp)
                 cur = tl.where(mask, sc + b, -1.0e30)
                 w_sum = 0.0
@@ -520,9 +519,12 @@ if _HAS_TRITON:
         if r >= n_rows:
             return
         total_dim: tl.constexpr = q_dim + kv_dim
+        offs256 = tl.arange(0, 256)
+        offs_kv = tl.arange(0, kv_dim)
+        pair = tl.arange(0, 32)
+        tail_off: tl.constexpr = kv_dim - 64
         qkv_base = qkv_ptr + r * total_dim
         qr_base = qr_ptr + r * q_dim
-        offs256 = tl.arange(0, 256)
 
         q_ss = 0.0
         for c0 in tl.static_range(0, q_dim, 256):
@@ -535,10 +537,9 @@ if _HAS_TRITON:
             tl.store(qr_base + c0 + offs256, (qv * q_rrms * qw).to(tl.bfloat16))
 
         kv_src = qkv_base + q_dim
-        offs_kv = tl.arange(0, kv_dim)
         kv = tl.load(kv_src + offs_kv).to(tl.float32)
-        kv_rrms = tl.rsqrt(tl.sum(kv * kv) / float(kv_dim) + eps)
         kvw = tl.load(kvw_ptr + offs_kv).to(tl.float32)
+        kv_rrms = tl.rsqrt(tl.sum(kv * kv) / float(kv_dim) + eps)
         kv_n_bf16 = (kv * kv_rrms * kvw).to(tl.bfloat16)
 
         slot = (tl.load(swa_rel_ptr + r).to(tl.int64) + layer_swa_base) * kv_dim
@@ -547,11 +548,9 @@ if _HAS_TRITON:
 
         p = tl.load(pos_ptr + r).to(tl.int64)
         p = tl.maximum(p, 0)
-        pair = tl.arange(0, 32)
         cs_base = cs_ptr + p * 64
         cos_v = tl.load(cs_base + pair * 2).to(tl.float32)
         sin_v = tl.load(cs_base + pair * 2 + 1).to(tl.float32)
-        tail_off: tl.constexpr = kv_dim - 64
         tail_src = kv_src + tail_off
         x0 = (
             (
@@ -594,15 +593,15 @@ if _HAS_TRITON:
         r = tl.program_id(0)
         if r >= n_rows:
             return
-        kv_src = kv_ptr + r * kv_dim
         offs = tl.arange(0, kv_dim)
-        kv = tl.load(kv_src + offs).to(tl.float32)
-        kv_rrms = tl.rsqrt(tl.sum(kv * kv) / float(kv_dim) + eps)
-        kvw = tl.load(kvw_ptr + offs).to(tl.float32)
-        kv_n_bf16 = (kv * kv_rrms * kvw).to(tl.bfloat16)
-
         pair = tl.arange(0, 32)
         tail_off: tl.constexpr = kv_dim - 64
+        kv_src = kv_ptr + r * kv_dim
+        kv = tl.load(kv_src + offs).to(tl.float32)
+        kvw = tl.load(kvw_ptr + offs).to(tl.float32)
+        kv_rrms = tl.rsqrt(tl.sum(kv * kv) / float(kv_dim) + eps)
+        kv_n_bf16 = (kv * kv_rrms * kvw).to(tl.bfloat16)
+
         x0 = (
             (
                 tl.load(kv_src + tail_off + pair * 2).to(tl.float32)
@@ -677,7 +676,7 @@ if _HAS_TRITON:
         out_ptr,
         n_rows,
         n_heads: tl.constexpr,
-        k_seq: tl.constexpr,
+        k_seq,
         k_pad: tl.constexpr,
         sm_scale,
     ):
@@ -689,10 +688,7 @@ if _HAS_TRITON:
         offs_k = tl.arange(0, k_pad)
         k_in = offs_k < k_seq
         v = tl.load(valid_ptr + bw * k_seq + offs_k, mask=k_in, other=0) != 0
-        s = (
-            tl.load(scores_ptr + r * k_seq + offs_k, mask=k_in, other=0.0).to(tl.float32)
-            * sm_scale
-        )
+        s = tl.load(scores_ptr + r * k_seq + offs_k, mask=k_in, other=0.0).to(tl.float32) * sm_scale
         s_masked = tl.where(v, s, -1.0e30)
         sink_val = tl.load(sink_ptr + h).to(tl.float32)
         row_max = tl.maximum(tl.max(s_masked, axis=0), sink_val)
@@ -708,7 +704,7 @@ if _HAS_TRITON:
         sink_ptr,
         out_ptr,
         n_tiles,
-        n_progs: tl.constexpr,
+        stride_progs: tl.constexpr,
         tiles_per_bw: tl.constexpr,
         k_seq,
         k_pad: tl.constexpr,
@@ -737,7 +733,62 @@ if _HAS_TRITON:
             denom = tl.sum(exp_s, axis=1)[:, None] + tl.exp(sink_v - row_max)
             probs = (exp_s * (1.0 / tl.maximum(denom, 1.0e-30))).to(tl.bfloat16)
             tl.store(out_ptr + row_ptrs, probs, mask=k_in[None, :])
-            t += n_progs
+            t += stride_progs
+
+    @triton.jit
+    def _attn_sink_softmax_8h_2seg_bf16_kernel(
+        scores_ptr,
+        valid_ptr,
+        sink_ptr,
+        out_ptr,
+        n_tiles,
+        stride_progs: tl.constexpr,
+        tiles_per_bw: tl.constexpr,
+        k_seq,
+        k_seg0: tl.constexpr,
+        k_seg1: tl.constexpr,
+        sm_scale,
+    ):
+        pid = tl.program_id(0)
+        offs0 = tl.arange(0, k_seg0)
+        offs1 = k_seg0 + tl.arange(0, k_seg1)
+        in1 = offs1 < k_seq
+        h_local = tl.arange(0, 8)
+        t = pid
+        while t < n_tiles:
+            bw = t // tiles_per_bw
+            hb = (t - bw * tiles_per_bw) * 8
+            h_idx = hb + h_local
+            v0 = tl.load(valid_ptr + bw * k_seq + offs0) != 0
+            v1 = in1 & (tl.load(valid_ptr + bw * k_seq + offs1, mask=in1, other=0) != 0)
+            base_r = (bw * (tiles_per_bw * 8) + h_idx[:, None]) * k_seq
+            s0 = tl.load(scores_ptr + base_r + offs0[None, :]).to(tl.float32) * sm_scale
+            s1 = (
+                tl.load(scores_ptr + base_r + offs1[None, :], mask=in1[None, :], other=0.0).to(
+                    tl.float32
+                )
+                * sm_scale
+            )
+            m0 = tl.where(v0[None, :], s0, -1.0e30)
+            m1 = tl.where(v1[None, :], s1, -1.0e30)
+            sink_v = tl.load(sink_ptr + h_idx).to(tl.float32)[:, None]
+            rmax = tl.maximum(
+                tl.maximum(tl.max(m0, axis=1)[:, None], tl.max(m1, axis=1)[:, None]),
+                sink_v,
+            )
+            e0 = tl.where(v0[None, :], tl.exp(m0 - rmax), 0.0)
+            e1 = tl.where(v1[None, :], tl.exp(m1 - rmax), 0.0)
+            inv_d = 1.0 / tl.maximum(
+                tl.sum(e0, axis=1)[:, None] + tl.sum(e1, axis=1)[:, None] + tl.exp(sink_v - rmax),
+                1.0e-30,
+            )
+            tl.store(out_ptr + base_r + offs0[None, :], (e0 * inv_d).to(tl.bfloat16))
+            tl.store(
+                out_ptr + base_r + offs1[None, :],
+                (e1 * inv_d).to(tl.bfloat16),
+                mask=in1[None, :],
+            )
+            t += stride_progs
 
     @triton.jit
     def _inv_rope_64_inplace_kernel(
@@ -934,31 +985,40 @@ if _HAS_TRITON:
                         m = c - w_ext
                         slot = tl.load(mla_slots_ptr + s * (k_tot - w_ext) + m).to(tl.int64)
                         phys = tl.where(slot > 0, slot, 0)
-                    dst_row = s * k_tot + c
                 else:
                     rel = tl.load(swa_rel_ptr + idx).to(tl.int64)
                     phys = tl.where(rel >= 0, layer_swa_base + rel, 0)
-                    dst_row = s * k_tot + c
+                dst_row = s * k_tot + c
                 val = tl.load(kv_i32_ptr + phys * 256 + offs)
                 tl.store(out_i32_ptr + dst_row * 256 + offs, val)
 
     @triton.jit
     def _unpack_mxfp8_router_i32_kernel(
         in_ptr,
+        peer_ptr,
         mx_out_ptr,
         ids_out_ptr,
         w_out_ptr,
         n_rows,
+        dp_rows,
         mx_words: tl.constexpr,
         top_k: tl.constexpr,
         k_pad: tl.constexpr,
         k_aligned: tl.constexpr,
         packed_words: tl.constexpr,
+        has_peer: tl.constexpr,
     ):
         r = tl.program_id(0)
         if r >= n_rows:
             return
-        in_base = in_ptr + r * packed_words
+        if has_peer:
+            in_base = (
+                in_ptr + r * packed_words
+                if r < dp_rows
+                else peer_ptr + (r - dp_rows) * packed_words
+            )
+        else:
+            in_base = in_ptr + r * packed_words
         mx_base = mx_out_ptr + r * mx_words
         for c0 in tl.static_range(0, mx_words, 256):
             offs = c0 + tl.arange(0, 256)
@@ -1160,7 +1220,7 @@ def triton_rope_inplace_64(
             cos_sin,
             positions_i32,
             rows,
-            n_progs,
+            56,
             n_heads,
             head_dim,
             stride_r,
@@ -1233,7 +1293,9 @@ def triton_swa_mla_kv_gather(
 ) -> torch.Tensor:
     """Fused 1-pass Triton SWA + cached-MLA paged KV gather into `out_buf` (`dim == 512`)."""
     if kv_arena.storage_offset() != 0 or out_buf.storage_offset() != 0:
-        raise ValueError("triton_swa_mla_kv_gather requires zero storage_offset on kv_arena and out_buf")
+        raise ValueError(
+            "triton_swa_mla_kv_gather requires zero storage_offset on kv_arena and out_buf"
+        )
     dim = int(kv_arena.shape[-1])
     if dim != 512 or kv_arena.dtype != torch.bfloat16 or out_buf.dtype != torch.bfloat16:
         raise ValueError(
@@ -1247,12 +1309,10 @@ def triton_swa_mla_kv_gather(
     cols = k_tot if eff_copy else w_ext
     n_items = b * cols
     if n_items > 0:
-        rpp = 1 if n_items <= 224 else (4 if n_items <= 1024 else 16)
+        rpp = 1 if n_items <= 224 else (4 if n_items <= 1024 else (16 if n_items <= 8192 else 32))
         swa_c = swa_rel_i32 if swa_rel_i32.is_contiguous() else swa_rel_i32.contiguous()
         if eff_copy and mla_slots_i32 is not None:
-            mla_arg = (
-                mla_slots_i32 if mla_slots_i32.is_contiguous() else mla_slots_i32.contiguous()
-            )
+            mla_arg = mla_slots_i32 if mla_slots_i32.is_contiguous() else mla_slots_i32.contiguous()
         else:
             mla_arg = swa_c
         _swa_mla_kv_gather_i32_kernel[((n_items + rpp - 1) // rpp,)](
@@ -1475,13 +1535,28 @@ def triton_attn_sink_softmax_bf16(
         tiles_per_bw = n_heads // 8
         n_tiles = n_rows // 8
         n_progs = min(n_tiles, 56)
+        if 512 < k_seq <= 768:
+            _attn_sink_softmax_8h_2seg_bf16_kernel[(n_progs,)](
+                scores_bf16,
+                valid_i8,
+                sink_c,
+                scores_bf16,
+                n_tiles,
+                56,
+                tiles_per_bw,
+                k_seq,
+                512,
+                256,
+                float(sm_scale),
+            )
+            return scores_bf16
         _attn_sink_softmax_8h_bf16_kernel[(n_progs,)](
             scores_bf16,
             valid_i8,
             sink_c,
             scores_bf16,
             n_tiles,
-            n_progs,
+            56,
             tiles_per_bw,
             k_seq,
             k_pad,
@@ -1509,19 +1584,14 @@ def triton_inv_rope_64_inplace(
 ) -> torch.Tensor:
     """In-place fused Triton-Ascend inverse RoPE-64 on the trailing 64 dims of `out`."""
     rows, n_heads, dim = int(out.shape[0]), int(out.shape[1]), int(out.shape[2])
-    if (
-        rows >= 1
-        and n_heads in (8, 16, 32)
-        and dim in (128, 256, 512)
-        and out.is_contiguous()
-    ):
+    if rows >= 1 and n_heads in (8, 16, 32) and dim in (128, 256, 512) and out.is_contiguous():
         n_progs = min(rows, 56)
         _rope_inplace_64_allheads_kernel[(n_progs,)](
             out,
             cos_sin,
             positions_i32,
             rows,
-            n_progs,
+            56,
             n_heads,
             dim,
             n_heads * dim,
@@ -1626,17 +1696,21 @@ def triton_unpack_mxfp8_router(
         )
         return mxfp8_packed_out, topk_ids_out, topk_w_out
     k_pad = 1 << max(k_aligned - 1, 0).bit_length()
+    peer_arg = packed_peer if packed_peer is not None else packed_all
     _unpack_mxfp8_router_i32_kernel[(tot_rows,)](
         packed_all.view(torch.int32),
+        peer_arg.view(torch.int32),
         mxfp8_packed_out.view(torch.int32),
         topk_ids_out,
         topk_w_out.view(torch.int32),
         tot_rows,
+        dp_rows,
         mx_words,
         top_k,
         k_pad,
         k_aligned,
         packed_words,
+        has_peer,
     )
     return mxfp8_packed_out, topk_ids_out, topk_w_out
 
@@ -1663,9 +1737,7 @@ def triton_split_mxfp8_expanded(
     else:
         x_fp8_i8 = x_fp8_out.view(torch.int8)
     if x_sf_out is None:
-        x_sf_i8 = torch.empty(
-            (m_ex, hidden // 32), dtype=torch.int8, device=expanded_packed.device
-        )
+        x_sf_i8 = torch.empty((m_ex, hidden // 32), dtype=torch.int8, device=expanded_packed.device)
     else:
         x_sf_i8 = x_sf_out.view(torch.int8).reshape(m_ex, hidden // 32)
     _split_mxfp8_expanded_i32_kernel[(m_ex,)](

@@ -48,9 +48,7 @@ class DeepSeekV41AscendDSparkDrafter:
         max_draft_rows = min(256, runner.max_step_tokens)
         draft_candidates = sorted({*DECODE_GRAPH_BUCKETS, 5, 6, 12, 24})
         self.draft_buckets: list[int] = [
-            b
-            for b in draft_candidates
-            if b <= runner.max_graph_bucket and b * k <= max_draft_rows
+            b for b in draft_candidates if b <= runner.max_graph_bucket and b * k <= max_draft_rows
         ]
         if not self.draft_buckets:
             self.draft_buckets = [1]
@@ -77,28 +75,18 @@ class DeepSeekV41AscendDSparkDrafter:
             torch.zeros((max_b, runner.bt_width), dtype=torch.int32, pin_memory=True)
             for _ in range(2)
         ]
-        self.draft_swa_bt_npu = torch.zeros(
-            (max_b, runner.bt_width), dtype=torch.int32, device=dev
-        )
+        self.draft_swa_bt_npu = torch.zeros((max_b, runner.bt_width), dtype=torch.int32, device=dev)
 
         self.ctx_positions_cpu = torch.zeros(
             runner.max_step_tokens, dtype=torch.int32, pin_memory=True
         )
-        self.ctx_positions_npu = torch.zeros(
-            runner.max_step_tokens, dtype=torch.int32, device=dev
-        )
+        self.ctx_positions_npu = torch.zeros(runner.max_step_tokens, dtype=torch.int32, device=dev)
         self.ctx_swa_slots_cpu = torch.zeros(
             runner.max_step_tokens, dtype=torch.int64, pin_memory=True
         )
-        self.ctx_swa_slots_npu = torch.zeros(
-            runner.max_step_tokens, dtype=torch.int64, device=dev
-        )
-        self.ctx_rows_cpu = torch.zeros(
-            runner.max_step_tokens, dtype=torch.int64, pin_memory=True
-        )
-        self.ctx_rows_npu = torch.zeros(
-            runner.max_step_tokens, dtype=torch.int64, device=dev
-        )
+        self.ctx_swa_slots_npu = torch.zeros(runner.max_step_tokens, dtype=torch.int64, device=dev)
+        self.ctx_rows_cpu = torch.zeros(runner.max_step_tokens, dtype=torch.int64, pin_memory=True)
+        self.ctx_rows_npu = torch.zeros(runner.max_step_tokens, dtype=torch.int64, device=dev)
 
         self.markov_vec_bf16_buf = torch.zeros(
             (max_b, runner.dspark_markov_rank), dtype=torch.bfloat16, device=dev
@@ -106,21 +94,15 @@ class DeepSeekV41AscendDSparkDrafter:
         self.base_logits_bf16_buf = torch.zeros(
             (max_rows, self.vpr), dtype=torch.bfloat16, device=dev
         )
-        self.base_kb_bf16_buf = torch.zeros(
-            (k, max_b, self.vpr), dtype=torch.bfloat16, device=dev
-        )
-        self.step_logits_bf16_buf = torch.zeros(
-            (max_b, self.vpr), dtype=torch.bfloat16, device=dev
-        )
+        self.base_kb_bf16_buf = torch.zeros((k, max_b, self.vpr), dtype=torch.bfloat16, device=dev)
+        self.step_logits_bf16_buf = torch.zeros((max_b, self.vpr), dtype=torch.bfloat16, device=dev)
         self.draft_out_tokens_npu = torch.zeros((k, max_b), dtype=torch.int32, device=dev)
         self.draft_out_tokens_cpu = torch.zeros((k, max_b), dtype=torch.int32, pin_memory=True)
         self._draft_out_tokens_np = self.draft_out_tokens_cpu.numpy()
         # DP gathered draft token staging (`[dp_size * k * max_b]` flat int32)
         dp_sz = runner.dp_size
         self.dp_draft_local_flat_npu = (
-            torch.zeros(k * max_b, dtype=torch.int32, device=dev)
-            if runner.use_dp_attn
-            else None
+            torch.zeros(k * max_b, dtype=torch.int32, device=dev) if runner.use_dp_attn else None
         )
         self.dp_draft_all_flat_npu = (
             torch.zeros(dp_sz * k * max_b, dtype=torch.int32, device=dev)
@@ -133,9 +115,7 @@ class DeepSeekV41AscendDSparkDrafter:
             else None
         )
         self._dp_draft_all_flat_np = (
-            self.dp_draft_all_flat_cpu.numpy()
-            if self.dp_draft_all_flat_cpu is not None
-            else None
+            self.dp_draft_all_flat_cpu.numpy() if self.dp_draft_all_flat_cpu is not None else None
         )
 
         self._w_offs_128 = torch.arange(128, dtype=torch.int32, device=dev)
@@ -146,7 +126,9 @@ class DeepSeekV41AscendDSparkDrafter:
         self.draft_graphs: dict[int, torch.npu.NPUGraph] = {}
         self.draft_graphs_high_batch: dict[int, torch.npu.NPUGraph] = {}
         # Device-resident per-slot draft table + host mirror for zero-sync async draft overlap
-        self.slot_draft_tokens_npu = torch.zeros((runner.max_seqs, k), dtype=torch.int32, device=dev)
+        self.slot_draft_tokens_npu = torch.zeros(
+            (runner.max_seqs, k), dtype=torch.int32, device=dev
+        )
         self._slot_draft_tokens_cpu = np.zeros((runner.max_seqs, k), dtype=np.int32)
         self._scatter_slots_cpu = [
             torch.zeros(max_b, dtype=torch.int64, pin_memory=True) for _ in range(2)
@@ -161,10 +143,7 @@ class DeepSeekV41AscendDSparkDrafter:
             else None
         )
         self._draft_active_mask_cpu: list[torch.Tensor] | None = (
-            [
-                torch.ones((d_mm_max,), dtype=torch.int8, pin_memory=True)
-                for _ in range(2)
-            ]
+            [torch.ones((d_mm_max,), dtype=torch.int8, pin_memory=True) for _ in range(2)]
             if self._draft_active_mask_npu is not None
             else None
         )
@@ -324,9 +303,7 @@ class DeepSeekV41AscendDSparkDrafter:
                         norm_eps=runner.norm_eps,
                     )
                 else:
-                    ascend_ops.rmsnorm_bf16(
-                        kv, stage.kv_norm_weight, eps=runner.norm_eps, out=kv
-                    )
+                    ascend_ops.rmsnorm_bf16(kv, stage.kv_norm_weight, eps=runner.norm_eps, out=kv)
                     ascend_ops.apply_rope_inplace(
                         kv.unsqueeze(1),
                         runner.swa_cos_sin_npu,
@@ -355,9 +332,7 @@ class DeepSeekV41AscendDSparkDrafter:
                     norm_eps=runner.norm_eps,
                 )
             else:
-                ascend_ops.rmsnorm_bf16(
-                    kv, stage.kv_norm_weight, eps=runner.norm_eps, out=kv
-                )
+                ascend_ops.rmsnorm_bf16(kv, stage.kv_norm_weight, eps=runner.norm_eps, out=kv)
                 ascend_ops.apply_rope_inplace(
                     kv.unsqueeze(1),
                     runner.swa_cos_sin_npu,
@@ -373,23 +348,43 @@ class DeepSeekV41AscendDSparkDrafter:
         k_offs = self._k_offs[:k]
         rows = b * k
 
-        toks_i64 = self.draft_tokens_npu[:rows].to(torch.int64).clamp(
-            min=0, max=runner.vocab_size - 1
+        toks_i64 = (
+            self.draft_tokens_npu[:rows].to(torch.int64).clamp(min=0, max=runner.vocab_size - 1)
         )
         tp_sz = runner.tp_size
         m_chunk = (rows + tp_sz - 1) // tp_sz
         rows_pad = m_chunk * tp_sz
         tok_beg = runner.tp_rank * m_chunk
         tok_end = tok_beg + m_chunk
+        from xengine_worker.ascend_config import mxfp8_router_packed_bytes
+        from xengine_worker.kernels_ascend.triton_mhc import is_triton_mhc_available
+
         use_sp8_ep8 = (
             runner._ep8_sp_moe_enabled
+            and is_triton_mhc_available()
             and rows >= runner.ascend_cfg.ep8_sp_moe_min_rows
-            and (rows % tp_sz) == 0
             and runner._mm_x_pad_buf is not None
             and runner._mm_out_ag_buf is not None
+            and runner._ep8_sp_packed_dp2_buf is not None
+            and rows_pad <= int(runner._mm_out_ag_buf.shape[0])
             and bool(runner.mtp_layers)
             and runner.mtp_layers[0].shared_w13_sp_bf16 is not None
             and runner.mtp_layers[0].shared_w2_sp_bf16 is not None
+            and runner.mtp_layers[0].experts_w13_mxfp4_nz is not None
+            and runner.mtp_layers[0].experts_w2_mxfp4_nz is not None
+            and (
+                m_chunk
+                * runner.dp_size
+                * mxfp8_router_packed_bytes(runner.hidden_size, runner.mtp_layers[0].top_k)
+                <= int(runner._ep8_sp_packed_dp2_buf.numel())
+            )
+            and (
+                runner._moe_pre_topk_ids_buf is None
+                or (
+                    m_chunk * runner.world_size * runner.mtp_layers[0].top_k
+                    <= int(runner._moe_pre_topk_ids_buf.numel())
+                )
+            )
         )
         use_sp8 = use_sp8_ep8 or (
             (runner._mega_moe_enabled or runner._cube_moe_enabled)
@@ -446,9 +441,7 @@ class DeepSeekV41AscendDSparkDrafter:
         # FFN Sinkhorn + Shared Experts overlap strictly with MegaMoE (non-P2P) and sync before P2P.
         can_aux_overlap_ffn = has_aux_stream
         use_seq_shared = (
-            k > 1
-            and runner.device.type == "npu"
-            and attn_backend in ("auto", "eager_bf16")
+            k > 1 and runner.device.type == "npu" and attn_backend in ("auto", "eager_bf16")
         )
         if use_seq_shared:
             valid_draft = torch.ones((b, k), dtype=torch.bool, device=runner.device)
@@ -579,9 +572,9 @@ class DeepSeekV41AscendDSparkDrafter:
             if use_seq_shared
             else None
         )
-        scratch_rel = (
-            self._b_arange_i64[:b, None] * 8 + k_offs[None, :].to(torch.int64)
-        ).reshape(-1)
+        scratch_rel = (self._b_arange_i64[:b, None] * 8 + k_offs[None, :].to(torch.int64)).reshape(
+            -1
+        )
         for stage_idx, stage in enumerate(runner.mtp_layers):
             if not use_sp8:
                 h_cur = runner.h_stream_buf[cur_idx][:rows]
@@ -701,7 +694,7 @@ class DeepSeekV41AscendDSparkDrafter:
                 elif (
                     runner.q_lora_rank > 0
                     and (runner.q_lora_rank % 256) == 0
-                    and rows <= 256
+                    and rows >= 1
                     and runner.head_dim in (128, 256, 512)
                     and runner.rope_dim == 64
                     and qkv_in.is_contiguous()
@@ -776,9 +769,7 @@ class DeepSeekV41AscendDSparkDrafter:
                 )
                 q = q_out.view(rows, runner.local_heads, runner.head_dim)
             elif stage.wq_b_mxfp8 is not None and stage.wq_b_mxfp8_sf is not None:
-                q_flat = ascend_ops.dense_mxfp8_gemm(
-                    qr, stage.wq_b_mxfp8, stage.wq_b_mxfp8_sf
-                )
+                q_flat = ascend_ops.dense_mxfp8_gemm(qr, stage.wq_b_mxfp8, stage.wq_b_mxfp8_sf)
                 q = q_flat.view(rows, runner.local_heads, runner.head_dim)
             else:
                 q_flat = runner.q_buf[:rows].view(rows, -1)
@@ -819,9 +810,7 @@ class DeepSeekV41AscendDSparkDrafter:
             attn_o_i8 = runner._attn_o_i8_buf[:, :rows, :] if use_wo_a_i8 else None
             attn_o_sc = runner._attn_o_sc_buf[:, :rows] if use_wo_a_i8 else None
             draft_s2d = (
-                scratch_base
-                + self._b_arange_i64[:b, None].to(torch.int32) * 8
-                + k_offs[None, :]
+                scratch_base + self._b_arange_i64[:b, None].to(torch.int32) * 8 + k_offs[None, :]
             )
             if use_seq_shared and seq_all_valid_3d is not None:
                 stage_swa_base = runner.swa_arena_base[stage.arena_swa_layer_idx]
@@ -855,7 +844,7 @@ class DeepSeekV41AscendDSparkDrafter:
                     if (
                         ctx_rel_i32 is not None
                         and runner._mla_gather_kv_buf is not None
-                        and int(ctx_rel_i32.shape[0]) <= 16
+                        and int(ctx_rel_i32.shape[0]) >= 1
                         and int(runner.kv_arena.shape[-1]) == 512
                         and runner.kv_arena.dtype == torch.bfloat16
                         and runner._mla_gather_kv_buf.dtype == torch.bfloat16
@@ -980,11 +969,7 @@ class DeepSeekV41AscendDSparkDrafter:
                             attn_o_i8[g_i].copy_(qg_fb)
                             attn_o_sc[g_i].copy_(sg_fb)
             o_lora = runner.o_lora_buf[:rows]
-            if (
-                stage.wo_a_i8_groups is not None
-                and attn_o_i8 is not None
-                and attn_o_sc is not None
-            ):
+            if stage.wo_a_i8_groups is not None and attn_o_i8 is not None and attn_o_sc is not None:
                 if len(stage.wo_a_i8_groups) == 1:
                     wg_i8, wg_sc = stage.wo_a_i8_groups[0]
                     o_lora = ascend_ops.dense_w8a8_gemm(
@@ -1008,9 +993,7 @@ class DeepSeekV41AscendDSparkDrafter:
                 n_og = len(stage.wo_a_mxfp8_groups)
                 if n_og == 1:
                     wg_mx, wg_sf = stage.wo_a_mxfp8_groups[0]
-                    o_lora = ascend_ops.dense_mxfp8_gemm(
-                        attn_o.view(rows, -1), wg_mx, wg_sf
-                    )
+                    o_lora = ascend_ops.dense_mxfp8_gemm(attn_o.view(rows, -1), wg_mx, wg_sf)
                 else:
                     heads_per_og = runner.local_heads // n_og
                     if runner._wo_a_grp_bufs is not None and len(runner._wo_a_grp_bufs) == n_og:
@@ -1087,10 +1070,7 @@ class DeepSeekV41AscendDSparkDrafter:
                 ascend_ops.dense_bf16_gemm(o_lora, stage.wo_b_bf16.t(), out=attn_local)
 
             if use_sp8:
-                assert (
-                    runner._mm_x_pad_buf is not None
-                    and runner._mm_out_ag_buf is not None
-                )
+                assert runner._mm_x_pad_buf is not None and runner._mm_out_ag_buf is not None
                 if rows_pad > rows:
                     rs_in = runner._mm_x_pad_buf[:rows_pad]
                     rs_in[:rows].copy_(attn_local)
@@ -1130,8 +1110,7 @@ class DeepSeekV41AscendDSparkDrafter:
                 )
                 if use_sp8_ep8:
                     assert (
-                        stage.shared_w13_sp_bf16 is not None
-                        and stage.shared_w2_sp_bf16 is not None
+                        stage.shared_w13_sp_bf16 is not None and stage.shared_w2_sp_bf16 is not None
                     )
                     aux_ffn_d_sp = (
                         (
@@ -1183,6 +1162,7 @@ class DeepSeekV41AscendDSparkDrafter:
                         expert_end_id=runner.dspark_expert_end_id,
                         sh_buf=runner.shared_out_buf,
                         aux_ffn_sinkhorn=aux_ffn_d_sp,
+                        valid_sp_rows=max(0, min(rows, tok_end) - tok_beg),
                     )
                 else:
                     assert (
@@ -1631,8 +1611,8 @@ class DeepSeekV41AscendDSparkDrafter:
         step_bf16 = self.step_logits_bf16_buf[:b]
         m_vec = self.markov_vec_bf16_buf[:b]
         w2_t = runner.dspark_markov_head_bf16_t
-        prev_tok = self.draft_tokens_npu[0:rows:k].to(torch.int64).clamp(
-            min=0, max=runner.vocab_size - 1
+        prev_tok = (
+            self.draft_tokens_npu[0:rows:k].to(torch.int64).clamp(min=0, max=runner.vocab_size - 1)
         )
         b_stride = k * self.vpr
         for s_idx in range(k):
@@ -1647,13 +1627,14 @@ class DeepSeekV41AscendDSparkDrafter:
                 out_tokens=self.draft_out_tokens_npu[s_idx, :b],
             )
             if s_idx + 1 < k:
-                prev_tok = self.draft_out_tokens_npu[s_idx, :b].to(torch.int64).clamp(
-                    min=0, max=runner.vocab_size - 1
+                prev_tok = (
+                    self.draft_out_tokens_npu[s_idx, :b]
+                    .to(torch.int64)
+                    .clamp(min=0, max=runner.vocab_size - 1)
                 )
         if runner.use_dp_attn:
             assert (
-                self.dp_draft_local_flat_npu is not None
-                and self.dp_draft_all_flat_npu is not None
+                self.dp_draft_local_flat_npu is not None and self.dp_draft_all_flat_npu is not None
             )
             flat_n = k * b
             self.dp_draft_local_flat_npu[:flat_n].copy_(
@@ -1691,9 +1672,7 @@ class DeepSeekV41AscendDSparkDrafter:
             self.draft_graphs[b] = g
         if self.high_batch_draft_tokens > 0:
             k_hi = self.high_batch_draft_tokens
-            dp_min_b = max(
-                1, (self.high_batch_threshold + runner.dp_size - 1) // runner.dp_size
-            )
+            dp_min_b = max(1, (self.high_batch_threshold + runner.dp_size - 1) // runner.dp_size)
             for b in self.draft_buckets:
                 if b < min(8, dp_min_b):
                     continue
@@ -1757,9 +1736,7 @@ class DeepSeekV41AscendDSparkDrafter:
         if n_global == 0:
             return {}
 
-        use_hi = (
-            self.high_batch_draft_tokens > 0 and n_global >= self.high_batch_threshold
-        )
+        use_hi = self.high_batch_draft_tokens > 0 and n_global >= self.high_batch_threshold
         k = self.high_batch_draft_tokens if use_hi else self.num_draft_tokens
         active_graphs = self.draft_graphs_high_batch if use_hi else self.draft_graphs
         if runner.use_dp_attn:
@@ -1919,9 +1896,7 @@ class DeepSeekV41AscendDSparkDrafter:
             self.draft_done_event.synchronize()
             out_map = {}
             for d, ix in enumerate(idxs_by_dp):
-                mat_d = self._dp_draft_all_flat_np[d * flat_n : (d + 1) * flat_n].reshape(
-                    k, eff_b
-                )
+                mat_d = self._dp_draft_all_flat_np[d * flat_n : (d + 1) * flat_n].reshape(k, eff_b)
                 for li, gi in enumerate(ix):
                     lim = min(k, max_ctx - int(pos_next_list[gi]))
                     out_map[sequences[gi].req_slot] = [int(mat_d[s, li]) for s in range(lim)]
