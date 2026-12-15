@@ -238,25 +238,25 @@ def _deterministic_greedy_top2(
     *,
     return_top2: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Deterministic lowest-index greedy top-1 and runner-up via argmax (never unstable topk)."""
+    """Deterministic lowest-index greedy top-1 and distinct runner-up via argmax.
+
+    Never mutates ``logits_f32`` in-place (safe for ``torch.inference_mode()`` tensors
+    passed outside InferenceMode and preserves caller-owned inputs). Whenever
+    ``vocab_dim >= 2``, guarantees ``ru_ids != top1_ids`` even when every non-top1
+    token is masked to ``-inf`` (e.g. single-allowed-token ``0``).
+    """
     vocab_dim = logits_f32.shape[1]
     top1_ids = torch.argmax(logits_f32, dim=-1)
     top1_idx = top1_ids.unsqueeze(-1)
     top1_vals = torch.gather(logits_f32, dim=-1, index=top1_idx).squeeze(-1)
     if not return_top2 or vocab_dim < 2:
         return top1_ids, top1_vals, top1_ids, top1_vals
-    if logits_f32.is_contiguous() and not logits_f32.requires_grad:
-        saved_vals = top1_vals.unsqueeze(-1)
-        logits_f32.scatter_(-1, top1_idx, float("-inf"))
-        try:
-            ru_ids = torch.argmax(logits_f32, dim=-1)
-            ru_vals = torch.gather(logits_f32, dim=-1, index=ru_ids.unsqueeze(-1)).squeeze(-1)
-        finally:
-            logits_f32.scatter_(-1, top1_idx, saved_vals)
-    else:
-        masked = logits_f32.scatter(-1, top1_idx, float("-inf"))
-        ru_ids = torch.argmax(masked, dim=-1)
-        ru_vals = torch.gather(masked, dim=-1, index=ru_ids.unsqueeze(-1)).squeeze(-1)
+    scratch = logits_f32.clone()
+    scratch.scatter_(-1, top1_idx, float("-inf"))
+    cand_ru = torch.argmax(scratch, dim=-1)
+    fallback_ru = torch.where(top1_ids == 0, torch.ones_like(top1_ids), torch.zeros_like(top1_ids))
+    ru_ids = torch.where(cand_ru == top1_ids, fallback_ru, cand_ru)
+    ru_vals = torch.gather(scratch, dim=-1, index=ru_ids.unsqueeze(-1)).squeeze(-1)
     return top1_ids, top1_vals, ru_ids, ru_vals
 
 

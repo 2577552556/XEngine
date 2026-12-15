@@ -183,6 +183,34 @@ pub fn parse_ascend_dp_env_from_process() -> Result<(bool, usize), String> {
     parse_ascend_dp_env_vars(dp_attn.as_deref(), dp_size.as_deref())
 }
 
+/// Validate an explicit Ascend Attention DP width against the supported `(world_size, dp_width)`
+/// topology table matching Python `ascend_config.resolve_ascend_dp_size`:
+/// - `world_size == 16` => `dp_width in {1, 2, 4}`
+/// - `world_size == 8`  => `dp_width in {1, 2}`
+/// - otherwise          => `dp_width == 1`
+pub fn validate_ascend_attention_dp_width(
+    world_size: u32,
+    dp_width: usize,
+) -> Result<usize, String> {
+    let supported = match world_size {
+        16 => matches!(dp_width, 1 | 2 | 4),
+        8 => matches!(dp_width, 1 | 2),
+        _ => dp_width == 1,
+    };
+    if supported {
+        Ok(dp_width)
+    } else {
+        let allowed = match world_size {
+            16 => "1, 2, or 4",
+            8 => "1 or 2",
+            _ => "1",
+        };
+        Err(format!(
+            "unsupported Ascend attention DP topology: dp_width={dp_width} for world_size={world_size} (supported dp_width on Ascend for world_size={world_size}: {allowed})"
+        ))
+    }
+}
+
 /// Mirror Python `ascend_config.resolve_ascend_dp_size` so scheduler per-DP step budgets
 /// match the worker's actual `dp_size` (`DP=2 x TP=4` on 8-NPU Ascend 950PR, `DP=1` on 8-NPU 910C).
 pub fn resolve_ascend_attention_dp_width(
@@ -199,23 +227,9 @@ pub fn resolve_ascend_attention_dp_width(
     if !enable_dp_attn || requested_dp == 1 {
         return Ok(1);
     }
-    if requested_dp == 4 {
-        return if world_size == 16 {
-            Ok(4)
-        } else {
-            Err(format!(
-                "invalid XENGINE_ASCEND_DP_SIZE=4 for world_size={world_size} (DP=4 requires world_size=16)"
-            ))
-        };
-    }
-    if requested_dp == 2 {
-        return if matches!(world_size, 8 | 16) {
-            Ok(2)
-        } else {
-            Err(format!(
-                "invalid XENGINE_ASCEND_DP_SIZE=2 for world_size={world_size} (DP=2 requires world_size=8 or 16)"
-            ))
-        };
+    if requested_dp > 0 {
+        return validate_ascend_attention_dp_width(world_size, requested_dp)
+            .map_err(|err| format!("invalid XENGINE_ASCEND_DP_SIZE={requested_dp}: {err}"));
     }
     // requested_dp == 0 (auto)
     if world_size == 16 || (world_size == 8 && is_ascend_950) {
