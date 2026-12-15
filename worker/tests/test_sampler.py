@@ -819,3 +819,98 @@ def test_single_allowed_token_top2_distinct_across_all_three_paths(
         assert lp3.tolist() == [1.0, 1.0]
         assert ru3.tolist() == [expected_ru, expected_ru]
         assert torch.isneginf(rulp3).all().item()
+
+
+@pytest.mark.parametrize(
+    "device_str",
+    ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"],
+)
+def test_sampler_negative_and_neginf_logprob_bits_shm_roundtrip(
+    device_str: str,
+) -> None:
+    """[Wave29B-P1] End-to-end Sampler -> int32 view -> SeqResult -> ShmBridge write round-trip
+    must pack negative top-1 logits (`-2.5` -> `0xC0200000`) and `-inf` runner-up logits
+    (`int32 = -8388608` -> `0xFF800000`) without `struct.error`."""
+    import struct
+
+    _shm_mod = importlib.import_module("xengine_worker.shm_bridge")
+    SeqResult = _shm_mod.SeqResult
+    StepResultView = _shm_mod.StepResultView
+    STEP_RESULT_HEADER_BYTES = _shm_mod.STEP_RESULT_HEADER_BYTES
+    SEQ_STEP_OUTPUT_BYTES = _shm_mod.SEQ_STEP_OUTPUT_BYTES
+
+    class _MemBridge:
+        def __init__(self, size: int) -> None:
+            self._mapping = bytearray(size)
+            self.stored_step_id = 0
+
+        def store_u64(self, offset: int, value: int) -> None:
+            struct.pack_into("<Q", self._mapping, offset, value)
+            self.stored_step_id = value
+
+    device = torch.device(device_str)
+    vocab_size = 129_280
+    logits = torch.full((1, vocab_size), float("-inf"), dtype=torch.float32, device=device)
+    logits[0, 0] = -2.5
+
+    toks, lps, ru, ru_lps = sample_tp8_logits(
+        logits,
+        temperatures=torch.tensor([0.0], dtype=torch.float32, device=device),
+        top_p=torch.tensor([1.0], dtype=torch.float32, device=device),
+        top_k=torch.tensor([0], dtype=torch.int32, device=device),
+        rng_seeds=torch.tensor([42], dtype=torch.int64, device=device),
+        return_top2=True,
+        all_greedy_hint=True,
+    )
+    assert toks.tolist() == [0]
+    assert ru.tolist() == [1]
+
+    # Mirror runner int32 bit reinterpretation (signed int32: -2.5 -> -1071644672, -inf -> -8388608)
+    lp_i32 = int(lps.view(torch.int32).cpu().item())
+    ru_lp_i32 = int(ru_lps.view(torch.int32).cpu().item())
+    assert lp_i32 < 0
+    assert ru_lp_i32 == -8_388_608
+
+    expected_lp_u32 = struct.unpack("<I", struct.pack("<f", -2.5))[0]
+    expected_neginf_u32 = 0xFF80_0000
+    assert expected_lp_u32 == 0xC020_0000
+
+    # Verify BOTH masked (`& 0xFFFF_FFFF`) and raw signed int32 pack identically through StepResultView
+    for variant_lp, variant_ru_lp in (
+        (lp_i32 & 0xFFFF_FFFF, ru_lp_i32 & 0xFFFF_FFFF),
+        (lp_i32, ru_lp_i32),
+    ):
+        bridge = _MemBridge(STEP_RESULT_HEADER_BYTES + 2 * SEQ_STEP_OUTPUT_BYTES)
+        view = StepResultView(bridge=bridge, base=0, max_seqs=2)
+        view.write(
+            step_id=7,
+            gpu_exec_us=123,
+            status_code=0,
+            outputs=[
+                SeqResult(
+                    req_slot=0,
+                    accepted_token=int(toks.cpu().item()),
+                    accepted_logprob_bits=variant_lp,
+                    runner_up_token=int(ru.cpu().item()),
+                    runner_up_logprob_bits=variant_ru_lp,
+                )
+            ],
+        )
+        assert bridge.stored_step_id == 7
+        raw_seq = bytes(
+            bridge._mapping[
+                STEP_RESULT_HEADER_BYTES : STEP_RESULT_HEADER_BYTES + SEQ_STEP_OUTPUT_BYTES
+            ]
+        )
+        unpacked = struct.unpack("<II8i8i8I", raw_seq)
+        req_slot, num_acc = unpacked[0], unpacked[1]
+        accepted_toks = unpacked[2:10]
+        logprob_u32s = unpacked[18:26]
+        assert req_slot == 0
+        assert num_acc == 1
+        assert accepted_toks[0] == 0
+        assert accepted_toks[1] == 1
+        assert logprob_u32s[0] == expected_lp_u32
+        assert logprob_u32s[1] == expected_neginf_u32
+        assert struct.unpack("<f", struct.pack("<I", logprob_u32s[0]))[0] == pytest.approx(-2.5)
+        assert struct.unpack("<f", struct.pack("<I", logprob_u32s[1]))[0] == float("-inf")

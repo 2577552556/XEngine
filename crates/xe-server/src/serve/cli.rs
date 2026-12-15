@@ -497,7 +497,7 @@ impl ServeArgs {
             ));
         }
         if is_ascend_backend {
-            validate_ascend_attention_dp_width(world_size, attention_dp_width)
+            validate_ascend_attention_dp_width_for_model(world_size, attention_dp_width, is_dsv41)
                 .map_err(|err| format!("--attention-dp-width ({attention_dp_width}): {err}"))?;
         }
         let max_prefill_chunk: usize = parse_map_number(&values, "--max-prefill-chunk", 2048usize)?;
@@ -1346,7 +1346,7 @@ pub(super) fn model_has_vision_tower(model_dir: &Path) -> bool {
 
 pub(crate) use xe_scheduler::{
     host_has_ascend_950_npu, host_has_ascend_npu, resolve_ascend_attention_dp_width,
-    resolve_runtime_backend, validate_ascend_attention_dp_width,
+    resolve_runtime_backend, validate_ascend_attention_dp_width_for_model,
 };
 
 pub(super) fn unique_shm_name(label: &str) -> String {

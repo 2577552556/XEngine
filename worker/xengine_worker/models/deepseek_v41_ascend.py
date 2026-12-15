@@ -11070,9 +11070,9 @@ class DeepSeekV41AscendStepRunner:
                     SeqResult(
                         req_slot=slot_id,
                         accepted_token=int(toks[flat_idx][0]),
-                        accepted_logprob_bits=int(lps[flat_idx][0]),
+                        accepted_logprob_bits=int(lps[flat_idx][0]) & 0xFFFF_FFFF,
                         runner_up_token=int(toks[flat_idx][1]),
-                        runner_up_logprob_bits=int(lps[flat_idx][1]),
+                        runner_up_logprob_bits=int(lps[flat_idx][1]) & 0xFFFF_FFFF,
                     )
                 )
         else:
@@ -11081,9 +11081,9 @@ class DeepSeekV41AscendStepRunner:
                     SeqResult(
                         req_slot=slot_id,
                         accepted_token=int(toks[i][0]),
-                        accepted_logprob_bits=int(lps[i][0]),
+                        accepted_logprob_bits=int(lps[i][0]) & 0xFFFF_FFFF,
                         runner_up_token=int(toks[i][1]),
-                        runner_up_logprob_bits=int(lps[i][1]),
+                        runner_up_logprob_bits=int(lps[i][1]) & 0xFFFF_FFFF,
                     )
                 )
         return results, exec_us

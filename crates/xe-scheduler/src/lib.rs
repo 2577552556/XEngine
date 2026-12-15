@@ -211,6 +211,26 @@ pub fn validate_ascend_attention_dp_width(
     }
 }
 
+/// Validate Ascend Attention DP width against both `(world_size, dp_width)` and model runner capability.
+///
+/// Only DeepSeek V4.1 MLA/DSA Ascend runners (`supports_attention_dp == true`) implement multi-group
+/// Attention DP (`dp_width > 1`); dense / Qwen4 Ascend runners require `dp_width == 1`.
+pub fn validate_ascend_attention_dp_width_for_model(
+    world_size: u32,
+    dp_width: usize,
+    supports_attention_dp: bool,
+) -> Result<(), String> {
+    if !supports_attention_dp {
+        if dp_width == 1 {
+            return Ok(());
+        }
+        return Err(format!(
+            "unsupported Ascend attention DP width for non-DeepSeek-V4.1 model: dp_width={dp_width} (only DeepSeek V4.1 MLA/DSA supports attention_dp_width > 1 on Ascend; dense/Qwen4 runners require dp_width=1)"
+        ));
+    }
+    validate_ascend_attention_dp_width(world_size, dp_width).map(|_| ())
+}
+
 /// Mirror Python `ascend_config.resolve_ascend_dp_size` so scheduler per-DP step budgets
 /// match the worker's actual `dp_size` (`DP=2 x TP=4` on 8-NPU Ascend 950PR, `DP=1` on 8-NPU 910C).
 pub fn resolve_ascend_attention_dp_width(

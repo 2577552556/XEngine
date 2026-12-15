@@ -76,19 +76,16 @@ pub fn compute_step_logprob(
     top_k_req: u32,
 ) -> StepLogprob {
     let z1 = f32::from_bits(token_logit_bits);
+    let z2 = f32::from_bits(runner_up_logit_bits);
+    let has_finite_runner_up = runner_up_token >= 0 && runner_up_token != token && z2.is_finite();
     let mut top_logprobs = Vec::new();
 
-    let (lp1, lp2) = if runner_up_token >= 0 && runner_up_token != token {
-        let z2 = f32::from_bits(runner_up_logit_bits);
-        if z1.is_finite() && z2.is_finite() {
-            let max_z = z1.max(z2);
-            let lse = max_z + ((z1 - max_z).exp() + (z2 - max_z).exp()).ln();
-            let p1 = (z1 - lse).min(0.0);
-            let p2 = (z2 - lse).min(0.0);
-            (p1, p2)
-        } else {
-            (0.0, -100.0)
-        }
+    let (lp1, lp2) = if has_finite_runner_up && z1.is_finite() {
+        let max_z = z1.max(z2);
+        let lse = max_z + ((z1 - max_z).exp() + (z2 - max_z).exp()).ln();
+        let p1 = (z1 - lse).min(0.0);
+        let p2 = (z2 - lse).min(0.0);
+        (p1, p2)
     } else {
         (0.0, -100.0)
     };
@@ -98,7 +95,7 @@ pub fn compute_step_logprob(
             token: token as u32,
             logprob: lp1,
         });
-        if runner_up_token >= 0 && runner_up_token != token {
+        if has_finite_runner_up {
             top_logprobs.push(StepTopLogprob {
                 token: runner_up_token as u32,
                 logprob: lp2,
@@ -3469,6 +3466,24 @@ mod tests {
         // Candidate 0 should be t1 (highest probability), candidate 1 should be t2
         assert_eq!(lp_stoch.top_logprobs[0].token, 42);
         assert_eq!(lp_stoch.top_logprobs[1].token, 99);
+
+        // [Wave29B-P2] Masked-out (-inf) runner-up must be omitted from public top_logprobs
+        let lp_masked =
+            compute_step_logprob(0, (1.0_f32).to_bits(), 1, f32::NEG_INFINITY.to_bits(), 2);
+        assert_eq!(lp_masked.token, 0);
+        assert_eq!(lp_masked.logprob, 0.0);
+        assert_eq!(lp_masked.top_logprobs.len(), 1);
+        assert_eq!(lp_masked.top_logprobs[0].token, 0);
+        assert_eq!(lp_masked.top_logprobs[0].logprob, 0.0);
+
+        // [Wave29B-P2] Finite negative runner-up logit must still return both tokens
+        let lp_neg_finite =
+            compute_step_logprob(7, (-1.5_f32).to_bits(), 11, (-3.0_f32).to_bits(), 2);
+        assert_eq!(lp_neg_finite.token, 7);
+        assert_eq!(lp_neg_finite.top_logprobs.len(), 2);
+        assert_eq!(lp_neg_finite.top_logprobs[0].token, 7);
+        assert_eq!(lp_neg_finite.top_logprobs[1].token, 11);
+        assert!(lp_neg_finite.top_logprobs[0].logprob > lp_neg_finite.top_logprobs[1].logprob);
     }
 
     #[test]
