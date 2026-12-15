@@ -10,7 +10,7 @@
 //! fast first-byte bucketed vocabulary masking.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -174,8 +174,8 @@ enum SchemaNode {
     Integer,
     Number,
     String,
-    ExactLiteral(Vec<u8>),
-    ExactString(String),
+    ExactLiteral(Arc<[u8]>),
+    ExactString(Arc<[u8]>),
     Object {
         properties: BTreeMap<String, usize>,
         required: Vec<String>,
@@ -191,16 +191,43 @@ enum SchemaNode {
 
 /// Maximum cached `(vocab_ptr, parser_branches) -> full vocabulary bitmask` entries per schema.
 const MAX_CACHED_STATE_MASKS: usize = 512;
+/// Maximum total estimated bytes (key metadata + bitmask payloads) retained in a schema's mask cache.
+const MAX_MASK_CACHE_BYTES_PER_SCHEMA: usize = 8 * 1024 * 1024;
 
 type StateMaskCacheKey = (usize, Vec<ParserBranch>);
 type StateMaskCacheMap = HashMap<StateMaskCacheKey, Arc<[u32; MASK_WORDS]>>;
+
+#[derive(Default)]
+struct StateMaskCache {
+    entries: StateMaskCacheMap,
+    total_bytes: usize,
+}
+
+fn static_literal_arc(slot: &'static OnceLock<Arc<[u8]>>, bytes: &'static [u8]) -> Arc<[u8]> {
+    Arc::clone(slot.get_or_init(|| Arc::from(bytes)))
+}
+
+fn literal_null_arc() -> Arc<[u8]> {
+    static CELL: OnceLock<Arc<[u8]>> = OnceLock::new();
+    static_literal_arc(&CELL, b"null")
+}
+
+fn literal_true_arc() -> Arc<[u8]> {
+    static CELL: OnceLock<Arc<[u8]>> = OnceLock::new();
+    static_literal_arc(&CELL, b"true")
+}
+
+fn literal_false_arc() -> Arc<[u8]> {
+    static CELL: OnceLock<Arc<[u8]>> = OnceLock::new();
+    static_literal_arc(&CELL, b"false")
+}
 
 /// Validated, self-contained JSON Schema graph ready for incremental constrained decoding.
 #[derive(Clone)]
 pub struct CompiledJsonSchema {
     nodes: Vec<SchemaNode>,
     root: usize,
-    mask_cache: Arc<Mutex<StateMaskCacheMap>>,
+    mask_cache: Arc<Mutex<StateMaskCache>>,
 }
 
 impl std::fmt::Debug for CompiledJsonSchema {
@@ -258,7 +285,7 @@ impl CompiledJsonSchema {
                 additional_properties: AdditionalProps::Any,
             }],
             root: 0,
-            mask_cache: Arc::new(Mutex::new(HashMap::new())),
+            mask_cache: Arc::new(Mutex::new(StateMaskCache::default())),
         }
     }
 
@@ -273,7 +300,7 @@ impl CompiledJsonSchema {
         Ok(Self {
             nodes: compiler.nodes,
             root,
-            mask_cache: Arc::new(Mutex::new(HashMap::new())),
+            mask_cache: Arc::new(Mutex::new(StateMaskCache::default())),
         })
     }
 }
@@ -307,13 +334,13 @@ impl<'a> SchemaCompiler<'a> {
 
     fn compile_const_value(&mut self, value: &Value) -> Result<usize> {
         match value {
-            Value::Null => Ok(self.push(SchemaNode::ExactLiteral(b"null".to_vec()))),
-            Value::Bool(true) => Ok(self.push(SchemaNode::ExactLiteral(b"true".to_vec()))),
-            Value::Bool(false) => Ok(self.push(SchemaNode::ExactLiteral(b"false".to_vec()))),
-            Value::Number(num) => {
-                Ok(self.push(SchemaNode::ExactLiteral(num.to_string().into_bytes())))
-            }
-            Value::String(s) => Ok(self.push(SchemaNode::ExactString(s.clone()))),
+            Value::Null => Ok(self.push(SchemaNode::ExactLiteral(literal_null_arc()))),
+            Value::Bool(true) => Ok(self.push(SchemaNode::ExactLiteral(literal_true_arc()))),
+            Value::Bool(false) => Ok(self.push(SchemaNode::ExactLiteral(literal_false_arc()))),
+            Value::Number(num) => Ok(self.push(SchemaNode::ExactLiteral(Arc::from(
+                num.to_string().into_bytes(),
+            )))),
+            Value::String(s) => Ok(self.push(SchemaNode::ExactString(Arc::from(s.as_bytes())))),
             Value::Object(map) => {
                 let mut properties = BTreeMap::new();
                 let mut required = Vec::with_capacity(map.len());
@@ -724,7 +751,7 @@ impl<'a> SchemaCompiler<'a> {
             SchemaNode::Boolean => KIND_BOOL,
             SchemaNode::Integer | SchemaNode::Number => KIND_NUMBER,
             SchemaNode::String | SchemaNode::ExactString(_) => KIND_STRING,
-            SchemaNode::ExactLiteral(lit) => match lit.as_slice() {
+            SchemaNode::ExactLiteral(lit) => match lit.as_ref() {
                 b"null" => KIND_NULL,
                 b"true" | b"false" => KIND_BOOL,
                 _ => KIND_NUMBER,
@@ -1083,6 +1110,37 @@ impl VocabConstraintIndex {
     }
 }
 
+fn estimate_mask_cache_entry_bytes(branches: &[ParserBranch]) -> usize {
+    let mut bytes = std::mem::size_of::<StateMaskCacheKey>()
+        + std::mem::size_of::<Arc<[u32; MASK_WORDS]>>()
+        + MASK_WORDS * std::mem::size_of::<u32>()
+        + std::mem::size_of_val(branches);
+    for branch in branches {
+        bytes = bytes.saturating_add(std::mem::size_of_val(branch.stack.as_slice()));
+        for frame in &branch.stack {
+            if let Frame::InObject {
+                seen_keys, phase, ..
+            } = frame
+            {
+                bytes = bytes.saturating_add(std::mem::size_of_val(seen_keys.as_slice()));
+                for k in seen_keys {
+                    bytes = bytes.saturating_add(k.len());
+                }
+                match phase {
+                    ObjectPhase::InKey { buf, .. } => {
+                        bytes = bytes.saturating_add(buf.len());
+                    }
+                    ObjectPhase::AfterKey { key } => {
+                        bytes = bytes.saturating_add(key.len());
+                    }
+                    ObjectPhase::AfterOpen | ObjectPhase::AfterValue | ObjectPhase::AfterComma => {}
+                }
+            }
+        }
+    }
+    bytes
+}
+
 fn is_safe_plain_json_string_bytes(bytes: &[u8]) -> bool {
     if bytes.is_empty() || std::str::from_utf8(bytes).is_err() {
         return false;
@@ -1149,11 +1207,11 @@ enum Frame {
     ExpectValue(usize),
     ExpectAnyValue,
     Literal {
-        expected: Vec<u8>,
+        expected: Arc<[u8]>,
         pos: usize,
     },
     ExactString {
-        target: Vec<u8>,
+        target: Arc<[u8]>,
         pos: usize,
         escape: EscapeState,
     },
@@ -1646,7 +1704,7 @@ impl ParserBranch {
                     SchemaNode::Null => {
                         if byte == b'n' {
                             self.stack.push(Frame::Literal {
-                                expected: b"null".to_vec(),
+                                expected: literal_null_arc(),
                                 pos: 1,
                             });
                             out.push(self);
@@ -1655,13 +1713,13 @@ impl ParserBranch {
                     SchemaNode::Boolean => {
                         if byte == b't' {
                             self.stack.push(Frame::Literal {
-                                expected: b"true".to_vec(),
+                                expected: literal_true_arc(),
                                 pos: 1,
                             });
                             out.push(self);
                         } else if byte == b'f' {
                             self.stack.push(Frame::Literal {
-                                expected: b"false".to_vec(),
+                                expected: literal_false_arc(),
                                 pos: 1,
                             });
                             out.push(self);
@@ -1693,7 +1751,7 @@ impl ParserBranch {
                         if lit.first() == Some(&byte) {
                             if lit.len() > 1 {
                                 self.stack.push(Frame::Literal {
-                                    expected: lit.clone(),
+                                    expected: Arc::clone(lit),
                                     pos: 1,
                                 });
                             }
@@ -1703,7 +1761,7 @@ impl ParserBranch {
                     SchemaNode::ExactString(s) => {
                         if byte == b'"' {
                             self.stack.push(Frame::ExactString {
-                                target: s.as_bytes().to_vec(),
+                                target: Arc::clone(s),
                                 pos: 0,
                                 escape: EscapeState::None,
                             });
@@ -2386,21 +2444,21 @@ impl ParserBranch {
             }
             b't' => {
                 self.stack.push(Frame::Literal {
-                    expected: b"true".to_vec(),
+                    expected: literal_true_arc(),
                     pos: 1,
                 });
                 out.push(self);
             }
             b'f' => {
                 self.stack.push(Frame::Literal {
-                    expected: b"false".to_vec(),
+                    expected: literal_false_arc(),
                     pos: 1,
                 });
                 out.push(self);
             }
             b'n' => {
                 self.stack.push(Frame::Literal {
-                    expected: b"null".to_vec(),
+                    expected: literal_null_arc(),
                     pos: 1,
                 });
                 out.push(self);
@@ -2607,7 +2665,7 @@ impl StructuredOutputConstraint {
 
         let vocab_key = Arc::as_ptr(&self.vocab) as usize;
         if let Ok(guard) = self.schema.mask_cache.lock()
-            && let Some(cached) = guard.get(&(vocab_key, self.branches.clone()))
+            && let Some(cached) = guard.entries.get(&(vocab_key, self.branches.clone()))
         {
             bitmask[..words].copy_from_slice(&cached[..words]);
             return true;
@@ -2616,11 +2674,20 @@ impl StructuredOutputConstraint {
         let full = self.compute_full_allowed_mask();
         bitmask[..words].copy_from_slice(&full[..words]);
 
-        if let Ok(mut guard) = self.schema.mask_cache.lock() {
-            if guard.len() >= MAX_CACHED_STATE_MASKS {
-                guard.clear();
+        let entry_bytes = estimate_mask_cache_entry_bytes(&self.branches);
+        if entry_bytes <= MAX_MASK_CACHE_BYTES_PER_SCHEMA
+            && let Ok(mut guard) = self.schema.mask_cache.lock()
+        {
+            if guard.entries.len() >= MAX_CACHED_STATE_MASKS
+                || guard.total_bytes.saturating_add(entry_bytes) > MAX_MASK_CACHE_BYTES_PER_SCHEMA
+            {
+                guard.entries.clear();
+                guard.total_bytes = 0;
             }
-            guard.insert((vocab_key, self.branches.clone()), Arc::new(full));
+            let key = (vocab_key, self.branches.clone());
+            if guard.entries.insert(key, Arc::new(full)).is_none() {
+                guard.total_bytes = guard.total_bytes.saturating_add(entry_bytes);
+            }
         }
 
         true
@@ -3379,6 +3446,99 @@ mod tests {
             }
         }
         assert!(constraint.can_finish());
+        Ok(())
+    }
+
+    #[test]
+    fn mask_cache_bounds_memory_and_shares_large_exact_string_via_arc() -> Result<()> {
+        let mut token_bytes: Vec<Vec<u8>> = vec![Vec::new(), b"\"".to_vec(), b"a".to_vec()];
+        for b in b'b'..=b'f' {
+            token_bytes.push(vec![b]);
+        }
+        let vocab_len = token_bytes.len();
+        let eos_ids = vec![0u32];
+        let mut first_byte_buckets: Box<[Vec<u32>; 256]> =
+            Box::new(std::array::from_fn(|_| Vec::new()));
+        let mut safe_plain_string_mask = vec![0u32; MASK_WORDS];
+        for (id, bytes) in token_bytes.iter().enumerate() {
+            if let Some(&first) = bytes.first() {
+                first_byte_buckets[first as usize].push(id as u32);
+                if is_safe_plain_json_string_bytes(bytes) {
+                    safe_plain_string_mask[id >> 5] |= 1u32 << (id & 31);
+                }
+            }
+        }
+        let sorted_buckets: Box<[Vec<SortedBucketToken>; 256]> =
+            Box::new(std::array::from_fn(|b| {
+                first_byte_buckets[b]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &tid)| SortedBucketToken {
+                        tid,
+                        lcp: if i == 0 { 0 } else { 1 },
+                    })
+                    .collect()
+            }));
+        let vocab = Arc::new(VocabConstraintIndex {
+            vocab_len,
+            token_bytes,
+            eos_ids,
+            think_end_ids: Vec::new(),
+            sorted_buckets,
+            safe_plain_string_mask,
+            interned_schemas: Mutex::new(Vec::new()),
+        });
+
+        let one_mib_const = "a".repeat(1024 * 1024);
+        let schema = vocab.intern_schema(CompiledJsonSchema::compile(&json!({
+            "const": one_mib_const
+        }))?);
+        let schema_arc = match &schema.nodes[schema.root] {
+            SchemaNode::ExactString(buf) => Arc::clone(buf),
+            other => panic!("expected ExactString schema node, got {other:?}"),
+        };
+
+        let mut constraint =
+            StructuredOutputConstraint::new(Arc::clone(&schema), Arc::clone(&vocab), false);
+        let mut mask = [0u32; 4];
+        constraint.advance_bytes(b"\"");
+
+        // Walk 350 distinct parser states across the 1 MiB exact string literal:
+        // exceeds 8 MiB bitmask budget (~255 entries x 32 KiB) and verifies bounded eviction + Arc sharing.
+        for _ in 0..350 {
+            assert!(constraint.fill_allowed_mask(&mut mask));
+            let branch_arc = match constraint.branches[0].stack.last() {
+                Some(Frame::ExactString { target, .. }) => Arc::clone(target),
+                other => panic!("expected ExactString frame, got {other:?}"),
+            };
+            assert!(
+                Arc::ptr_eq(&schema_arc, &branch_arc),
+                "ExactString.target must share the schema Arc<[u8]> without deep-copying 1 MiB"
+            );
+            constraint.advance_bytes(b"a");
+        }
+
+        let cache = schema.mask_cache.lock().expect("mask_cache lock");
+        assert!(
+            cache.total_bytes <= MAX_MASK_CACHE_BYTES_PER_SCHEMA,
+            "mask_cache exceeded byte budget: {} > {}",
+            cache.total_bytes,
+            MAX_MASK_CACHE_BYTES_PER_SCHEMA
+        );
+        assert!(
+            cache.entries.len() < 350,
+            "mask_cache must evict before accumulating unbounded 32 KiB bitmasks (got {})",
+            cache.entries.len()
+        );
+        for (_, branches) in cache.entries.keys() {
+            for branch in branches {
+                for frame in &branch.stack {
+                    if let Frame::ExactString { target, .. } = frame {
+                        assert!(Arc::ptr_eq(&schema_arc, target));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

@@ -3863,17 +3863,29 @@ async fn admin_pd_role_hot_switches_node_scoped_ep_lut_via_serve_loop() {
 
 #[test]
 fn ascend_950pr_attention_dp_width_scales_default_step_tokens() {
-    assert_eq!(cli::resolve_ascend_attention_dp_width(0, 8, true, true), 2);
-    assert_eq!(cli::resolve_ascend_attention_dp_width(0, 8, true, false), 1);
-    assert_eq!(cli::resolve_ascend_attention_dp_width(1, 8, true, true), 1);
-    assert_eq!(cli::resolve_ascend_attention_dp_width(0, 8, false, true), 1);
+    assert_eq!(
+        cli::resolve_ascend_attention_dp_width(0, 8, true, true),
+        Ok(2)
+    );
+    assert_eq!(
+        cli::resolve_ascend_attention_dp_width(0, 8, true, false),
+        Ok(1)
+    );
+    assert_eq!(
+        cli::resolve_ascend_attention_dp_width(1, 8, true, true),
+        Ok(1)
+    );
+    assert_eq!(
+        cli::resolve_ascend_attention_dp_width(0, 8, false, true),
+        Ok(1)
+    );
     assert_eq!(
         cli::resolve_ascend_attention_dp_width(0, 16, true, false),
-        2
+        Ok(2)
     );
     assert_eq!(
         cli::resolve_ascend_attention_dp_width(4, 16, true, false),
-        4
+        Ok(4)
     );
 
     let dsv41_dir = TempModelDir(
@@ -3904,7 +3916,7 @@ fn ascend_950pr_attention_dp_width_scales_default_step_tokens() {
     assert_eq!(args_950.engine_config(None).launch.attention_dp_width, 2);
 
     let args_910 = ServeArgs::parse_with_ascend_dp_env(
-        &["--model-dir".to_owned(), model_path],
+        &["--model-dir".to_owned(), model_path.clone()],
         None,
         None,
         None,
@@ -3918,6 +3930,35 @@ fn ascend_950pr_attention_dp_width_scales_default_step_tokens() {
     assert_eq!(args_910.attention_dp_width, 1);
     assert_eq!(args_910.max_step_tokens, 4_096);
     assert_eq!(args_910.engine_config(None).launch.attention_dp_width, 1);
+
+    // [P2-5] Invalid or world_size-incompatible Ascend DP sizes must fail explicitly.
+    let err_dp4_on_w8 = ServeArgs::parse_with_ascend_dp_env(
+        &["--model-dir".to_owned(), model_path.clone()],
+        None,
+        None,
+        None,
+        None,
+        Some("ascend"),
+        true,
+        4,
+        true,
+    )
+    .expect_err("DP=4 on world_size=8 must be rejected");
+    assert!(err_dp4_on_w8.contains("XENGINE_ASCEND_DP_SIZE=4"));
+
+    let err_dp3 = ServeArgs::parse_with_ascend_dp_env(
+        &["--model-dir".to_owned(), model_path],
+        None,
+        None,
+        None,
+        None,
+        Some("ascend"),
+        true,
+        3,
+        true,
+    )
+    .expect_err("DP=3 must be rejected");
+    assert!(err_dp3.contains("XENGINE_ASCEND_DP_SIZE=3"));
 }
 
 #[test]

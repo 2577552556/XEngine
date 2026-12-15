@@ -233,6 +233,33 @@ def apply_logit_bitmask(
     return logits_f32.masked_fill(disallow, float("-inf"))
 
 
+def _deterministic_greedy_top2(
+    logits_f32: torch.Tensor,
+    *,
+    return_top2: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Deterministic lowest-index greedy top-1 and runner-up via argmax (never unstable topk)."""
+    vocab_dim = logits_f32.shape[1]
+    top1_ids = torch.argmax(logits_f32, dim=-1)
+    top1_idx = top1_ids.unsqueeze(-1)
+    top1_vals = torch.gather(logits_f32, dim=-1, index=top1_idx).squeeze(-1)
+    if not return_top2 or vocab_dim < 2:
+        return top1_ids, top1_vals, top1_ids, top1_vals
+    if logits_f32.is_contiguous() and not logits_f32.requires_grad:
+        saved_vals = top1_vals.unsqueeze(-1)
+        logits_f32.scatter_(-1, top1_idx, float("-inf"))
+        try:
+            ru_ids = torch.argmax(logits_f32, dim=-1)
+            ru_vals = torch.gather(logits_f32, dim=-1, index=ru_ids.unsqueeze(-1)).squeeze(-1)
+        finally:
+            logits_f32.scatter_(-1, top1_idx, saved_vals)
+    else:
+        masked = logits_f32.scatter(-1, top1_idx, float("-inf"))
+        ru_ids = torch.argmax(masked, dim=-1)
+        ru_vals = torch.gather(masked, dim=-1, index=ru_ids.unsqueeze(-1)).squeeze(-1)
+    return top1_ids, top1_vals, ru_ids, ru_vals
+
+
 def sample_tp8_logits(
     local_logits: torch.Tensor,
     *,
@@ -294,25 +321,14 @@ def sample_tp8_logits(
     if logit_mask_row_flags is not None and logit_mask_bits is not None:
         logits_f32 = apply_logit_bitmask(logits_f32, logit_mask_row_flags, logit_mask_bits)
     if all_greedy_hint:
-        if return_top2:
-            if vocab_dim >= 2:
-                top2_vals, top2_ids = torch.topk(logits_f32, k=2, dim=-1, largest=True, sorted=True)
-                final_tokens = top2_ids[:, 0].to(torch.int32)
-                runner_up_tokens = top2_ids[:, 1].to(torch.int32)
-                sampled_logits = top2_vals[:, 0]
-                runner_up_logits = top2_vals[:, 1]
-            else:
-                top1_vals, top1_ids = torch.max(logits_f32, dim=-1)
-                final_tokens = top1_ids.to(torch.int32)
-                runner_up_tokens = final_tokens
-                sampled_logits = top1_vals
-                runner_up_logits = top1_vals
-            if penalty_state is not None and slots is not None:
-                penalty_state.record_sampled(slots, final_tokens)
-            return final_tokens, sampled_logits, runner_up_tokens, runner_up_logits
-        final_tokens = torch.argmax(logits_f32, dim=-1).to(torch.int32)
+        top1_ids, sampled_logits, ru_ids, runner_up_logits = _deterministic_greedy_top2(
+            logits_f32, return_top2=return_top2
+        )
+        final_tokens = top1_ids.to(torch.int32)
         if penalty_state is not None and slots is not None:
             penalty_state.record_sampled(slots, final_tokens)
+        if return_top2:
+            return final_tokens, sampled_logits, ru_ids.to(torch.int32), runner_up_logits
         return final_tokens
     safe_temp = torch.clamp(temperatures.float(), min=1e-6).unsqueeze(-1)
     scaled = logits_f32 / safe_temp
@@ -328,17 +344,13 @@ def sample_tp8_logits(
         sampled_tokens = (
             torch.searchsorted(raw_cdf, threshold, right=False).squeeze(-1).clamp(max=vocab_dim - 1)
         )
-        second_greedy_tokens: torch.Tensor | None = None
-        if return_top2:
-            top2_ids = torch.topk(
-                logits_f32, k=min(2, vocab_dim), dim=-1, largest=True, sorted=True
-            ).indices
-            greedy_tokens = top2_ids[:, 0]
-            second_greedy_tokens = top2_ids[:, 1] if top2_ids.shape[1] > 1 else top2_ids[:, 0]
-        else:
-            greedy_tokens = torch.argmax(logits_f32, dim=-1)
+        greedy_tokens, _, second_greedy_tokens, _ = _deterministic_greedy_top2(
+            logits_f32, return_top2=return_top2
+        )
     else:
-        greedy_tokens = torch.argmax(logits_f32, dim=-1)
+        greedy_tokens, _, second_greedy_tokens, _ = _deterministic_greedy_top2(
+            logits_f32, return_top2=return_top2
+        )
         if 0 < max_top_k_hint < vocab_dim:
             sort_dim = min(vocab_dim, max(2, max_top_k_hint))
             sorted_logits, sorted_indices = torch.topk(
@@ -378,7 +390,6 @@ def sample_tp8_logits(
             dim=-1,
             index=picked_rank.unsqueeze(-1),
         ).squeeze(-1)
-        second_greedy_tokens = sorted_indices[:, 1] if sort_dim > 1 else sorted_indices[:, 0]
 
     total_prob_flat = total_prob.squeeze(-1)
     valid_stochastic = (
