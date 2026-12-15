@@ -13,6 +13,17 @@ host source working directory (`--xengine-worker-root`).
 docker build -f deploy/docker/Dockerfile.sm120 -t xengine:sm120 .
 ```
 
+For **Qwen3.8-Flash-Next NVFP4** on RTX 5090 (requires CUDA 13.0 + native `b12x` from `vllm/vllm-openai:v0.35.0`; `APPLY_SM120_OVERLAY=auto` automatically skips the legacy FlashInfer overlay):
+
+```bash
+docker build -f deploy/docker/Dockerfile.sm120 \
+  --build-arg BASE_IMAGE=vllm/vllm-openai:v0.35.0 \
+  --build-arg XENGINE_GIT_REV=$(git rev-parse HEAD) \
+  -t xengine:sm120-qwen38 .
+```
+
+For golden releases, pin `BASE_IMAGE` by immutable `@sha256:` digest (or use `python3 scripts/publish_release_image.py --backend sm120 --base-image vllm/vllm-openai@sha256:<digest>`).
+
 ### T-Head PPU-ZW810E (SAIL 1.7 / HGGC 12.3)
 
 ```bash

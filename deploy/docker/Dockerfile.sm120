@@ -6,17 +6,34 @@
 #     --build-arg BASE_IMAGE=vllm/vllm-openai@sha256:<digest> \
 #     --build-arg XENGINE_GIT_REV=$(git rev-parse HEAD) \
 #     -t xengine:sm120 .
+#
+# Qwen3.8-Flash-Next NVFP4 on RTX 5090 (Python 3.14 + CUDA 13.0 + native b12x):
+#   docker build -f deploy/docker/Dockerfile.sm120 \
+#     --build-arg BASE_IMAGE=vllm/vllm-openai:v0.35.0 \
+#     --build-arg XENGINE_GIT_REV=$(git rev-parse HEAD) \
+#     -t xengine:sm120-qwen38 .
+#
+# `APPLY_SM120_OVERLAY=auto` skips the legacy FlashInfer d0cbb476 overlay when
+# `BASE_IMAGE` already ships native `b12x` (e.g., vllm-openai:v0.35.0), and
+# applies it dynamically to `sysconfig.get_path('purelib')` on older bases.
 
 ARG RUST_IMAGE=rust:1.100-bookworm
 ARG BASE_IMAGE=vllm/vllm-openai:v0.31.0
-ARG APPLY_SM120_OVERLAY=1
+ARG APPLY_SM120_OVERLAY=auto
+ARG CARGO_MIRROR=""
 ARG XENGINE_GIT_REV=unknown
 
 FROM ${RUST_IMAGE} AS rust-builder
+ARG CARGO_MIRROR
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --release -p xe-server && \
+RUN if [ -n "${CARGO_MIRROR}" ]; then \
+      mkdir -p "${CARGO_HOME:-/usr/local/cargo}" && \
+      printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "${CARGO_MIRROR}" \
+        > "${CARGO_HOME:-/usr/local/cargo}/config.toml"; \
+    fi && \
+    cargo build --release -p xe-server && \
     strip target/release/xe-server
 
 FROM ${BASE_IMAGE} AS runtime
@@ -35,17 +52,36 @@ COPY scripts/prepare_sm120_overlay.sh /opt/xengine/scripts/prepare_sm120_overlay
 
 # Install xengine_worker into the container Python environment without pulling
 # conflicting torch/cuda wheels; runtime CUDA/PyTorch/Triton come from BASE_IMAGE.
-RUN pip install --no-cache-dir --no-deps --no-build-isolation /opt/xengine/worker
+RUN python3 -m pip install --no-cache-dir --no-deps --no-build-isolation /opt/xengine/worker
 
 # Bake the deterministic FlashInfer SM120 overlay directly into site-packages
-# when present in the build context so Nebula containers require zero bind mounts.
-RUN if [ "${APPLY_SM120_OVERLAY}" = "1" ] && [ -f /opt/xengine/worker/third_party/flashinfer_sm120_overlay_d0cbb476.tar.xz ]; then \
-      /opt/xengine/scripts/prepare_sm120_overlay.sh /tmp/fi-overlay && \
-      cp -a /tmp/fi-overlay/flashinfer/. /usr/local/lib/python3.12/dist-packages/flashinfer/ && \
-      cp -a /tmp/fi-overlay/flashinfer/experimental/b12x/_compat/b12x /usr/local/lib/python3.12/dist-packages/b12x && \
-      cp -a /tmp/fi-overlay/flashinfer/experimental/b12x/_compat/_flashinfer_filelock.py /usr/local/lib/python3.12/dist-packages/_flashinfer_filelock.py && \
+# when needed (`auto` skips if BASE_IMAGE already provides native `b12x`) so
+# Nebula containers require zero host bind mounts across Python 3.12 / 3.14 bases.
+RUN set -eu; \
+    NEED_OVERLAY=0; \
+    if [ "${APPLY_SM120_OVERLAY}" = "1" ]; then \
+      NEED_OVERLAY=1; \
+    elif [ "${APPLY_SM120_OVERLAY}" = "auto" ]; then \
+      if ! python3 -c "import b12x" >/dev/null 2>&1; then \
+        NEED_OVERLAY=1; \
+      fi; \
+    elif [ "${APPLY_SM120_OVERLAY}" != "0" ]; then \
+      echo "Invalid APPLY_SM120_OVERLAY=${APPLY_SM120_OVERLAY} (expected auto|0|1)" >&2; \
+      exit 1; \
+    fi; \
+    if [ "${NEED_OVERLAY}" = "1" ] && [ -f /opt/xengine/worker/third_party/flashinfer_sm120_overlay_d0cbb476.tar.xz ]; then \
+      SITE_PACKAGES="$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"; \
+      /opt/xengine/scripts/prepare_sm120_overlay.sh /tmp/fi-overlay; \
+      mkdir -p "${SITE_PACKAGES}/flashinfer"; \
+      cp -a /tmp/fi-overlay/flashinfer/. "${SITE_PACKAGES}/flashinfer/"; \
+      cp -a /tmp/fi-overlay/flashinfer/experimental/b12x/_compat/b12x "${SITE_PACKAGES}/b12x"; \
+      cp -a /tmp/fi-overlay/flashinfer/experimental/b12x/_compat/_flashinfer_filelock.py "${SITE_PACKAGES}/_flashinfer_filelock.py"; \
       rm -rf /tmp/fi-overlay; \
     fi
+
+# Build-time smoke check: verify xe-server binary and Python worker/b12x imports.
+RUN xe-server --help >/dev/null && \
+    python3 -c "import b12x, torch, xengine_worker; print('xengine SM120 image verified:', torch.__version__, b12x.__file__)"
 
 # Nebula-aligned cache and runtime defaults (all overridable via `docker run -e`).
 ENV XENGINE_BACKEND=cuda \

@@ -129,7 +129,7 @@ def watched_sm120_triton_kernels(
                 ("skinny_linear", qwen35_ops._skinny_linear_kernel),
             ]
         )
-        if model_type in {"qwen4_moe", "qwen4_moe_text"}:
+        if model_type in {"qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"}:
             from xengine_worker.kernels_sm120 import qwen4_ops
 
             watched.extend(

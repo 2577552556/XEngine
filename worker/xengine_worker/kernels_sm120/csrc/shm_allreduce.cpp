@@ -1090,3 +1090,51 @@ void launch_dspark_verify_prep(
         static_cast<int32_t>(noise_token_id),
         stream_handle);
 }
+
+
+void launch_shm_v5_allreduce_hier2s_cuda(
+    const void* input_ptr,
+    void* output_ptr,
+    uint64_t* control_ptr,
+    const std::uintptr_t* rank_shm_dev_ptrs,
+    int64_t slot_stride_bytes,
+    int64_t num_vecs,
+    int rank,
+    int launch_blocks,
+    int threads,
+    int flag_base,
+    int use_3stage,
+    std::uintptr_t stream_handle);
+
+void launch_shm_v5_allreduce_hier2s(
+    torch::Tensor input,
+    torch::Tensor output,
+    torch::Tensor control,
+    torch::Tensor rank_shm_ptrs,
+    int64_t slot_stride_bytes,
+    int64_t rank,
+    int64_t launch_blocks,
+    int64_t threads,
+    int64_t flag_base,
+    int64_t use_3stage,
+    std::uintptr_t stream_handle) {
+    TORCH_CHECK(input.is_cuda() && input.is_contiguous() && input.scalar_type() == torch::kBFloat16,
+                "input must be contiguous CUDA bfloat16");
+    TORCH_CHECK(output.is_cuda() && output.is_contiguous() && output.scalar_type() == torch::kBFloat16,
+                "output must be contiguous CUDA bfloat16");
+    TORCH_CHECK(input.numel() == output.numel() && (input.numel() % 8) == 0,
+                "input/output numel must match and be divisible by 8");
+    launch_shm_v5_allreduce_hier2s_cuda(
+        input.data_ptr(),
+        output.data_ptr(),
+        reinterpret_cast<uint64_t*>(control.data_ptr<int64_t>()),
+        reinterpret_cast<const std::uintptr_t*>(rank_shm_ptrs.data_ptr<int64_t>()),
+        slot_stride_bytes,
+        input.numel() / 8,
+        static_cast<int>(rank),
+        static_cast<int>(launch_blocks),
+        static_cast<int>(threads),
+        static_cast<int>(flag_base),
+        static_cast<int>(use_3stage),
+        stream_handle);
+}

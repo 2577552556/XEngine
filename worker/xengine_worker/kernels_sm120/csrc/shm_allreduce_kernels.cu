@@ -4846,3 +4846,372 @@ void launch_dspark_verify_prep_cuda(
         noise_token_id);
     XENGINE_CUDA_CHECK(cudaGetLastError());
 }
+
+
+// ---------------------------------------------------------------------------
+// Dual-Socket Hierarchical `shm_v5` AllReduce (8-rank CNS: {0..3} <-> {4..7})
+// and Fused Qwen4 4-Stream `hc_combine_and_grouped_rmsnorm` Epilogue.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr int64_t kShmV5HierP2FlagOffset = 102400;  // 98304 + 4096, < 131072
+
+__device__ __forceinline__ uint4 sum4_intra_socket_vecs(
+    const uint4* __restrict__ input_vec,
+    char* const* __restrict__ s_peer_shm,
+    int slot,
+    int64_t slot_stride_bytes,
+    int64_t idx,
+    int rank,
+    int sock_base) {
+    uint4 v0, v1, v2, v3;
+    const int r0 = sock_base + 0;
+    const int r1 = sock_base + 1;
+    const int r2 = sock_base + 2;
+    const int r3 = sock_base + 3;
+    v0 = (r0 == rank) ? input_vec[idx]
+                      : ld_cv_uint4(reinterpret_cast<const uint4*>(s_peer_shm[r0] + 131072 + slot * slot_stride_bytes) + idx);
+    v1 = (r1 == rank) ? input_vec[idx]
+                      : ld_cv_uint4(reinterpret_cast<const uint4*>(s_peer_shm[r1] + 131072 + slot * slot_stride_bytes) + idx);
+    v2 = (r2 == rank) ? input_vec[idx]
+                      : ld_cv_uint4(reinterpret_cast<const uint4*>(s_peer_shm[r2] + 131072 + slot * slot_stride_bytes) + idx);
+    v3 = (r3 == rank) ? input_vec[idx]
+                      : ld_cv_uint4(reinterpret_cast<const uint4*>(s_peer_shm[r3] + 131072 + slot * slot_stride_bytes) + idx);
+    Pack128Bf16 p0, p1, p2, p3, out;
+    p0.u4 = v0;
+    p1.u4 = v1;
+    p2.u4 = v2;
+    p3.u4 = v3;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 a = __bfloat1622float2(p0.pairs[j]);
+        float2 b = __bfloat1622float2(p1.pairs[j]);
+        float2 c = __bfloat1622float2(p2.pairs[j]);
+        float2 d = __bfloat1622float2(p3.pairs[j]);
+        out.pairs[j] = __floats2bfloat162_rn(a.x + b.x + c.x + d.x, a.y + b.y + c.y + d.y);
+    }
+    return out.u4;
+}
+
+__device__ __forceinline__ uint4 add2_bf16_vecs(uint4 a_u4, uint4 b_u4) {
+    Pack128Bf16 pa, pb, out;
+    pa.u4 = a_u4;
+    pb.u4 = b_u4;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 a = __bfloat1622float2(pa.pairs[j]);
+        float2 b = __bfloat1622float2(pb.pairs[j]);
+        out.pairs[j] = __floats2bfloat162_rn(a.x + b.x, a.y + b.y);
+    }
+    return out.u4;
+}
+
+__device__ __forceinline__ void signal_hier2s_done(
+    char* const* __restrict__ s_peer_shm,
+    int b,
+    int rank,
+    int sock_base,
+    int partner,
+    uint64_t step) {
+    if (threadIdx.x < 5) {
+        const int dst = (threadIdx.x < 4) ? (sock_base + static_cast<int>(threadIdx.x)) : partner;
+        uint64_t* peer_done = reinterpret_cast<uint64_t*>(
+            s_peer_shm[dst] + 65536 + (b * 8 + rank) * 64);
+        sys_store_release_u64(peer_done, step);
+    }
+}
+
+__device__ __forceinline__ bool wait_hier2s_done(
+    char* my_shm,
+    int b,
+    int sock_base,
+    int partner,
+    uint64_t min_done,
+    const uint64_t* abort_flag) {
+    if (threadIdx.x < 5) {
+        const int src = (threadIdx.x < 4) ? (sock_base + static_cast<int>(threadIdx.x)) : partner;
+        const uint64_t* my_done = reinterpret_cast<const uint64_t*>(
+            my_shm + 65536 + (b * 8 + src) * 64);
+        if (!spin_wait_ge_u64(my_done, min_done, abort_flag)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+__global__ __launch_bounds__(512, 1) void shm_v5_allreduce_hier2s_kernel(
+    const uint4* __restrict__ input_vec,
+    uint4* __restrict__ output_vec,
+    uint64_t* __restrict__ control,
+    char* const* __restrict__ rank_shm,
+    int64_t slot_stride_bytes,
+    int64_t num_vecs,
+    int rank,
+    int flag_base,
+    int use_3stage) {
+    const int b_local = blockIdx.x;
+    const int b = flag_base + b_local;
+    const int sock_base = rank & 4;
+    const int local_idx = rank & 3;
+    const int partner = rank ^ 4;
+
+    __shared__ uint64_t s_step;
+    __shared__ int s_aborted;
+    __shared__ char* s_peer_shm[kMaxRanks];
+    if (threadIdx.x < 8) {
+        s_peer_shm[threadIdx.x] = rank_shm[threadIdx.x];
+    }
+    if (threadIdx.x == 0) {
+        const uint64_t ns = control[b] + 1ULL;
+        control[b] = ns;
+        s_step = ns;
+        s_aborted = 0;
+    }
+    __syncthreads();
+    const uint64_t step = s_step;
+    const int slot = (flag_base > 0 ? 2 : 0) + static_cast<int>((step - 1ULL) & 1);
+    constexpr uint64_t ring_depth = 2ULL;
+    char* my_shm = s_peer_shm[rank];
+    const uint64_t* abort_flag = reinterpret_cast<const uint64_t*>(my_shm + kShmV5AbortOffset);
+
+    if (step > ring_depth) {
+        if (!wait_hier2s_done(my_shm, b, sock_base, partner, step - ring_depth, abort_flag)) {
+            s_aborted = 1;
+        }
+        __syncthreads();
+        if (s_aborted) {
+            return;
+        }
+    }
+
+    const int64_t c_begin = (num_vecs * b_local) / gridDim.x;
+    const int64_t c_end = (num_vecs * (b_local + 1)) / gridDim.x;
+    const int64_t c_len = c_end - c_begin;
+    const int64_t half_slot = slot_stride_bytes / 2;
+    uint4* my_in = reinterpret_cast<uint4*>(my_shm + 131072 + slot * slot_stride_bytes);
+    uint4* my_red = reinterpret_cast<uint4*>(my_shm + 131072 + slot * slot_stride_bytes + half_slot);
+
+    // Stage 1: Write local input to NUMA-local SHM + intra-socket 4-rank barrier.
+    for (int64_t idx = c_begin + threadIdx.x; idx < c_end; idx += blockDim.x) {
+        st_wt_uint4(my_in + idx, input_vec[idx]);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (threadIdx.x < 4) {
+        const int peer = sock_base + static_cast<int>(threadIdx.x);
+        sys_store_release_u64(
+            reinterpret_cast<uint64_t*>(s_peer_shm[peer] + (b * 8 + rank) * 64), step);
+        if (!spin_wait_ge_u64(
+                reinterpret_cast<const uint64_t*>(my_shm + (b * 8 + peer) * 64), step, abort_flag)) {
+            s_aborted = 1;
+        }
+    }
+    __syncthreads();
+    if (s_aborted) {
+        return;
+    }
+
+    if (!use_3stage || c_len < 4) {
+        // 2-Stage: reduce full CTA slice across 4 intra-socket ranks -> exchange with 1 partner (r^4).
+        // Keep `s4` in register (when `c_len <= blockDim.x`) or local GPU HBM (`output_vec`) so Stage 3
+        // NEVER reads `my_red` back over PCIe from host RAM!
+        uint4 reg_s4 = make_uint4(0, 0, 0, 0);
+        if (c_len <= blockDim.x) {
+            if (threadIdx.x < c_len) {
+                const int64_t idx = c_begin + threadIdx.x;
+                reg_s4 = sum4_intra_socket_vecs(
+                    input_vec, s_peer_shm, slot, slot_stride_bytes, idx, rank, sock_base);
+                st_wt_uint4(my_red + idx, reg_s4);
+            }
+        } else {
+            for (int64_t idx = c_begin + threadIdx.x; idx < c_end; idx += blockDim.x) {
+                const uint4 s4 = sum4_intra_socket_vecs(
+                    input_vec, s_peer_shm, slot, slot_stride_bytes, idx, rank, sock_base);
+                output_vec[idx] = s4;
+                st_wt_uint4(my_red + idx, s4);
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence_system();
+            sys_store_release_u64(
+                reinterpret_cast<uint64_t*>(s_peer_shm[partner] + kShmV5HierP2FlagOffset + b * 64), step);
+            if (!spin_wait_ge_u64(
+                    reinterpret_cast<const uint64_t*>(my_shm + kShmV5HierP2FlagOffset + b * 64),
+                    step, abort_flag)) {
+                s_aborted = 1;
+            }
+        }
+        __syncthreads();
+        if (s_aborted) {
+            return;
+        }
+        const uint4* partner_red = reinterpret_cast<const uint4*>(
+            s_peer_shm[partner] + 131072 + slot * slot_stride_bytes + half_slot);
+        if (c_len <= blockDim.x) {
+            if (threadIdx.x < c_len) {
+                const int64_t idx = c_begin + threadIdx.x;
+                output_vec[idx] = add2_bf16_vecs(reg_s4, ld_cv_uint4(partner_red + idx));
+            }
+        } else {
+            for (int64_t idx = c_begin + threadIdx.x; idx < c_end; idx += blockDim.x) {
+                const uint4 loc = output_vec[idx];
+                const uint4 rem = ld_cv_uint4(partner_red + idx);
+                output_vec[idx] = add2_bf16_vecs(loc, rem);
+            }
+        }
+        __syncthreads();
+        signal_hier2s_done(s_peer_shm, b, rank, sock_base, partner, step);
+        return;
+    }
+
+    // 3-Stage: Intra-socket 4-way reduce-scatter -> Cross-socket 1-partner exchange (1/4 tensor over UPI!) -> Intra-socket 4-way allgather.
+    const int64_t q_max = (c_len + 3) / 4;
+    const int64_t q_begin = c_begin + (c_len * local_idx) / 4;
+    const int64_t q_end = c_begin + (c_len * (local_idx + 1)) / 4;
+    const int64_t q_len = q_end - q_begin;
+    uint4* my_partial = my_red + c_begin;
+    uint4* my_final = my_red + c_begin + q_max;
+
+    uint4 reg_q4 = make_uint4(0, 0, 0, 0);
+    if (q_len <= blockDim.x) {
+        if (threadIdx.x < q_len) {
+            reg_q4 = sum4_intra_socket_vecs(
+                input_vec, s_peer_shm, slot, slot_stride_bytes, q_begin + threadIdx.x, rank, sock_base);
+            st_wt_uint4(my_partial + threadIdx.x, reg_q4);
+        }
+    } else {
+        for (int64_t i = threadIdx.x; i < q_len; i += blockDim.x) {
+            const uint4 s4 = sum4_intra_socket_vecs(
+                input_vec, s_peer_shm, slot, slot_stride_bytes, q_begin + i, rank, sock_base);
+            output_vec[q_begin + i] = s4;
+            st_wt_uint4(my_partial + i, s4);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        sys_store_release_u64(
+            reinterpret_cast<uint64_t*>(s_peer_shm[partner] + kShmV5HierP2FlagOffset + b * 64), step);
+        if (!spin_wait_ge_u64(
+                reinterpret_cast<const uint64_t*>(my_shm + kShmV5HierP2FlagOffset + b * 64),
+                step, abort_flag)) {
+            s_aborted = 1;
+        }
+    }
+    __syncthreads();
+    if (s_aborted) {
+        return;
+    }
+
+    const uint4* partner_partial = reinterpret_cast<const uint4*>(
+        s_peer_shm[partner] + 131072 + slot * slot_stride_bytes + half_slot) + c_begin;
+    if (q_len <= blockDim.x) {
+        if (threadIdx.x < q_len) {
+            const uint4 fin = add2_bf16_vecs(reg_q4, ld_cv_uint4(partner_partial + threadIdx.x));
+            output_vec[q_begin + threadIdx.x] = fin;
+            st_wt_uint4(my_final + threadIdx.x, fin);
+        }
+    } else {
+        for (int64_t i = threadIdx.x; i < q_len; i += blockDim.x) {
+            const uint4 loc = output_vec[q_begin + i];
+            const uint4 rem = ld_cv_uint4(partner_partial + i);
+            const uint4 fin = add2_bf16_vecs(loc, rem);
+            output_vec[q_begin + i] = fin;
+            st_wt_uint4(my_final + i, fin);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (threadIdx.x < 4) {
+        const int peer = sock_base + static_cast<int>(threadIdx.x);
+        sys_store_release_u64(
+            reinterpret_cast<uint64_t*>(s_peer_shm[peer] + 32768 + (b * 8 + rank) * 64), step);
+        if (!spin_wait_ge_u64(
+                reinterpret_cast<const uint64_t*>(my_shm + 32768 + (b * 8 + peer) * 64), step, abort_flag)) {
+            s_aborted = 1;
+        }
+    }
+    __syncthreads();
+    if (s_aborted) {
+        return;
+    }
+
+    // Interleave loads across all 3 intra-socket peers when quarters have equal length (`c_len % 4 == 0`)
+    // to keep 3x more PCIe read transactions in flight per warp!
+    if ((c_len & 3) == 0) {
+        const int64_t ql = c_len >> 2;
+        const int q0 = (local_idx + 1) & 3;
+        const int q1 = (local_idx + 2) & 3;
+        const int q2 = (local_idx + 3) & 3;
+        const uint4* f0 = reinterpret_cast<const uint4*>(
+            s_peer_shm[sock_base + q0] + 131072 + slot * slot_stride_bytes + half_slot) + c_begin + q_max;
+        const uint4* f1 = reinterpret_cast<const uint4*>(
+            s_peer_shm[sock_base + q1] + 131072 + slot * slot_stride_bytes + half_slot) + c_begin + q_max;
+        const uint4* f2 = reinterpret_cast<const uint4*>(
+            s_peer_shm[sock_base + q2] + 131072 + slot * slot_stride_bytes + half_slot) + c_begin + q_max;
+        uint4* o0 = output_vec + c_begin + q0 * ql;
+        uint4* o1 = output_vec + c_begin + q1 * ql;
+        uint4* o2 = output_vec + c_begin + q2 * ql;
+        for (int64_t i = threadIdx.x; i < ql; i += blockDim.x) {
+            const uint4 v0 = ld_cv_uint4(f0 + i);
+            const uint4 v1 = ld_cv_uint4(f1 + i);
+            const uint4 v2 = ld_cv_uint4(f2 + i);
+            o0[i] = v0;
+            o1[i] = v1;
+            o2[i] = v2;
+        }
+    } else {
+        for (int q = 0; q < 4; ++q) {
+            if (q == local_idx) continue;
+            const int src_r = sock_base + q;
+            const int64_t qb = c_begin + (c_len * q) / 4;
+            const int64_t qe = c_begin + (c_len * (q + 1)) / 4;
+            const int64_t ql = qe - qb;
+            const uint4* src_final = reinterpret_cast<const uint4*>(
+                s_peer_shm[src_r] + 131072 + slot * slot_stride_bytes + half_slot) + c_begin + q_max;
+            for (int64_t i = threadIdx.x; i < ql; i += blockDim.x) {
+                output_vec[qb + i] = ld_cv_uint4(src_final + i);
+            }
+        }
+    }
+    __syncthreads();
+    signal_hier2s_done(s_peer_shm, b, rank, sock_base, partner, step);
+}
+
+
+}  // namespace
+
+void launch_shm_v5_allreduce_hier2s_cuda(
+    const void* input_ptr,
+    void* output_ptr,
+    uint64_t* control_ptr,
+    const std::uintptr_t* rank_shm_dev_ptrs,
+    int64_t slot_stride_bytes,
+    int64_t num_vecs,
+    int rank,
+    int launch_blocks,
+    int threads,
+    int flag_base,
+    int use_3stage,
+    std::uintptr_t stream_handle) {
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    const int capped = threads > 512 ? 512 : threads;
+    shm_v5_allreduce_hier2s_kernel<<<launch_blocks, capped, 0, stream>>>(
+        reinterpret_cast<const uint4*>(input_ptr),
+        reinterpret_cast<uint4*>(output_ptr),
+        control_ptr,
+        reinterpret_cast<char* const*>(rank_shm_dev_ptrs),
+        slot_stride_bytes,
+        num_vecs,
+        rank,
+        flag_base,
+        use_3stage);
+    XENGINE_CUDA_CHECK(cudaGetLastError());
+}

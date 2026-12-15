@@ -47,8 +47,8 @@ def test_resolve_step_runner_explicitly_rejects_unverified_model_types() -> None
     # Previously sm120 silently fell back to Qwen35MoeStepRunner for unknown models.
     with pytest.raises(UnsupportedCombinationError, match="unsupported"):
         resolve_step_runner_spec("llama", sm120_cfg)
-    with pytest.raises(UnsupportedCombinationError, match="unsupported"):
-        resolve_step_runner_spec("qwen4_exp", sm120_cfg)
+    spec = resolve_step_runner_spec("qwen4_exp", sm120_cfg)
+    assert spec[1] == "Qwen4StepRunner"
     with pytest.raises(UnsupportedCombinationError, match="unsupported"):
         resolve_step_runner_spec("qwen35_moe", sail_cfg)
 
