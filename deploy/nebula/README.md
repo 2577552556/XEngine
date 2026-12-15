@@ -7,6 +7,8 @@ host source working directory (`--xengine-worker-root`).
 
 ## 1. Build a Target Image
 
+> For standalone Docker usage, Alibaba Cloud ACR / GHCR publishing, and full build arguments (`CARGO_MIRROR`, Ascend, `publish_release_image.py`), see [`deploy/docker/README.md`](../docker/README.md).
+
 ### NVIDIA SM120 (RTX 5090 / RTX 6000D)
 
 ```bash
