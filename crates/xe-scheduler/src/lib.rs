@@ -183,6 +183,54 @@ pub fn parse_ascend_dp_env_from_process() -> Result<(bool, usize), String> {
     parse_ascend_dp_env_vars(dp_attn.as_deref(), dp_size.as_deref())
 }
 
+/// Validate an explicit Ascend Attention DP width against the supported `(world_size, dp_width)`
+/// topology table matching Python `ascend_config.resolve_ascend_dp_size`:
+/// - `world_size == 16` => `dp_width in {1, 2, 4}`
+/// - `world_size == 8`  => `dp_width in {1, 2}`
+/// - otherwise          => `dp_width == 1`
+pub fn validate_ascend_attention_dp_width(
+    world_size: u32,
+    dp_width: usize,
+) -> Result<usize, String> {
+    let supported = match world_size {
+        16 => matches!(dp_width, 1 | 2 | 4),
+        8 => matches!(dp_width, 1 | 2),
+        _ => dp_width == 1,
+    };
+    if supported {
+        Ok(dp_width)
+    } else {
+        let allowed = match world_size {
+            16 => "1, 2, or 4",
+            8 => "1 or 2",
+            _ => "1",
+        };
+        Err(format!(
+            "unsupported Ascend attention DP topology: dp_width={dp_width} for world_size={world_size} (supported dp_width on Ascend for world_size={world_size}: {allowed})"
+        ))
+    }
+}
+
+/// Validate Ascend Attention DP width against both `(world_size, dp_width)` and model runner capability.
+///
+/// Only DeepSeek V4.1 MLA/DSA Ascend runners (`supports_attention_dp == true`) implement multi-group
+/// Attention DP (`dp_width > 1`); dense / Qwen4 Ascend runners require `dp_width == 1`.
+pub fn validate_ascend_attention_dp_width_for_model(
+    world_size: u32,
+    dp_width: usize,
+    supports_attention_dp: bool,
+) -> Result<(), String> {
+    if !supports_attention_dp {
+        if dp_width == 1 {
+            return Ok(());
+        }
+        return Err(format!(
+            "unsupported Ascend attention DP width for non-DeepSeek-V4.1 model: dp_width={dp_width} (only DeepSeek V4.1 MLA/DSA supports attention_dp_width > 1 on Ascend; dense/Qwen4 runners require dp_width=1)"
+        ));
+    }
+    validate_ascend_attention_dp_width(world_size, dp_width).map(|_| ())
+}
+
 /// Mirror Python `ascend_config.resolve_ascend_dp_size` so scheduler per-DP step budgets
 /// match the worker's actual `dp_size` (`DP=2 x TP=4` on 8-NPU Ascend 950PR, `DP=1` on 8-NPU 910C).
 pub fn resolve_ascend_attention_dp_width(
@@ -199,23 +247,9 @@ pub fn resolve_ascend_attention_dp_width(
     if !enable_dp_attn || requested_dp == 1 {
         return Ok(1);
     }
-    if requested_dp == 4 {
-        return if world_size == 16 {
-            Ok(4)
-        } else {
-            Err(format!(
-                "invalid XENGINE_ASCEND_DP_SIZE=4 for world_size={world_size} (DP=4 requires world_size=16)"
-            ))
-        };
-    }
-    if requested_dp == 2 {
-        return if matches!(world_size, 8 | 16) {
-            Ok(2)
-        } else {
-            Err(format!(
-                "invalid XENGINE_ASCEND_DP_SIZE=2 for world_size={world_size} (DP=2 requires world_size=8 or 16)"
-            ))
-        };
+    if requested_dp > 0 {
+        return validate_ascend_attention_dp_width(world_size, requested_dp)
+            .map_err(|err| format!("invalid XENGINE_ASCEND_DP_SIZE={requested_dp}: {err}"));
     }
     // requested_dp == 0 (auto)
     if world_size == 16 || (world_size == 8 && is_ascend_950) {

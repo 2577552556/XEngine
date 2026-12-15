@@ -138,6 +138,7 @@ check_gpu_coverage_gap() {
   local need_cuda_driver=0
   local need_dram_kv=0
   local need_topk=0
+  local need_sampler=0
   local need_phase_gpu=0
 
   while IFS= read -r f; do
@@ -152,6 +153,9 @@ check_gpu_coverage_gap() {
       worker/xengine_worker/kernels_sm120/topk_canon.py)
         need_topk=1
         ;;
+      worker/xengine_worker/sampler.py)
+        need_sampler=1
+        ;;
       worker/xengine_worker/kernels_*/*|worker/xengine_worker/models/*)
         need_phase_gpu=1
         ;;
@@ -161,6 +165,7 @@ check_gpu_coverage_gap() {
   [ "$need_cuda_driver" -eq 1 ] && required_suites+=("worker/tests/test_cuda_driver_and_runahead.py")
   [ "$need_dram_kv" -eq 1 ] && required_suites+=("worker/tests/test_dram_kv_tier.py")
   [ "$need_topk" -eq 1 ] && required_suites+=("worker/tests/test_topk_canon.py")
+  [ "$need_sampler" -eq 1 ] && required_suites+=("worker/tests/test_sampler.py")
   [ "$need_phase_gpu" -eq 1 ] && required_suites+=("worker/tests/phase0" "worker/tests/phase2" "worker/tests/phase3")
 
   if [ "${#required_suites[@]}" -eq 0 ]; then

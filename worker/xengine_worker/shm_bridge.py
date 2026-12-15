@@ -841,6 +841,14 @@ class StepPlanView:
         return bytes(self.bridge._mapping[start : start + length]).decode("utf-8")
 
 
+def _u32_ieee_bits(val: int) -> int:
+    """Normalize a signed int32 or unsigned u32 IEEE-754 bit pattern into `0..=0xFFFF_FFFF`."""
+    iv = int(val)
+    if not (-0x8000_0000 <= iv <= 0xFFFF_FFFF):
+        raise ValueError(f"IEEE-754 logprob bits out of 32-bit range: {iv}")
+    return iv & 0xFFFF_FFFF
+
+
 class StepResultView:
     def __init__(self, *, bridge: ShmBridge, base: int, max_seqs: int) -> None:
         self.bridge = bridge
@@ -870,15 +878,15 @@ class StepResultView:
             if output.accepted_tokens is None:
                 accepted = [output.accepted_token, output.runner_up_token] + [-1] * 6
                 logprobs = [
-                    output.accepted_logprob_bits,
-                    output.runner_up_logprob_bits,
+                    _u32_ieee_bits(output.accepted_logprob_bits),
+                    _u32_ieee_bits(output.runner_up_logprob_bits),
                 ] + [0] * 6
                 num_accepted = 1
             else:
                 if not 1 <= len(output.accepted_tokens) <= 8:
                     raise ValueError("accepted_tokens must contain 1..=8 token IDs")
                 accepted = output.accepted_tokens + [-1] * (8 - len(output.accepted_tokens))
-                supplied_logprobs = output.accepted_logprobs_bits or []
+                supplied_logprobs = [_u32_ieee_bits(b) for b in (output.accepted_logprobs_bits or [])]
                 if len(supplied_logprobs) > len(output.accepted_tokens):
                     raise ValueError("more accepted logprobs than accepted tokens")
                 logprobs = supplied_logprobs + [0] * (8 - len(supplied_logprobs))

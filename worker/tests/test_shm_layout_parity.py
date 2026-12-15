@@ -766,6 +766,68 @@ def test_runtime_loop_encode_multimodal_opcode_dispatch() -> None:
         shm_path.unlink(missing_ok=True)
 
 
+def test_step_result_view_packs_signed_int32_ieee_logprob_bits() -> None:
+    """[Wave29B-P1] StepResultView.write must normalize signed int32 IEEE-754 bits (including -inf)
+    to u32 without struct.error and reject out-of-32-bit integers."""
+    from xengine_worker.shm_bridge import SeqResult, StepResultView, _u32_ieee_bits
+
+    class _BufBridge:
+        def __init__(self, size: int) -> None:
+            self._mapping = bytearray(size)
+
+        def store_u64(self, offset: int, value: int) -> None:
+            struct.pack_into("<Q", self._mapping, offset, value)
+
+    neg_inf_i32 = -8_388_608
+    neg_2p5_i32 = struct.unpack("<i", struct.pack("<f", -2.5))[0]
+    assert _u32_ieee_bits(neg_inf_i32) == 0xFF80_0000
+    assert _u32_ieee_bits(neg_2p5_i32) == 0xC020_0000
+    with pytest.raises(ValueError, match="32-bit range"):
+        _u32_ieee_bits(1 << 32)
+    with pytest.raises(ValueError, match="32-bit range"):
+        _u32_ieee_bits(-0x8000_0001)
+
+    bridge = _BufBridge(STEP_RESULT_HEADER_BYTES + 2 * SEQ_STEP_OUTPUT_BYTES)
+    view = StepResultView(bridge=bridge, base=0, max_seqs=2)
+    view.write(
+        step_id=11,
+        gpu_exec_us=42,
+        status_code=0,
+        outputs=[
+            SeqResult(
+                req_slot=0,
+                accepted_token=0,
+                accepted_logprob_bits=neg_2p5_i32,
+                runner_up_token=1,
+                runner_up_logprob_bits=neg_inf_i32,
+            ),
+            SeqResult(
+                req_slot=1,
+                accepted_token=5,
+                accepted_logprob_bits=neg_2p5_i32,
+                accepted_tokens=[5, 6],
+                accepted_logprobs_bits=[neg_2p5_i32, neg_inf_i32],
+            ),
+        ],
+    )
+    row0 = struct.unpack(
+        "<II8i8i8I",
+        bytes(bridge._mapping[STEP_RESULT_HEADER_BYTES : STEP_RESULT_HEADER_BYTES + SEQ_STEP_OUTPUT_BYTES]),
+    )
+    row1 = struct.unpack(
+        "<II8i8i8I",
+        bytes(
+            bridge._mapping[
+                STEP_RESULT_HEADER_BYTES + SEQ_STEP_OUTPUT_BYTES : STEP_RESULT_HEADER_BYTES + 2 * SEQ_STEP_OUTPUT_BYTES
+            ]
+        ),
+    )
+    assert row0[18] == 0xC020_0000
+    assert row0[19] == 0xFF80_0000
+    assert row1[18] == 0xC020_0000
+    assert row1[19] == 0xFF80_0000
+
+
 if __name__ == "__main__":
     test_step_plan_layout_invariants_and_vram_derivation()
     test_cross_language_golden_layout_and_hash_parity()

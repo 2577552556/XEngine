@@ -3947,7 +3947,7 @@ fn ascend_950pr_attention_dp_width_scales_default_step_tokens() {
     assert!(err_dp4_on_w8.contains("XENGINE_ASCEND_DP_SIZE=4"));
 
     let err_dp3 = ServeArgs::parse_with_ascend_dp_env(
-        &["--model-dir".to_owned(), model_path],
+        &["--model-dir".to_owned(), model_path.clone()],
         None,
         None,
         None,
@@ -3959,6 +3959,171 @@ fn ascend_950pr_attention_dp_width_scales_default_step_tokens() {
     )
     .expect_err("DP=3 must be rejected");
     assert!(err_dp3.contains("XENGINE_ASCEND_DP_SIZE=3"));
+
+    // [Wave29-P2] Explicit `--attention-dp-width` CLI overrides on Ascend must enforce the same
+    // `(world_size, dp_width)` topology table as env resolution and Python worker `resolve_ascend_dp_size`.
+    let err_cli_w8_dp4 = ServeArgs::parse_with_ascend_dp_env(
+        &[
+            "--model-dir".to_owned(),
+            model_path.clone(),
+            "--world-size".to_owned(),
+            "8".to_owned(),
+            "--attention-dp-width".to_owned(),
+            "4".to_owned(),
+        ],
+        None,
+        None,
+        None,
+        None,
+        Some("ascend"),
+        true,
+        0,
+        true,
+    )
+    .expect_err("Ascend --world-size 8 --attention-dp-width 4 must be rejected");
+    assert!(err_cli_w8_dp4.contains("unsupported Ascend attention DP topology"));
+
+    let err_cli_w4_dp2 = ServeArgs::parse_with_ascend_dp_env(
+        &[
+            "--model-dir".to_owned(),
+            model_path.clone(),
+            "--world-size".to_owned(),
+            "4".to_owned(),
+            "--attention-dp-width".to_owned(),
+            "2".to_owned(),
+        ],
+        None,
+        None,
+        None,
+        None,
+        Some("ascend"),
+        true,
+        0,
+        true,
+    )
+    .expect_err("Ascend --world-size 4 --attention-dp-width 2 must be rejected");
+    assert!(err_cli_w4_dp2.contains("unsupported Ascend attention DP topology"));
+
+    let ok_cli_w8_dp1 = ServeArgs::parse_with_ascend_dp_env(
+        &[
+            "--model-dir".to_owned(),
+            model_path.clone(),
+            "--world-size".to_owned(),
+            "8".to_owned(),
+            "--attention-dp-width".to_owned(),
+            "1".to_owned(),
+        ],
+        None,
+        None,
+        None,
+        None,
+        Some("ascend"),
+        true,
+        0,
+        true,
+    )
+    .expect("Ascend --world-size 8 --attention-dp-width 1 must succeed");
+    assert_eq!(ok_cli_w8_dp1.attention_dp_width, 1);
+
+    let ok_cli_w8_dp2 = ServeArgs::parse_with_ascend_dp_env(
+        &[
+            "--model-dir".to_owned(),
+            model_path.clone(),
+            "--world-size".to_owned(),
+            "8".to_owned(),
+            "--attention-dp-width".to_owned(),
+            "2".to_owned(),
+        ],
+        None,
+        None,
+        None,
+        None,
+        Some("ascend"),
+        true,
+        0,
+        true,
+    )
+    .expect("Ascend --world-size 8 --attention-dp-width 2 must succeed");
+    assert_eq!(ok_cli_w8_dp2.attention_dp_width, 2);
+
+    let ok_cli_w16_dp4 = ServeArgs::parse_with_ascend_dp_env(
+        &[
+            "--model-dir".to_owned(),
+            model_path,
+            "--world-size".to_owned(),
+            "16".to_owned(),
+            "--attention-dp-width".to_owned(),
+            "4".to_owned(),
+        ],
+        None,
+        None,
+        None,
+        None,
+        Some("ascend"),
+        true,
+        0,
+        true,
+    )
+    .expect("Ascend --world-size 16 --attention-dp-width 4 must succeed");
+    assert_eq!(ok_cli_w16_dp4.attention_dp_width, 4);
+
+    // [Wave29B-P2] Non-DeepSeek-V4.1 Ascend models (e.g. Qwen4) do NOT implement multi-group
+    // Attention DP and must reject `--attention-dp-width > 1` while accepting `1`.
+    let qwen_model_dir = TempModelDir(
+        std::env::temp_dir().join(format!("xengine_qwen4_dp1_{}", std::process::id())),
+    );
+    std::fs::create_dir_all(&qwen_model_dir.0).expect("create qwen model dir");
+    std::fs::write(
+        qwen_model_dir.0.join("config.json"),
+        r#"{"model_type":"qwen3_5_moe","architectures":["Qwen3_5MoeForConditionalGeneration"]}"#,
+    )
+    .expect("write qwen config.json");
+    let qwen_path = qwen_model_dir.0.to_string_lossy().into_owned();
+
+    let err_qwen_dp2 = ServeArgs::parse_with_ascend_dp_env(
+        &[
+            "--model-dir".to_owned(),
+            qwen_path.clone(),
+            "--world-size".to_owned(),
+            "8".to_owned(),
+            "--attention-dp-width".to_owned(),
+            "2".to_owned(),
+        ],
+        None,
+        None,
+        None,
+        None,
+        Some("ascend"),
+        true,
+        0,
+        true,
+    )
+    .expect_err("Qwen4 Ascend --world-size 8 --attention-dp-width 2 must be rejected");
+    assert!(
+        err_qwen_dp2.contains("non-DeepSeek-V4.1"),
+        "unexpected error: {err_qwen_dp2}"
+    );
+
+    let ok_qwen_dp1 = ServeArgs::parse_with_ascend_dp_env(
+        &[
+            "--model-dir".to_owned(),
+            qwen_path,
+            "--world-size".to_owned(),
+            "8".to_owned(),
+            "--attention-dp-width".to_owned(),
+            "1".to_owned(),
+        ],
+        None,
+        None,
+        None,
+        None,
+        Some("ascend"),
+        true,
+        0,
+        true,
+    )
+    .expect("Qwen4 Ascend --world-size 8 --attention-dp-width 1 must succeed");
+    assert_eq!(ok_qwen_dp1.attention_dp_width, 1);
 }
 
 #[test]
