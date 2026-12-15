@@ -360,7 +360,7 @@ impl ServeArgs {
             host_has_ascend_npu(),
         );
         let (env_ascend_dp_attn, env_ascend_dp_size) =
-            xe_scheduler::parse_ascend_dp_env_from_process();
+            xe_scheduler::parse_ascend_dp_env_from_process()?;
         Self::parse_with_ascend_dp_env(
             argv,
             env_api_key.as_deref(),
@@ -483,7 +483,7 @@ impl ServeArgs {
                 world_size,
                 env_ascend_dp_attn,
                 is_ascend_950_host,
-            )
+            )?
         } else {
             1usize
         };

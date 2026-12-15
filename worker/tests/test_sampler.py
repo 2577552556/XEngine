@@ -583,3 +583,88 @@ def test_stage_and_sample_stochastic_verify_logits_expands_rows_with_independent
         out_logprobs_gpu=out_logprobs_gpu,
     )
     assert out_tokens_gpu[:6, 0].tolist() == first_draw
+
+
+@pytest.mark.parametrize(
+    "device_str",
+    ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"],
+)
+def test_deterministic_lowest_index_greedy_tie_breaking_across_modes(device_str: str) -> None:
+    """[P1-4] Exact tie between token 1 and token 2 at vocab_size=129280 must pick (1, runner_up=2)
+    identically across all_greedy_hint=True, all_greedy_hint=False, no_truncation_hint=True, and
+    mixed [T=0.0, T=0.8] batches without mutating the caller's logits tensor."""
+    device = torch.device(device_str)
+    vocab_size = 129_280
+    logits_single = torch.full((1, vocab_size), -10.0, dtype=torch.float32, device=device)
+    logits_single[0, 1] = 5.0
+    logits_single[0, 2] = 5.0
+    logits_snapshot = logits_single.clone()
+
+    temps_single = torch.tensor([0.0], dtype=torch.float32, device=device)
+    top_p_single = torch.tensor([0.9], dtype=torch.float32, device=device)
+    top_k_single = torch.tensor([0], dtype=torch.int32, device=device)
+    seeds_single = torch.tensor([42], dtype=torch.int64, device=device)
+
+    tok_fast, lp_fast, ru_fast, rulp_fast = sample_tp8_logits(
+        logits_single,
+        temperatures=temps_single,
+        top_p=top_p_single,
+        top_k=top_k_single,
+        rng_seeds=seeds_single,
+        return_top2=True,
+        all_greedy_hint=True,
+    )
+    assert torch.equal(logits_single, logits_snapshot)
+    assert tok_fast.tolist() == [1]
+    assert ru_fast.tolist() == [2]
+    assert lp_fast.tolist() == [5.0]
+    assert rulp_fast.tolist() == [5.0]
+
+    tok_full, lp_full, ru_full, rulp_full = sample_tp8_logits(
+        logits_single,
+        temperatures=temps_single,
+        top_p=top_p_single,
+        top_k=top_k_single,
+        rng_seeds=seeds_single,
+        return_top2=True,
+        all_greedy_hint=False,
+    )
+    assert tok_full.tolist() == [1]
+    assert ru_full.tolist() == [2]
+    assert lp_full.tolist() == [5.0]
+    assert rulp_full.tolist() == [5.0]
+
+    tok_notrunc, lp_notrunc, ru_notrunc, rulp_notrunc = sample_tp8_logits(
+        logits_single,
+        temperatures=temps_single,
+        top_p=torch.tensor([1.0], dtype=torch.float32, device=device),
+        top_k=top_k_single,
+        rng_seeds=seeds_single,
+        return_top2=True,
+        no_truncation_hint=True,
+        all_greedy_hint=False,
+    )
+    assert tok_notrunc.tolist() == [1]
+    assert ru_notrunc.tolist() == [2]
+    assert lp_notrunc.tolist() == [5.0]
+    assert rulp_notrunc.tolist() == [5.0]
+
+    # Mixed [T=0.0, T=0.8] batch: greedy row 0 must still match standalone (1, runner_up=2)
+    logits_mixed = torch.full((2, vocab_size), -10.0, dtype=torch.float32, device=device)
+    logits_mixed[0, 1] = 5.0
+    logits_mixed[0, 2] = 5.0
+    logits_mixed[1, 7] = 4.0
+    logits_mixed[1, 9] = 3.5
+    tok_mix, lp_mix, ru_mix, rulp_mix = sample_tp8_logits(
+        logits_mixed,
+        temperatures=torch.tensor([0.0, 0.8], dtype=torch.float32, device=device),
+        top_p=torch.tensor([0.9, 0.9], dtype=torch.float32, device=device),
+        top_k=torch.tensor([0, 0], dtype=torch.int32, device=device),
+        rng_seeds=torch.tensor([42, 1337], dtype=torch.int64, device=device),
+        return_top2=True,
+        all_greedy_hint=False,
+    )
+    assert tok_mix[0].item() == 1
+    assert ru_mix[0].item() == 2
+    assert lp_mix[0].item() == 5.0
+    assert rulp_mix[0].item() == 5.0

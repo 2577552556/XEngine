@@ -54,15 +54,16 @@ HOTPATH_ITEM_ALLOWED_FUNCTION_COUNTS: dict[tuple[str, str], int] = {
 }
 
 # Scoped, exact-count full-stream / device `synchronize()` exemptions inside step
-# execution methods. Any new `torch.{cuda,npu}.synchronize(...)` or
-# `torch.{cuda,npu}.current_stream(...).synchronize()` fails immediately with `[XEngine-AST-05]`.
-HOTPATH_STREAM_SYNC_ALLOWED_FUNCTION_COUNTS: dict[tuple[str, str], int] = {
+# execution methods, keyed by `(rel_path, fn_name, sync_kind)` where `sync_kind` is
+# `"current_stream_sync"` vs `"device_sync"`. Replacing an audited `current_stream().synchronize()`
+# with a full-device `torch.{cuda,npu}.synchronize()` fails immediately with `[XEngine-AST-05]`.
+HOTPATH_STREAM_SYNC_ALLOWED_FUNCTION_COUNTS: dict[tuple[str, str, str], int] = {
     # Hardware invariant (CANN 9.2.1 CCU_SCHED): drain in-flight main/DSpark NPUGraph
     # replays before enqueuing uncaptured HCCL/P2P collectives to prevent TaskScheduler hangs.
-    ("models/deepseek_v41_ascend.py", "_drain_in_flight_npugraph"): 1,
+    ("models/deepseek_v41_ascend.py", "_drain_in_flight_npugraph", "current_stream_sync"): 1,
     # Rank-0 synchronous MTP draft token D2H completion before reading `draft_out_tokens_cpu`.
-    ("models/qwen35_mtp.py", "draft"): 1,
-    ("models/qwen4_mtp.py", "draft"): 1,
+    ("models/qwen35_mtp.py", "draft", "current_stream_sync"): 1,
+    ("models/qwen4_mtp.py", "draft", "current_stream_sync"): 1,
 }
 
 
@@ -146,7 +147,7 @@ def scan_hotpath_source(
     source: str,
     rel_path: str,
     allowed_item_counts: dict[tuple[str, str], int] | None = None,
-    allowed_stream_sync_counts: dict[tuple[str, str], int] | None = None,
+    allowed_stream_sync_counts: dict[tuple[str, str, str], int] | None = None,
 ) -> list[str]:
     """Scan a model/kernel/speculative runner source string for hot-path sync/copy hazards."""
     tree = ast.parse(source, filename=rel_path)
@@ -160,7 +161,7 @@ def scan_hotpath_source(
         else allowed_stream_sync_counts
     )
     observed_allowed_items: dict[tuple[str, str], list[int]] = {}
-    observed_allowed_stream_syncs: dict[tuple[str, str], list[int]] = {}
+    observed_allowed_stream_syncs: dict[tuple[str, str, str], list[int]] = {}
 
     class _HotpathVisitor(ast.NodeVisitor):
         def __init__(self) -> None:
@@ -227,7 +228,8 @@ def scan_hotpath_source(
             if any(fn in STEP_EXECUTION_METHODS for fn in self._fn_stack) and (
                 is_device_or_dist_sync or is_current_stream_sync
             ):
-                sync_key = (rel_path, enclosing)
+                sync_kind = "current_stream_sync" if is_current_stream_sync else "device_sync"
+                sync_key = (rel_path, enclosing, sync_kind)
                 if sync_key in allowed_sync_map and chain not in {
                     "dist.barrier",
                     "torch.distributed.barrier",
@@ -242,7 +244,7 @@ def scan_hotpath_source(
                         else chain
                     )
                     violations.append(
-                        f"[XEngine-AST-05] {rel_path}:{node.lineno}: forbidden `{sync_label}()` inside `{enclosing}` "
+                        f"[XEngine-AST-05] {rel_path}:{node.lineno}: forbidden `{sync_label}()` ({sync_kind}) inside `{enclosing}` "
                         "| breaks asynchronous step overlap and CUDAGraph/NPUGraph execution "
                         "| Fix: synchronize via stream-ordered Events or move one-time sync out of per-step methods."
                     )
@@ -266,18 +268,18 @@ def scan_hotpath_source(
                 f"below audited budget {expected_count} — tighten HOTPATH_ITEM_ALLOWED_FUNCTION_COUNTS"
             )
 
-    for (path_key, fn_name), expected_sync_count in sorted(allowed_sync_map.items()):
+    for (path_key, fn_name, sync_kind), expected_sync_count in sorted(allowed_sync_map.items()):
         if path_key != rel_path:
             continue
-        sync_lines = observed_allowed_stream_syncs.get((path_key, fn_name), [])
+        sync_lines = observed_allowed_stream_syncs.get((path_key, fn_name, sync_kind), [])
         if len(sync_lines) > expected_sync_count:
             violations.append(
-                f"{rel_path}: `{fn_name}` has {len(sync_lines)} full-stream `synchronize()` calls "
+                f"{rel_path}: `{fn_name}` has {len(sync_lines)} `{sync_kind}` `synchronize()` calls "
                 f"(lines {sync_lines}), exceeding audited budget {expected_sync_count}"
             )
         elif len(sync_lines) < expected_sync_count:
             violations.append(
-                f"{rel_path}: `{fn_name}` has {len(sync_lines)} full-stream `synchronize()` calls, "
+                f"{rel_path}: `{fn_name}` has {len(sync_lines)} `{sync_kind}` `synchronize()` calls, "
                 f"below audited budget {expected_sync_count} — tighten HOTPATH_STREAM_SYNC_ALLOWED_FUNCTION_COUNTS"
             )
 
@@ -1176,13 +1178,44 @@ def test_hotpath_ast_guard_catches_npu_stream_and_device_synchronize() -> None:
                 torch.npu.current_stream(self.device).synchronize()
         """
     )
+    allowed_stream_only = {
+        ("models/synthetic_ascend.py", "_drain_in_flight_npugraph", "current_stream_sync"): 1
+    }
     assert (
         scan_hotpath_source(
             audited_drain,
             "models/synthetic_ascend.py",
-            allowed_stream_sync_counts={
-                ("models/synthetic_ascend.py", "_drain_in_flight_npugraph"): 1
-            },
+            allowed_stream_sync_counts=allowed_stream_only,
         )
         == []
     )
+
+    # [P2-4] Replacing an audited current_stream().synchronize() with full-device synchronize()
+    # MUST fail immediately with [XEngine-AST-05]!
+    escalated_npu_dev = textwrap.dedent(
+        """
+        def _drain_in_flight_npugraph(self):
+            if self._npugraph_in_flight:
+                torch.npu.synchronize(self.device)
+        """
+    )
+    esc_npu_hits = scan_hotpath_source(
+        escalated_npu_dev,
+        "models/synthetic_ascend.py",
+        allowed_stream_sync_counts=allowed_stream_only,
+    )
+    assert any("[XEngine-AST-05]" in h and "device_sync" in h for h in esc_npu_hits), esc_npu_hits
+
+    escalated_cuda_dev = textwrap.dedent(
+        """
+        def _drain_in_flight_npugraph(self):
+            if self._npugraph_in_flight:
+                torch.cuda.synchronize(self.device)
+        """
+    )
+    esc_cuda_hits = scan_hotpath_source(
+        escalated_cuda_dev,
+        "models/synthetic_ascend.py",
+        allowed_stream_sync_counts=allowed_stream_only,
+    )
+    assert any("[XEngine-AST-05]" in h and "device_sync" in h for h in esc_cuda_hits), esc_cuda_hits

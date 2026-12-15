@@ -5750,45 +5750,77 @@ def test_fp8_sfa_swa_plus_fragmented_mla_block_bound_and_bucket_ceiling() -> Non
         actual_gathered = comp_2d.index_select(0, remapped_topk.reshape(-1).to(torch.int64))
         assert torch.equal(actual_gathered, expected_gathered)
 
-    # Oversized hint (> 1280, e.g. 12 x 8192 cr=1 -> ~1668 blocks) must never fall back
-    # to variable-shape `((u_upper + 63) // 64) * 64` or allocate > 1280 * 64 rows.
+    # [P2-1] Oversized hint (> 1280, e.g. 1400 x 64 slots = 1400 blocks, rows=1024, hint=1350)
+    # must never fall back to variable-shape `((u_upper + 63) // 64) * 64` or allocate > 1280 * 64 rows,
+    # and must genuinely exercise the SFA-skip + Chunk-0-compaction-skip -> 128-row static-buffer fallback!
     big_slots = 1400 * 64
-    big_fp8 = torch.zeros((big_slots, 1, dim), dtype=torch.float8_e4m3fn)
-    big_scale = torch.ones((big_slots, 1, 1), dtype=torch.float32)
-    big_topk = torch.zeros((2048, 640), dtype=torch.int32)
+    big_bf16 = torch.randn((big_slots, 1, dim), dtype=torch.bfloat16) * 0.2
+    big_scale = (big_bf16.float().abs().amax(dim=-1, keepdim=True) / 448.0).clamp(min=1e-6)
+    big_fp8 = (big_bf16.float() / big_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    rows_oversized = 1024
+    max_topk_oversized = 384
+    # Spread indices across >= 1350 distinct 64-slot blocks so real active blocks > 1280
+    block_ids_oversized = (
+        torch.arange(rows_oversized, dtype=torch.int32)[:, None] * 3
+        + torch.arange(max_topk_oversized, dtype=torch.int32)[None, :] * 5
+    ) % 1350
+    big_topk = (
+        block_ids_oversized * 64
+        + (torch.arange(max_topk_oversized, dtype=torch.int32)[None, :] % 64)
+    ).contiguous()
+    assert int(torch.unique(big_topk >> 6).numel()) == 1350
+    assert rows_oversized >= 1024 and (rows_oversized % 512) == 0
+    n_arena_blks_ov = (big_slots + 63) // 64
+    fp8_eff_blks_ub_ov = min(1350, n_arena_blks_ov, rows_oversized * max_topk_oversized)
+    assert fp8_eff_blks_ub_ov == 1350 > ops._FP8_SFA_BLOCK_BUCKETS[-1]
+
     with pytest.raises(ValueError, match="exceeds static bucket ceiling"):
         ops._compact_fp8_kv_for_sfa(
             big_fp8,
             big_scale,
             big_topk,
-            max_active_blocks_hint=1584,
+            max_active_blocks_hint=1350,
         )
+
+    # Verify the SFA-skip + Chunk-0-compaction-skip -> 128-row fallback path directly:
+    # neither `_compact_fp8_kv_for_sfa` nor `npu_sparse_flash_attention` may be invoked.
+    compact_calls: list[int] = []
+    orig_compact = ops._compact_fp8_kv_for_sfa
+
+    def _spy_compact(*args: object, **kwargs: object) -> object:
+        compact_calls.append(1)
+        return orig_compact(*args, **kwargs)
 
     if _has_npu():
         dev = torch.device("npu:0")
         torch.npu.set_device(dev)
-        q_npu = torch.randn((256, 8, dim), dtype=torch.bfloat16, device=dev) * 0.2
+        q_npu = torch.randn((rows_oversized, 8, dim), dtype=torch.bfloat16, device=dev) * 0.2
         sink_npu = torch.zeros((8,), dtype=torch.float32, device=dev)
-        kv_npu = kv_fp8.to(dev)
-        sc_npu = kv_scale.to(dev)
-        tk_npu = topk_idxs[:256, :384].to(dev)
+        kv_npu = big_fp8.to(dev)
+        sc_npu = big_scale.to(dev)
+        tk_npu = big_topk.to(dev)
         gather_buf = torch.empty((81920, dim), dtype=torch.bfloat16, device=dev)
         out_oversized = torch.empty_like(q_npu)
-        ops._sparse_mla_eager_npu(
-            q_npu,
-            kv_npu,
-            sink_npu,
-            tk_npu,
-            out=out_oversized,
-            sm_scale=0.125,
-            kv_gather_buf=gather_buf,
-            all_topk_valid=True,
-            kv_arena_scale=sc_npu,
-            max_active_blocks_hint=1584,
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(ops, "_compact_fp8_kv_for_sfa", _spy_compact)
+            ops._sparse_mla_eager_npu(
+                q_npu,
+                kv_npu,
+                sink_npu,
+                tk_npu,
+                out=out_oversized,
+                sm_scale=0.125,
+                kv_gather_buf=gather_buf,
+                all_topk_valid=True,
+                kv_arena_scale=sc_npu,
+                max_active_blocks_hint=1350,
+            )
+        assert compact_calls == [], (
+            "Oversized fp8_eff_blks_ub=1350 > 1280 must skip both SFA and Chunk-0 compaction"
         )
         kv_ref_npu = ops._gather_kv_rows_bf16(
             kv_npu,
-            torch.arange(total_slots, dtype=torch.int64, device=dev),
+            torch.arange(big_slots, dtype=torch.int64, device=dev),
             kv_arena_scale=sc_npu,
             out_dtype=torch.bfloat16,
         ).unsqueeze(1)
@@ -5805,3 +5837,23 @@ def test_fp8_sfa_swa_plus_fragmented_mla_block_bound_and_bucket_ceiling() -> Non
             kv_arena_scale=None,
         )
         assert float((out_oversized.float() - out_ref_npu.float()).abs().max().item()) <= 1e-2
+    else:
+        # CPU/GPU parity check with exact same 1400-block, 1024-row, hint=1350 oversized inputs
+        q_cpu = torch.randn((rows_oversized, 2, dim), dtype=torch.bfloat16) * 0.2
+        sink_cpu = torch.zeros((2,), dtype=torch.float32)
+        out_cpu = torch.empty_like(q_cpu)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(ops, "_compact_fp8_kv_for_sfa", _spy_compact)
+            ops._sparse_mla_eager_npu(
+                q_cpu,
+                big_fp8,
+                sink_cpu,
+                big_topk,
+                out=out_cpu,
+                sm_scale=0.125,
+                all_topk_valid=True,
+                kv_arena_scale=big_scale,
+                max_active_blocks_hint=1350,
+            )
+        assert compact_calls == []
+        assert torch.isfinite(out_cpu).all()

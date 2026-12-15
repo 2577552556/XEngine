@@ -750,13 +750,13 @@ fn run_engine(args: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     }
     let is_ascend_env = xe_scheduler::is_effective_ascend_backend_from_env();
     let attention_dp_width = if has_model && is_dsv41 && is_ascend_env {
-        let (env_dp_attn, env_dp) = xe_scheduler::parse_ascend_dp_env_from_process();
+        let (env_dp_attn, env_dp) = xe_scheduler::parse_ascend_dp_env_from_process()?;
         xe_scheduler::resolve_ascend_attention_dp_width(
             env_dp,
             args.world_size,
             env_dp_attn,
             xe_scheduler::host_has_ascend_950_npu(),
-        )
+        )?
     } else {
         1usize
     };

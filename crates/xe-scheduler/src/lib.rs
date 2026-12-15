@@ -148,7 +148,7 @@ pub fn is_effective_ascend_backend_from_env() -> bool {
 pub fn parse_ascend_dp_env_vars(
     raw_dp_attn: Option<&str>,
     raw_dp_size: Option<&str>,
-) -> (bool, usize) {
+) -> Result<(bool, usize), String> {
     let enable_dp_attn = raw_dp_attn
         .map(str::trim)
         .filter(|v| !v.is_empty())
@@ -158,13 +158,26 @@ pub fn parse_ascend_dp_env_vars(
                 "0" | "false" | "no" | "off"
             )
         });
-    let requested_dp = raw_dp_size
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    (enable_dp_attn, requested_dp)
+    let requested_dp = match raw_dp_size.map(str::trim) {
+        None | Some("") => 0usize,
+        Some(raw) => {
+            let parsed = raw.parse::<usize>().map_err(|_| {
+                format!(
+                    "invalid XENGINE_ASCEND_DP_SIZE=`{raw}`: expected empty, 0 (auto), 1, 2, or 4"
+                )
+            })?;
+            if !matches!(parsed, 0 | 1 | 2 | 4) {
+                return Err(format!(
+                    "unsupported XENGINE_ASCEND_DP_SIZE={parsed}: expected 0 (auto), 1, 2, or 4"
+                ));
+            }
+            parsed
+        }
+    };
+    Ok((enable_dp_attn, requested_dp))
 }
 
-pub fn parse_ascend_dp_env_from_process() -> (bool, usize) {
+pub fn parse_ascend_dp_env_from_process() -> Result<(bool, usize), String> {
     let dp_attn = std::env::var("XENGINE_ASCEND_DP_ATTN").ok();
     let dp_size = std::env::var("XENGINE_ASCEND_DP_SIZE").ok();
     parse_ascend_dp_env_vars(dp_attn.as_deref(), dp_size.as_deref())
@@ -177,20 +190,39 @@ pub fn resolve_ascend_attention_dp_width(
     world_size: u32,
     enable_dp_attn: bool,
     is_ascend_950: bool,
-) -> usize {
+) -> Result<usize, String> {
+    if !matches!(requested_dp, 0 | 1 | 2 | 4) {
+        return Err(format!(
+            "unsupported XENGINE_ASCEND_DP_SIZE={requested_dp}: expected 0 (auto), 1, 2, or 4"
+        ));
+    }
     if !enable_dp_attn || requested_dp == 1 {
-        return 1;
+        return Ok(1);
     }
-    if world_size == 16 {
-        return if requested_dp == 4 { 4 } else { 2 };
+    if requested_dp == 4 {
+        return if world_size == 16 {
+            Ok(4)
+        } else {
+            Err(format!(
+                "invalid XENGINE_ASCEND_DP_SIZE=4 for world_size={world_size} (DP=4 requires world_size=16)"
+            ))
+        };
     }
-    if world_size == 8 {
-        if requested_dp == 2 || (requested_dp == 0 && is_ascend_950) {
-            return 2;
-        }
-        return 1;
+    if requested_dp == 2 {
+        return if matches!(world_size, 8 | 16) {
+            Ok(2)
+        } else {
+            Err(format!(
+                "invalid XENGINE_ASCEND_DP_SIZE=2 for world_size={world_size} (DP=2 requires world_size=8 or 16)"
+            ))
+        };
     }
-    1
+    // requested_dp == 0 (auto)
+    if world_size == 16 || (world_size == 8 && is_ascend_950) {
+        Ok(2)
+    } else {
+        Ok(1)
+    }
 }
 
 pub fn default_step_tokens_for_dp(max_prefill_chunk: usize, attention_dp_width: usize) -> u32 {
@@ -233,9 +265,23 @@ mod tests {
         assert!(is_ascend_backend_name(Some("ascend")));
         assert!(is_ascend_backend_name(Some("NPU")));
         assert!(!is_ascend_backend_name(Some("cuda")));
-        assert_eq!(parse_ascend_dp_env_vars(None, None), (true, 0));
-        assert_eq!(parse_ascend_dp_env_vars(Some("OFF"), Some("2")), (false, 2));
-        assert_eq!(resolve_ascend_attention_dp_width(0, 8, true, true), 2);
+        assert_eq!(parse_ascend_dp_env_vars(None, None), Ok((true, 0)));
+        assert_eq!(parse_ascend_dp_env_vars(None, Some("")), Ok((true, 0)));
+        assert_eq!(
+            parse_ascend_dp_env_vars(Some("OFF"), Some("2")),
+            Ok((false, 2))
+        );
+        assert!(parse_ascend_dp_env_vars(None, Some("two")).is_err());
+        assert!(parse_ascend_dp_env_vars(None, Some("-1")).is_err());
+        assert!(parse_ascend_dp_env_vars(None, Some("3")).is_err());
+        assert!(parse_ascend_dp_env_vars(None, Some("8")).is_err());
+        assert_eq!(resolve_ascend_attention_dp_width(0, 8, true, true), Ok(2));
+        assert_eq!(resolve_ascend_attention_dp_width(0, 8, true, false), Ok(1));
+        assert_eq!(resolve_ascend_attention_dp_width(2, 8, true, false), Ok(2));
+        assert_eq!(resolve_ascend_attention_dp_width(4, 16, true, true), Ok(4));
+        assert!(resolve_ascend_attention_dp_width(4, 8, true, true).is_err());
+        assert!(resolve_ascend_attention_dp_width(2, 4, true, true).is_err());
+        assert!(resolve_ascend_attention_dp_width(3, 8, true, true).is_err());
         assert_eq!(default_step_tokens_for_dp(2048, 1), 4096);
         assert_eq!(default_step_tokens_for_dp(2048, 2), 8192);
     }

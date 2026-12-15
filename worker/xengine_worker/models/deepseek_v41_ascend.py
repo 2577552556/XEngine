@@ -4707,7 +4707,7 @@ class DeepSeekV41AscendStepRunner:
             if (
                 not is_capturing
                 and ext_idx is None
-                and uniform_width * eff_max_c > max_idx_score_elems
+                and num_seqs * uniform_width * eff_max_c > max_idx_score_elems
             ):
                 from xengine_worker.kernels_ascend.triton_mhc import (
                     is_triton_mhc_available,
@@ -9253,7 +9253,7 @@ class DeepSeekV41AscendStepRunner:
         )
         for r_w in row_shapes:
             act_q = torch.tensor([r_w], dtype=torch.int32, device=self.device)
-            buckets_w = (64, 256, 384, 768, 1280) if r_w == 2048 else (256, 768)
+            buckets_w = (64, 256, 384, 768, 1280)
             for b_w in buckets_w:
                 if b_w > max_b_w:
                     continue
