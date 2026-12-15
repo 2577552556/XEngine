@@ -24,7 +24,6 @@ import torch
 
 from xengine_worker.kernels_sm120.qwen35_ops import (
     skinny_linear,
-    sparse_moe_tp8_forward,
     zero_centered_rmsnorm,
 )
 from xengine_worker.kernels_sm120.qwen4_ops import (
@@ -91,17 +90,21 @@ class Qwen4MtpDrafter:
 
         mt = runner.max_step_tokens
         k = self.num_draft_tokens
-        self.embed = torch.empty((mt, 2048), dtype=torch.bfloat16, device=self.device)
-        self.emb_norm = torch.empty((mt, 2048), dtype=torch.bfloat16, device=self.device)
-        self.emb_proj = torch.empty((mt, 2048), dtype=torch.bfloat16, device=self.device)
-        self.hid_norm = torch.empty((mt, 8192), dtype=torch.bfloat16, device=self.device)
-        self.hid_proj = torch.empty((mt, 8192), dtype=torch.bfloat16, device=self.device)
-        self.hyper = torch.empty((mt, 8192), dtype=torch.bfloat16, device=self.device)
-        self.h_norm = torch.empty((mt, 8192), dtype=torch.bfloat16, device=self.device)
-        self.mixed = torch.empty((mt, 2048), dtype=torch.bfloat16, device=self.device)
+        h_dim = runner.hidden_size
+        hc_dim = runner.hc_hidden
+        self.hidden_size: int = h_dim
+        self.hc_hidden: int = hc_dim
+        self.embed = torch.empty((mt, h_dim), dtype=torch.bfloat16, device=self.device)
+        self.emb_norm = torch.empty((mt, h_dim), dtype=torch.bfloat16, device=self.device)
+        self.emb_proj = torch.empty((mt, h_dim), dtype=torch.bfloat16, device=self.device)
+        self.hid_norm = torch.empty((mt, hc_dim), dtype=torch.bfloat16, device=self.device)
+        self.hid_proj = torch.empty((mt, hc_dim), dtype=torch.bfloat16, device=self.device)
+        self.hyper = torch.empty((mt, hc_dim), dtype=torch.bfloat16, device=self.device)
+        self.h_norm = torch.empty((mt, hc_dim), dtype=torch.bfloat16, device=self.device)
+        self.mixed = torch.empty((mt, h_dim), dtype=torch.bfloat16, device=self.device)
         self.inj = torch.empty((mt, 4), dtype=torch.bfloat16, device=self.device)
-        self.proj = torch.empty((mt, 2048), dtype=torch.bfloat16, device=self.device)
-        self.output_2048 = torch.empty((mt, 2048), dtype=torch.bfloat16, device=self.device)
+        self.proj = torch.empty((mt, h_dim), dtype=torch.bfloat16, device=self.device)
+        self.output_2048 = torch.empty((mt, h_dim), dtype=torch.bfloat16, device=self.device)
         self.qkv_idx = torch.empty((mt, runner.qkv_idx_cols), dtype=torch.bfloat16, device=self.device)
         self.q = torch.empty((mt, runner.q_attn_cols), dtype=torch.bfloat16, device=self.device)
         self.gate = torch.empty((mt, runner.q_attn_cols), dtype=torch.bfloat16, device=self.device)
@@ -119,13 +122,13 @@ class Qwen4MtpDrafter:
 
         max_verify_m = k + 1
         self.target_hidden_in_buf = torch.zeros(
-            (max_verify_m, 8192), dtype=torch.bfloat16, device=self.device
+            (max_verify_m, hc_dim), dtype=torch.bfloat16, device=self.device
         )
         self.tail_hidden_buf = torch.zeros(
-            (1, 8192), dtype=torch.bfloat16, device=self.device
+            (1, hc_dim), dtype=torch.bfloat16, device=self.device
         )
         self.step_carry_hyper_buf = torch.zeros(
-            (1, 8192), dtype=torch.bfloat16, device=self.device
+            (1, hc_dim), dtype=torch.bfloat16, device=self.device
         )
         self.step_positions_cpu = torch.zeros(k, dtype=torch.int32, pin_memory=True)
         self.step_seq_lens_cpu = torch.zeros(k, dtype=torch.int32, pin_memory=True)
@@ -147,18 +150,18 @@ class Qwen4MtpDrafter:
         # Batched B >= 2 MTP drafting buffers (replaces O(B) serial graph replays)
         mb = max(1, runner.max_graph_bucket)
         self.batch_hidden_in_buf = torch.zeros(
-            (min(mt, mb * max_verify_m), 8192), dtype=torch.bfloat16, device=self.device
+            (min(mt, mb * max_verify_m), hc_dim), dtype=torch.bfloat16, device=self.device
         )
         self.batch_qsl_cpu = torch.zeros(mb + 1, dtype=torch.int32, pin_memory=True)
         self.batch_qsl_gpu = torch.zeros(mb + 1, dtype=torch.int32, device=self.device)
         self.batch_last_rows_cpu = torch.zeros(mb, dtype=torch.int64, pin_memory=True)
         self.batch_last_rows_gpu = torch.zeros(mb, dtype=torch.int64, device=self.device)
-        self.batch_out_2048_buf = torch.zeros((mb, 2048), dtype=torch.bfloat16, device=self.device)
+        self.batch_out_2048_buf = torch.zeros((mb, h_dim), dtype=torch.bfloat16, device=self.device)
         self.batch_tail_hidden_buf = torch.zeros(
-            (mb, 8192), dtype=torch.bfloat16, device=self.device
+            (mb, hc_dim), dtype=torch.bfloat16, device=self.device
         )
         self.batch_carry_hyper_buf = torch.zeros(
-            (mb, 8192), dtype=torch.bfloat16, device=self.device
+            (mb, hc_dim), dtype=torch.bfloat16, device=self.device
         )
         self.batch_saved_idx_k_tail_buf = torch.zeros(
             (mb, 3, 128), dtype=torch.bfloat16, device=self.device
@@ -205,7 +208,16 @@ class Qwen4MtpDrafter:
             .contiguous()
         )
         self.layer = load_qwen4_qsa_layer_weights(
-            reader, "mtp.layers.0.", runner.rank, runner.world_size, 0, self.device
+            reader,
+            "mtp.layers.0.",
+            runner.rank,
+            runner.world_size,
+            0,
+            self.device,
+            num_attention_heads=runner.config.num_attention_heads,
+            num_experts=runner.num_experts,
+            moe_intermediate_size=runner.config.moe_intermediate_size,
+            hidden_size=runner.hidden_size,
         )
         self.final_hc = load_qwen4_hc_weights(
             reader, "mtp.hyper_connection_mixer.", self.device, has_inject=False
@@ -262,9 +274,9 @@ class Qwen4MtpDrafter:
             target_hidden, self.pre_fc_norm_hidden, out=hid_norm, eps=self.eps
         )
         torch.matmul(
-            hid_norm.view(rows * 4, 2048),
+            hid_norm.view(rows * 4, self.hidden_size),
             self.fc_hidden.t(),
-            out=hid_proj.view(rows * 4, 2048),
+            out=hid_proj.view(rows * 4, self.hidden_size),
         )
         mtp_fuse_residual_broadcast(emb_proj, hid_proj, out=hyper)
 
@@ -446,29 +458,7 @@ class Qwen4MtpDrafter:
             mixed_out=mixed,
             inj_out=inj,
         )
-        moe = sparse_moe_tp8_forward(
-            mixed,
-            self.layer.w_router_shared_gu,
-            self.layer.w_shared_down,
-            self.layer.w_experts_gate_up,
-            self.layer.w_experts_down,
-            router_shared_buf=runner.router_shared_buf,
-            topk_ids_buf=runner.topk_ids_buf,
-            topk_weights_buf=runner.topk_weights_buf,
-            shared_gate_scale_buf=runner.shared_gate_scale_buf,
-            shared_inter_buf=runner.shared_inter_buf,
-            shared_out_buf=runner.shared_out_buf,
-            sorted_pair_ids_buf=runner.sorted_pair_ids_buf,
-            expert_ids_per_tile_buf=runner.expert_ids_per_tile_buf,
-            num_valid_tiles_buf=runner.num_valid_tiles_buf,
-            moe_inter_buf=runner.moe_inter_buf,
-            pair_out_buf=runner.pair_out_buf,
-            moe_out_buf=runner.moe_out_buf,
-            num_active_rows=rows,
-            w_experts_gate_up_scale=self.layer.w_experts_gate_up_scale,
-            w_experts_down_scale=self.layer.w_experts_down_scale,
-            fc1_up_first=not runner.is_fp8_checkpoint,
-        )
+        moe = runner._run_moe_layer(self.layer, mixed, num_active_rows=rows)
         if runner.world_size > 1:
             if rows == 1 or is_decode_batch:
                 runner._all_reduce_decode(moe, output=reduced)

@@ -63,25 +63,34 @@ def get_qwen35_cuda_ext():
     if _QWEN35_EXT is None:
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
         _QWEN35_EXT = load_inline(
-            name="xengine_qwen35_ops_sm120_v19_ext",
+            name="xengine_qwen35_ops_sm120_v21_ext",
             cpp_sources=[_MOE_ALIGN_CPP],
             cuda_sources=[_MOE_ALIGN_CUDA],
             functions=[
                 "launch_moe_align_block_size",
+                "launch_moe_align_block_size_512",
                 "launch_local_top2_bf16",
                 "launch_tp8_argmax_gather_shm",
                 "launch_gdn_decode_cluster2_vk",
                 "launch_gdn_decode_cluster2_vk_grouped",
                 "launch_gdn_decode_split_vk",
+                "launch_gdn_decode_split_vk6",
                 "launch_gdn_prefill_vk",
+                "launch_gdn_prefill_vk6",
                 "launch_gdn_prefill_conv_prep",
+                "launch_gdn_prefill_conv_prep_vk6",
                 "launch_gdn_ssm_state_gather",
+                "launch_gdn_ssm_state_gather_vk6",
                 "launch_gdn_ssm_state_scatter",
+                "launch_gdn_ssm_state_scatter_vk6",
                 "launch_gdn_rmsnorm_gated",
+                "launch_gdn_rmsnorm_gated_vk6",
                 "launch_gdn_verify_mtp_vk",
                 "launch_gdn_verify_mtp_vk_grouped",
                 "launch_decode_select_tokens",
                 "launch_decode_publish_tokens",
+                "launch_qwen4_hc_down_silu_split_gemv",
+                "launch_qwen4_hc_up_gate_mean_gemv",
             ],
             extra_cflags=["-O3"],
             extra_cuda_cflags=["-O3", "-gencode=arch=compute_120,code=sm_120"],
@@ -111,8 +120,8 @@ def zero_centered_rmsnorm(
 ) -> torch.Tensor:
     """Compute `(x.float() * rsqrt(mean(x^2) + eps) * (1 + weight.float())).to(bf16)`."""
     _, hidden_size = x.shape
-    if hidden_size != 2048:
-        raise ValueError(f"Expected hidden_size=2048, got {hidden_size}")
+    if hidden_size not in (2048, 2560):
+        raise ValueError(f"Expected hidden_size in (2048, 2560), got {hidden_size}")
     return _prim_rmsnorm.rmsnorm_gemma_unit_offset(x, weight, out=out, eps=eps)
 
 
@@ -2475,17 +2484,18 @@ def _add_shared_expert_inplace_kernel(
     shared_gate_scale_ptr,
     num_active_rows,
     BLOCK_COL: tl.constexpr = 512,
+    HIDDEN: tl.constexpr = 2048,
 ):
     row = tl.program_id(0).to(tl.int64)
     col_blk = tl.program_id(1).to(tl.int64)
     cols = col_blk * BLOCK_COL + tl.arange(0, BLOCK_COL)
     if row >= num_active_rows:
-        tl.store(moe_out_ptr + row * 2048 + cols, tl.zeros([BLOCK_COL], dtype=tl.bfloat16))
+        tl.store(moe_out_ptr + row * HIDDEN + cols, tl.zeros([BLOCK_COL], dtype=tl.bfloat16))
         return
-    base = tl.load(moe_out_ptr + row * 2048 + cols).to(tl.float32)
+    base = tl.load(moe_out_ptr + row * HIDDEN + cols).to(tl.float32)
     sh_scale = tl.load(shared_gate_scale_ptr + row).to(tl.float32)
-    sh_val = tl.load(shared_out_ptr + row * 2048 + cols).to(tl.float32)
-    tl.store(moe_out_ptr + row * 2048 + cols, (base + sh_scale * sh_val).to(tl.bfloat16))
+    sh_val = tl.load(shared_out_ptr + row * HIDDEN + cols).to(tl.float32)
+    tl.store(moe_out_ptr + row * HIDDEN + cols, (base + sh_scale * sh_val).to(tl.bfloat16))
 
 
 @triton.jit
@@ -3186,6 +3196,957 @@ def sparse_moe_tp8_forward(
         moe_out_buf,
         num_active_rows,
         BLOCK_COL=256,
+        num_warps=4,
+    )
+    return moe_out_buf[:rows]
+
+
+
+# ---------------------------------------------------------------------------
+# Qwen3.8-Flash-Next (`qwen4_exp`) SM120 Ops:
+# - 6-V-head GatedDeltaNet (`2 K-heads, 6 V-heads`, TP=8)
+# - 512-Expert Top-10 Router + Shared Expert + NVFP4 (`b12x`) & BF16 TP=8 MoE
+# ---------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=1)
+def _flashinfer_b12x_moe_fn() -> Any:
+    """Return `flashinfer.fused_moe.b12x_fused_moe` if available, else None."""
+    try:
+        from flashinfer.fused_moe import b12x_fused_moe
+    except ImportError:
+        return None
+    return b12x_fused_moe
+
+
+def linear_attn_decode_step_vk6(
+    qkvzba: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weight: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_state: torch.Tensor,
+    norm_weight: torch.Tensor,
+    positions: torch.Tensor,
+    req_slot_ids: torch.Tensor,
+    *,
+    qkv_conv_buf: torch.Tensor,
+    raw_out_buf: torch.Tensor,
+    gated_out_buf: torch.Tensor,
+    num_active_rows: int,
+    eps: float,
+    qk_norm_buf: torch.Tensor | None = None,
+    use_sigmoid_gate: bool = False,
+) -> torch.Tensor:
+    """Fused SM120 decode step for Qwen3.8-Flash-Next GatedDeltaNet (TP=8: 2 K-heads, 6 V-heads)."""
+    batch_rows = qkvzba.shape[0]
+    if batch_rows == 0:
+        return gated_out_buf
+    ext = get_qwen35_cuda_ext()
+    stream_handle = torch.cuda.current_stream(qkvzba.device).cuda_stream
+    qk_scratch = (
+        qk_norm_buf
+        if qk_norm_buf is not None
+        else torch.empty((batch_rows, 512), dtype=torch.float32, device=qkvzba.device)
+    )
+    v_conv_scratch = qkv_conv_buf.reshape(-1)[: batch_rows * 768]
+    ext.launch_gdn_decode_split_vk6(
+        qkvzba,
+        conv_state,
+        conv_weight,
+        a_log,
+        dt_bias,
+        ssm_state,
+        norm_weight,
+        positions,
+        req_slot_ids,
+        qk_scratch,
+        v_conv_scratch,
+        raw_out_buf,
+        gated_out_buf,
+        num_active_rows,
+        float(eps),
+        stream_handle,
+        1 if use_sigmoid_gate else 0,
+    )
+    return gated_out_buf
+
+
+def linear_attn_prefill_varlen_vk6(
+    qkvzba: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weight: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_state: torch.Tensor,
+    norm_weight: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    positions: torch.Tensor,
+    req_slot_ids: torch.Tensor,
+    *,
+    qkv_conv_buf: torch.Tensor,
+    raw_out_buf: torch.Tensor,
+    gated_out_buf: torch.Tensor,
+    num_seqs: int,
+    eps: float,
+    qk_norm_buf: torch.Tensor | None = None,
+    cached_conv_state: torch.Tensor | None = None,
+    cached_ssm_state: torch.Tensor | None = None,
+    restore_slot_ids: torch.Tensor | None = None,
+    save_slot_ids: torch.Tensor | None = None,
+    use_sigmoid_gate: bool = False,
+    max_seq_len: int = 0,
+    save_chunk_aligned: bool = False,
+    has_save_slots: bool | None = None,
+    prefill_ws: dict[str, torch.Tensor] | None = None,
+    cu_seqlens_i64: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Varlen prefill for Qwen3.8-Flash-Next GatedDeltaNet (TP=8: 2 K-heads, 6 V-heads)."""
+    total_rows = qkvzba.shape[0]
+    if total_rows == 0 or num_seqs == 0:
+        return gated_out_buf
+    ext = get_qwen35_cuda_ext()
+    stream_handle = torch.cuda.current_stream(qkvzba.device).cuda_stream
+    gate_mode = 1 if use_sigmoid_gate else 0
+
+    eff_max_len = max_seq_len if max_seq_len > 0 else total_rows
+    need_save_ckpts = (
+        cached_ssm_state is not None
+        and save_slot_ids is not None
+        and (has_save_slots is not False)
+    )
+    fi_fn = _flashinfer_gdn_prefill_fn()
+    use_flashinfer = (
+        fi_fn is not None
+        and prefill_ws is not None
+        and eff_max_len >= 64
+        and (not need_save_ckpts or save_chunk_aligned)
+    )
+    if use_flashinfer and prefill_ws is not None:
+        device = qkvzba.device
+        q_buf = _get_or_alloc_buf(prefill_ws, "q_norm_vk6", (total_rows, 2, 128), dtype=torch.bfloat16, device=device)
+        k_buf = _get_or_alloc_buf(prefill_ws, "k_norm_vk6", (total_rows, 2, 128), dtype=torch.bfloat16, device=device)
+        v_buf = _get_or_alloc_buf(prefill_ws, "v_conv_vk6", (total_rows, 6, 128), dtype=torch.bfloat16, device=device)
+        g_buf = _get_or_alloc_buf(prefill_ws, "g_buf_vk6", (total_rows, 6), dtype=torch.float32, device=device)
+        beta_buf = _get_or_alloc_buf(prefill_ws, "beta_buf_vk6", (total_rows, 6), dtype=torch.float32, device=device)
+        ext.launch_gdn_prefill_conv_prep_vk6(
+            qkvzba,
+            conv_state,
+            conv_weight,
+            a_log,
+            dt_bias,
+            query_start_loc,
+            positions,
+            req_slot_ids,
+            q_buf,
+            k_buf,
+            v_buf,
+            g_buf,
+            beta_buf,
+            cached_conv_state,
+            restore_slot_ids,
+            save_slot_ids if need_save_ckpts else None,
+            num_seqs,
+            eff_max_len,
+            1.0,
+            1,
+            stream_handle,
+        )
+        state_dtype = ssm_state.dtype
+        init_states = _get_or_alloc_buf(
+            prefill_ws, "fi_init_vk6", (num_seqs, 6, 128, 128), dtype=state_dtype, device=device
+        )
+        final_states = _get_or_alloc_buf(
+            prefill_ws, "fi_final_vk6", (num_seqs, 6, 128, 128), dtype=state_dtype, device=device
+        )
+        ext.launch_gdn_ssm_state_gather_vk6(
+            ssm_state,
+            cached_ssm_state,
+            restore_slot_ids,
+            query_start_loc,
+            positions,
+            req_slot_ids,
+            init_states,
+            num_seqs,
+            stream_handle,
+        )
+        cu_i64 = (
+            cu_seqlens_i64[: num_seqs + 1]
+            if cu_seqlens_i64 is not None
+            else query_start_loc[: num_seqs + 1].to(torch.int64)
+        )
+        state_ckpts: torch.Tensor | None = None
+        ckpt_cu: torch.Tensor | None = None
+        ckpt_every = 0
+        if need_save_ckpts:
+            max_ckpts = total_rows // 64
+            if max_ckpts > 0:
+                seq_lens = query_start_loc[1 : num_seqs + 1] - query_start_loc[:num_seqs]
+                ckpt_counts = torch.div(seq_lens, 64, rounding_mode="floor")
+                ckpt_cu = torch.zeros(num_seqs + 1, dtype=torch.int32, device=device)
+                torch.cumsum(ckpt_counts, dim=0, out=ckpt_cu[1:])
+                state_ckpts = _get_or_alloc_buf(
+                    prefill_ws,
+                    "fi_ckpts_vk6",
+                    (max_ckpts, 6, 128, 128),
+                    dtype=state_dtype,
+                    device=device,
+                )
+                ckpt_every = 64
+        raw_view = raw_out_buf[:total_rows].view(total_rows, 6, 128)
+        fi_fn(
+            q_buf,
+            k_buf,
+            v_buf,
+            g=g_buf,
+            beta=beta_buf,
+            scale=0.08838834764831845,
+            initial_state=init_states,
+            output_final_state=True,
+            cu_seqlens=cu_i64,
+            output=raw_view,
+            output_state=final_states,
+            state_checkpoints=state_ckpts,
+            checkpoint_cu_starts=ckpt_cu if ckpt_every > 0 else None,
+            checkpoint_every_n_tokens=ckpt_every,
+        )
+        ext.launch_gdn_ssm_state_scatter_vk6(
+            final_states,
+            ssm_state,
+            state_ckpts,
+            ckpt_cu if ckpt_every > 0 else None,
+            cached_ssm_state if ckpt_every > 0 else None,
+            save_slot_ids if ckpt_every > 0 else None,
+            query_start_loc,
+            req_slot_ids,
+            num_seqs,
+            ckpt_every,
+            stream_handle,
+        )
+        ext.launch_gdn_rmsnorm_gated_vk6(
+            raw_out_buf,
+            qkvzba,
+            norm_weight,
+            gated_out_buf,
+            total_rows,
+            float(eps),
+            stream_handle,
+            gate_mode,
+        )
+        return gated_out_buf
+
+    qk_scratch = (
+        qk_norm_buf
+        if qk_norm_buf is not None
+        else torch.empty((total_rows, 512), dtype=torch.float32, device=qkvzba.device)
+    )
+    ext.launch_gdn_prefill_vk6(
+        qkvzba,
+        conv_state,
+        conv_weight,
+        a_log,
+        dt_bias,
+        ssm_state,
+        norm_weight,
+        query_start_loc,
+        positions,
+        req_slot_ids,
+        qkv_conv_buf,
+        qk_scratch,
+        raw_out_buf,
+        gated_out_buf,
+        cached_conv_state,
+        cached_ssm_state,
+        restore_slot_ids,
+        save_slot_ids,
+        num_seqs,
+        float(eps),
+        stream_handle,
+        gate_mode,
+    )
+    return gated_out_buf
+
+
+@triton.jit
+def _router_softmax512_topk10_and_shared_act_kernel(
+    router_shared_ptr,
+    topk_ids_out_ptr,
+    topk_weights_out_ptr,
+    shared_gate_scale_out_ptr,
+    shared_inter_out_ptr,
+    stride_rs_row,
+    num_active_rows,
+    INTER_LOCAL: tl.constexpr = 80,
+    BLOCK_I: tl.constexpr = 128,
+    SHARED_OFFSET: tl.constexpr = 520,
+):
+    row = tl.program_id(0).to(tl.int64)
+    out_id_base = topk_ids_out_ptr + row * 10
+    out_w_base = topk_weights_out_ptr + row * 10
+    offs_i = tl.arange(0, BLOCK_I)
+    mask_i = offs_i < INTER_LOCAL
+    if row >= num_active_rows:
+        tl.store(shared_gate_scale_out_ptr + row, 0.0)
+        tl.store(
+            shared_inter_out_ptr + row * INTER_LOCAL + offs_i,
+            tl.zeros([BLOCK_I], dtype=tl.bfloat16),
+            mask=mask_i,
+        )
+        for k in tl.static_range(0, 10):
+            tl.store(out_id_base + k, -1)
+            tl.store(out_w_base + k, 0.0)
+        return
+
+    row_ptr = router_shared_ptr + row * stride_rs_row
+
+    # Shared-expert gate + SwiGLU (inter_local=80)
+    sh_gate_raw = tl.load(row_ptr + 512).to(tl.float32)
+    tl.store(shared_gate_scale_out_ptr + row, tl.sigmoid(sh_gate_raw))
+    sh_g = tl.load(row_ptr + SHARED_OFFSET + offs_i, mask=mask_i, other=0.0).to(tl.float32)
+    sh_u = tl.load(row_ptr + SHARED_OFFSET + INTER_LOCAL + offs_i, mask=mask_i, other=0.0).to(
+        tl.float32
+    )
+    sh_inter = (sh_g * tl.sigmoid(sh_g)) * sh_u
+    tl.store(
+        shared_inter_out_ptr + row * INTER_LOCAL + offs_i,
+        sh_inter.to(tl.bfloat16),
+        mask=mask_i,
+    )
+
+    # Exact FP32 softmax over 512 experts + deterministic Top-10 + renormalization
+    e_offs = tl.arange(0, 512)
+    logits = tl.load(row_ptr + e_offs).to(tl.float32)
+    m = tl.max(logits, axis=0)
+    exps = tl.exp(logits - m)
+    probs = exps / tl.sum(exps, axis=0)
+
+    cur = probs
+    w_sum = 0.0
+    for k in tl.static_range(0, 10):
+        val = tl.max(cur, axis=0)
+        idx = tl.argmax(cur, axis=0)
+        tl.store(out_w_base + k, val)
+        tl.store(out_id_base + k, idx.to(tl.int32))
+        w_sum += val
+        cur = tl.where(e_offs == idx, -1.0, cur)
+
+    inv_sum = tl.where(w_sum > 0.0, 1.0 / w_sum, 0.0)
+    for k in tl.static_range(0, 10):
+        v = tl.load(out_w_base + k)
+        tl.store(out_w_base + k, v * inv_sum)
+
+
+@triton.jit
+def _moe_gate_up_silu_gemv_512_kernel(
+    x_ptr,
+    w_gate_up_ptr,
+    topk_ids_ptr,
+    moe_inter_ptr,
+    stride_x_row,
+    stride_we,
+    stride_wn,
+    HIDDEN: tl.constexpr = 2560,
+    INTER_LOCAL: tl.constexpr = 80,
+    BLOCK_N: tl.constexpr = 4,
+    BLOCK_K: tl.constexpr = 512,
+    TOP_K: tl.constexpr = 10,
+):
+    pair_id = tl.program_id(0).to(tl.int64)
+    n_blk = tl.program_id(1).to(tl.int64)
+    expert_id = tl.load(topk_ids_ptr + pair_id).to(tl.int64)
+    offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    if expert_id < 0 or expert_id >= 512:
+        tl.store(
+            moe_inter_ptr + pair_id * INTER_LOCAL + offs_n,
+            tl.zeros([BLOCK_N], dtype=tl.bfloat16),
+        )
+        return
+    tok_id = pair_id // TOP_K
+    x_row = x_ptr + tok_id * stride_x_row
+    w_base = w_gate_up_ptr + expert_id * stride_we
+    acc_g = tl.zeros([BLOCK_N], dtype=tl.float32)
+    acc_u = tl.zeros([BLOCK_N], dtype=tl.float32)
+    for k_off in range(0, HIDDEN, BLOCK_K):
+        offs_k = k_off + tl.arange(0, BLOCK_K)
+        x_vec = tl.load(x_row + offs_k).to(tl.float32)
+        wg = tl.load(w_base + offs_n[:, None] * stride_wn + offs_k[None, :]).to(tl.float32)
+        wu = tl.load(w_base + (INTER_LOCAL + offs_n[:, None]) * stride_wn + offs_k[None, :]).to(
+            tl.float32
+        )
+        acc_g += tl.sum(wg * x_vec[None, :], axis=1)
+        acc_u += tl.sum(wu * x_vec[None, :], axis=1)
+    act = (acc_g * tl.sigmoid(acc_g)) * acc_u
+    tl.store(moe_inter_ptr + pair_id * INTER_LOCAL + offs_n, act.to(tl.bfloat16))
+
+
+@triton.jit
+def _moe_down_combine_gemv_512_kernel(
+    moe_inter_ptr,
+    w_down_ptr,
+    topk_ids_ptr,
+    topk_weights_ptr,
+    shared_out_ptr,
+    shared_gate_scale_ptr,
+    moe_out_ptr,
+    stride_we,
+    stride_wn,
+    num_active_rows,
+    HIDDEN: tl.constexpr = 2560,
+    INTER_LOCAL: tl.constexpr = 80,
+    BLOCK_I: tl.constexpr = 128,
+    BLOCK_N: tl.constexpr = 16,
+    TOP_K: tl.constexpr = 10,
+):
+    row = tl.program_id(0).to(tl.int64)
+    n_blk = tl.program_id(1).to(tl.int64)
+    offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    if row >= num_active_rows:
+        tl.store(moe_out_ptr + row * HIDDEN + offs_n, tl.zeros([BLOCK_N], dtype=tl.bfloat16))
+        return
+    offs_i = tl.arange(0, BLOCK_I)
+    mask_i = offs_i < INTER_LOCAL
+    sh_scale = tl.load(shared_gate_scale_ptr + row).to(tl.float32)
+    acc = sh_scale * tl.load(shared_out_ptr + row * HIDDEN + offs_n).to(tl.float32)
+    for k in tl.static_range(0, TOP_K):
+        pair_id = row * TOP_K + k
+        e_id = tl.load(topk_ids_ptr + pair_id).to(tl.int64)
+        w_k = tl.load(topk_weights_ptr + pair_id).to(tl.float32)
+        if e_id >= 0 and e_id < 512:
+            inter = tl.load(
+                moe_inter_ptr + pair_id * INTER_LOCAL + offs_i, mask=mask_i, other=0.0
+            ).to(tl.float32)
+            wd = tl.load(
+                w_down_ptr + e_id * stride_we + offs_n[:, None] * stride_wn + offs_i[None, :],
+                mask=mask_i[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc += w_k * tl.sum(wd * inter[None, :], axis=1)
+    tl.store(moe_out_ptr + row * HIDDEN + offs_n, acc.to(tl.bfloat16))
+
+
+@triton.jit
+def _fused_moe_gate_up_silu_512_kernel(
+    x_ptr,
+    w_gate_up_ptr,
+    sorted_pair_ids_ptr,
+    expert_ids_per_tile_ptr,
+    num_valid_tiles_ptr,
+    moe_inter_ptr,
+    stride_x_row,
+    stride_we,
+    stride_wn,
+    HIDDEN: tl.constexpr = 2560,
+    INTER_LOCAL: tl.constexpr = 80,
+    BLOCK_M: tl.constexpr = 16,
+    BLOCK_N: tl.constexpr = 16,
+    TOP_K: tl.constexpr = 10,
+):
+    tile_id = tl.program_id(0).to(tl.int64)
+    n_blk = tl.program_id(1).to(tl.int64)
+    num_valid = tl.load(num_valid_tiles_ptr).to(tl.int64)
+    if tile_id >= num_valid:
+        return
+    expert_id = tl.load(expert_ids_per_tile_ptr + tile_id).to(tl.int64)
+    offs_m = tl.arange(0, BLOCK_M)
+    pair_ids = tl.load(sorted_pair_ids_ptr + tile_id * BLOCK_M + offs_m).to(tl.int64)
+    valid_m = pair_ids >= 0
+    tok_ids = tl.where(valid_m, pair_ids // TOP_K, 0)
+    offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    w_base = w_gate_up_ptr + expert_id * stride_we
+    acc_g = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    acc_u = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for k_off in range(0, HIDDEN, 64):
+        offs_k = k_off + tl.arange(0, 64)
+        x_tile = tl.load(
+            x_ptr + tok_ids[:, None] * stride_x_row + offs_k[None, :],
+            mask=valid_m[:, None],
+            other=0.0,
+        )
+        wg = tl.load(w_base + offs_n[:, None] * stride_wn + offs_k[None, :])
+        wu = tl.load(w_base + (INTER_LOCAL + offs_n[:, None]) * stride_wn + offs_k[None, :])
+        acc_g += tl.dot(x_tile, tl.trans(wg))
+        acc_u += tl.dot(x_tile, tl.trans(wu))
+    act = (acc_g * tl.sigmoid(acc_g)) * acc_u
+    tl.store(
+        moe_inter_ptr + tl.where(valid_m, pair_ids, 0)[:, None] * INTER_LOCAL + offs_n[None, :],
+        act.to(tl.bfloat16),
+        mask=valid_m[:, None],
+    )
+
+
+@triton.jit
+def _fused_moe_down_512_kernel(
+    moe_inter_ptr,
+    w_down_ptr,
+    topk_weights_ptr,
+    sorted_pair_ids_ptr,
+    expert_ids_per_tile_ptr,
+    num_valid_tiles_ptr,
+    pair_out_ptr,
+    stride_we,
+    stride_wn,
+    HIDDEN: tl.constexpr = 2560,
+    INTER_LOCAL: tl.constexpr = 80,
+    BLOCK_M: tl.constexpr = 16,
+    BLOCK_N: tl.constexpr = 64,
+):
+    tile_id = tl.program_id(0).to(tl.int64)
+    n_blk = tl.program_id(1).to(tl.int64)
+    num_valid = tl.load(num_valid_tiles_ptr).to(tl.int64)
+    if tile_id >= num_valid:
+        return
+    expert_id = tl.load(expert_ids_per_tile_ptr + tile_id).to(tl.int64)
+    offs_m = tl.arange(0, BLOCK_M)
+    pair_ids = tl.load(sorted_pair_ids_ptr + tile_id * BLOCK_M + offs_m).to(tl.int64)
+    valid_m = pair_ids >= 0
+    safe_pairs = tl.where(valid_m, pair_ids, 0)
+    offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for k_off in range(0, INTER_LOCAL, 16):
+        offs_k = k_off + tl.arange(0, 16)
+        inter_tile = tl.load(
+            moe_inter_ptr + safe_pairs[:, None] * INTER_LOCAL + offs_k[None, :],
+            mask=valid_m[:, None],
+            other=0.0,
+        )
+        wd_tile = tl.load(
+            w_down_ptr + expert_id * stride_we + offs_n[:, None] * stride_wn + offs_k[None, :]
+        )
+        acc += tl.dot(inter_tile, tl.trans(wd_tile))
+    weights = tl.load(topk_weights_ptr + safe_pairs, mask=valid_m, other=0.0).to(tl.float32)
+    tl.store(
+        pair_out_ptr + safe_pairs[:, None] * HIDDEN + offs_n[None, :],
+        (acc * weights[:, None]).to(tl.bfloat16),
+        mask=valid_m[:, None],
+    )
+
+
+@triton.jit
+def _moe_combine_top10_and_shared_kernel(
+    pair_out_ptr,
+    shared_out_ptr,
+    shared_gate_scale_ptr,
+    moe_out_ptr,
+    num_active_rows,
+    HIDDEN: tl.constexpr = 2560,
+    BLOCK_COL: tl.constexpr = 512,
+    TOP_K: tl.constexpr = 10,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col_blk = tl.program_id(1).to(tl.int64)
+    cols = col_blk * BLOCK_COL + tl.arange(0, BLOCK_COL)
+    if row >= num_active_rows:
+        tl.store(moe_out_ptr + row * HIDDEN + cols, tl.zeros([BLOCK_COL], dtype=tl.bfloat16))
+        return
+    sh_scale = tl.load(shared_gate_scale_ptr + row).to(tl.float32)
+    acc = sh_scale * tl.load(shared_out_ptr + row * HIDDEN + cols).to(tl.float32)
+    for k in tl.static_range(0, TOP_K):
+        acc += tl.load(pair_out_ptr + (row * TOP_K + k) * HIDDEN + cols).to(tl.float32)
+    tl.store(moe_out_ptr + row * HIDDEN + cols, acc.to(tl.bfloat16))
+
+
+def max_moe_tiles_for_rows_512(rows: int, top_k: int = 10) -> int:
+    pairs = rows * top_k
+    return min(pairs, (pairs // 16) + 512)
+
+
+@lru_cache(maxsize=1)
+def _flashinfer_b12x_dispatch_mod() -> Any:
+    """Return `flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_dispatch` if available."""
+    try:
+        from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import moe_dispatch
+    except ImportError:
+        return None
+    return moe_dispatch
+
+
+def build_b12x_nvfp4_weight_views(
+    *,
+    w1_u8: torch.Tensor,
+    w1_sf_6d: torch.Tensor,
+    w2_u8: torch.Tensor,
+    w2_sf_6d: torch.Tensor,
+    w1_alpha_folded: torch.Tensor,
+    w2_alpha_folded: torch.Tensor,
+    hidden_size: int,
+    inter_pad: int,
+    num_experts: int,
+) -> Any:
+    """Construct zero-bloat b12x `_WeightViews` (`static_override=None`, micro+dynamic)."""
+    md = _flashinfer_b12x_dispatch_mod()
+    if md is None:
+        return None
+    from cutlass.cute.runtime import make_ptr
+    import cutlass
+    import cutlass.cute as cute
+
+    w13_sf_c = md.convert_sf_from_mma_layout(
+        w1_sf_6d, m=2 * inter_pad, k=hidden_size, num_groups=num_experts, sf_vec_size=16
+    ).contiguous()
+    down_sf_c = md.convert_sf_from_mma_layout(
+        w2_sf_6d, m=hidden_size, k=inter_pad, num_groups=num_experts, sf_vec_size=16
+    ).contiguous()
+    w13 = w1_u8.permute(1, 2, 0).view(torch.float4_e2m1fn_x2)
+    down = w2_u8.permute(1, 2, 0).view(torch.float4_e2m1fn_x2)
+    bm_w13 = (
+        w1_u8.reshape(num_experts * 2, inter_pad, hidden_size // 2)
+        .permute(1, 2, 0)
+        .view(torch.float4_e2m1fn_x2)
+    )
+    sf_dtype = cutlass.Float8E4M3FN
+    return md._WeightViews(
+        w13_fp4=w13,
+        down_fp4=down,
+        _legacy_builder=None,
+        static_w13_fp4=bm_w13,
+        static_down_fp4=down,
+        intermediate_size=inter_pad,
+        static_intermediate_size=inter_pad,
+        static_w13_sf_storage=None,
+        static_down_sf_storage=None,
+        branch_major_w13_fp4=bm_w13,
+        branch_major_down_fp4=down,
+        tma_w13_fp4=w13,
+        tma_down_fp4=down,
+        static_family_w1_storage=None,
+        static_family_w2_storage=None,
+        sfb_w13_ptr=make_ptr(sf_dtype, w13_sf_c.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+        sfb_down_ptr=make_ptr(
+            sf_dtype, down_sf_c.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+        ),
+        w1_alpha=w1_alpha_folded,
+        w2_alpha=w2_alpha_folded,
+        w1_storage=w1_u8,
+        w1_scale_storage=w13_sf_c,
+        w2_storage=w2_u8,
+        w2_scale_storage=down_sf_c,
+        _w13_sf_storage=w13_sf_c,
+        _down_sf_storage=down_sf_c,
+        source_scales=False,
+        _padded_scale_builder=None,
+    )
+
+
+def allocate_b12x_nvfp4_workspaces(
+    *,
+    num_experts: int,
+    top_k: int,
+    hidden_size: int,
+    inter_pad: int,
+    max_step_tokens: int,
+    device: torch.device,
+) -> tuple[Any, Any]:
+    """Allocate shared SM120 b12x micro (`M<=4`) and dynamic (`M>4`) workspaces."""
+    md = _flashinfer_b12x_dispatch_mod()
+    if md is None:
+        return (None, None)
+    micro_ws = md._get_cached_workspace(
+        backend="static",
+        state_E=num_experts,
+        weight_E=num_experts,
+        routed_rows=8 * top_k,
+        k=hidden_size,
+        n=inter_pad,
+        num_topk=top_k,
+        device=device,
+        activation_precision="fp4",
+        quant_mode="nvfp4",
+        activation="silu",
+    )
+    dyn_ws = md._get_cached_workspace(
+        backend="dynamic",
+        state_E=num_experts,
+        weight_E=num_experts,
+        routed_rows=max_step_tokens * top_k,
+        k=hidden_size,
+        n=inter_pad,
+        num_topk=top_k,
+        device=device,
+        activation_precision="fp4",
+        quant_mode="nvfp4",
+        activation="silu",
+    )
+    return (micro_ws, dyn_ws)
+
+
+def sparse_moe_nvfp4_tp8_forward(
+    normed_x: torch.Tensor,
+    w_router_shared_gu: torch.Tensor,
+    w_shared_down: torch.Tensor,
+    w1_fp4: torch.Tensor,
+    w1_sf: torch.Tensor,
+    w1_alpha: torch.Tensor,
+    w1_input_scale: torch.Tensor,
+    w2_fp4: torch.Tensor,
+    w2_sf: torch.Tensor,
+    w2_alpha: torch.Tensor,
+    w2_input_scale: torch.Tensor,
+    *,
+    router_shared_buf: torch.Tensor,
+    topk_ids_buf: torch.Tensor,
+    topk_weights_f32_buf: torch.Tensor,
+    shared_gate_scale_buf: torch.Tensor,
+    shared_inter_buf: torch.Tensor,
+    shared_out_buf: torch.Tensor,
+    moe_out_buf: torch.Tensor,
+    num_active_rows: int,
+    quant_mode: str = "nvfp4",
+    w2_alpha_w4a16: torch.Tensor | None = None,
+    b12x_weight_views: Any | None = None,
+    b12x_micro_ws: Any | None = None,
+    b12x_dyn_ws: Any | None = None,
+) -> torch.Tensor:
+    """Execute Qwen3.8-Flash-Next NVFP4 TP=8 SparseMoeBlock via SM120 `b12x`."""
+    rows, hidden = normed_x.shape
+    inter_local = int(w_shared_down.shape[1])
+    if 2 <= rows <= MOE_GEMV_MAX_ROWS:
+        skinny_linear(normed_x, w_router_shared_gu, out=router_shared_buf[:rows])
+    else:
+        torch.matmul(normed_x, w_router_shared_gu.t(), out=router_shared_buf[:rows])
+    _router_softmax512_topk10_and_shared_act_kernel[(rows,)](
+        router_shared_buf,
+        topk_ids_buf,
+        topk_weights_f32_buf,
+        shared_gate_scale_buf,
+        shared_inter_buf,
+        router_shared_buf.stride(0),
+        num_active_rows,
+        INTER_LOCAL=inter_local,
+        BLOCK_I=triton.next_power_of_2(inter_local),
+        SHARED_OFFSET=520,
+        num_warps=8,
+    )
+    torch.matmul(shared_inter_buf[:rows], w_shared_down.t(), out=shared_out_buf[:rows])
+
+    tids = topk_ids_buf[: rows * 10].view(rows, 10)
+    tw = topk_weights_f32_buf[: rows * 10].view(rows, 10)
+    out = moe_out_buf[:rows]
+
+    md = _flashinfer_b12x_dispatch_mod()
+    if (
+        quant_mode == "nvfp4"
+        and md is not None
+        and b12x_weight_views is not None
+        and b12x_micro_ws is not None
+        and b12x_dyn_ws is not None
+    ):
+        use_dm = rows <= 8
+        ws = b12x_micro_ws if use_dm else b12x_dyn_ws
+        prev_forced = md._FORCED_BACKEND
+        if use_dm and rows > 6:
+            # RTX 5090 (SM120) measured direct_micro at M=8 (80 pairs): 24.84 us vs 68.86 us dynamic (2.77x faster, cos=0.999988).
+            md._FORCED_BACKEND = "direct_micro"
+        try:
+            md.launch_sm120_moe(
+                a=normed_x,
+                topk_ids=tids,
+                topk_weights=tw,
+                w1_weight=w1_fp4,
+                w1_weight_sf=b12x_weight_views.w1_scale_storage,
+                w1_alpha=b12x_weight_views.w1_alpha,
+                input_global_scale=w1_input_scale,
+                fc2_input_scale=w2_input_scale,
+                w2_weight=w2_fp4,
+                w2_weight_sf=b12x_weight_views.w2_scale_storage,
+                w2_alpha=b12x_weight_views.w2_alpha,
+                num_experts=512,
+                top_k=10,
+                num_local_experts=512,
+                scatter_output=out,
+                quant_mode="nvfp4",
+                _workspace=ws,
+                _weight_views=b12x_weight_views,
+            )
+        finally:
+            if use_dm and rows > 6:
+                md._FORCED_BACKEND = prev_forced
+    else:
+        b12x_moe = _flashinfer_b12x_moe_fn()
+        if b12x_moe is None:
+            raise RuntimeError(
+                "flashinfer.fused_moe.b12x_fused_moe is required for SM120 NVFP4 MoE"
+            )
+        if quant_mode == "w4a16":
+            b12x_moe(
+                normed_x,
+                w1_fp4,
+                w1_sf,
+                w2_fp4,
+                w2_sf,
+                tids,
+                tw,
+                512,
+                10,
+                w1_alpha=w1_alpha,
+                w2_alpha=w2_alpha_w4a16 if w2_alpha_w4a16 is not None else w2_alpha,
+                output=out,
+                output_dtype=torch.bfloat16,
+                quant_mode="w4a16",
+                source_format="modelopt",
+            )
+        else:
+            b12x_moe(
+                normed_x,
+                w1_fp4,
+                w1_sf,
+                w2_fp4,
+                w2_sf,
+                tids,
+                tw,
+                512,
+                10,
+                w1_alpha=w1_alpha,
+                w2_alpha=w2_alpha,
+                input_global_scale=w1_input_scale,
+                fc2_input_scale=w2_input_scale,
+                output=out,
+                output_dtype=torch.bfloat16,
+                quant_mode="nvfp4",
+            )
+    _add_shared_expert_inplace_kernel[(rows, hidden // 512)](
+        out,
+        shared_out_buf,
+        shared_gate_scale_buf,
+        num_active_rows,
+        BLOCK_COL=512,
+        HIDDEN=hidden,
+        num_warps=4,
+    )
+    return out
+
+
+def sparse_moe_bf16_512_tp8_forward(
+    normed_x: torch.Tensor,
+    w_router_shared_gu: torch.Tensor,
+    w_shared_down: torch.Tensor,
+    w_experts_gate_up: torch.Tensor,
+    w_experts_down: torch.Tensor,
+    *,
+    router_shared_buf: torch.Tensor,
+    topk_ids_buf: torch.Tensor,
+    topk_weights_f32_buf: torch.Tensor,
+    shared_gate_scale_buf: torch.Tensor,
+    shared_inter_buf: torch.Tensor,
+    shared_out_buf: torch.Tensor,
+    sorted_pair_ids_buf: torch.Tensor,
+    expert_ids_per_tile_buf: torch.Tensor,
+    num_valid_tiles_buf: torch.Tensor,
+    moe_inter_buf: torch.Tensor,
+    pair_out_buf: torch.Tensor,
+    moe_out_buf: torch.Tensor,
+    num_active_rows: int,
+) -> torch.Tensor:
+    """Execute 512-expert Top-10 BF16 TP=8 MoE (used by `Qwen3.8-Flash-Next` MTP layer 0)."""
+    rows, hidden = normed_x.shape
+    inter_local = int(w_shared_down.shape[1])
+    if 2 <= rows <= MOE_GEMV_MAX_ROWS:
+        skinny_linear(normed_x, w_router_shared_gu, out=router_shared_buf[:rows])
+    else:
+        torch.matmul(normed_x, w_router_shared_gu.t(), out=router_shared_buf[:rows])
+    _router_softmax512_topk10_and_shared_act_kernel[(rows,)](
+        router_shared_buf,
+        topk_ids_buf,
+        topk_weights_f32_buf,
+        shared_gate_scale_buf,
+        shared_inter_buf,
+        router_shared_buf.stride(0),
+        num_active_rows,
+        INTER_LOCAL=inter_local,
+        BLOCK_I=triton.next_power_of_2(inter_local),
+        SHARED_OFFSET=520,
+        num_warps=8,
+    )
+    torch.matmul(shared_inter_buf[:rows], w_shared_down.t(), out=shared_out_buf[:rows])
+
+    if rows <= MOE_GEMV_MAX_ROWS:
+        _moe_gate_up_silu_gemv_512_kernel[(rows * 10, inter_local // 4)](
+            normed_x,
+            w_experts_gate_up,
+            topk_ids_buf,
+            moe_inter_buf,
+            normed_x.stride(0),
+            w_experts_gate_up.stride(0),
+            w_experts_gate_up.stride(1),
+            HIDDEN=hidden,
+            INTER_LOCAL=inter_local,
+            BLOCK_N=4,
+            BLOCK_K=512,
+            TOP_K=10,
+            num_warps=4,
+        )
+        _moe_down_combine_gemv_512_kernel[(rows, hidden // 16)](
+            moe_inter_buf,
+            w_experts_down,
+            topk_ids_buf,
+            topk_weights_f32_buf,
+            shared_out_buf,
+            shared_gate_scale_buf,
+            moe_out_buf,
+            w_experts_down.stride(0),
+            w_experts_down.stride(1),
+            num_active_rows,
+            HIDDEN=hidden,
+            INTER_LOCAL=inter_local,
+            BLOCK_I=triton.next_power_of_2(inter_local),
+            BLOCK_N=16,
+            TOP_K=10,
+            num_warps=2,
+        )
+        return moe_out_buf[:rows]
+
+    max_tiles = max_moe_tiles_for_rows_512(rows, top_k=10)
+    ext = get_qwen35_cuda_ext()
+    stream_handle = torch.cuda.current_stream(normed_x.device).cuda_stream
+    ext.launch_moe_align_block_size_512(
+        topk_ids_buf[: rows * 10],
+        sorted_pair_ids_buf[: max_tiles * 16],
+        expert_ids_per_tile_buf[:max_tiles],
+        num_valid_tiles_buf,
+        rows * 10,
+        stream_handle,
+    )
+    _fused_moe_gate_up_silu_512_kernel[(max_tiles, inter_local // 16)](
+        normed_x,
+        w_experts_gate_up,
+        sorted_pair_ids_buf,
+        expert_ids_per_tile_buf,
+        num_valid_tiles_buf,
+        moe_inter_buf,
+        normed_x.stride(0),
+        w_experts_gate_up.stride(0),
+        w_experts_gate_up.stride(1),
+        HIDDEN=hidden,
+        INTER_LOCAL=inter_local,
+        BLOCK_M=16,
+        BLOCK_N=16,
+        TOP_K=10,
+        num_warps=4,
+    )
+    _fused_moe_down_512_kernel[(max_tiles, hidden // 64)](
+        moe_inter_buf,
+        w_experts_down,
+        topk_weights_f32_buf,
+        sorted_pair_ids_buf,
+        expert_ids_per_tile_buf,
+        num_valid_tiles_buf,
+        pair_out_buf,
+        w_experts_down.stride(0),
+        w_experts_down.stride(1),
+        HIDDEN=hidden,
+        INTER_LOCAL=inter_local,
+        BLOCK_M=16,
+        BLOCK_N=64,
+        num_warps=4,
+    )
+    _moe_combine_top10_and_shared_kernel[(rows, hidden // 512)](
+        pair_out_buf,
+        shared_out_buf,
+        shared_gate_scale_buf,
+        moe_out_buf,
+        num_active_rows,
+        HIDDEN=hidden,
+        BLOCK_COL=512,
+        TOP_K=10,
         num_warps=4,
     )
     return moe_out_buf[:rows]

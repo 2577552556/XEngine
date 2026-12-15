@@ -103,16 +103,19 @@ def _hc_down_silu_split_kernel(
     stride_low_row,
     stride_inj_row,
     HAS_INJECT: tl.constexpr,
+    HC_LOWRANK: tl.constexpr = 256,
+    BLOCK_LR: tl.constexpr = 256,
 ):
     row = tl.program_id(0).to(tl.int64)
-    c256 = tl.arange(0, 256)
-    d = tl.load(down_inj_ptr + row * stride_in_row + c256).to(tl.float32)
+    c = tl.arange(0, BLOCK_LR)
+    mask = c < HC_LOWRANK
+    d = tl.load(down_inj_ptr + row * stride_in_row + c, mask=mask, other=0.0).to(tl.float32)
     scaled = (d * 0.25).to(tl.bfloat16).to(tl.float32)
     low = scaled * tl.sigmoid(scaled)
-    tl.store(low_out_ptr + row * stride_low_row + c256, low.to(tl.bfloat16))
+    tl.store(low_out_ptr + row * stride_low_row + c, low.to(tl.bfloat16), mask=mask)
     if HAS_INJECT:
         c4 = tl.arange(0, 4)
-        inj = tl.load(down_inj_ptr + row * stride_in_row + 256 + c4)
+        inj = tl.load(down_inj_ptr + row * stride_in_row + HC_LOWRANK + c4)
         tl.store(inj_out_ptr + row * stride_inj_row + c4, inj)
 
 
@@ -124,6 +127,7 @@ def _hc_up_gate_mean_kernel(
     stride_up_row,
     stride_hn_row,
     stride_out_row,
+    HIDDEN: tl.constexpr = 2048,
 ):
     row = tl.program_id(0).to(tl.int64)
     col_blk = tl.program_id(1).to(tl.int64)
@@ -133,8 +137,8 @@ def _hc_up_gate_mean_kernel(
 
     acc = tl.zeros([512], dtype=tl.float32)
     for b in tl.static_range(0, 4):
-        u = tl.load(up_base + b * 2048 + cols).to(tl.float32)
-        h = tl.load(hn_base + b * 2048 + cols).to(tl.float32)
+        u = tl.load(up_base + b * HIDDEN + cols).to(tl.float32)
+        h = tl.load(hn_base + b * HIDDEN + cols).to(tl.float32)
         gate = tl.sigmoid(u).to(tl.bfloat16).to(tl.float32)
         prod = (gate * h).to(tl.bfloat16).to(tl.float32)
         acc += prod
@@ -152,10 +156,33 @@ def hc_mix_from_normed(
     mixed_out: torch.Tensor,
     inj_out: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Compute `GatedResidual.mix` given pre-normalized `h_norm [rows, 8192]`."""
+    """Compute `GatedResidual.mix` given pre-normalized `h_norm [rows, 4 * hidden]`."""
     rows = h_norm.shape[0]
     if rows == 0:
         return mixed_out
+    hidden = mixed_out.shape[1]
+    hc_lowrank = low_buf.shape[1]
+    if 1 <= rows <= 2 and hidden == 2560 and hc_lowrank == 320:
+        from xengine_worker.kernels_sm120.qwen35_ops import get_qwen35_cuda_ext
+
+        ext = get_qwen35_cuda_ext()
+        stream_handle = torch.cuda.current_stream(h_norm.device).cuda_stream
+        ext.launch_qwen4_hc_down_silu_split_gemv(
+            h_norm,
+            w_down_inj,
+            low_buf[:rows],
+            inj_out[:rows] if inj_out is not None else None,
+            stream_handle,
+        )
+        ext.launch_qwen4_hc_up_gate_mean_gemv(
+            low_buf[:rows],
+            w_up,
+            h_norm,
+            mixed_out,
+            stream_handle,
+        )
+        return mixed_out
+    block_lr = triton.next_power_of_2(hc_lowrank)
     di_slice = down_inj_buf[:rows, : w_down_inj.shape[0]]
     torch.matmul(h_norm, w_down_inj.t(), out=di_slice)
     has_inject = inj_out is not None
@@ -168,16 +195,19 @@ def hc_mix_from_normed(
         low_buf.stride(0),
         dummy_inj.stride(0),
         HAS_INJECT=has_inject,
+        HC_LOWRANK=hc_lowrank,
+        BLOCK_LR=block_lr,
         num_warps=4,
     )
     torch.matmul(low_buf[:rows], w_up.t(), out=up_buf[:rows])
-    _hc_up_gate_mean_kernel[(rows, 4)](
+    _hc_up_gate_mean_kernel[(rows, hidden // 512)](
         up_buf,
         h_norm,
         mixed_out,
         up_buf.stride(0),
         h_norm.stride(0),
         mixed_out.stride(0),
+        HIDDEN=hidden,
         num_warps=4,
     )
     return mixed_out
@@ -191,18 +221,21 @@ def _hc_combine_kernel(
     stride_sub_row,
     stride_hyper_row,
     stride_inj_row,
+    HIDDEN: tl.constexpr = 2048,
+    BLOCK_H: tl.constexpr = 2048,
 ):
     row = tl.program_id(0).to(tl.int64)
     branch = tl.program_id(1).to(tl.int64)
-    cols = tl.arange(0, 2048)
-    h_off = row * stride_hyper_row + branch * 2048 + cols
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < HIDDEN
+    h_off = row * stride_hyper_row + branch * HIDDEN + cols
 
-    sub = tl.load(sub_out_ptr + row * stride_sub_row + cols).to(tl.float32)
-    hyp = tl.load(hyper_ptr + h_off).to(tl.float32)
+    sub = tl.load(sub_out_ptr + row * stride_sub_row + cols, mask=mask, other=0.0).to(tl.float32)
+    hyp = tl.load(hyper_ptr + h_off, mask=mask, other=0.0).to(tl.float32)
     inj = tl.load(inj_logits_ptr + row * stride_inj_row + branch).to(tl.float32)
     scale = (2.0 * tl.sigmoid(inj * 0.25)).to(tl.bfloat16).to(tl.float32)
     combined_bf16 = (hyp + sub * scale).to(tl.bfloat16)
-    tl.store(hyper_ptr + h_off, combined_bf16)
+    tl.store(hyper_ptr + h_off, combined_bf16, mask=mask)
 
 
 @triton.jit
@@ -217,27 +250,30 @@ def _hc_combine_and_grouped_rmsnorm_kernel(
     stride_inj_row,
     stride_norm_row,
     eps,
+    HIDDEN: tl.constexpr = 2048,
+    BLOCK_H: tl.constexpr = 2048,
 ):
     row = tl.program_id(0).to(tl.int64)
     branch = tl.program_id(1).to(tl.int64)
-    cols = tl.arange(0, 2048)
-    b_cols = branch * 2048 + cols
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < HIDDEN
+    b_cols = branch * HIDDEN + cols
     h_off = row * stride_hyper_row + b_cols
 
-    sub = tl.load(sub_out_ptr + row * stride_sub_row + cols).to(tl.float32)
-    hyp = tl.load(hyper_ptr + h_off).to(tl.float32)
+    sub = tl.load(sub_out_ptr + row * stride_sub_row + cols, mask=mask, other=0.0).to(tl.float32)
+    hyp = tl.load(hyper_ptr + h_off, mask=mask, other=0.0).to(tl.float32)
     inj = tl.load(inj_logits_ptr + row * stride_inj_row + branch).to(tl.float32)
     scale = (2.0 * tl.sigmoid(inj * 0.25)).to(tl.bfloat16).to(tl.float32)
 
     # Mandatory Qwen4 rounding rule: round `hyper'` to BF16 BEFORE next GroupedGemmaRMSNorm!
     combined_bf16 = (hyp + sub * scale).to(tl.bfloat16)
-    tl.store(hyper_ptr + h_off, combined_bf16)
+    tl.store(hyper_ptr + h_off, combined_bf16, mask=mask)
 
-    c_f32 = combined_bf16.to(tl.float32)
-    w = tl.load(next_w_ptr + b_cols).to(tl.float32)
-    inv_rms = tl.rsqrt(tl.sum(c_f32 * c_f32, axis=0) * (1.0 / 2048.0) + eps)
+    c_f32 = tl.where(mask, combined_bf16.to(tl.float32), 0.0)
+    w = tl.load(next_w_ptr + b_cols, mask=mask, other=0.0).to(tl.float32)
+    inv_rms = tl.rsqrt(tl.sum(c_f32 * c_f32, axis=0) * (1.0 / HIDDEN) + eps)
     normed = (c_f32 * inv_rms) * (1.0 + w)
-    tl.store(next_norm_out_ptr + row * stride_norm_row + b_cols, normed.to(tl.bfloat16))
+    tl.store(next_norm_out_ptr + row * stride_norm_row + b_cols, normed.to(tl.bfloat16), mask=mask)
 
 
 def hc_combine(
@@ -245,9 +281,10 @@ def hc_combine(
     hyper: torch.Tensor,
     inj_logits: torch.Tensor,
 ) -> None:
-    """Update `hyper [rows, 8192]` in-place with `GatedResidual.combine`."""
-    rows = sub_out.shape[0]
+    """Update `hyper [rows, 4 * hidden]` in-place with `GatedResidual.combine`."""
+    rows, hidden = sub_out.shape
     if rows > 0:
+        block_h = triton.next_power_of_2(hidden)
         _hc_combine_kernel[(rows, 4)](
             sub_out,
             hyper,
@@ -255,6 +292,8 @@ def hc_combine(
             sub_out.stride(0),
             hyper.stride(0),
             inj_logits.stride(0),
+            HIDDEN=hidden,
+            BLOCK_H=block_h,
             num_warps=8,
         )
 
@@ -269,8 +308,9 @@ def hc_combine_and_grouped_rmsnorm(
     eps: float,
 ) -> torch.Tensor:
     """Update `hyper` in-place (rounded to BF16) and write next sublayer's `GroupedGemmaRMSNorm`."""
-    rows = sub_out.shape[0]
+    rows, hidden = sub_out.shape
     if rows > 0:
+        block_h = triton.next_power_of_2(hidden)
         _hc_combine_and_grouped_rmsnorm_kernel[(rows, 4)](
             sub_out,
             hyper,
@@ -282,6 +322,8 @@ def hc_combine_and_grouped_rmsnorm(
             inj_logits.stride(0),
             next_h_norm_out.stride(0),
             eps,
+            HIDDEN=hidden,
+            BLOCK_H=block_h,
             num_warps=8,
         )
     return next_h_norm_out
@@ -295,13 +337,22 @@ def _mtp_fuse_residual_broadcast_kernel(
     stride_emb_row,
     stride_hid_row,
     stride_out_row,
+    HIDDEN: tl.constexpr = 2048,
+    BLOCK_H: tl.constexpr = 2048,
 ):
     row = tl.program_id(0).to(tl.int64)
     branch = tl.program_id(1).to(tl.int64)
-    cols = tl.arange(0, 2048)
-    emb = tl.load(emb_proj_ptr + row * stride_emb_row + cols).to(tl.float32)
-    hid = tl.load(hid_proj_ptr + row * stride_hid_row + branch * 2048 + cols).to(tl.float32)
-    tl.store(out_ptr + row * stride_out_row + branch * 2048 + cols, (emb + hid).to(tl.bfloat16))
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < HIDDEN
+    emb = tl.load(emb_proj_ptr + row * stride_emb_row + cols, mask=mask, other=0.0).to(tl.float32)
+    hid = tl.load(
+        hid_proj_ptr + row * stride_hid_row + branch * HIDDEN + cols, mask=mask, other=0.0
+    ).to(tl.float32)
+    tl.store(
+        out_ptr + row * stride_out_row + branch * HIDDEN + cols,
+        (emb + hid).to(tl.bfloat16),
+        mask=mask,
+    )
 
 
 def mtp_fuse_residual_broadcast(
@@ -310,9 +361,10 @@ def mtp_fuse_residual_broadcast(
     *,
     out: torch.Tensor,
 ) -> torch.Tensor:
-    """Compute `(emb_proj[:, None, :] + hid_proj.view(rows, 4, 2048)).view(rows, 8192)` in BF16."""
-    rows = emb_proj.shape[0]
+    """Compute `(emb_proj[:, None, :] + hid_proj.view(rows, 4, hidden)).view(rows, 4 * hidden)` in BF16."""
+    rows, hidden = emb_proj.shape
     if rows > 0:
+        block_h = triton.next_power_of_2(hidden)
         _mtp_fuse_residual_broadcast_kernel[(rows, 4)](
             emb_proj,
             hid_proj,
@@ -320,6 +372,8 @@ def mtp_fuse_residual_broadcast(
             emb_proj.stride(0),
             hid_proj.stride(0),
             out.stride(0),
+            HIDDEN=hidden,
+            BLOCK_H=block_h,
             num_warps=8,
         )
     return out
@@ -345,14 +399,21 @@ def _ple_ngram_lookup_decode_kernel(
     row_end,
     eos_token_id,
     num_active_rows,
+    ple_scale,
+    PLE_HEAD_DIM: tl.constexpr = 128,
+    BLOCK_D: tl.constexpr = 128,
+    USE_SCALE: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
-    d128 = tl.arange(0, 128).to(tl.int64)
+    d = tl.arange(0, BLOCK_D).to(tl.int64)
+    d_mask = d < PLE_HEAD_DIM
+    PLE_DIM: tl.constexpr = 16 * PLE_HEAD_DIM
     if row >= num_active_rows:
         for h in tl.static_range(0, 16):
             tl.store(
-                local_embed_out_ptr + row * 2048 + h * 128 + d128,
-                tl.zeros([128], dtype=tl.bfloat16),
+                local_embed_out_ptr + row * PLE_DIM + h * PLE_HEAD_DIM + d,
+                tl.zeros([BLOCK_D], dtype=tl.bfloat16),
+                mask=d_mask,
             )
         return
 
@@ -391,12 +452,13 @@ def _ple_ngram_lookup_decode_kernel(
         gid = (mix % vh) + off_h
         in_shard = (gid >= rs) & (gid < re)
         local_row = tl.where(in_shard, gid - rs, tl.zeros([], dtype=tl.int64)).to(tl.int64)
-        vec = tl.load(
-            ngram_shard_ptr + local_row * 128 + d128,
-            mask=in_shard,
+        raw = tl.load(
+            ngram_shard_ptr + local_row * PLE_HEAD_DIM + d,
+            mask=in_shard & d_mask,
             other=0.0,
-        ).to(tl.bfloat16)
-        tl.store(local_embed_out_ptr + row * 2048 + h * 128 + d128, vec)
+        )
+        vec = (raw.to(tl.float32) * ple_scale).to(tl.bfloat16) if USE_SCALE else raw.to(tl.bfloat16)
+        tl.store(local_embed_out_ptr + row * PLE_DIM + h * PLE_HEAD_DIM + d, vec, mask=d_mask)
 
 
 @triton.jit
@@ -418,7 +480,11 @@ def _ple_ngram_lookup_varlen_kernel(
     row_end,
     eos_token_id,
     num_cached_slots,
+    ple_scale,
     HAS_CKPT: tl.constexpr,
+    PLE_HEAD_DIM: tl.constexpr = 128,
+    BLOCK_D: tl.constexpr = 128,
+    USE_SCALE: tl.constexpr = False,
 ):
     seq_idx = tl.program_id(0).to(tl.int64)
     q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
@@ -450,7 +516,9 @@ def _ple_ngram_lookup_varlen_kernel(
     m2 = tl.load(multipliers_ptr + 2).to(tl.int64)
     rs = row_start.to(tl.int64)
     re = row_end.to(tl.int64)
-    d128 = tl.arange(0, 128).to(tl.int64)
+    d = tl.arange(0, BLOCK_D).to(tl.int64)
+    d_mask = d < PLE_HEAD_DIM
+    PLE_DIM: tl.constexpr = 16 * PLE_HEAD_DIM
 
     for row in range(q_start, q_end):
         t0 = tl.load(tokens_ptr + row).to(tl.int64)
@@ -465,12 +533,13 @@ def _ple_ngram_lookup_varlen_kernel(
             gid = (mix % vh) + off_h
             in_shard = (gid >= rs) & (gid < re)
             local_row = tl.where(in_shard, gid - rs, tl.zeros([], dtype=tl.int64)).to(tl.int64)
-            vec = tl.load(
-                ngram_shard_ptr + local_row * 128 + d128,
-                mask=in_shard,
+            raw = tl.load(
+                ngram_shard_ptr + local_row * PLE_HEAD_DIM + d,
+                mask=in_shard & d_mask,
                 other=0.0,
-            ).to(tl.bfloat16)
-            tl.store(local_embed_out_ptr + row * 2048 + h * 128 + d128, vec)
+            )
+            vec = (raw.to(tl.float32) * ple_scale).to(tl.bfloat16) if USE_SCALE else raw.to(tl.bfloat16)
+            tl.store(local_embed_out_ptr + row * PLE_DIM + h * PLE_HEAD_DIM + d, vec, mask=d_mask)
         prev2 = prev1
         prev1 = t0
         if HAS_CKPT:
@@ -494,23 +563,28 @@ def _ple_signed_sqrt_gate_kernel(
     stride_qn_row,
     stride_val_row,
     stride_out_row,
+    HIDDEN: tl.constexpr = 2048,
+    BLOCK_H: tl.constexpr = 2048,
+    INV_SQRT_HIDDEN: tl.constexpr = 0.02209708691207961,
 ):
     row = tl.program_id(0).to(tl.int64)
     branch = tl.program_id(1).to(tl.int64)
-    cols = tl.arange(0, 2048)
-    b_cols = branch * 2048 + cols
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < HIDDEN
+    b_cols = branch * HIDDEN + cols
 
-    kn = tl.load(key_normed_ptr + row * stride_kn_row + b_cols).to(tl.float32)
-    qn = tl.load(query_normed_ptr + row * stride_qn_row + b_cols).to(tl.float32)
-    dot = tl.sum(kn * qn, axis=0) * 0.02209708691207961  # 2048 ** -0.5
+    kn = tl.load(key_normed_ptr + row * stride_kn_row + b_cols, mask=mask, other=0.0).to(tl.float32)
+    qn = tl.load(query_normed_ptr + row * stride_qn_row + b_cols, mask=mask, other=0.0).to(tl.float32)
+    dot = tl.sum(kn * qn, axis=0) * INV_SQRT_HIDDEN
     sign = tl.where(dot > 0.0, 1.0, tl.where(dot < 0.0, -1.0, 0.0))
     ssqrt = tl.sqrt(tl.maximum(tl.abs(dot), 1.0e-6)) * sign
     gate = tl.sigmoid(ssqrt)
 
-    val = tl.load(value_ptr + row * stride_val_row + cols).to(tl.float32)
+    val = tl.load(value_ptr + row * stride_val_row + cols, mask=mask, other=0.0).to(tl.float32)
     tl.store(
         gated_value_out_ptr + row * stride_out_row + b_cols,
         (gate * val).to(tl.bfloat16),
+        mask=mask,
     )
 
 
@@ -819,15 +893,22 @@ def _ple_gather_ngram_from_mix_kernel(
     row_start,
     row_end,
     num_active_rows,
+    ple_scale,
+    PLE_HEAD_DIM: tl.constexpr = 128,
+    BLOCK_D: tl.constexpr = 128,
+    USE_SCALE: tl.constexpr = False,
 ):
     # Grid: (rows, 16) — pipelines all 16 n-gram heads x all tokens concurrently over PCIe/HBM.
     row = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1).to(tl.int64)
-    d128 = tl.arange(0, 128).to(tl.int64)
+    d = tl.arange(0, BLOCK_D).to(tl.int64)
+    d_mask = d < PLE_HEAD_DIM
+    PLE_DIM: tl.constexpr = 16 * PLE_HEAD_DIM
     if row >= num_active_rows:
         tl.store(
-            local_embed_out_ptr + row * 2048 + h * 128 + d128,
-            tl.zeros([128], dtype=tl.bfloat16),
+            local_embed_out_ptr + row * PLE_DIM + h * PLE_HEAD_DIM + d,
+            tl.zeros([BLOCK_D], dtype=tl.bfloat16),
+            mask=d_mask,
         )
         return
     mix_idx = tl.where(h < 8, 0, 1).to(tl.int64)
@@ -839,12 +920,13 @@ def _ple_gather_ngram_from_mix_kernel(
     gid = (mix % vh) + off_h
     in_shard = (gid >= rs) & (gid < re)
     local_row = tl.where(in_shard, gid - rs, tl.zeros([], dtype=tl.int64)).to(tl.int64)
-    vec = tl.load(
-        ngram_shard_ptr + local_row * 128 + d128,
-        mask=in_shard,
+    raw = tl.load(
+        ngram_shard_ptr + local_row * PLE_HEAD_DIM + d,
+        mask=in_shard & d_mask,
         other=0.0,
-    ).to(tl.bfloat16)
-    tl.store(local_embed_out_ptr + row * 2048 + h * 128 + d128, vec)
+    )
+    vec = (raw.to(tl.float32) * ple_scale).to(tl.bfloat16) if USE_SCALE else raw.to(tl.bfloat16)
+    tl.store(local_embed_out_ptr + row * PLE_DIM + h * PLE_HEAD_DIM + d, vec, mask=d_mask)
 
 
 def ple_ngram_lookup_decode(
@@ -863,10 +945,14 @@ def ple_ngram_lookup_decode(
     eos_token_id: int,
     num_active_rows: int,
     mix_buf: torch.Tensor | None = None,
+    ple_scale: float = 1.0,
 ) -> torch.Tensor:
     rows = tokens.shape[0]
     if rows == 0:
         return local_embed_out
+    ple_head_dim = int(ngram_shard.shape[1])
+    block_d = triton.next_power_of_2(ple_head_dim)
+    use_scale = ngram_shard.dtype == torch.float8_e4m3fn or ple_scale != 1.0
     if mix_buf is not None:
         _ple_build_ngram_mix_decode_kernel[(rows,)](
             tokens,
@@ -888,6 +974,10 @@ def ple_ngram_lookup_decode(
             row_start,
             row_end,
             num_active_rows,
+            float(ple_scale),
+            PLE_HEAD_DIM=ple_head_dim,
+            BLOCK_D=block_d,
+            USE_SCALE=use_scale,
             num_warps=4,
         )
         return local_embed_out
@@ -905,6 +995,10 @@ def ple_ngram_lookup_decode(
         row_end,
         eos_token_id,
         num_active_rows,
+        float(ple_scale),
+        PLE_HEAD_DIM=ple_head_dim,
+        BLOCK_D=block_d,
+        USE_SCALE=use_scale,
         num_warps=4,
     )
     return local_embed_out
@@ -930,10 +1024,14 @@ def ple_ngram_lookup_varlen(
     restore_slot_ids: torch.Tensor | None = None,
     save_slot_ids: torch.Tensor | None = None,
     mix_buf: torch.Tensor | None = None,
+    ple_scale: float = 1.0,
 ) -> torch.Tensor:
     rows = tokens.shape[0]
     if rows == 0 or num_seqs == 0:
         return local_embed_out
+    ple_head_dim = int(ngram_shard.shape[1])
+    block_d = triton.next_power_of_2(ple_head_dim)
+    use_scale = ngram_shard.dtype == torch.float8_e4m3fn or ple_scale != 1.0
     has_ckpt = (
         cached_ple_hist is not None
         and restore_slot_ids is not None
@@ -965,6 +1063,10 @@ def ple_ngram_lookup_varlen(
             row_start,
             row_end,
             rows,
+            float(ple_scale),
+            PLE_HEAD_DIM=ple_head_dim,
+            BLOCK_D=block_d,
+            USE_SCALE=use_scale,
             num_warps=4,
         )
         return local_embed_out
@@ -986,7 +1088,11 @@ def ple_ngram_lookup_varlen(
         row_end,
         eos_token_id,
         cached_ple_hist.shape[0] if has_ckpt else 0,
+        float(ple_scale),
         HAS_CKPT=has_ckpt,
+        PLE_HEAD_DIM=ple_head_dim,
+        BLOCK_D=block_d,
+        USE_SCALE=use_scale,
         num_warps=4,
     )
     return local_embed_out
@@ -1015,10 +1121,13 @@ def ple_gate_and_conv_decode(
     rows = ngram_embed.shape[0]
     if rows == 0:
         return
+    hc_hidden = hyper.shape[1]
+    hidden = hc_hidden // 4
+    block_h = triton.next_power_of_2(hidden)
     kv = ple_kv_buf[:rows]
     torch.matmul(ngram_embed, w_ple_kv.t(), out=kv)
-    key = kv[:, :8192]
-    value = kv[:, 8192:]
+    key = kv[:, :hc_hidden]
+    value = kv[:, hc_hidden:]
     kn = key_normed_buf[:rows]
     qn = query_normed_buf[:rows]
     gv = gated_value_buf[:rows]
@@ -1034,10 +1143,13 @@ def ple_gate_and_conv_decode(
         qn.stride(0),
         value.stride(0),
         gv.stride(0),
+        HIDDEN=hidden,
+        BLOCK_H=block_h,
+        INV_SQRT_HIDDEN=hidden**-0.5,
         num_warps=8,
     )
     grouped_zero_centered_rmsnorm(gv, norm_conv_w, out=gvn, eps=eps)
-    _ple_dilated_conv1d_decode_kernel[(rows, 32)](
+    _ple_dilated_conv1d_decode_kernel[(rows, hc_hidden // 256)](
         gvn,
         gv,
         hyper,
@@ -1080,10 +1192,13 @@ def ple_gate_and_conv_varlen(
     rows = ngram_embed.shape[0]
     if rows == 0 or num_seqs == 0:
         return
+    hc_hidden = hyper.shape[1]
+    hidden = hc_hidden // 4
+    block_h = triton.next_power_of_2(hidden)
     kv = ple_kv_buf[:rows]
     torch.matmul(ngram_embed, w_ple_kv.t(), out=kv)
-    key = kv[:, :8192]
-    value = kv[:, 8192:]
+    key = kv[:, :hc_hidden]
+    value = kv[:, hc_hidden:]
     kn = key_normed_buf[:rows]
     qn = query_normed_buf[:rows]
     gv = gated_value_buf[:rows]
@@ -1099,6 +1214,9 @@ def ple_gate_and_conv_varlen(
         qn.stride(0),
         value.stride(0),
         gv.stride(0),
+        HIDDEN=hidden,
+        BLOCK_H=block_h,
+        INV_SQRT_HIDDEN=hidden**-0.5,
         num_warps=8,
     )
     grouped_zero_centered_rmsnorm(gv, norm_conv_w, out=gvn, eps=eps)
@@ -1107,7 +1225,7 @@ def ple_gate_and_conv_varlen(
         and restore_slot_ids is not None
         and save_slot_ids is not None
     )
-    _ple_dilated_conv1d_varlen_kernel[(num_seqs, 64)](
+    _ple_dilated_conv1d_varlen_kernel[(num_seqs, hc_hidden // 128)](
         gvn,
         gv,
         hyper,
@@ -2462,6 +2580,7 @@ def _qwen4_paged_qsa_decode_compact_splitk_kernel(
     N_Q_LOCAL: tl.constexpr = 2,
     N_KV_LOCAL: tl.constexpr = 1,
     POS_IS_SEQLEN: tl.constexpr = False,
+    Q_PAD: tl.constexpr = 2,
 ):
     # Constant-time O(512) QSA decode/verify attention with GQA head-sharing:
     # grid = (batch_rows, n_kv_local, NUM_SPLITS). Each CTA loads K/V once and updates
@@ -2471,7 +2590,9 @@ def _qwen4_paged_qsa_decode_compact_splitk_kernel(
     split_id = tl.program_id(2).to(tl.int64)
     Q_PER_KV: tl.constexpr = N_Q_LOCAL // N_KV_LOCAL
 
-    q_head_offs = kv_head * Q_PER_KV + tl.arange(0, Q_PER_KV)
+    q_rel = tl.arange(0, Q_PAD)
+    valid_q = q_rel < Q_PER_KV
+    q_head_offs = kv_head * Q_PER_KV + tl.where(valid_q, q_rel, 0)
     d = tl.arange(0, 256)
     p_meta_base = seq_idx * NUM_SPLITS * N_Q_LOCAL + split_id * N_Q_LOCAL + q_head_offs
     p_acc_base = (
@@ -2483,24 +2604,34 @@ def _qwen4_paged_qsa_decode_compact_splitk_kernel(
     )
 
     if seq_idx >= num_active_seqs:
-        tl.store(partial_m_ptr + p_meta_base, tl.full([Q_PER_KV], -float("inf"), dtype=tl.float32))
-        tl.store(partial_l_ptr + p_meta_base, tl.zeros([Q_PER_KV], dtype=tl.float32))
-        tl.store(p_acc_base, tl.zeros([Q_PER_KV, 256], dtype=tl.float32))
+        tl.store(
+            partial_m_ptr + p_meta_base,
+            tl.full([Q_PAD], -float("inf"), dtype=tl.float32),
+            mask=valid_q,
+        )
+        tl.store(
+            partial_l_ptr + p_meta_base,
+            tl.zeros([Q_PAD], dtype=tl.float32),
+            mask=valid_q,
+        )
+        tl.store(p_acc_base, tl.zeros([Q_PAD, 256], dtype=tl.float32), mask=valid_q[:, None])
         return
 
     raw_len = tl.load(seq_lens_ptr + seq_idx).to(tl.int32)
     seq_len = raw_len + 1 if POS_IS_SEQLEN else raw_len
     slot = tl.load(req_slot_ids_ptr + seq_idx).to(tl.int64)
     q = (
-        tl.load(q_ptr + seq_idx * stride_q_row + q_head_offs[:, None] * 256 + d[None, :]).to(
-            tl.float32
-        )
+        tl.load(
+            q_ptr + seq_idx * stride_q_row + q_head_offs[:, None] * 256 + d[None, :],
+            mask=valid_q[:, None],
+            other=0.0,
+        ).to(tl.float32)
         * sm_scale
     )
 
-    m_i = tl.full([Q_PER_KV], -float("inf"), dtype=tl.float32)
-    l_i = tl.zeros([Q_PER_KV], dtype=tl.float32)
-    acc = tl.zeros([Q_PER_KV, 256], dtype=tl.float32)
+    m_i = tl.full([Q_PAD], -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros([Q_PAD], dtype=tl.float32)
+    acc = tl.zeros([Q_PAD, 256], dtype=tl.float32)
 
     if seq_len <= 2051:
         num_pages = (seq_len + PAGE_SIZE - 1) // PAGE_SIZE
@@ -2591,9 +2722,9 @@ def _qwen4_paged_qsa_decode_compact_splitk_kernel(
                 acc = acc * alpha[:, None] + tl.sum(p[:, :, None] * v_tile[None, :, :], axis=1)
                 m_i = m_new
 
-    tl.store(partial_m_ptr + p_meta_base, m_i)
-    tl.store(partial_l_ptr + p_meta_base, l_i)
-    tl.store(p_acc_base, acc)
+    tl.store(partial_m_ptr + p_meta_base, m_i, mask=valid_q)
+    tl.store(partial_l_ptr + p_meta_base, l_i, mask=valid_q)
+    tl.store(p_acc_base, acc, mask=valid_q[:, None])
 
 
 @triton.jit
@@ -3022,6 +3153,7 @@ def paged_qsa_decode_gated(
         N_Q_LOCAL=n_q_local,
         N_KV_LOCAL=n_kv_local,
         POS_IS_SEQLEN=pos_is_seqlen,
+        Q_PAD=triton.next_power_of_2(n_q_local // n_kv_local),
         num_warps=4,
     )
     _paged_gqa_decode_reduce_gated_kernel[(batch_rows, n_q_local)](
@@ -3347,12 +3479,15 @@ def _gather_gdn_groups_kernel(
     stride_src_row,
     stride_dst_row,
     N_GROUPS: tl.constexpr,
+    V_DIM: tl.constexpr = 512,
+    BLOCK_V: tl.constexpr = 512,
 ):
     row = tl.program_id(0).to(tl.int64)
     g = tl.program_id(1).to(tl.int64)
-    cols = tl.arange(0, 512)
-    val = tl.load(src_ptr + g * stride_src_group + row * stride_src_row + cols)
-    tl.store(dst_ptr + row * stride_dst_row + g * 512 + cols, val)
+    cols = tl.arange(0, BLOCK_V)
+    mask = cols < V_DIM
+    val = tl.load(src_ptr + g * stride_src_group + row * stride_src_row + cols, mask=mask, other=0.0)
+    tl.store(dst_ptr + row * stride_dst_row + g * V_DIM + cols, val, mask=mask)
 
 
 def gather_gdn_group_outputs(
@@ -3361,8 +3496,9 @@ def gather_gdn_group_outputs(
     out: torch.Tensor,
     rows: int,
 ) -> torch.Tensor:
-    """Pack `[N_GROUPS, >=rows, 512]` GDN group outputs into `[rows, N_GROUPS*512]` in 1 launch."""
+    """Pack `[N_GROUPS, >=rows, V_DIM]` GDN group outputs into `[rows, N_GROUPS*V_DIM]` in 1 launch."""
     n_groups = int(group_outs.shape[0])
+    v_dim = int(group_outs.shape[2])
     if rows == 0:
         return out[:0]
     _gather_gdn_groups_kernel[(rows, n_groups)](
@@ -3372,6 +3508,8 @@ def gather_gdn_group_outputs(
         group_outs.stride(1),
         out.stride(0),
         N_GROUPS=n_groups,
+        V_DIM=v_dim,
+        BLOCK_V=triton.next_power_of_2(v_dim),
         num_warps=4,
     )
     return out[:rows]

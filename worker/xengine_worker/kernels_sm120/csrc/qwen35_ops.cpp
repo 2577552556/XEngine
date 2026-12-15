@@ -1309,3 +1309,534 @@ void launch_gdn_verify_mtp_vk_grouped(
         state_is_bf16,
         stream_handle);
 }
+
+
+void launch_moe_align_block_size_512_cuda(
+    const int32_t* topk_ids,
+    int32_t* sorted_pair_ids,
+    int32_t* expert_ids_per_tile,
+    int32_t* num_valid_tiles,
+    int64_t num_pairs,
+    int64_t max_padded_slots,
+    std::uintptr_t stream_handle);
+
+void launch_gdn_decode_split_vk6_cuda(
+    const void* qkvzba_ptr,
+    void* conv_state_ptr,
+    const void* conv_w_ptr,
+    const float* a_log_ptr,
+    const void* dt_bias_ptr,
+    void* ssm_state_vk_ptr,
+    const float* norm_w_ptr,
+    const int32_t* positions_ptr,
+    const int32_t* req_slot_ids_ptr,
+    float* qk_norm_scratch_ptr,
+    void* v_conv_scratch_ptr,
+    void* raw_out_ptr,
+    void* gated_out_ptr,
+    int64_t stride_qkvzba_row,
+    int64_t stride_conv_slot,
+    int64_t stride_ssm_slot,
+    int64_t stride_ssm_head,
+    int num_rows,
+    int num_active_rows,
+    float eps,
+    int gate_mode,
+    int state_is_bf16,
+    std::uintptr_t stream_handle);
+
+void launch_gdn_prefill_vk6_cuda(
+    const void* qkvzba_ptr,
+    void* conv_state_ptr,
+    const void* conv_w_ptr,
+    const float* a_log_ptr,
+    const void* dt_bias_ptr,
+    void* ssm_state_vk_ptr,
+    const float* norm_w_ptr,
+    const int32_t* query_start_loc_ptr,
+    const int32_t* positions_ptr,
+    const int32_t* req_slot_ids_ptr,
+    void* qkv_conv_scratch_ptr,
+    float* qk_norm_scratch_ptr,
+    void* raw_out_ptr,
+    void* gated_out_ptr,
+    void* cached_conv_state_ptr,
+    void* cached_ssm_state_vk_ptr,
+    const int32_t* restore_slot_ids_ptr,
+    const int32_t* save_slot_ids_ptr,
+    int64_t stride_qkvzba_row,
+    int64_t stride_conv_slot,
+    int64_t stride_ssm_slot,
+    int64_t stride_ssm_head,
+    int64_t stride_cached_conv_slot,
+    int64_t stride_cached_ssm_slot,
+    int64_t stride_cached_ssm_head,
+    int num_cached_slots,
+    int total_rows,
+    int num_seqs,
+    float eps,
+    int gate_mode,
+    int state_is_bf16,
+    std::uintptr_t stream_handle);
+
+void launch_gdn_prefill_conv_prep_vk6_cuda(
+    const void* qkvzba_ptr,
+    void* conv_state_ptr,
+    const void* conv_w_ptr,
+    const float* a_log_ptr,
+    const void* dt_bias_ptr,
+    const int32_t* query_start_loc_ptr,
+    const int32_t* positions_ptr,
+    const int32_t* req_slot_ids_ptr,
+    void* q_out_ptr,
+    void* k_out_ptr,
+    void* v_out_ptr,
+    float* g_out_ptr,
+    float* beta_out_ptr,
+    void* cached_conv_state_ptr,
+    const int32_t* restore_slot_ids_ptr,
+    const int32_t* save_slot_ids_ptr,
+    int64_t stride_qkvzba_row,
+    int64_t stride_conv_slot,
+    int64_t stride_cached_conv_slot,
+    int num_cached_slots,
+    int num_seqs,
+    int max_seq_len,
+    float q_scale,
+    int output_g_exp,
+    std::uintptr_t stream_handle);
+
+void launch_gdn_ssm_state_gather_vk6_cuda(
+    const void* ssm_state_vk_ptr,
+    const void* cached_ssm_state_vk_ptr,
+    const int32_t* restore_slot_ids_ptr,
+    const int32_t* query_start_loc_ptr,
+    const int32_t* positions_ptr,
+    const int32_t* req_slot_ids_ptr,
+    void* packed_init_ptr,
+    int64_t stride_ssm_slot,
+    int64_t stride_ssm_head,
+    int64_t stride_cached_ssm_slot,
+    int64_t stride_cached_ssm_head,
+    int num_cached_slots,
+    int num_seqs,
+    int state_is_bf16,
+    std::uintptr_t stream_handle);
+
+void launch_gdn_ssm_state_scatter_vk6_cuda(
+    const void* packed_final_ptr,
+    void* ssm_state_vk_ptr,
+    const void* state_checkpoints_ptr,
+    const int32_t* ckpt_cu_starts_ptr,
+    void* cached_ssm_state_vk_ptr,
+    const int32_t* save_slot_ids_ptr,
+    const int32_t* query_start_loc_ptr,
+    const int32_t* req_slot_ids_ptr,
+    int64_t stride_ssm_slot,
+    int64_t stride_ssm_head,
+    int64_t stride_cached_ssm_slot,
+    int64_t stride_cached_ssm_head,
+    int num_cached_slots,
+    int num_seqs,
+    int checkpoint_every_n,
+    int state_is_bf16,
+    std::uintptr_t stream_handle);
+
+void launch_gdn_rmsnorm_gated_vk6_cuda(
+    const void* raw_out_ptr,
+    const void* qkvzba_ptr,
+    const float* norm_w_ptr,
+    void* gated_out_ptr,
+    int64_t stride_qkvzba_row,
+    int total_rows,
+    float eps,
+    int gate_mode,
+    std::uintptr_t stream_handle);
+
+void launch_moe_align_block_size_512(
+    torch::Tensor topk_ids,
+    torch::Tensor sorted_pair_ids,
+    torch::Tensor expert_ids_per_tile,
+    torch::Tensor num_valid_tiles,
+    int64_t num_pairs,
+    std::uintptr_t stream_handle) {
+    launch_moe_align_block_size_512_cuda(
+        topk_ids.data_ptr<int32_t>(),
+        sorted_pair_ids.data_ptr<int32_t>(),
+        expert_ids_per_tile.data_ptr<int32_t>(),
+        num_valid_tiles.data_ptr<int32_t>(),
+        num_pairs,
+        sorted_pair_ids.numel(),
+        stream_handle);
+}
+
+void launch_gdn_decode_split_vk6(
+    torch::Tensor qkvzba,
+    torch::Tensor conv_state,
+    torch::Tensor conv_w,
+    torch::Tensor a_log,
+    torch::Tensor dt_bias,
+    torch::Tensor ssm_state_vk,
+    torch::Tensor norm_w,
+    torch::Tensor positions,
+    torch::Tensor req_slot_ids,
+    torch::Tensor qk_norm_scratch,
+    torch::Tensor v_conv_scratch,
+    torch::Tensor raw_out,
+    torch::Tensor gated_out,
+    int64_t num_active_rows,
+    double eps,
+    std::uintptr_t stream_handle,
+    int64_t gate_mode) {
+    const int num_rows = static_cast<int>(qkvzba.size(0));
+    const int state_is_bf16 = (ssm_state_vk.scalar_type() == torch::kBFloat16) ? 1 : 0;
+    launch_gdn_decode_split_vk6_cuda(
+        qkvzba.data_ptr(),
+        conv_state.data_ptr(),
+        conv_w.data_ptr(),
+        a_log.data_ptr<float>(),
+        dt_bias.data_ptr(),
+        ssm_state_vk.data_ptr(),
+        norm_w.data_ptr<float>(),
+        positions.data_ptr<int32_t>(),
+        req_slot_ids.data_ptr<int32_t>(),
+        qk_norm_scratch.data_ptr<float>(),
+        v_conv_scratch.data_ptr(),
+        raw_out.data_ptr(),
+        gated_out.data_ptr(),
+        qkvzba.stride(0),
+        conv_state.stride(0),
+        ssm_state_vk.stride(0),
+        ssm_state_vk.stride(1),
+        num_rows,
+        static_cast<int>(num_active_rows),
+        static_cast<float>(eps),
+        static_cast<int>(gate_mode),
+        state_is_bf16,
+        stream_handle);
+}
+
+void launch_gdn_prefill_vk6(
+    torch::Tensor qkvzba,
+    torch::Tensor conv_state,
+    torch::Tensor conv_w,
+    torch::Tensor a_log,
+    torch::Tensor dt_bias,
+    torch::Tensor ssm_state_vk,
+    torch::Tensor norm_w,
+    torch::Tensor query_start_loc,
+    torch::Tensor positions,
+    torch::Tensor req_slot_ids,
+    torch::Tensor qkv_conv_scratch,
+    torch::Tensor qk_norm_scratch,
+    torch::Tensor raw_out,
+    torch::Tensor gated_out,
+    c10::optional<torch::Tensor> cached_conv_state,
+    c10::optional<torch::Tensor> cached_ssm_state_vk,
+    c10::optional<torch::Tensor> restore_slot_ids,
+    c10::optional<torch::Tensor> save_slot_ids,
+    int64_t num_seqs,
+    double eps,
+    std::uintptr_t stream_handle,
+    int64_t gate_mode) {
+    const int total_rows = static_cast<int>(qkvzba.size(0));
+    const int state_is_bf16 = (ssm_state_vk.scalar_type() == torch::kBFloat16) ? 1 : 0;
+    void* c_conv_ptr = nullptr;
+    void* c_ssm_ptr = nullptr;
+    const int32_t* r_ptr = nullptr;
+    const int32_t* s_ptr = nullptr;
+    int64_t sc_conv = 0, sc_ssm_s = 0, sc_ssm_h = 0;
+    int n_ckpt = 0;
+    if (cached_conv_state.has_value() && cached_ssm_state_vk.has_value() &&
+        restore_slot_ids.has_value() && save_slot_ids.has_value()) {
+        c_conv_ptr = cached_conv_state->data_ptr();
+        c_ssm_ptr = cached_ssm_state_vk->data_ptr();
+        r_ptr = restore_slot_ids->data_ptr<int32_t>();
+        s_ptr = save_slot_ids->data_ptr<int32_t>();
+        sc_conv = cached_conv_state->stride(0);
+        sc_ssm_s = cached_ssm_state_vk->stride(0);
+        sc_ssm_h = cached_ssm_state_vk->stride(1);
+        n_ckpt = static_cast<int>(cached_conv_state->size(0));
+    }
+    launch_gdn_prefill_vk6_cuda(
+        qkvzba.data_ptr(),
+        conv_state.data_ptr(),
+        conv_w.data_ptr(),
+        a_log.data_ptr<float>(),
+        dt_bias.data_ptr(),
+        ssm_state_vk.data_ptr(),
+        norm_w.data_ptr<float>(),
+        query_start_loc.data_ptr<int32_t>(),
+        positions.data_ptr<int32_t>(),
+        req_slot_ids.data_ptr<int32_t>(),
+        qkv_conv_scratch.data_ptr(),
+        qk_norm_scratch.data_ptr<float>(),
+        raw_out.data_ptr(),
+        gated_out.data_ptr(),
+        c_conv_ptr,
+        c_ssm_ptr,
+        r_ptr,
+        s_ptr,
+        qkvzba.stride(0),
+        conv_state.stride(0),
+        ssm_state_vk.stride(0),
+        ssm_state_vk.stride(1),
+        sc_conv,
+        sc_ssm_s,
+        sc_ssm_h,
+        n_ckpt,
+        total_rows,
+        static_cast<int>(num_seqs),
+        static_cast<float>(eps),
+        static_cast<int>(gate_mode),
+        state_is_bf16,
+        stream_handle);
+}
+
+void launch_gdn_prefill_conv_prep_vk6(
+    torch::Tensor qkvzba,
+    torch::Tensor conv_state,
+    torch::Tensor conv_w,
+    torch::Tensor a_log,
+    torch::Tensor dt_bias,
+    torch::Tensor query_start_loc,
+    torch::Tensor positions,
+    torch::Tensor req_slot_ids,
+    torch::Tensor q_out,
+    torch::Tensor k_out,
+    torch::Tensor v_out,
+    torch::Tensor g_out,
+    torch::Tensor beta_out,
+    c10::optional<torch::Tensor> cached_conv_state,
+    c10::optional<torch::Tensor> restore_slot_ids,
+    c10::optional<torch::Tensor> save_slot_ids,
+    int64_t num_seqs,
+    int64_t max_seq_len,
+    double q_scale,
+    int64_t output_g_exp,
+    std::uintptr_t stream_handle) {
+    void* c_conv_ptr = nullptr;
+    const int32_t* r_ptr = nullptr;
+    const int32_t* s_ptr = nullptr;
+    int64_t sc_conv = 0;
+    int n_ckpt = 0;
+    if (cached_conv_state.has_value() && restore_slot_ids.has_value() && save_slot_ids.has_value()) {
+        c_conv_ptr = cached_conv_state->data_ptr();
+        r_ptr = restore_slot_ids->data_ptr<int32_t>();
+        s_ptr = save_slot_ids->data_ptr<int32_t>();
+        sc_conv = cached_conv_state->stride(0);
+        n_ckpt = static_cast<int>(cached_conv_state->size(0));
+    }
+    launch_gdn_prefill_conv_prep_vk6_cuda(
+        qkvzba.data_ptr(),
+        conv_state.data_ptr(),
+        conv_w.data_ptr(),
+        a_log.data_ptr<float>(),
+        dt_bias.data_ptr(),
+        query_start_loc.data_ptr<int32_t>(),
+        positions.data_ptr<int32_t>(),
+        req_slot_ids.data_ptr<int32_t>(),
+        q_out.data_ptr(),
+        k_out.data_ptr(),
+        v_out.data_ptr(),
+        g_out.data_ptr<float>(),
+        beta_out.data_ptr<float>(),
+        c_conv_ptr,
+        r_ptr,
+        s_ptr,
+        qkvzba.stride(0),
+        conv_state.stride(0),
+        sc_conv,
+        n_ckpt,
+        static_cast<int>(num_seqs),
+        static_cast<int>(max_seq_len),
+        static_cast<float>(q_scale),
+        static_cast<int>(output_g_exp),
+        stream_handle);
+}
+
+void launch_gdn_ssm_state_gather_vk6(
+    torch::Tensor ssm_state_vk,
+    c10::optional<torch::Tensor> cached_ssm_state_vk,
+    c10::optional<torch::Tensor> restore_slot_ids,
+    torch::Tensor query_start_loc,
+    torch::Tensor positions,
+    torch::Tensor req_slot_ids,
+    torch::Tensor packed_init,
+    int64_t num_seqs,
+    std::uintptr_t stream_handle) {
+    const int state_is_bf16 = (ssm_state_vk.scalar_type() == torch::kBFloat16) ? 1 : 0;
+    const void* c_ssm_ptr = nullptr;
+    const int32_t* r_ptr = nullptr;
+    int64_t sc_s = 0, sc_h = 0;
+    int n_ckpt = 0;
+    if (cached_ssm_state_vk.has_value() && restore_slot_ids.has_value()) {
+        c_ssm_ptr = cached_ssm_state_vk->data_ptr();
+        r_ptr = restore_slot_ids->data_ptr<int32_t>();
+        sc_s = cached_ssm_state_vk->stride(0);
+        sc_h = cached_ssm_state_vk->stride(1);
+        n_ckpt = static_cast<int>(cached_ssm_state_vk->size(0));
+    }
+    launch_gdn_ssm_state_gather_vk6_cuda(
+        ssm_state_vk.data_ptr(),
+        c_ssm_ptr,
+        r_ptr,
+        query_start_loc.data_ptr<int32_t>(),
+        positions.data_ptr<int32_t>(),
+        req_slot_ids.data_ptr<int32_t>(),
+        packed_init.data_ptr(),
+        ssm_state_vk.stride(0),
+        ssm_state_vk.stride(1),
+        sc_s,
+        sc_h,
+        n_ckpt,
+        static_cast<int>(num_seqs),
+        state_is_bf16,
+        stream_handle);
+}
+
+void launch_gdn_ssm_state_scatter_vk6(
+    torch::Tensor packed_final,
+    torch::Tensor ssm_state_vk,
+    c10::optional<torch::Tensor> state_checkpoints,
+    c10::optional<torch::Tensor> ckpt_cu_starts,
+    c10::optional<torch::Tensor> cached_ssm_state_vk,
+    c10::optional<torch::Tensor> save_slot_ids,
+    torch::Tensor query_start_loc,
+    torch::Tensor req_slot_ids,
+    int64_t num_seqs,
+    int64_t checkpoint_every_n,
+    std::uintptr_t stream_handle) {
+    const int state_is_bf16 = (ssm_state_vk.scalar_type() == torch::kBFloat16) ? 1 : 0;
+    const void* ckpt_ptr = state_checkpoints.has_value() ? state_checkpoints->data_ptr() : nullptr;
+    const int32_t* ckpt_starts = ckpt_cu_starts.has_value() ? ckpt_cu_starts->data_ptr<int32_t>() : nullptr;
+    void* c_ssm_ptr = cached_ssm_state_vk.has_value() ? cached_ssm_state_vk->data_ptr() : nullptr;
+    const int32_t* s_ptr = save_slot_ids.has_value() ? save_slot_ids->data_ptr<int32_t>() : nullptr;
+    int64_t sc_s = cached_ssm_state_vk.has_value() ? cached_ssm_state_vk->stride(0) : 0;
+    int64_t sc_h = cached_ssm_state_vk.has_value() ? cached_ssm_state_vk->stride(1) : 0;
+    int n_ckpt = cached_ssm_state_vk.has_value() ? static_cast<int>(cached_ssm_state_vk->size(0)) : 0;
+    launch_gdn_ssm_state_scatter_vk6_cuda(
+        packed_final.data_ptr(),
+        ssm_state_vk.data_ptr(),
+        ckpt_ptr,
+        ckpt_starts,
+        c_ssm_ptr,
+        s_ptr,
+        query_start_loc.data_ptr<int32_t>(),
+        req_slot_ids.data_ptr<int32_t>(),
+        ssm_state_vk.stride(0),
+        ssm_state_vk.stride(1),
+        sc_s,
+        sc_h,
+        n_ckpt,
+        static_cast<int>(num_seqs),
+        static_cast<int>(checkpoint_every_n),
+        state_is_bf16,
+        stream_handle);
+}
+
+void launch_gdn_rmsnorm_gated_vk6(
+    torch::Tensor raw_out,
+    torch::Tensor qkvzba,
+    torch::Tensor norm_w,
+    torch::Tensor gated_out,
+    int64_t total_rows,
+    double eps,
+    std::uintptr_t stream_handle,
+    int64_t gate_mode) {
+    launch_gdn_rmsnorm_gated_vk6_cuda(
+        raw_out.data_ptr(),
+        qkvzba.data_ptr(),
+        norm_w.data_ptr<float>(),
+        gated_out.data_ptr(),
+        qkvzba.stride(0),
+        static_cast<int>(total_rows),
+        static_cast<float>(eps),
+        static_cast<int>(gate_mode),
+        stream_handle);
+}
+
+
+void launch_qwen4_hc_down_silu_split_gemv_cuda(
+    const void* h_norm_ptr,
+    const void* w_down_inj_ptr,
+    void* low_out_ptr,
+    void* inj_out_ptr,
+    int64_t stride_hn,
+    int64_t stride_w,
+    int64_t stride_low,
+    int64_t stride_inj,
+    int M,
+    int N,
+    int has_inject,
+    std::uintptr_t stream_handle);
+
+void launch_qwen4_hc_up_gate_mean_gemv_cuda(
+    const void* low_ptr,
+    const void* w_up_ptr,
+    const void* h_norm_ptr,
+    void* mixed_out_ptr,
+    int64_t stride_low,
+    int64_t stride_w,
+    int64_t stride_hn,
+    int64_t stride_out,
+    int M,
+    std::uintptr_t stream_handle);
+
+void launch_qwen4_hc_down_silu_split_gemv(
+    torch::Tensor h_norm,
+    torch::Tensor w_down_inj,
+    torch::Tensor low_out,
+    c10::optional<torch::Tensor> inj_out,
+    std::uintptr_t stream_handle) {
+    TORCH_CHECK(h_norm.is_cuda() && h_norm.scalar_type() == torch::kBFloat16 && h_norm.dim() == 2 && h_norm.size(1) == 10240,
+                "h_norm must be BF16 [M, 10240]");
+    TORCH_CHECK(w_down_inj.is_cuda() && w_down_inj.is_contiguous() && w_down_inj.scalar_type() == torch::kBFloat16 &&
+                w_down_inj.dim() == 2 && w_down_inj.size(1) == 10240,
+                "w_down_inj must be contiguous BF16 [N, 10240]");
+    const int M = static_cast<int>(h_norm.size(0));
+    const int N = static_cast<int>(w_down_inj.size(0));
+    TORCH_CHECK(M >= 1 && M <= 8 && (N == 320 || N == 324), "M must be 1..8 and N in {320, 324}");
+    const int has_inj = (inj_out.has_value() && inj_out->defined() && N == 324) ? 1 : 0;
+    void* inj_ptr = has_inj ? inj_out->data_ptr() : nullptr;
+    const int64_t stride_inj = has_inj ? inj_out->stride(0) : 0;
+    launch_qwen4_hc_down_silu_split_gemv_cuda(
+        h_norm.data_ptr(),
+        w_down_inj.data_ptr(),
+        low_out.data_ptr(),
+        inj_ptr,
+        h_norm.stride(0),
+        w_down_inj.stride(0),
+        low_out.stride(0),
+        stride_inj,
+        M,
+        N,
+        has_inj,
+        stream_handle);
+}
+
+void launch_qwen4_hc_up_gate_mean_gemv(
+    torch::Tensor low,
+    torch::Tensor w_up,
+    torch::Tensor h_norm,
+    torch::Tensor mixed_out,
+    std::uintptr_t stream_handle) {
+    TORCH_CHECK(low.is_cuda() && low.scalar_type() == torch::kBFloat16 && low.dim() == 2 && low.size(1) == 320,
+                "low must be BF16 [M, 320]");
+    TORCH_CHECK(w_up.is_cuda() && w_up.is_contiguous() && w_up.scalar_type() == torch::kBFloat16 &&
+                w_up.dim() == 2 && w_up.size(0) == 10240 && w_up.size(1) == 320,
+                "w_up must be contiguous BF16 [10240, 320]");
+    const int M = static_cast<int>(low.size(0));
+    TORCH_CHECK(M >= 1 && M <= 8, "M must be 1..8");
+    launch_qwen4_hc_up_gate_mean_gemv_cuda(
+        low.data_ptr(),
+        w_up.data_ptr(),
+        h_norm.data_ptr(),
+        mixed_out.data_ptr(),
+        low.stride(0),
+        w_up.stride(0),
+        h_norm.stride(0),
+        mixed_out.stride(0),
+        M,
+        stream_handle);
+}

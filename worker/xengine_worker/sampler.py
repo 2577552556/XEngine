@@ -260,6 +260,42 @@ def _deterministic_greedy_top2(
     return top1_ids, top1_vals, ru_ids, ru_vals
 
 
+def _deterministic_topk_with_ids(
+    vals_f32: torch.Tensor,
+    ids_i64: torch.Tensor | None,
+    k: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact deterministic Top-K ordered strictly by `(-logit, +token_id)`.
+
+    Packs the IEEE-754 order-preserving float32 bits into bits `[61:30]` and
+    `((1 << 30) - 1 - token_id)` into bits `[29:0]` of a signed `int64` so every
+    candidate has a strictly unique sort key (eliminating tie-breaking drift across
+    CPU/CUDA kernels and varying batch `sort_dim`). Requires `0 <= token_id < 2**30`.
+    """
+    clean = torch.where(
+        torch.isnan(vals_f32),
+        torch.full_like(vals_f32, float("-inf")),
+        vals_f32,
+    )
+    # Canonicalize -0.0 to +0.0 so both map to the same order key 0.
+    clean = clean + 0.0
+    bits = clean.contiguous().view(torch.int32).to(torch.int64)
+    ordered_f32 = torch.where(bits >= 0, bits, bits ^ 0x7FFF_FFFF)
+    if ids_i64 is None:
+        width = int(vals_f32.shape[-1])
+        inv_id = (0x3FFF_FFFF - torch.arange(width, dtype=torch.int64, device=vals_f32.device)).unsqueeze(0)
+        packed = (ordered_f32 << 30) + inv_id
+        _, top_pos = torch.topk(packed, k=k, dim=-1, largest=True, sorted=True)
+        top_vals = torch.gather(clean, dim=-1, index=top_pos)
+        return top_vals, top_pos
+    inv_id = 0x3FFF_FFFF - ids_i64
+    packed = (ordered_f32 << 30) + inv_id
+    _, top_pos = torch.topk(packed, k=k, dim=-1, largest=True, sorted=True)
+    top_vals = torch.gather(clean, dim=-1, index=top_pos)
+    top_ids = torch.gather(ids_i64, dim=-1, index=top_pos)
+    return top_vals, top_ids
+
+
 def sample_tp8_logits(
     local_logits: torch.Tensor,
     *,
@@ -288,6 +324,148 @@ def sample_tp8_logits(
     rows as well as OpenAI presence/frequency penalties with zero host-device sync.
     """
     num_rows, local_v = local_logits.shape
+    can_dist_topk = (
+        world_size > 1
+        and tp_group is not None
+        and not no_truncation_hint
+        and 0 < max_top_k_hint <= 128
+        and penalty_state is None
+        and logit_mask_row_flags is None
+        and local_v >= max(2, max_top_k_hint)
+        and world_size * local_v < (1 << 30)
+        and (vocab_size is None or vocab_size >= max(2, max_top_k_hint))
+    )
+    if can_dist_topk:
+        # Exact batch-invariant distributed Top-K ordered strictly by (-logit, +global_id):
+        # 1. Each shard computes exact deterministic local Top-K (`sort_dim = max(2, max_top_k_hint)`)
+        #    via `_deterministic_topk_with_ids` (or O(V) `_deterministic_greedy_top2` when sort_dim==2),
+        #    so ties ALWAYS prefer lower local/global token IDs regardless of batch `sort_dim`.
+        # 2. A single `all_gather_into_tensor` exchanges `[world_size, num_rows, 2 * sort_dim]`
+        #    int32 (~160 KB at 128 rows, K=20 vs ~64 MB full logits).
+        # 3. Global Top-K via `_deterministic_topk_with_ids` over the `world_size * sort_dim`
+        #    candidates is mathematically identical to global full-vocab Top-K under (-logit, +id):
+        #    positions [0, 1] are exact deterministic greedy Top-1/Top-2, and every row's prefix
+        #    `[:top_k[i]]` is strictly invariant to co-batched requests' `top_k`.
+        sort_dim = max(2, max_top_k_hint)
+        rank = dist.get_rank(group=tp_group)
+        rank_offset = rank * local_v
+        local_f32 = local_logits.float()
+        if vocab_size is not None:
+            valid_local = max(0, min(local_v, vocab_size - rank_offset))
+            if valid_local == 0:
+                local_vals = torch.full(
+                    (num_rows, sort_dim),
+                    float("-inf"),
+                    dtype=torch.float32,
+                    device=local_logits.device,
+                )
+                local_idx = (
+                    torch.arange(sort_dim, dtype=torch.int64, device=local_logits.device)
+                    .unsqueeze(0)
+                    .expand(num_rows, sort_dim)
+                )
+            else:
+                if valid_local < local_v:
+                    local_f32 = local_f32.clone()
+                    local_f32[:, valid_local:] = float("-inf")
+                if sort_dim == 2:
+                    loc_t1_id, loc_t1_val, loc_t2_id, loc_t2_val = _deterministic_greedy_top2(
+                        local_f32, return_top2=True
+                    )
+                    local_vals = torch.stack([loc_t1_val, loc_t2_val], dim=-1)
+                    local_idx = torch.stack([loc_t1_id, loc_t2_id], dim=-1)
+                else:
+                    local_vals, local_idx = _deterministic_topk_with_ids(
+                        local_f32, None, k=sort_dim
+                    )
+        elif sort_dim == 2:
+            loc_t1_id, loc_t1_val, loc_t2_id, loc_t2_val = _deterministic_greedy_top2(
+                local_f32, return_top2=True
+            )
+            local_vals = torch.stack([loc_t1_val, loc_t2_val], dim=-1)
+            local_idx = torch.stack([loc_t1_id, loc_t2_id], dim=-1)
+        else:
+            local_vals, local_idx = _deterministic_topk_with_ids(local_f32, None, k=sort_dim)
+
+        pack_vals = local_vals.contiguous()
+        pack_idx = (local_idx + rank_offset).to(torch.int32)
+        packed_local = torch.cat([pack_vals.view(torch.int32), pack_idx], dim=-1).contiguous()
+        gathered_packed = torch.empty(
+            (world_size, num_rows, 2 * sort_dim),
+            dtype=torch.int32,
+            device=local_logits.device,
+        )
+        dist.all_gather_into_tensor(gathered_packed, packed_local, group=tp_group)
+
+        cand_raw = (
+            gathered_packed[:, :, :sort_dim]
+            .contiguous()
+            .view(torch.float32)
+            .permute(1, 0, 2)
+            .reshape(num_rows, world_size * sort_dim)
+        )
+        cand_idx = (
+            gathered_packed[:, :, sort_dim:]
+            .permute(1, 0, 2)
+            .reshape(num_rows, world_size * sort_dim)
+            .to(torch.int64)
+        )
+        top_raw, sorted_indices = _deterministic_topk_with_ids(cand_raw, cand_idx, k=sort_dim)
+        greedy_tokens = sorted_indices[:, 0]
+        greedy_raw = top_raw[:, 0]
+        second_greedy_tokens = sorted_indices[:, 1]
+        second_raw = top_raw[:, 1]
+
+        safe_temp = torch.clamp(temperatures.float(), min=1e-6).unsqueeze(-1)
+        sorted_logits = top_raw / safe_temp
+
+        rank_idx = torch.arange(
+            sort_dim, device=local_logits.device, dtype=torch.int32
+        ).unsqueeze(0)
+        eff_top_k = torch.where(
+            top_k > 0,
+            top_k.to(torch.int32),
+            torch.full_like(top_k, sort_dim, dtype=torch.int32),
+        )
+        keep_k = rank_idx < eff_top_k.unsqueeze(-1)
+        masked_logits = sorted_logits.masked_fill(~keep_k, float("-inf"))
+        probs = torch.softmax(masked_logits, dim=-1)
+        cumprobs = torch.cumsum(probs, dim=-1)
+        prior_cumprobs = cumprobs - probs
+        keep_p = (prior_cumprobs < top_p.float().unsqueeze(-1)) | (rank_idx == 0)
+        filtered_probs = torch.where(keep_p, probs, torch.zeros_like(probs))
+        raw_cdf = torch.cumsum(filtered_probs, dim=-1)
+        total_prob = raw_cdf[:, -1:]
+        u = splitmix64_uniform_f32(rng_seeds).unsqueeze(-1)
+        threshold = u * total_prob
+        picked_rank = (
+            torch.searchsorted(raw_cdf, threshold, right=False)
+            .squeeze(-1)
+            .clamp(max=sort_dim - 1)
+        )
+        sampled_tokens = torch.gather(
+            sorted_indices,
+            dim=-1,
+            index=picked_rank.unsqueeze(-1),
+        ).squeeze(-1)
+        total_prob_flat = total_prob.squeeze(-1)
+        valid_stochastic = (
+            (temperatures > 0.0) & torch.isfinite(total_prob_flat) & (total_prob_flat > 0.0)
+        )
+        final_tokens = torch.where(valid_stochastic, sampled_tokens, greedy_tokens).to(torch.int32)
+        if return_top2:
+            sampled_raw = torch.gather(
+                top_raw, dim=-1, index=picked_rank.unsqueeze(-1)
+            ).squeeze(-1)
+            final_logits = torch.where(valid_stochastic, sampled_raw, greedy_raw)
+            is_greedy = final_tokens.to(torch.int64) == greedy_tokens
+            runner_up_tokens = torch.where(
+                is_greedy, second_greedy_tokens, greedy_tokens
+            ).to(torch.int32)
+            runner_up_logits = torch.where(is_greedy, second_raw, greedy_raw)
+            return final_tokens, final_logits, runner_up_tokens, runner_up_logits
+        return final_tokens
+
     if world_size > 1:
         gathered = torch.empty(
             (world_size, num_rows, local_v),
@@ -331,11 +509,11 @@ def sample_tp8_logits(
             return final_tokens, sampled_logits, ru_ids.to(torch.int32), runner_up_logits
         return final_tokens
     safe_temp = torch.clamp(temperatures.float(), min=1e-6).unsqueeze(-1)
-    scaled = logits_f32 / safe_temp
 
     if no_truncation_hint:
         # Exact categorical sampling without sorting the full vocabulary: when
         # every row has top_k <= 0 and top_p >= 1.0, no truncation is applied.
+        scaled = logits_f32 / safe_temp
         probs = torch.softmax(scaled, dim=-1)
         raw_cdf = torch.cumsum(probs, dim=-1)
         total_prob = raw_cdf[:, -1:]
@@ -351,14 +529,26 @@ def sample_tp8_logits(
         greedy_tokens, _, second_greedy_tokens, _ = _deterministic_greedy_top2(
             logits_f32, return_top2=return_top2
         )
-        if 0 < max_top_k_hint < vocab_dim:
+        # Match distributed Top-K tie-breaking strictly: sort raw logits by (-logit, +global_id)
+        # before scaling by temperature so every row's prefix `[:top_k[i]]` is bit-identical
+        # across distributed (`<=128`), fallback finite Top-K (`>128`), and full-vocab (`top_k=0`).
+        if 0 < max_top_k_hint < vocab_dim and vocab_dim < (1 << 30):
             sort_dim = min(vocab_dim, max(2, max_top_k_hint))
-            sorted_logits, sorted_indices = torch.topk(
-                scaled, k=sort_dim, dim=-1, largest=True, sorted=True
+            top_raw, sorted_indices = _deterministic_topk_with_ids(
+                logits_f32, None, k=sort_dim
             )
         else:
             sort_dim = vocab_dim
-            sorted_logits, sorted_indices = torch.sort(scaled, dim=-1, descending=True)
+            clean_logits = torch.where(
+                torch.isnan(logits_f32),
+                torch.full_like(logits_f32, float("-inf")),
+                logits_f32,
+            )
+            clean_logits = clean_logits + 0.0
+            top_raw, sorted_indices = torch.sort(
+                clean_logits, dim=-1, descending=True, stable=True
+            )
+        sorted_logits = top_raw / safe_temp
         rank_idx = torch.arange(sort_dim, device=logits_f32.device, dtype=torch.int32).unsqueeze(0)
 
         eff_top_k = torch.where(

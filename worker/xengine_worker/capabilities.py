@@ -92,10 +92,10 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
     ),
     BackendCapability(
         backend="sm120",
-        model_types=("qwen4_moe", "qwen4_moe_text"),
+        model_types=("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"),
         runner_class="Qwen4StepRunner",
         hardware_target="NVIDIA SM120 (RTX 6000D / RTX 5090, CC 12.0)",
-        supported_precisions=("bf16", "fp8"),
+        supported_precisions=("bf16", "fp8", "nvfp4", "modelopt"),
         supported_world_sizes=(1, 2, 4, 8),
         supported_pp_sizes=(1,),
         supports_cuda_graph=True,
@@ -106,8 +106,8 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
         requires_vllm=False,
         required_page_block_tokens=16,
         supports_multimodal=("image", "video"),
-        verified_evidence="1x/2x/4x/8x SM120 RTX 6000D & RTX 5090 TP1/TP2/TP4/TP8 (`Qwen4-35B-A3B` BF16/FP8 + MTP)",
-        notes="Standalone PyTorch/CUDA/Triton TP=1/2/4/8 runner (4-stream HC + UVA/HBM PLE + FP8 block-128 MoE + expert host offload + QSA + GDN + MTP + APC).",
+        verified_evidence="1x/2x/4x/8x SM120 RTX 6000D & RTX 5090 TP1/TP2/TP4/TP8 (`Qwen4-35B-A3B` BF16/FP8 & `Qwen3.8-Flash-Next` NVFP4 + MTP)",
+        notes="Standalone PyTorch/CUDA/Triton TP=1/2/4/8 runner (4-stream HC + UVA/HBM PLE + BF16/FP8/NVFP4 MoE + expert host offload + QSA + GDN + MTP + APC).",
     ),
     BackendCapability(
         backend="sm120",
