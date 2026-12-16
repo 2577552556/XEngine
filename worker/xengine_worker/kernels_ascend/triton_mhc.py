@@ -1320,6 +1320,311 @@ if _HAS_TRITON:
             mask=sf_mask,
         )
 
+    @triton.jit
+    def _mhc_mean4_bf16_kernel(
+        h_ptr,
+        out_ptr,
+        n_rows,
+        out_stride_r,
+        col_offset,
+        stride_progs: tl.constexpr,
+        hidden: tl.constexpr,
+    ):
+        r = tl.program_id(0)
+        block_h: tl.constexpr = 1024
+        offs_blk = tl.arange(0, block_h)
+        while r < n_rows:
+            h_base = h_ptr + r * 4 * hidden
+            o_base = out_ptr + r * out_stride_r + col_offset
+            for d0 in tl.static_range(0, hidden, block_h):
+                offs = d0 + offs_blk
+                h0 = tl.load(h_base + 0 * hidden + offs).to(tl.float32)
+                h1 = tl.load(h_base + 1 * hidden + offs).to(tl.float32)
+                h2 = tl.load(h_base + 2 * hidden + offs).to(tl.float32)
+                h3 = tl.load(h_base + 3 * hidden + offs).to(tl.float32)
+                tl.store(o_base + offs, ((h0 + h1 + h2 + h3) * 0.25).to(tl.bfloat16))
+            r += stride_progs
+
+    @triton.jit
+    def _mtp_stage_norm_rope_scatter(
+        kv_src,
+        kvw,
+        kvw_t0,
+        kvw_t1,
+        cos_v,
+        sin_v,
+        slot_row,
+        arena_ptr,
+        arena_scale_ptr,
+        offs,
+        pair,
+        kv_dim: tl.constexpr,
+        tail_off: tl.constexpr,
+        is_fp8_kv: tl.constexpr,
+        eps: tl.constexpr,
+    ):
+        kv = tl.load(kv_src + offs).to(tl.float32)
+        kv_rrms = tl.rsqrt(tl.sum(kv * kv) / float(kv_dim) + eps)
+        kv_n_bf16 = (kv * kv_rrms * kvw).to(tl.bfloat16)
+        x0 = (
+            (tl.load(kv_src + tail_off + pair * 2).to(tl.float32) * kv_rrms * kvw_t0)
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+        x1 = (
+            (tl.load(kv_src + tail_off + pair * 2 + 1).to(tl.float32) * kv_rrms * kvw_t1)
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+        dst = arena_ptr + slot_row * kv_dim
+        y0_bf = (x0 * cos_v - x1 * sin_v).to(tl.bfloat16)
+        y1_bf = (x0 * sin_v + x1 * cos_v).to(tl.bfloat16)
+        if is_fp8_kv:
+            kv_f = kv_n_bf16.to(tl.float32)
+            y0_f = y0_bf.to(tl.float32)
+            y1_f = y1_bf.to(tl.float32)
+            head_amax = tl.max(tl.where(offs < tail_off, tl.abs(kv_f), 0.0), axis=0)
+            tail_amax = tl.maximum(
+                tl.max(tl.abs(y0_f), axis=0),
+                tl.max(tl.abs(y1_f), axis=0),
+            )
+            sc = tl.maximum(tl.maximum(head_amax, tail_amax) * (1.0 / 448.0), 1.0e-12)
+            inv_sc = 1.0 / sc
+            tl.store(dst + offs, (kv_f * inv_sc).to(tl.float8e4nv))
+            tl.store(dst + tail_off + pair * 2, (y0_f * inv_sc).to(tl.float8e4nv))
+            tl.store(dst + tail_off + pair * 2 + 1, (y1_f * inv_sc).to(tl.float8e4nv))
+            tl.store(arena_scale_ptr + slot_row, sc)
+        else:
+            tl.store(dst + offs, kv_n_bf16)
+            tl.store(dst + tail_off + pair * 2, y0_bf)
+            tl.store(dst + tail_off + pair * 2 + 1, y1_bf)
+
+    @triton.jit
+    def _mtp3_kv_norm_rope_scatter_kernel(
+        kv3_ptr,
+        kvw0_ptr,
+        kvw1_ptr,
+        kvw2_ptr,
+        cs_ptr,
+        pos_ptr,
+        slots_ptr,
+        arena_ptr,
+        arena_scale_ptr,
+        n_rows,
+        base0,
+        base1,
+        base2,
+        stride_progs: tl.constexpr,
+        kv_dim: tl.constexpr,
+        is_fp8_kv: tl.constexpr,
+        eps: tl.constexpr,
+    ):
+        r = tl.program_id(0)
+        offs = tl.arange(0, kv_dim)
+        pair = tl.arange(0, 32)
+        tail_off: tl.constexpr = kv_dim - 64
+        row_stride: tl.constexpr = 3 * kv_dim
+        kvw0 = tl.load(kvw0_ptr + offs).to(tl.float32)
+        kvw0_t0 = tl.load(kvw0_ptr + tail_off + pair * 2).to(tl.float32)
+        kvw0_t1 = tl.load(kvw0_ptr + tail_off + pair * 2 + 1).to(tl.float32)
+        kvw1 = tl.load(kvw1_ptr + offs).to(tl.float32)
+        kvw1_t0 = tl.load(kvw1_ptr + tail_off + pair * 2).to(tl.float32)
+        kvw1_t1 = tl.load(kvw1_ptr + tail_off + pair * 2 + 1).to(tl.float32)
+        kvw2 = tl.load(kvw2_ptr + offs).to(tl.float32)
+        kvw2_t0 = tl.load(kvw2_ptr + tail_off + pair * 2).to(tl.float32)
+        kvw2_t1 = tl.load(kvw2_ptr + tail_off + pair * 2 + 1).to(tl.float32)
+        while r < n_rows:
+            row_base = kv3_ptr + r * row_stride
+            slot_rel = tl.load(slots_ptr + r).to(tl.int64)
+            p = tl.maximum(tl.load(pos_ptr + r).to(tl.int64), 0)
+            cs_base = cs_ptr + p * 64
+            cos_v = tl.load(cs_base + pair * 2).to(tl.float32)
+            sin_v = tl.load(cs_base + pair * 2 + 1).to(tl.float32)
+            _mtp_stage_norm_rope_scatter(
+                row_base,
+                kvw0,
+                kvw0_t0,
+                kvw0_t1,
+                cos_v,
+                sin_v,
+                slot_rel + base0,
+                arena_ptr,
+                arena_scale_ptr,
+                offs,
+                pair,
+                kv_dim,
+                tail_off,
+                is_fp8_kv,
+                eps,
+            )
+            _mtp_stage_norm_rope_scatter(
+                row_base + kv_dim,
+                kvw1,
+                kvw1_t0,
+                kvw1_t1,
+                cos_v,
+                sin_v,
+                slot_rel + base1,
+                arena_ptr,
+                arena_scale_ptr,
+                offs,
+                pair,
+                kv_dim,
+                tail_off,
+                is_fp8_kv,
+                eps,
+            )
+            _mtp_stage_norm_rope_scatter(
+                row_base + 2 * kv_dim,
+                kvw2,
+                kvw2_t0,
+                kvw2_t1,
+                cos_v,
+                sin_v,
+                slot_rel + base2,
+                arena_ptr,
+                arena_scale_ptr,
+                offs,
+                pair,
+                kv_dim,
+                tail_off,
+                is_fp8_kv,
+                eps,
+            )
+            r += stride_progs
+
+    @triton.jit
+    def _per_row_swa_mla_kv_gather_i32_kernel(
+        kv_i32_ptr,
+        swa_topk_ptr,
+        mla_full_ptr,
+        out_i32_ptr,
+        valid_i8_ptr,
+        n_items,
+        k_tot,
+        mla_row_stride,
+        mla_col_off,
+        layer_swa_base,
+        copy_mla: tl.constexpr,
+        write_valid: tl.constexpr,
+        rows_per_prog: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        cols = k_tot if copy_mla else 128
+        offs = tl.arange(0, 256)
+        offs32 = tl.arange(0, 32)
+        for i in tl.static_range(0, rows_per_prog):
+            idx = pid * rows_per_prog + i
+            if idx < n_items:
+                r = idx // cols
+                c = idx - r * cols
+                if copy_mla:
+                    if c < 128:
+                        rel = tl.load(swa_topk_ptr + r * 128 + c).to(tl.int64)
+                        phys = tl.where(rel >= 0, layer_swa_base + rel, 0)
+                        if write_valid:
+                            if (c & 31) == 0:
+                                v32 = tl.load(swa_topk_ptr + r * 128 + c + offs32)
+                                tl.store(
+                                    valid_i8_ptr + r * k_tot + c + offs32,
+                                    (v32 >= 0).to(tl.int8),
+                                )
+                    else:
+                        m = c - 128
+                        slot = tl.load(mla_full_ptr + r * mla_row_stride + mla_col_off + m).to(
+                            tl.int64
+                        )
+                        phys = tl.where(slot >= 0, slot, 0)
+                        if write_valid:
+                            if (c & 31) == 0:
+                                v32 = tl.load(
+                                    mla_full_ptr + r * mla_row_stride + mla_col_off + m + offs32
+                                )
+                                tl.store(
+                                    valid_i8_ptr + r * k_tot + c + offs32,
+                                    (v32 >= 0).to(tl.int8),
+                                )
+                else:
+                    rel = tl.load(swa_topk_ptr + idx).to(tl.int64)
+                    phys = tl.where(rel >= 0, layer_swa_base + rel, 0)
+                    if write_valid:
+                        if (c & 31) == 0:
+                            v32 = tl.load(swa_topk_ptr + r * 128 + c + offs32)
+                            tl.store(
+                                valid_i8_ptr + r * k_tot + c + offs32,
+                                (v32 >= 0).to(tl.int8),
+                            )
+                dst_row = r * k_tot + c
+                val = tl.load(kv_i32_ptr + phys * 256 + offs)
+                tl.store(out_i32_ptr + dst_row * 256 + offs, val)
+
+    @triton.jit
+    def _per_row_swa_mla_kv_gather_fp8_kernel(
+        kv_fp8_ptr,
+        kv_scale_ptr,
+        swa_topk_ptr,
+        mla_full_ptr,
+        out_bf16_ptr,
+        valid_i8_ptr,
+        n_items,
+        k_tot,
+        mla_row_stride,
+        mla_col_off,
+        layer_swa_base,
+        copy_mla: tl.constexpr,
+        write_valid: tl.constexpr,
+        rows_per_prog: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        cols = k_tot if copy_mla else 128
+        offs = tl.arange(0, 512)
+        offs32 = tl.arange(0, 32)
+        for i in tl.static_range(0, rows_per_prog):
+            idx = pid * rows_per_prog + i
+            if idx < n_items:
+                r = idx // cols
+                c = idx - r * cols
+                if copy_mla:
+                    if c < 128:
+                        rel = tl.load(swa_topk_ptr + r * 128 + c).to(tl.int64)
+                        phys = tl.where(rel >= 0, layer_swa_base + rel, 0)
+                        if write_valid:
+                            if (c & 31) == 0:
+                                v32 = tl.load(swa_topk_ptr + r * 128 + c + offs32)
+                                tl.store(
+                                    valid_i8_ptr + r * k_tot + c + offs32,
+                                    (v32 >= 0).to(tl.int8),
+                                )
+                    else:
+                        m = c - 128
+                        slot = tl.load(mla_full_ptr + r * mla_row_stride + mla_col_off + m).to(
+                            tl.int64
+                        )
+                        phys = tl.where(slot >= 0, slot, 0)
+                        if write_valid:
+                            if (c & 31) == 0:
+                                v32 = tl.load(
+                                    mla_full_ptr + r * mla_row_stride + mla_col_off + m + offs32
+                                )
+                                tl.store(
+                                    valid_i8_ptr + r * k_tot + c + offs32,
+                                    (v32 >= 0).to(tl.int8),
+                                )
+                else:
+                    rel = tl.load(swa_topk_ptr + idx).to(tl.int64)
+                    phys = tl.where(rel >= 0, layer_swa_base + rel, 0)
+                    if write_valid:
+                        if (c & 31) == 0:
+                            v32 = tl.load(swa_topk_ptr + r * 128 + c + offs32)
+                            tl.store(
+                                valid_i8_ptr + r * k_tot + c + offs32,
+                                (v32 >= 0).to(tl.int8),
+                            )
+                dst_row = r * k_tot + c
+                sc = tl.load(kv_scale_ptr + phys).to(tl.float32)
+                qf = tl.load(kv_fp8_ptr + phys * 512 + offs).to(tl.float32)
+                tl.store(out_bf16_ptr + dst_row * 512 + offs, (qf * sc).to(tl.bfloat16))
+
 
 def is_triton_mhc_available() -> bool:
     return _HAS_TRITON
@@ -1922,7 +2227,11 @@ def triton_attn_sink_softmax_bf16(
     n_heads = int(attn_sink.shape[0])
     n_rows = num_seqs * wh
     k_pad = 1 << (max(k_seq, 1) - 1).bit_length()
-    valid_i8 = valid_3d.contiguous().view(torch.int8)
+    valid_i8 = (
+        valid_3d
+        if (valid_3d.dtype == torch.int8 and valid_3d.is_contiguous())
+        else valid_3d.contiguous().view(torch.int8)
+    )
     sink_c = attn_sink.contiguous()
     if n_rows >= 8 and n_heads > 0 and (n_heads % 8) == 0 and k_pad <= 1024:
         tiles_per_bw = n_heads // 8
@@ -2222,4 +2531,212 @@ def triton_split_mxfp8_expanded(
     return (
         x_fp8_i8.view(torch.float8_e4m3fn),
         x_sf_i8.view(m_ex, hidden // 64, 2).view(torch.float8_e8m0fnu),
+    )
+
+
+def triton_mhc_mean4_bf16(
+    h_stream: torch.Tensor,
+    out_buf: torch.Tensor,
+    *,
+    col_offset: int = 0,
+) -> torch.Tensor:
+    """1-pass 56-AIV persistent 4-stream FP32 mean -> BF16 into `out_buf[:rows, col_offset:col_offset+hidden]`."""
+    rows = int(h_stream.shape[0])
+    if rows <= 0:
+        return out_buf
+    hc = int(h_stream.shape[1])
+    hidden = int(h_stream.shape[2])
+    if hc != 4 or hidden <= 0 or (hidden % 1024) != 0:
+        raise ValueError(
+            f"triton_mhc_mean4_bf16 requires shape [rows, 4, hidden] with hidden % 1024 == 0, "
+            f"got hc={hc}, hidden={hidden}"
+        )
+    if not h_stream.is_contiguous() or out_buf.stride(-1) != 1:
+        raise ValueError(
+            "triton_mhc_mean4_bf16 requires contiguous h_stream and unit-last-stride out_buf"
+        )
+    n_progs = min(rows, 56)
+    _mhc_mean4_bf16_kernel[(n_progs,)](
+        h_stream,
+        out_buf,
+        rows,
+        int(out_buf.stride(0)),
+        int(col_offset),
+        56,
+        hidden,
+    )
+    return out_buf
+
+
+def triton_mtp3_kv_norm_rope_scatter(
+    kv3_in: torch.Tensor,
+    kvw0: torch.Tensor,
+    kvw1: torch.Tensor,
+    kvw2: torch.Tensor,
+    cos_sin: torch.Tensor,
+    positions_i32: torch.Tensor,
+    write_slots: torch.Tensor,
+    arena: torch.Tensor,
+    *,
+    base0: int,
+    base1: int,
+    base2: int,
+    norm_eps: float = 1.0e-20,
+    arena_scale: torch.Tensor | None = None,
+) -> None:
+    """Fused 3-stage MTP KV-RMSNorm + RoPE-64 + arena scatter from `[rows, 3 * kv_dim]` `kv3_in`."""
+    rows = int(kv3_in.shape[0])
+    if rows <= 0:
+        return
+    kv_dim = int(kvw0.shape[0])
+    if (
+        kv_dim not in (128, 256, 512)
+        or int(kv3_in.shape[1]) != 3 * kv_dim
+        or not kv3_in.is_contiguous()
+    ):
+        raise ValueError(
+            f"triton_mtp3_kv_norm_rope_scatter requires contiguous [rows, 3*kv_dim] with kv_dim in "
+            f"(128, 256, 512), got shape={tuple(kv3_in.shape)}, kv_dim={kv_dim}"
+        )
+    is_fp8_kv = hasattr(torch, "float8_e4m3fn") and arena.dtype == torch.float8_e4m3fn
+    if is_fp8_kv and arena_scale is None:
+        raise ValueError("triton_mtp3_kv_norm_rope_scatter requires arena_scale when arena is FP8")
+    scale_arg = arena_scale if arena_scale is not None else cos_sin
+    n_progs = min(rows, 56)
+    _mtp3_kv_norm_rope_scatter_kernel[(n_progs,)](
+        kv3_in,
+        kvw0,
+        kvw1,
+        kvw2,
+        cos_sin,
+        positions_i32,
+        write_slots,
+        arena,
+        scale_arg,
+        rows,
+        int(base0),
+        int(base1),
+        int(base2),
+        56,
+        kv_dim,
+        is_fp8_kv,
+        float(norm_eps),
+    )
+
+
+def triton_per_row_swa_mla_kv_gather(
+    kv_arena: torch.Tensor,
+    base_swa_topk: torch.Tensor,
+    mla_topk_full: torch.Tensor | None,
+    out_buf: torch.Tensor,
+    valid_i8_buf: torch.Tensor,
+    *,
+    rows: int,
+    k_tot: int,
+    layer_swa_base: int,
+    mla_col_off: int = 128,
+    copy_mla: int = 1,
+    write_valid: int = 1,
+    kv_arena_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused per-row SWA (`128` cols) + cached-MLA (`k_tot - 128` cols) paged KV gather (`dim == 512`).
+
+    Writes 32B-aligned `valid_i8` (`[rows, 1, k_tot]`) when `write_valid != 0` and skips re-gathering
+    the `(k_tot - 128)` compressed MLA columns across the 30 non-`index_source` layers when `copy_mla == 0`.
+    """
+    if (
+        kv_arena.storage_offset() != 0
+        or out_buf.storage_offset() != 0
+        or valid_i8_buf.storage_offset() != 0
+    ):
+        raise ValueError(
+            "triton_per_row_swa_mla_kv_gather requires zero storage_offset on kv_arena, out_buf, valid_i8_buf"
+        )
+    dim = int(kv_arena.shape[-1])
+    is_fp8 = hasattr(torch, "float8_e4m3fn") and kv_arena.dtype == torch.float8_e4m3fn
+    if (
+        dim != 512
+        or out_buf.dtype != torch.bfloat16
+        or valid_i8_buf.dtype != torch.int8
+        or (not is_fp8 and kv_arena.dtype != torch.bfloat16)
+    ):
+        raise ValueError(
+            f"triton_per_row_swa_mla_kv_gather requires BF16/FP8 kv_arena, BF16 out_buf, int8 valid_i8_buf, "
+            f"dim=512; got kv={kv_arena.dtype}, out={out_buf.dtype}, valid={valid_i8_buf.dtype}, dim={dim}"
+        )
+    if is_fp8 and kv_arena_scale is None:
+        raise ValueError(
+            "triton_per_row_swa_mla_kv_gather requires kv_arena_scale when kv_arena is FP8"
+        )
+    r_cnt = int(rows)
+    k_all = int(k_tot)
+    if k_all < 128 or (k_all % 32) != 0 or int(base_swa_topk.shape[1]) != 128:
+        raise ValueError(
+            f"triton_per_row_swa_mla_kv_gather requires k_tot >= 128, k_tot % 32 == 0, swa_cols == 128; "
+            f"got k_tot={k_all}, swa_shape={tuple(base_swa_topk.shape)}"
+        )
+    c_mla = k_all - 128
+    eff_copy = bool(copy_mla != 0 and c_mla > 0 and mla_topk_full is not None)
+    if copy_mla != 0 and c_mla > 0 and mla_topk_full is None:
+        raise ValueError(
+            "triton_per_row_swa_mla_kv_gather requires mla_topk_full when copy_mla != 0 and k_tot > 128"
+        )
+    eff_write_valid = bool(write_valid != 0)
+    cols = k_all if eff_copy else 128
+    n_items = r_cnt * cols
+    if n_items > 0:
+        rpp = 1 if n_items <= 224 else (4 if n_items <= 1024 else (16 if n_items <= 8192 else 32))
+        swa_c = base_swa_topk[:r_cnt]
+        if not swa_c.is_contiguous():
+            swa_c = swa_c.contiguous()
+        if eff_copy and mla_topk_full is not None:
+            if (
+                mla_topk_full.stride(-1) != 1
+                or int(mla_topk_full.shape[1]) < int(mla_col_off) + c_mla
+            ):
+                raise ValueError(
+                    "mla_topk_full must have unit last stride and >= mla_col_off + c_mla cols"
+                )
+            mla_arg = mla_topk_full
+            mla_stride = int(mla_topk_full.stride(0))
+        else:
+            mla_arg = swa_c
+            mla_stride = 128
+        if is_fp8:
+            assert kv_arena_scale is not None
+            _per_row_swa_mla_kv_gather_fp8_kernel[((n_items + rpp - 1) // rpp,)](
+                kv_arena,
+                kv_arena_scale,
+                swa_c,
+                mla_arg,
+                out_buf,
+                valid_i8_buf,
+                n_items,
+                k_all,
+                mla_stride,
+                int(mla_col_off),
+                int(layer_swa_base),
+                eff_copy,
+                eff_write_valid,
+                rpp,
+            )
+        else:
+            _per_row_swa_mla_kv_gather_i32_kernel[((n_items + rpp - 1) // rpp,)](
+                kv_arena.view(torch.int32),
+                swa_c,
+                mla_arg,
+                out_buf.view(torch.int32),
+                valid_i8_buf,
+                n_items,
+                k_all,
+                mla_stride,
+                int(mla_col_off),
+                int(layer_swa_base),
+                eff_copy,
+                eff_write_valid,
+                rpp,
+            )
+    return (
+        out_buf[: r_cnt * k_all].view(r_cnt, k_all, dim),
+        valid_i8_buf[: r_cnt * k_all].view(r_cnt, 1, k_all),
     )

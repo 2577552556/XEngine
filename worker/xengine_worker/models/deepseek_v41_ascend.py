@@ -1051,6 +1051,7 @@ class DeepSeekV41AscendStepRunner:
         self._npugraph_in_flight: bool = False
         if self._kv_fp8_enabled and self.has_mla_compressor:
             self._warmup_fp8_sfa_kernels()
+        self._warmup_per_row_kv_gather_kernels()
         if self.ascend_cfg.enable_npugraph and not self._has_cpu_engram:
             self._capture_decode_graphs()
 
@@ -3861,6 +3862,11 @@ class DeepSeekV41AscendStepRunner:
         self._mla_gather_kv_buf = torch.empty(
             (gather_cap, self.head_dim), dtype=torch.bfloat16, device=self.device
         )
+        self._mla_per_row_valid_i8 = torch.empty(
+            (max(81920, 128 * (128 + max(self.index_topk, 640))),),
+            dtype=torch.int8,
+            device=self.device,
+        )
         _ext_mix = (
             ascend_ops.get_ascend_ops_extension() if self.ascend_cfg.enable_ascendc_ops else None
         )
@@ -4659,12 +4665,14 @@ class DeepSeekV41AscendStepRunner:
                 self.shared_full_topk_buf[:rows, 128 + eff_max_c : 128 + self.index_topk] = -1
             return None if idx.is_candidate_source else candidates_mask
 
-        q_idx_flat = self.idx_q_buf[:rows].view(rows, -1)
         if idx.wq_b_mxfp8 is not None and idx.wq_b_mxfp8_sf is not None:
-            ascend_ops.dense_mxfp8_gemm(qr, idx.wq_b_mxfp8, idx.wq_b_mxfp8_sf, out=q_idx_flat)
+            q_idx = ascend_ops.dense_mxfp8_gemm(qr, idx.wq_b_mxfp8, idx.wq_b_mxfp8_sf).view(
+                rows, self.index_local_heads, self.index_head_dim
+            )
         else:
+            q_idx_flat = self.idx_q_buf[:rows].view(rows, -1)
             ascend_ops.dense_bf16_gemm(qr, idx.wq_b_bf16.t(), out=q_idx_flat)
-        q_idx = q_idx_flat.view(rows, self.index_local_heads, self.index_head_dim)
+            q_idx = q_idx_flat.view(rows, self.index_local_heads, self.index_head_dim)
         ascend_ops.apply_rope_inplace(
             q_idx,
             self.comp_cos_sin_npu,
@@ -4729,7 +4737,7 @@ class DeepSeekV41AscendStepRunner:
                         raw_sub_u = torch.matmul(q_sub_u, k_seq[s_i].t()).view(
                             w1 - w0, self.index_local_heads, eff_max_c
                         )
-                        if use_triton_u and (w1 - w0) >= 64:
+                        if use_triton_u and (w1 - w0) >= 1:
                             triton_indexer_relu_wsum_bf16(
                                 raw_sub_u,
                                 w_idx[r0:r1].contiguous(),
@@ -4819,7 +4827,7 @@ class DeepSeekV41AscendStepRunner:
                         )
                     elif (
                         use_triton_idx
-                        and (r1 - r0) >= 64
+                        and (r1 - r0) >= 1
                         and raw_sub.dtype == torch.bfloat16
                         and raw_sub.is_contiguous()
                     ):
@@ -5406,6 +5414,7 @@ class DeepSeekV41AscendStepRunner:
                     )
         live_mixed_mla_keys: list[tuple[int, int] | None] = [None] * len(mixed_regions)
         live_mla_buf_key: tuple[str, int, int, int, int] | None = None
+        mla_topk_epoch: int = 0
         has_aux_stream = (
             self._aux_stream is not None
             and self._aux_ev_start is not None
@@ -5601,9 +5610,25 @@ class DeepSeekV41AscendStepRunner:
             ):
                 s_lo = dspark_slot_idx * self.hidden_size
                 s_hi = s_lo + self.hidden_size
-                self.dspark_aux_cat_buf[:mhc_rows, s_lo:s_hi].copy_(
-                    h_cur.float().mean(dim=1).to(torch.bfloat16)
-                )
+                if (
+                    _has_triton_mhc
+                    and self.device.type == "npu"
+                    and self.hc_mult == 4
+                    and (self.hidden_size % 1024) == 0
+                    and h_cur.dtype == torch.bfloat16
+                    and h_cur.is_contiguous()
+                ):
+                    from xengine_worker.kernels_ascend.triton_mhc import triton_mhc_mean4_bf16
+
+                    triton_mhc_mean4_bf16(
+                        h_cur,
+                        self.dspark_aux_cat_buf[:mhc_rows],
+                        col_offset=s_lo,
+                    )
+                else:
+                    self.dspark_aux_cat_buf[:mhc_rows, s_lo:s_hi].copy_(
+                        h_cur.float().mean(dim=1).to(torch.bfloat16)
+                    )
                 dspark_slot_idx += 1
 
             # --- Attention Sub-Block ---
@@ -5837,6 +5862,8 @@ class DeepSeekV41AscendStepRunner:
                     sx_in=sx_ag[:rows] if sx_ag is not None else None,
                     idx_k_seq_cache=idx_k_seq_cache,
                 )
+                if lw.indexer is not None:
+                    mla_topk_epoch += 1
 
             if not fused_qkv_done:
                 if lw.wq_kv_t_bf16 is None and lw.wq_kv_i8 is None and lw.wq_kv_mxfp8 is None:
@@ -6985,10 +7012,9 @@ class DeepSeekV41AscendStepRunner:
                 attn_o.zero_()
                 inv_rope_done = True
             elif not ran_seq_shared:
-                live_mla_buf_key = None
                 if live_mixed_mla_keys:
                     live_mixed_mla_keys[0] = None
-                if valid_swa is None or base_swa_win_slots is None:
+                if valid_swa is None or base_swa_win_slots is None or base_swa_topk is None:
                     win_p = pos_i32[:, None] - 127 + self._w_offs_128[None, :]
                     safe_wp = win_p.clamp(min=0)
                     bt_cols_fb = max(1, int(self.swa_bt_npu.shape[1]))
@@ -7025,14 +7051,75 @@ class DeepSeekV41AscendStepRunner:
                     )
                     >= ascend_ops.mix_sparse_prefill_mla_ws_bytes(self.local_heads, k_topk_layer)
                 )
+                kv_3d_pre_pr: torch.Tensor | None = None
+                valid_i8_pre_pr: torch.Tensor | None = None
                 if use_mix_sparse_swa:
+                    live_mla_buf_key = None
                     attn_topk_arg: torch.Tensor | None = (
                         self.shared_full_topk_buf[:rows, 128 : 128 + max_c_layer]
                         if max_c_layer > 0
                         else None
                     )
                     swa_base_arg: torch.Tensor | None = base_swa_topk
+                elif (
+                    _has_triton_mhc
+                    and ext_attn is None
+                    and attn_backend in ("auto", "eager_bf16")
+                    and self.device.type == "npu"
+                    and base_swa_topk is not None
+                    and self._mla_gather_kv_buf is not None
+                    and 1 <= rows <= 128
+                    and 128 <= k_topk_layer <= 768
+                    and (k_topk_layer % 32) == 0
+                    and rows * k_topk_layer
+                    <= min(
+                        int(self._mla_gather_kv_buf.shape[0]),
+                        int(self._mla_per_row_valid_i8.numel()),
+                    )
+                    and self.head_dim == 512
+                    and q.dtype == torch.bfloat16
+                    and attn_o.dtype == torch.bfloat16
+                    and attn_o.is_contiguous()
+                    and (
+                        self.kv_arena.dtype == torch.bfloat16
+                        or (self._kv_fp8_enabled and self.kv_arena_scale is not None)
+                    )
+                    and self._mla_gather_kv_buf.dtype == torch.bfloat16
+                    and self.kv_arena.storage_offset() == 0
+                    and self._mla_gather_kv_buf.storage_offset() == 0
+                    and ascend_ops._detect_soc_version().startswith("Ascend950")
+                ):
+                    from xengine_worker.kernels_ascend.triton_mhc import (
+                        triton_per_row_swa_mla_kv_gather,
+                    )
+
+                    per_row_key = (
+                        "per_row",
+                        rows,
+                        k_topk_layer,
+                        lw.kv_src_idx if max_c_layer > 0 else -1,
+                        mla_topk_epoch if max_c_layer > 0 else 0,
+                    )
+                    cache_hit = live_mla_buf_key == per_row_key
+                    kv_3d_pre_pr, valid_i8_pre_pr = triton_per_row_swa_mla_kv_gather(
+                        self.kv_arena,
+                        base_swa_topk,
+                        self.shared_full_topk_buf if max_c_layer > 0 else None,
+                        self._mla_gather_kv_buf,
+                        self._mla_per_row_valid_i8,
+                        rows=rows,
+                        k_tot=k_topk_layer,
+                        layer_swa_base=layer_swa_base,
+                        mla_col_off=128,
+                        copy_mla=1 if (max_c_layer > 0 and not cache_hit) else 0,
+                        write_valid=0 if cache_hit else 1,
+                        kv_arena_scale=self.kv_arena_scale,
+                    )
+                    live_mla_buf_key = per_row_key
+                    attn_topk_arg = None
+                    swa_base_arg = None
                 else:
+                    live_mla_buf_key = None
                     layer_swa_topk = torch.where(
                         valid_swa,
                         base_swa_win_slots + layer_swa_base,
@@ -7095,6 +7182,8 @@ class DeepSeekV41AscendStepRunner:
                     all_topk_valid=_all_topk_valid_prefill,
                     kv_arena_scale=self.kv_arena_scale,
                     max_active_blocks_hint=fp8_sfa_blks_hint,
+                    kv_3d_pre=kv_3d_pre_pr,
+                    valid_i8_pre=valid_i8_pre_pr,
                 )
                 if isinstance(res_mla, tuple):
                     inv_rope_done = res_mla[1]
@@ -7991,7 +8080,39 @@ class DeepSeekV41AscendStepRunner:
                     kv3 = self._mtp_kv3_buf[:rows]
                     ascend_ops.dense_bf16_gemm(mx, self.mtp_wkv_fused_bf16, out=kv3)
                 if kv3 is not None:
-                    for stg_i, stage in enumerate(self.mtp_layers):
+                    fused_mtp3_done = False
+                    if (
+                        ext_mtp is None
+                        and _has_triton_mhc
+                        and self.device.type == "npu"
+                        and len(self.mtp_layers) == 3
+                        and rows >= 1
+                        and self.head_dim in (128, 256, 512)
+                        and self.rope_dim == 64
+                        and kv3.dtype == torch.bfloat16
+                        and kv3.is_contiguous()
+                    ):
+                        from xengine_worker.kernels_ascend.triton_mhc import (
+                            triton_mtp3_kv_norm_rope_scatter,
+                        )
+
+                        triton_mtp3_kv_norm_rope_scatter(
+                            kv3[:rows],
+                            self.mtp_layers[0].kv_norm_weight,
+                            self.mtp_layers[1].kv_norm_weight,
+                            self.mtp_layers[2].kv_norm_weight,
+                            self.swa_cos_sin_npu,
+                            pos_i32,
+                            swa_write_base,
+                            self.kv_arena,
+                            base0=self.swa_arena_base[self.mtp_layers[0].arena_swa_layer_idx],
+                            base1=self.swa_arena_base[self.mtp_layers[1].arena_swa_layer_idx],
+                            base2=self.swa_arena_base[self.mtp_layers[2].arena_swa_layer_idx],
+                            norm_eps=self.norm_eps,
+                            arena_scale=self.kv_arena_scale,
+                        )
+                        fused_mtp3_done = True
+                    for stg_i, stage in enumerate(self.mtp_layers if not fused_mtp3_done else ()):
                         mkv = self.kv_buf[:rows]
                         mkv.copy_(kv3[:, stg_i * self.head_dim : (stg_i + 1) * self.head_dim])
                         m_base = self.swa_arena_base[stage.arena_swa_layer_idx]
@@ -8911,7 +9032,7 @@ class DeepSeekV41AscendStepRunner:
             moe_red = self.sub_red_buf[:rows]
             self.tp_comm.all_gather_bf16(rs_dp_out, output=moe_red.view(-1))
             return moe_red
-        if self._gmm_mxfp4_enabled and self.dp_size == 2 and rows >= 64:
+        if self._gmm_mxfp4_enabled and self.dp_size == 2 and self.dp_comm is not None and rows >= 1:
             moe_red = self.sub_red_buf[:rows]
             self.dp_comm.reduce_scatter_bf16(moe_local_all, output=moe_red)
             if self._aux_stream is not None and self._aux_ev_done is not None:
@@ -9275,6 +9396,61 @@ class DeepSeekV41AscendStepRunner:
                     return_softmax_lse=True,
                 )
         del q_dummy, idx_dummy
+        torch.npu.synchronize(self.device)
+        torch.npu.empty_cache()
+
+    def _warmup_per_row_kv_gather_kernels(self) -> None:
+        """Pre-warm all `(eff_copy, eff_write_valid, rpp)` specializations of `triton_per_row_swa_mla_kv_gather`.
+
+        NPUGraph startup capture only exercises `uniform_width` sequence-shared steps, so without
+        explicit startup warmup, the first ragged `1 <= rows <= 128` `eager:prefill` remainder chunk
+        in each `rpp in (1, 4, 16, 32)` bucket would incur a ~100-130 ms Triton JIT compile on live TTFT.
+        """
+        if (
+            self.device.type != "npu"
+            or self.head_dim != 512
+            or self._mla_gather_kv_buf is None
+            or self.kv_arena.storage_offset() != 0
+            or self._mla_gather_kv_buf.storage_offset() != 0
+            or not ascend_ops._detect_soc_version().startswith("Ascend950")
+        ):
+            return
+        from xengine_worker.kernels_ascend.triton_mhc import (
+            is_triton_mhc_available,
+            triton_per_row_swa_mla_kv_gather,
+        )
+
+        if not is_triton_mhc_available():
+            return
+        max_r = min(
+            96,
+            int(self._mla_gather_kv_buf.shape[0]) // 256,
+            int(self._mla_per_row_valid_i8.numel()) // 256,
+        )
+        if max_r < 1:
+            return
+        swa_dummy = torch.zeros((max_r, 128), dtype=torch.int32, device=self.device)
+        mla_dummy = torch.zeros((max_r, 256), dtype=torch.int32, device=self.device)
+        # Cover all 4 rpp buckets (1: n<=224, 4: n<=1024, 16: n<=8192, 32: n>8192) across reachable flags.
+        for r_w in (1, 4, 32, 96):
+            if r_w > max_r:
+                continue
+            for copy_mla, write_valid in ((0, 0), (0, 1), (1, 1)):
+                triton_per_row_swa_mla_kv_gather(
+                    self.kv_arena,
+                    swa_dummy[:r_w],
+                    mla_dummy[:r_w],
+                    self._mla_gather_kv_buf,
+                    self._mla_per_row_valid_i8,
+                    rows=r_w,
+                    k_tot=256,
+                    layer_swa_base=0,
+                    mla_col_off=128,
+                    copy_mla=copy_mla,
+                    write_valid=write_valid,
+                    kv_arena_scale=self.kv_arena_scale,
+                )
+        del swa_dummy, mla_dummy
         torch.npu.synchronize(self.device)
         torch.npu.empty_cache()
 
