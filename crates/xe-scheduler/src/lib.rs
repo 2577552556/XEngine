@@ -54,8 +54,8 @@ pub use xe_kv::{
     DEFAULT_BRANCH_TTL_MS, DEFAULT_LOADING_AREA_RATIO, DEFAULT_SHARED_L2_LOCAL_BUFFER_MB,
     DEFAULT_SHARED_L2_MIN_PULL_TOKENS, DEFAULT_SHARED_L2_SEGMENT_MB,
     DEFAULT_SOFT_PIN_MAX_DEPTH_TOKENS, DramTierConfig, DramTierStats, KvMedium, KvRetentionOp,
-    KvRetentionSummary, KvRetentionTable, SharedKvRetentionTable, SharedL2Config, SharedL2Stats,
-    now_unix_ms, parse_external_hash_hex,
+    KvRetentionSummary, KvRetentionTable, PrefixEvictionPolicy, PrefixEvictionStats,
+    SharedKvRetentionTable, SharedL2Config, SharedL2Stats, now_unix_ms, parse_external_hash_hex,
 };
 
 /// Select the smallest captured CUDA Graph bucket `>= active_rows`, or `0` (eager)

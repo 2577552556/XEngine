@@ -28,6 +28,7 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --enable-prefix-caching        Enable Automatic Prefix Caching (APC, default: enabled)\n\
   --no-enable-prefix-caching     Disable Automatic Prefix Caching (APC)\n\
   --apc-gdn-node-tokens N        GDN hybrid APC node granularity: 64..8192 pow2 (auto by max_model_len)\n\
+  --apc-eviction-policy MODE     APC leaf eviction policy: lru | recency-soft-pin | legacy-soft-pin (default: lru)\n\
   --kv-events-endpoint ADDR      Optional ZeroMQ PUB endpoint for BlockStored/BlockRemoved events\n\
   --kv-events-topic TOPIC        ZeroMQ topic (default: <served-model-name>/0)\n\
   --dram-kv-blocks N             Host DRAM KV blocks per GPU (default: 0 = disabled; enables Exclusive DRAM + sm_h2d)\n\
@@ -113,6 +114,7 @@ pub struct ServeArgs {
     pub tokenizer_mode: String,
     pub enable_prefix_caching: bool,
     pub apc_gdn_node_tokens: u32,
+    pub apc_eviction_policy: xe_scheduler::PrefixEvictionPolicy,
     pub kv_events_endpoint: Option<String>,
     pub kv_events_topic: Option<String>,
     pub max_waiting_requests: usize,
@@ -186,6 +188,7 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--max-prefill-chunk",
         "--page-block-tokens",
         "--apc-gdn-node-tokens",
+        "--apc-eviction-policy",
         "--kv-events-endpoint",
         "--kv-events-topic",
         "--num-kv-pages",
@@ -608,6 +611,20 @@ impl ServeArgs {
                 "--apc-gdn-node-tokens must be one of 64, 128, 256, 512, 1024, 2048, 4096, 8192 (got {apc_gdn_node_tokens})"
             ));
         }
+        let explicit_soft_pin_depth = values.contains_key("--kv-soft-pin-max-depth-tokens");
+        let apc_eviction_policy = match values.get("--apc-eviction-policy") {
+            Some(raw) => xe_scheduler::PrefixEvictionPolicy::parse_str(raw).ok_or_else(|| {
+                format!(
+                    "--apc-eviction-policy must be one of lru, recency-soft-pin, legacy-soft-pin (got '{raw}')"
+                )
+            })?,
+            None if explicit_soft_pin_depth => xe_scheduler::PrefixEvictionPolicy::RecencySoftPin,
+            // Wave 36A 8x5090 5-phase ablation: StrictLru (still honoring explicit control-plane
+            // PinRoot / BranchAcquire entries) cut P2 4x74K unhit leaf evictions by 94.5%
+            // (145 -> 8, preserving 4/4 warm active tails at 73.7K), P3 shared hot recomp by
+            // 51.1%, and P4 agent20 c=4 recomp by 60.5% (99,471 -> 39,337, Output TPS +10.2%).
+            None => xe_scheduler::PrefixEvictionPolicy::StrictLru,
+        };
         let kv_events_endpoint = values
             .get("--kv-events-endpoint")
             .map(|s| s.trim().to_owned())
@@ -1032,6 +1049,7 @@ impl ServeArgs {
             tokenizer_mode,
             enable_prefix_caching,
             apc_gdn_node_tokens,
+            apc_eviction_policy,
             kv_events_endpoint,
             kv_events_topic,
             max_waiting_requests,

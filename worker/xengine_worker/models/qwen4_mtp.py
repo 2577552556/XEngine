@@ -249,6 +249,7 @@ class Qwen4MtpDrafter:
         num_seqs: int = 1,
         qsl_gpu: torch.Tensor | None = None,
         is_decode_batch: bool = False,
+        max_kv_len: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run MTP layer and return `(mixed_2048 [rows, 2048], mtp_hyper_8192 [rows, 8192])`."""
         runner = self.runner
@@ -433,6 +434,7 @@ class Qwen4MtpDrafter:
                     n_q_local=runner.n_q_local,
                     n_kv_local=runner.n_kv_local,
                     qsa_page_group_mask_buf=runner.qsa_page_group_mask_buf[:rows],
+                    max_kv_len=max_kv_len,
                 )
             torch.matmul(attn, self.layer.w_o_proj.t(), out=proj)
             if runner.world_size > 1:
@@ -700,7 +702,8 @@ class Qwen4MtpDrafter:
         self.slots_gpu[:rows].copy_(self.slots_cpu[:rows], non_blocking=True)
         self.qsl_gpu[0] = 0
         self.qsl_gpu[1] = rows
-        self.seq_lens_gpu[0] = int(positions[-1]) + 1
+        max_kv_len = int(positions[-1]) + 1
+        self.seq_lens_gpu[0] = max_kv_len
         return self._forward_gpu(
             tokens_gpu=self.tokens_gpu[:rows],
             positions_gpu=self.positions_gpu[:rows],
@@ -708,6 +711,7 @@ class Qwen4MtpDrafter:
             target_hidden=hidden,
             seq_lens_gpu=self.seq_lens_gpu,
             rows=rows,
+            max_kv_len=max_kv_len,
         )
 
     def draft(

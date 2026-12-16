@@ -1219,6 +1219,11 @@ async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
     metrics
         .apc_recurrent_internal_reclaims
         .store(128, Ordering::Relaxed);
+    metrics.apc_evicted_unhit_leaves.store(7, Ordering::Relaxed);
+    metrics
+        .apc_evicted_reused_leaves
+        .store(19, Ordering::Relaxed);
+    metrics.apc_evicted_soft_pinned.store(3, Ordering::Relaxed);
 
     let apc_state = Arc::new(AppState {
         phase: handle.state_arc(),
@@ -1272,6 +1277,79 @@ async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
     assert!(
         prom.contains("xengine:apc_recurrent_internal_reclaims_total 128\n"),
         "{prom}"
+    );
+    assert!(
+        prom.contains("xengine:apc_evicted_unhit_leaves_total 7\n"),
+        "{prom}"
+    );
+    assert!(
+        prom.contains("xengine:apc_evicted_reused_leaves_total 19\n"),
+        "{prom}"
+    );
+    assert!(
+        prom.contains("xengine:apc_evicted_soft_pinned_total 3\n"),
+        "{prom}"
+    );
+
+    let argv = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let pol_default = ServeArgs::parse(&argv(&["--model-dir", "/tmp/m"])).expect("default lru");
+    assert_eq!(
+        pol_default.apc_eviction_policy,
+        xe_scheduler::PrefixEvictionPolicy::StrictLru
+    );
+    let pol_explicit_depth = ServeArgs::parse(&argv(&[
+        "--model-dir",
+        "/tmp/m",
+        "--kv-soft-pin-max-depth-tokens",
+        "4096",
+    ]))
+    .expect("explicit soft-pin depth selects recency-soft-pin");
+    assert_eq!(
+        pol_explicit_depth.apc_eviction_policy,
+        xe_scheduler::PrefixEvictionPolicy::RecencySoftPin
+    );
+    let pol_recency = ServeArgs::parse(&argv(&[
+        "--model-dir",
+        "/tmp/m",
+        "--apc-eviction-policy",
+        "recency-soft-pin",
+    ]))
+    .expect("recency-soft-pin");
+    assert_eq!(
+        pol_recency.apc_eviction_policy,
+        xe_scheduler::PrefixEvictionPolicy::RecencySoftPin
+    );
+    let pol_legacy = ServeArgs::parse(&argv(&[
+        "--model-dir",
+        "/tmp/m",
+        "--apc-eviction-policy",
+        "legacy-soft-pin",
+    ]))
+    .expect("legacy-soft-pin");
+    assert_eq!(
+        pol_legacy.apc_eviction_policy,
+        xe_scheduler::PrefixEvictionPolicy::LegacySoftPin
+    );
+    let pol_lru = ServeArgs::parse(&argv(&[
+        "--model-dir",
+        "/tmp/m",
+        "--apc-eviction-policy",
+        "lru",
+    ]))
+    .expect("lru");
+    assert_eq!(
+        pol_lru.apc_eviction_policy,
+        xe_scheduler::PrefixEvictionPolicy::StrictLru
+    );
+    assert!(
+        ServeArgs::parse(&argv(&[
+            "--model-dir",
+            "/tmp/m",
+            "--apc-eviction-policy",
+            "bogus"
+        ]))
+        .is_err(),
+        "unknown eviction policy must fail loudly"
     );
 
     handle.shutdown();

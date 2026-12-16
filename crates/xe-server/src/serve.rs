@@ -2988,6 +2988,7 @@ fn launch_engine(
                 }
                 engine
                     .set_prefix_soft_pin_max_depth_tokens(args.dram_tier.soft_pin_max_depth_tokens);
+                engine.set_prefix_eviction_policy(args.apc_eviction_policy);
                 if let Some(ref endpoint) = args.kv_events_endpoint {
                     let topic = args
                         .kv_events_topic

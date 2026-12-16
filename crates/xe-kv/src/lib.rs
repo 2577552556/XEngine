@@ -49,7 +49,8 @@ pub use ledger::{
 };
 pub use prefix_cache::{
     DEFAULT_SOFT_PIN_MAX_DEPTH_TOKENS, KvCacheEvent, KvCacheEventSink, KvCacheManager, KvError,
-    KvMedium, PrefillSchedule, PrefixLease, PrefixTree, PrefixVictim, RequestKvHandle,
+    KvMedium, PrefillSchedule, PrefixEvictionPolicy, PrefixEvictionStats, PrefixLease, PrefixTree,
+    PrefixVictim, RequestKvHandle,
 };
 pub use retention::{
     DEFAULT_BRANCH_TTL_MS, DEFAULT_PRIOR_RETURN_GAP_MS, KvRetentionOp, KvRetentionSummary,

@@ -3005,6 +3005,14 @@ impl ServingEngine {
         )
     }
 
+    /// Snapshot cumulative leaf eviction victim breakdown counters for APC observability.
+    pub fn apc_eviction_stats(&self) -> xe_kv::PrefixEvictionStats {
+        self.prefix_tree.as_ref().map_or(
+            xe_kv::PrefixEvictionStats::default(),
+            PrefixTree::eviction_stats,
+        )
+    }
+
     /// Snapshot `(used_checkpoints, capacity_checkpoints, internal_reclaims)` for hybrid APC.
     pub fn apc_recurrent_checkpoint_stats(&self) -> (u64, u64, u64) {
         let Some(pool) = self.recurrent_pool.as_ref() else {
@@ -3121,6 +3129,13 @@ impl ServingEngine {
     pub fn set_prefix_soft_pin_max_depth_tokens(&mut self, max_depth_tokens: usize) {
         if let Some(tree) = self.prefix_tree.as_ref() {
             tree.set_soft_pin_max_depth_tokens(max_depth_tokens);
+        }
+    }
+
+    /// Configure leaf eviction ordering policy on the active `PrefixTree`.
+    pub fn set_prefix_eviction_policy(&mut self, policy: xe_kv::PrefixEvictionPolicy) {
+        if let Some(tree) = self.prefix_tree.as_ref() {
+            tree.set_eviction_policy(policy);
         }
     }
 

@@ -229,6 +229,9 @@ pub struct OnlineMetrics {
     pub apc_recurrent_checkpoints_used: AtomicU64,
     pub apc_recurrent_checkpoints_capacity: AtomicU64,
     pub apc_recurrent_internal_reclaims: AtomicU64,
+    pub apc_evicted_unhit_leaves: AtomicU64,
+    pub apc_evicted_reused_leaves: AtomicU64,
+    pub apc_evicted_soft_pinned: AtomicU64,
     pub shared_l2_put_blocks: AtomicU64,
     pub shared_l2_pull_probes: AtomicU64,
     pub shared_l2_pull_hits_blocks: AtomicU64,
@@ -1118,6 +1121,16 @@ fn update_gauges(engine: &ServingEngine, online: &OnlineState, metrics: &OnlineM
     metrics
         .apc_recurrent_internal_reclaims
         .store(ckpt_reclaims, Ordering::Relaxed);
+    let ev_stats = engine.apc_eviction_stats();
+    metrics
+        .apc_evicted_unhit_leaves
+        .store(ev_stats.unhit_leaves, Ordering::Relaxed);
+    metrics
+        .apc_evicted_reused_leaves
+        .store(ev_stats.reused_leaves, Ordering::Relaxed);
+    metrics
+        .apc_evicted_soft_pinned
+        .store(ev_stats.soft_pinned_leaves, Ordering::Relaxed);
     if let Some(l2) = engine.shared_l2_stats() {
         metrics
             .shared_l2_put_blocks

@@ -72,6 +72,56 @@ pub enum KvCacheEvent {
 /// Non-blocking callback receiving [`KvCacheEvent`] batches outside the [`PrefixTree`] lock.
 pub type KvCacheEventSink = Arc<dyn Fn(KvCacheEvent) + Send + Sync>;
 
+/// Eviction ordering policy for unpinned leaves in [`PrefixTree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrefixEvictionPolicy {
+    /// Legacy two-tier soft-pin: protects shallow roots (`depth <= soft_pin_max_depth_tokens`),
+    /// shared branch points (`was_branch`), and any historically hit node (`hit_count > 0`).
+    LegacySoftPin,
+    /// Recency-aware soft-pin: protects shallow roots (`depth <= soft_pin_max_depth_tokens`),
+    /// while letting deep leaves (`depth > soft_pin_max_depth_tokens`) compete purely by
+    /// recency (`last_access_tick`) so stale completed sessions with `hit_count > 0` cannot
+    /// evict newly created active agent tails (`hit_count == 0`).
+    #[default]
+    RecencySoftPin,
+    /// Strict recency LRU across all untracked unpinned leaves (disables heuristic soft-pin
+    /// tiers while still honoring explicit control-plane `PinRoot` / `BranchAcquire` entries).
+    StrictLru,
+}
+
+impl PrefixEvictionPolicy {
+    /// Parse CLI flag value (`legacy-soft-pin`, `recency-soft-pin`, `lru`).
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "legacy-soft-pin" | "legacy" => Some(Self::LegacySoftPin),
+            "recency-soft-pin" | "recency" => Some(Self::RecencySoftPin),
+            "lru" | "strict-lru" => Some(Self::StrictLru),
+            _ => None,
+        }
+    }
+
+    /// Canonical CLI flag representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LegacySoftPin => "legacy-soft-pin",
+            Self::RecencySoftPin => "recency-soft-pin",
+            Self::StrictLru => "lru",
+        }
+    }
+}
+
+/// Cumulative victim breakdown counters recorded by [`PrefixTree::evict_lru_victims`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrefixEvictionStats {
+    /// Evicted leaves with `hit_count == 0` (never reused before eviction; upper-bound signal
+    /// covering both unhit active tails and one-shot requests).
+    pub unhit_leaves: u64,
+    /// Evicted leaves with `hit_count > 0` (previously reused at least once).
+    pub reused_leaves: u64,
+    /// Evicted leaves that were marked `soft_pinned == true` at eviction time.
+    pub soft_pinned_leaves: u64,
+}
+
 /// Errors produced during Automatic Prefix Cache admission or block promotion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KvError {
@@ -183,6 +233,8 @@ struct PrefixTreeInner {
     event_sink: Option<KvCacheEventSink>,
     swa_safe_lru: Option<SwaSafeLru>,
     soft_pin_max_depth_tokens: usize,
+    eviction_policy: PrefixEvictionPolicy,
+    eviction_stats: PrefixEvictionStats,
     swa_branch_replay_blocks: usize,
     requires_leaf_aux: bool,
     internal_aux_reclaims: u64,
@@ -192,11 +244,22 @@ struct PrefixTreeInner {
 impl PrefixTreeInner {
     #[inline]
     fn is_soft_pinned(&self, node: &PrefixNode) -> bool {
-        self.soft_pin_max_depth_tokens > 0
-            && (node.was_branch
-                || node.hit_count > 0
-                || node.depth_blocks.saturating_mul(self.block_tokens)
-                    <= self.soft_pin_max_depth_tokens)
+        if self.soft_pin_max_depth_tokens == 0 {
+            return false;
+        }
+        match self.eviction_policy {
+            PrefixEvictionPolicy::StrictLru => false,
+            PrefixEvictionPolicy::LegacySoftPin => {
+                node.was_branch
+                    || node.hit_count > 0
+                    || node.depth_blocks.saturating_mul(self.block_tokens)
+                        <= self.soft_pin_max_depth_tokens
+            }
+            PrefixEvictionPolicy::RecencySoftPin => {
+                node.depth_blocks.saturating_mul(self.block_tokens)
+                    <= self.soft_pin_max_depth_tokens
+            }
+        }
     }
 
     #[inline]
@@ -274,12 +337,15 @@ impl PrefixTreeInner {
                 .min_by_key(|(idx, node)| {
                     let soft_pinned = self.is_soft_pinned(node);
                     if let Some(ref rt) = retention_guard {
+                        let hash = hash_key_u64(&node.block_hash);
+                        if self.eviction_policy != PrefixEvictionPolicy::LegacySoftPin
+                            && !rt.is_pinned_root(hash)
+                            && rt.refcount(hash) == 0
+                        {
+                            return (u8::from(soft_pinned), 0i64, node.last_access_tick, *idx);
+                        }
                         let age_ms = now_ms.saturating_sub(node.last_hit_ms);
-                        let (tier, neg_belady) = rt.belady_eviction_key(
-                            hash_key_u64(&node.block_hash),
-                            soft_pinned,
-                            age_ms,
-                        );
+                        let (tier, neg_belady) = rt.belady_eviction_key(hash, soft_pinned, age_ms);
                         (tier, neg_belady, node.last_access_tick, *idx)
                     } else {
                         (u8::from(soft_pinned), 0i64, node.last_access_tick, *idx)
@@ -299,6 +365,7 @@ impl PrefixTreeInner {
                 .depth_blocks
                 .saturating_mul(self.block_tokens);
             let soft_pinned = self.is_soft_pinned(&self.nodes[victim_idx]);
+            let victim_hit_count = self.nodes[victim_idx].hit_count;
             self.nodes[parent_idx].children.remove(&key);
             let lease = self.nodes[victim_idx].lease.take();
             let aux_lease = self.nodes[victim_idx].aux_lease.take();
@@ -311,6 +378,17 @@ impl PrefixTreeInner {
             self.free_node_slots.push(victim_idx);
             self.cached_blocks = self.cached_blocks.saturating_sub(1);
             if let Some(lease) = lease {
+                if victim_hit_count == 0 {
+                    self.eviction_stats.unhit_leaves =
+                        self.eviction_stats.unhit_leaves.saturating_add(1);
+                } else {
+                    self.eviction_stats.reused_leaves =
+                        self.eviction_stats.reused_leaves.saturating_add(1);
+                }
+                if soft_pinned {
+                    self.eviction_stats.soft_pinned_leaves =
+                        self.eviction_stats.soft_pinned_leaves.saturating_add(1);
+                }
                 if emit_hashes {
                     removed_hashes.push(kv_hash::external_hash(&victim_hash));
                 }
@@ -417,6 +495,8 @@ impl PrefixTree {
                 event_sink: None,
                 swa_safe_lru: None,
                 soft_pin_max_depth_tokens: 0,
+                eviction_policy: PrefixEvictionPolicy::default(),
+                eviction_stats: PrefixEvictionStats::default(),
                 swa_branch_replay_blocks: 0,
                 requires_leaf_aux: false,
                 internal_aux_reclaims: 0,
@@ -476,6 +556,33 @@ impl PrefixTree {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.soft_pin_max_depth_tokens = max_depth_tokens;
+    }
+
+    /// Select the leaf eviction ordering policy for this prefix tree.
+    pub fn set_eviction_policy(&self, policy: PrefixEvictionPolicy) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.eviction_policy = policy;
+    }
+
+    /// Current leaf eviction ordering policy.
+    pub fn eviction_policy(&self) -> PrefixEvictionPolicy {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.eviction_policy
+    }
+
+    /// Snapshot cumulative victim breakdown counters recorded during eviction.
+    pub fn eviction_stats(&self) -> PrefixEvictionStats {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.eviction_stats
     }
 
     /// Configure SWA branch replay backoff (in `block_tokens` nodes) when a prefix match ends on
@@ -2341,5 +2448,297 @@ mod swa_safe_lru_tests {
             assert!(post_reclaim_leaf_slots.insert(slot));
         }
         assert_eq!(post_reclaim_leaf_slots.len(), 5);
+    }
+
+    #[test]
+    fn eviction_policies_differentiate_stale_hit_leaves_vs_fresh_active_tails() {
+        // Construct identical hot-cache state under LegacySoftPin, RecencySoftPin, and StrictLru:
+        //   1. Shallow root R (depth 4 <= soft_pin=4, oldest tick)
+        //   2. Stale finished deep chain S (depth 8 > 4, hit_count=1 from an old session)
+        //   3. Fresh active agent deep chain A (depth 8 > 4, hit_count=0, brand-new tick)
+        let shallow_root = [1, 2, 3, 4];
+        let stale_chain = [10, 11, 12, 13, 14, 15, 16, 17];
+        let active_chain = [20, 21, 22, 23, 24, 25, 26, 27];
+
+        let run_case = |policy: PrefixEvictionPolicy| -> (Vec<i32>, PrefixEvictionStats) {
+            let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 32);
+            let tree = PrefixTree::new(4).expect("tree");
+            tree.set_soft_pin_max_depth_tokens(4);
+            tree.set_eviction_policy(policy);
+
+            let l_r = tree
+                .extend_prefix(
+                    tree.match_prefix(&shallow_root),
+                    &shallow_root,
+                    vec![pool.allocate(1).expect("r")],
+                )
+                .expect("root");
+            drop(l_r);
+
+            let l_s = tree
+                .extend_prefix(
+                    tree.match_prefix(&stale_chain),
+                    &stale_chain,
+                    vec![pool.allocate(1).expect("s1"), pool.allocate(1).expect("s2")],
+                )
+                .expect("stale");
+            drop(l_s);
+            // Simulate old session receiving 1 reuse hit (`hit_count = 1`) before finishing.
+            let hit_s = tree.match_prefix(&stale_chain);
+            assert_eq!(hit_s.matched_nodes(), 2);
+            drop(hit_s);
+
+            // Brand-new active agent leaf (`hit_count = 0`, newest `last_access_tick`).
+            let l_a = tree
+                .extend_prefix(
+                    tree.match_prefix(&active_chain),
+                    &active_chain,
+                    vec![pool.allocate(1).expect("a1"), pool.allocate(1).expect("a2")],
+                )
+                .expect("active");
+            drop(l_a);
+
+            let victims = tree.evict_lru_victims(1);
+            assert_eq!(victims.len(), 1);
+            (victims[0].token_path.clone(), tree.eviction_stats())
+        };
+
+        // LegacySoftPin: stale hit>0 leaf stays soft-pinned, so the brand-new active leaf is mis-evicted!
+        let (v_legacy, st_legacy) = run_case(PrefixEvictionPolicy::LegacySoftPin);
+        assert_eq!(v_legacy, active_chain);
+        assert_eq!(st_legacy.unhit_leaves, 1);
+        assert_eq!(st_legacy.reused_leaves, 0);
+        assert_eq!(st_legacy.soft_pinned_leaves, 0);
+
+        // RecencySoftPin: protects shallow root R, evicts stale deep hit>0 leaf S, spares active leaf A!
+        let (v_recency, st_recency) = run_case(PrefixEvictionPolicy::RecencySoftPin);
+        assert_eq!(v_recency, stale_chain);
+        assert_eq!(st_recency.unhit_leaves, 0);
+        assert_eq!(st_recency.reused_leaves, 1);
+        assert_eq!(st_recency.soft_pinned_leaves, 0);
+
+        // StrictLru: evicts oldest leaf regardless of depth -> shallow root R is evicted first.
+        let (v_lru, st_lru) = run_case(PrefixEvictionPolicy::StrictLru);
+        assert_eq!(v_lru, shallow_root);
+        assert_eq!(st_lru.unhit_leaves, 1);
+        assert_eq!(st_lru.soft_pinned_leaves, 0);
+    }
+
+    #[test]
+    fn retention_table_attached_never_inverts_eviction_to_mru() {
+        let retention = crate::KvRetentionTable::new_shared();
+        {
+            let mut rt = retention.lock().unwrap_or_else(|p| p.into_inner());
+            for _ in 0..32 {
+                rt.observe_return_gap_ms(4_000);
+            }
+        }
+        for policy in [
+            PrefixEvictionPolicy::LegacySoftPin,
+            PrefixEvictionPolicy::RecencySoftPin,
+            PrefixEvictionPolicy::StrictLru,
+        ] {
+            let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 32);
+            let tree = PrefixTree::new(4).expect("tree");
+            tree.set_retention_table(Some(Arc::clone(&retention)));
+            tree.set_soft_pin_max_depth_tokens(4);
+            tree.set_eviction_policy(policy);
+
+            // Older deep chain (simulating finished session from 120s ago).
+            let old_chain = [100, 101, 102, 103, 104, 105, 106, 107];
+            let l_old = tree
+                .extend_prefix(
+                    tree.match_prefix(&old_chain),
+                    &old_chain,
+                    vec![pool.allocate(1).expect("o1"), pool.allocate(1).expect("o2")],
+                )
+                .expect("old");
+            drop(l_old);
+            {
+                let mut inner = tree.inner.lock().unwrap_or_else(|p| p.into_inner());
+                for node in inner.nodes.iter_mut().skip(1) {
+                    node.last_hit_ms = node.last_hit_ms.saturating_sub(120_000);
+                }
+            }
+
+            // Fresh active deep chain (just created 0ms ago).
+            let fresh_chain = [200, 201, 202, 203, 204, 205, 206, 207];
+            let l_fresh = tree
+                .extend_prefix(
+                    tree.match_prefix(&fresh_chain),
+                    &fresh_chain,
+                    vec![pool.allocate(1).expect("f1"), pool.allocate(1).expect("f2")],
+                )
+                .expect("fresh");
+            drop(l_fresh);
+
+            let victims = tree.evict_lru_victims(1);
+            assert_eq!(victims.len(), 1);
+            assert_eq!(
+                victims[0].token_path, old_chain,
+                "policy {policy:?} with KvRetentionTable must evict 120s-old leaf, never fresh active leaf"
+            );
+        }
+
+        // Verify StrictLru still honors explicit control-plane PinRoot even while ignoring
+        // heuristic soft-pin depth/hit tiers.
+        let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 32);
+        let tree = PrefixTree::new(4).expect("tree");
+        let pin_tbl = crate::KvRetentionTable::new_shared();
+        tree.set_retention_table(Some(Arc::clone(&pin_tbl)));
+        tree.set_soft_pin_max_depth_tokens(65_536);
+        tree.set_eviction_policy(PrefixEvictionPolicy::StrictLru);
+
+        let pinned_root = [301, 302, 303, 304];
+        let l_pin = tree
+            .extend_prefix(
+                tree.match_prefix(&pinned_root),
+                &pinned_root,
+                vec![pool.allocate(1).expect("p1")],
+            )
+            .expect("pin");
+        drop(l_pin);
+        let root_hash = {
+            let inner = tree.inner.lock().unwrap_or_else(|p| p.into_inner());
+            hash_key_u64(&inner.nodes[1].block_hash)
+        };
+        {
+            let mut rt = pin_tbl.lock().unwrap_or_else(|p| p.into_inner());
+            rt.apply(
+                crate::KvRetentionOp::PinRoot {
+                    block_hashes: vec![root_hash],
+                },
+                1_000,
+            );
+        }
+
+        let unpinned_leaf = [401, 402, 403, 404];
+        let l_unp = tree
+            .extend_prefix(
+                tree.match_prefix(&unpinned_leaf),
+                &unpinned_leaf,
+                vec![pool.allocate(1).expect("u1")],
+            )
+            .expect("unp");
+        drop(l_unp);
+
+        let victims = tree.evict_lru_victims(1);
+        assert_eq!(victims.len(), 1);
+        assert_eq!(
+            victims[0].token_path, unpinned_leaf,
+            "StrictLru must still protect explicit control-plane PinRoot"
+        );
+    }
+
+    #[test]
+    fn branch_acquire_outranks_heuristic_soft_pin_and_demotes_on_ttl_expiry() {
+        for policy in [
+            PrefixEvictionPolicy::LegacySoftPin,
+            PrefixEvictionPolicy::RecencySoftPin,
+            PrefixEvictionPolicy::StrictLru,
+        ] {
+            let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 32);
+            let tree = PrefixTree::new(4).expect("tree");
+            let tbl = crate::KvRetentionTable::new_shared();
+            tree.set_retention_table(Some(Arc::clone(&tbl)));
+            tree.set_soft_pin_max_depth_tokens(4);
+            tree.set_eviction_policy(policy);
+
+            // 1. Shallow heuristic soft-pinned leaf A (depth 4 <= 4, hit_count=2, R=0).
+            let soft_a = [11, 12, 13, 14];
+            let la = tree
+                .extend_prefix(
+                    tree.match_prefix(&soft_a),
+                    &soft_a,
+                    vec![pool.allocate(1).expect("a")],
+                )
+                .expect("extend a");
+            drop(la);
+            for _ in 0..2 {
+                let h = tree.match_prefix(&soft_a);
+                assert_eq!(h.matched_nodes(), 1);
+                drop(h);
+            }
+
+            // 2. Deeper explicit BranchAcquire active branch B (depth 8 > 4, R=1, TTL=10s).
+            let branch_b = [21, 22, 23, 24, 25, 26, 27, 28];
+            let lb = tree
+                .extend_prefix(
+                    tree.match_prefix(&branch_b),
+                    &branch_b,
+                    vec![pool.allocate(1).expect("b1"), pool.allocate(1).expect("b2")],
+                )
+                .expect("extend b");
+            drop(lb);
+            let b_leaf_hash = {
+                let inner = tree.inner.lock().unwrap_or_else(|p| p.into_inner());
+                let leaf_idx = inner
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .find(|(_, n)| !n.evicted && n.token_key.as_ref() == [25, 26, 27, 28])
+                    .map(|(i, _)| i)
+                    .expect("b leaf");
+                hash_key_u64(&inner.nodes[leaf_idx].block_hash)
+            };
+            let now_ms = crate::now_unix_ms();
+            {
+                let mut rt = tbl.lock().unwrap_or_else(|p| p.into_inner());
+                for _ in 0..16 {
+                    rt.observe_return_gap_ms(4_000);
+                }
+                rt.apply(
+                    crate::KvRetentionOp::BranchAcquire {
+                        branch_id: "active-agent-branch".to_owned(),
+                        block_hashes: vec![b_leaf_hash],
+                        ttl_ms: 60_000,
+                    },
+                    now_ms,
+                );
+            }
+
+            // Active BranchAcquire (tier 2) MUST outrank heuristic soft-pinned leaf A (tier 1 or 0)
+            // under ALL policies, including RecencySoftPin and LegacySoftPin!
+            let v1 = tree.evict_lru_victims(1);
+            assert_eq!(v1.len(), 1);
+            assert_eq!(
+                v1[0].token_path, soft_a,
+                "policy {policy:?}: heuristic soft-pin A must be evicted before active BranchAcquire B"
+            );
+
+            // 3. Expire BranchAcquire TTL and add a fresh unhit deep leaf C (newer tick, R=0):
+            //    once B's TTL expires, B drops to R=0 and MUST be evicted before newer fresh leaf C!
+            {
+                let mut rt = tbl.lock().unwrap_or_else(|p| p.into_inner());
+                let reaped = rt.reap_expired(now_ms.saturating_add(120_000));
+                assert_eq!(reaped, 1);
+                assert_eq!(rt.refcount(b_leaf_hash), 0);
+            }
+            {
+                let mut inner = tree.inner.lock().unwrap_or_else(|p| p.into_inner());
+                for node in inner.nodes.iter_mut().skip(1) {
+                    if !node.evicted {
+                        node.last_hit_ms = node.last_hit_ms.saturating_sub(120_000);
+                    }
+                }
+            }
+            let fresh_c = [31, 32, 33, 34, 35, 36, 37, 38];
+            let lc = tree
+                .extend_prefix(
+                    tree.match_prefix(&fresh_c),
+                    &fresh_c,
+                    vec![pool.allocate(1).expect("c1"), pool.allocate(1).expect("c2")],
+                )
+                .expect("extend c");
+            drop(lc);
+
+            let v2 = tree.evict_lru_victims(1);
+            assert_eq!(v2.len(), 1);
+            assert_eq!(
+                v2[0].token_path, branch_b,
+                "policy {policy:?}: TTL-expired branch B must demote and evict before newer fresh leaf C"
+            );
+        }
     }
 }

@@ -138,8 +138,11 @@ impl ReturnGapEstimator {
             tail_weight += w;
             tail_weighted_rem += w * rem;
         }
-        // Weak prior weight (`1.0`) prevents division by zero or wild spikes when tail_weight is tiny.
-        let prior_rem = (self.prior_gap_ms - 0.5 * tau).max(self.prior_gap_ms * 0.25);
+        // Model finite-lifetime sessions honestly: if a block has been idle for `tau` with
+        // dwindling empirical survival mass `tail_weight`, it is increasingly likely that the
+        // session has already ended, so expected wait until next reuse grows with `tau`
+        // (`prior_gap_ms + tau`) rather than shrinking toward zero (which inverted LRU into MRU).
+        let prior_rem = self.prior_gap_ms + tau;
         let est = (tail_weighted_rem + prior_rem) / (tail_weight + 1.0);
         est.max(1.0)
     }
@@ -390,25 +393,37 @@ impl KvRetentionTable {
         self.pinned_roots.contains(&hash)
     }
 
-    /// Belady $R$-weighted eviction priority key `(tier, neg_belady_ms)`:
+    /// Unified 4-tier Belady $R$-weighted eviction priority key `(tier, secondary_score)`:
     /// **smaller key = evicted FIRST**.
     ///
-    /// - `tier = 0`: `R == 0 && !soft_pinned && !pinned_root` (compacted/finished/ephemeral leaves)
-    /// - `tier = 1`: active branch (`R > 0`) or soft-pinned shared root, ranked by
-    ///   $-\frac{m(\tau)}{R_{\text{eff}}}$ so blocks with larger expected time-to-reuse per branch
-    ///   have a smaller (more negative) key and are evicted before hot/multi-branch blocks.
-    /// - `tier = 2`: explicitly pinned system/tool root (`PinRoot`).
+    /// - `tier = 0`: untracked normal leaf (`R == 0 && !soft_pinned && !pinned_root`), ranked by
+    ///   `-age_ms` (strict monotone LRU).
+    /// - `tier = 1`: untracked heuristic soft-pinned leaf (`R == 0 && soft_pinned && !pinned_root`),
+    ///   ranked by `-age_ms` (strict monotone LRU, never outranking explicit `BranchAcquire`).
+    /// - `tier = 2`: explicit active branch (`R > 0 && !pinned_root`), ranked by
+    ///   $-\frac{m(\tau)}{R_{\text{eff}}}$ in centi-milliseconds (unified Belady scale; higher $R$
+    ///   and fresher branches survive longer).
+    /// - `tier = 3`: explicitly pinned system/tool root (`PinRoot`).
     #[inline]
     pub fn belady_eviction_key(&self, hash: u64, soft_pinned: bool, age_ms: u64) -> (u8, i64) {
         let r = self.refcount(hash);
         let pinned_root = self.is_pinned_root(hash);
         let tier = if pinned_root {
+            3u8
+        } else if r > 0 {
             2u8
-        } else if r > 0 || soft_pinned {
+        } else if soft_pinned {
             1u8
         } else {
             0u8
         };
+        if r == 0 && !pinned_root {
+            // Untracked sessions (`R == 0`) have no active-branch liveness guarantee:
+            // rank monotonically by `-age_ms` (older idle block = smaller key = evicted first)
+            // so stale finished sessions never outrank freshly created active agent tails.
+            let neg_age = -(age_ms.min((i64::MAX / 2) as u64) as i64);
+            return (tier, neg_age);
+        }
         let m_tau = self.gap_estimator.expected_remaining_ms(age_ms);
         let r_eff = (r as f64) + if soft_pinned { 1.0 } else { 0.0 };
         let denom = r_eff.max(1.0);
@@ -561,5 +576,58 @@ mod tests {
         assert_eq!(tbl.reap_expired(15_000), 2);
         assert_eq!(tbl.refcount(77), 0);
         assert_eq!(tbl.refcount(88), 0);
+    }
+
+    #[test]
+    fn belady_eviction_key_never_inverts_to_mru_for_untracked_or_stale_blocks() {
+        let mut tbl = KvRetentionTable::new();
+        for _ in 0..32 {
+            tbl.observe_return_gap_ms(4_000);
+        }
+        // Untracked blocks (`R == 0`): older dead session (120s idle) MUST be evicted before
+        // a freshly created active agent tail (10ms idle) at both tier=0 and tier=1!
+        assert!(
+            tbl.belady_eviction_key(10, false, 120_000) < tbl.belady_eviction_key(20, false, 10)
+        );
+        assert!(tbl.belady_eviction_key(10, true, 120_000) < tbl.belady_eviction_key(20, true, 10));
+        // Even for tracked branches (`R == 1`), a stale branch well beyond observed return gaps
+        // must have higher expected remaining wait and be evicted before a fresh branch!
+        tbl.apply(
+            KvRetentionOp::BranchAcquire {
+                branch_id: "b_stale".to_owned(),
+                block_hashes: vec![101],
+                ttl_ms: 300_000,
+            },
+            1_000,
+        );
+        tbl.apply(
+            KvRetentionOp::BranchAcquire {
+                branch_id: "b_fresh".to_owned(),
+                block_hashes: vec![102],
+                ttl_ms: 300_000,
+            },
+            1_000,
+        );
+        assert!(
+            tbl.belady_eviction_key(101, false, 120_000) < tbl.belady_eviction_key(102, false, 10)
+        );
+        // Unified 4-tier hierarchy: untracked (0) < heuristic soft-pin (1) < BranchAcquire (2) < PinRoot (3).
+        let k_untracked = tbl.belady_eviction_key(300, false, 10);
+        let k_soft_pin = tbl.belady_eviction_key(301, true, 10);
+        let k_branch = tbl.belady_eviction_key(102, false, 10);
+        tbl.apply(
+            KvRetentionOp::PinRoot {
+                block_hashes: vec![999],
+            },
+            1_000,
+        );
+        let k_pin = tbl.belady_eviction_key(999, false, 120_000);
+        assert_eq!(k_untracked.0, 0);
+        assert_eq!(k_soft_pin.0, 1);
+        assert_eq!(k_branch.0, 2);
+        assert_eq!(k_pin.0, 3);
+        assert!(k_untracked < k_soft_pin);
+        assert!(k_soft_pin < k_branch);
+        assert!(k_branch < k_pin);
     }
 }
