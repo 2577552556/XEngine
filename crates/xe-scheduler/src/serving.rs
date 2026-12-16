@@ -1872,6 +1872,7 @@ impl ServingEngine {
             .map_err(|err| EngineError::Protocol(err.to_string()))?;
         tree.set_event_sink(self.prefix_event_sink.clone());
         tree.set_retention_table(self.retention_table.clone());
+        tree.set_requires_leaf_aux(num_recurrent_checkpoints > 0);
         self.prefix_tree = Some(tree);
         self.ledger.set_apc_enabled(true);
         self.pages_per_prefix_node = pages_per_node;
@@ -3002,6 +3003,20 @@ impl ServingEngine {
             self.prefix_cache_hits_tokens,
             self.prefix_cache_evictions_pages,
         )
+    }
+
+    /// Snapshot `(used_checkpoints, capacity_checkpoints, internal_reclaims)` for hybrid APC.
+    pub fn apc_recurrent_checkpoint_stats(&self) -> (u64, u64, u64) {
+        let Some(pool) = self.recurrent_pool.as_ref() else {
+            return (0, 0, 0);
+        };
+        let capacity = pool.capacity() as u64;
+        let used = capacity.saturating_sub(pool.available() as u64);
+        let reclaims = self
+            .prefix_tree
+            .as_ref()
+            .map_or(0, PrefixTree::internal_aux_reclaims);
+        (used, capacity, reclaims)
     }
 
     fn promote_completed_prefixes(
@@ -4980,6 +4995,9 @@ impl ServingEngine {
                     && let Some(tree) = self.prefix_tree.as_mut()
                 {
                     while recurrent_pool.available() == 0 {
+                        if tree.reclaim_internal_aux_leases(1) > 0 {
+                            continue;
+                        }
                         let victims = tree.evict_lru_victims(1);
                         if victims.is_empty() {
                             break;

@@ -424,7 +424,7 @@ class Qwen4MtpDrafter:
                     eff_qsl,
                     positions_gpu,
                     slots_gpu,
-                    qsa_scores_buf=runner.qsa_scores_buf[:rows],
+                    qsa_scores_buf=runner.qsa_scores_buf,
                     qsa_page_mask_buf=runner.qsa_page_mask_buf[:rows],
                     out=attn,
                     num_seqs=num_seqs,
@@ -658,8 +658,9 @@ class Qwen4MtpDrafter:
             runner._barrier()
             self.mtp_tail_graph = tail_g
 
+            spec_cap = int(getattr(runner, "max_spec_graph_bucket", 0) or runner.max_graph_bucket)
             batch_buckets = [
-                b for b in DECODE_GRAPH_BUCKETS if 2 <= b <= runner.max_graph_bucket
+                b for b in DECODE_GRAPH_BUCKETS if 2 <= b <= min(runner.max_graph_bucket, spec_cap)
             ]
             for b in batch_buckets:
                 self.batch_slots_gpu[:b].fill_(runner.dummy_slot)
@@ -833,15 +834,16 @@ class Qwen4MtpDrafter:
             int(self.runner.partial_acc_buf.shape[0]),
             int(self.runner.max_step_tokens),
         )
+        max_mtp_batch = max(self.mtp_batch_tail_graphs) if self.mtp_batch_tail_graphs else 0
         can_batch = (
             len(pending_batched) >= 2
-            and len(pending_batched) <= self.runner.max_graph_bucket
+            and len(pending_batched) <= max_mtp_batch
             and all(item[4] == k for item in pending_batched)
             and sum(int(item[1].shape[0]) for item in pending_batched) <= max_batch_rows
         )
         if can_batch:
             n_b = len(pending_batched)
-            bucket = select_decode_bucket(n_b, self.runner.max_graph_bucket)
+            bucket = select_decode_bucket(n_b, max_mtp_batch)
             tok_np = self.tokens_cpu.numpy()
             pos_np = self.positions_cpu.numpy()
             slot_np = self.slots_cpu.numpy()

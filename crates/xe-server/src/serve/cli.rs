@@ -768,9 +768,26 @@ impl ServeArgs {
                 }
             }
         };
+        let num_speculative_tokens: usize =
+            parse_map_number(&values, "--num-speculative-tokens", default_k)?;
+        let is_sm120_or_cuda =
+            matches!(normalized_backend.as_deref(), None | Some("cuda" | "sm120"));
         let default_max_spec_batch =
             if is_dsv41 && speculative_method == SpeculativeMethod::Dspark && !is_ascend_backend {
                 12usize
+            } else if is_qwen4
+                && speculative_method == SpeculativeMethod::Mtp
+                && is_sm120_or_cuda
+                && world_size == 8
+                && num_speculative_tokens == 3
+                && is_qwen4_nvfp4_dir(&model_dir)
+            {
+                // Wave 31 AB/BA on 8x RTX 5090 (Qwen3.8-Flash-Next NVFP4, TP8, MTP-3):
+                // cap=2 keeps verify rows (2*4=8) inside b12x direct_micro (<=8) while preserving
+                // c=1 MTP-3 latency (3.70ms) and c=32 BASE throughput (+32.5% vs uncapped MTP-3).
+                // Scoped strictly to the measured TP8 NVFP4 MTP-3 regime; pass
+                // --max-spec-batch-size 0 to uncap or set an explicit cap for other configs.
+                2usize
             } else {
                 0usize
             };
@@ -780,11 +797,7 @@ impl ServeArgs {
             && !matches!(normalized_backend.as_deref(), Some("sail" | "ppu"));
         let speculative = SpeculativeConfig {
             method: speculative_method,
-            num_speculative_tokens: parse_map_number(
-                &values,
-                "--num-speculative-tokens",
-                default_k,
-            )?,
+            num_speculative_tokens,
             prompt_lookup_max: parse_map_number(&values, "--prompt-lookup-max", 5)?,
             prompt_lookup_min: parse_map_number(&values, "--prompt-lookup-min", 2)?,
             max_spec_batch_size: parse_map_number(
@@ -1303,6 +1316,71 @@ pub(super) fn is_qwen4_exp_dir(model_dir: &Path) -> bool {
                 .map(str::to_owned)
         })
         .is_some_and(|kind| xe_tokenizer::is_qwen4_model_type(&kind))
+}
+
+pub(super) fn is_qwen4_nvfp4_dir(model_dir: &Path) -> bool {
+    let config = model_dir.join("config.json");
+    let Some(value) = std::fs::read_to_string(config)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    else {
+        return false;
+    };
+    let is_qwen4 = value
+        .get("model_type")
+        .or_else(|| value.get("text_config").and_then(|tc| tc.get("model_type")))
+        .and_then(|kind| kind.as_str())
+        .is_some_and(xe_tokenizer::is_qwen4_model_type);
+    if !is_qwen4 {
+        return false;
+    }
+    let Some(qc) = value
+        .get("quantization_config")
+        .or_else(|| {
+            value
+                .get("text_config")
+                .and_then(|tc| tc.get("quantization_config"))
+        })
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    if qc
+        .get("quant_algo")
+        .and_then(Value::as_str)
+        .is_some_and(|algo| algo.eq_ignore_ascii_case("NVFP4"))
+    {
+        return true;
+    }
+    if qc
+        .get("quantized_layers")
+        .and_then(Value::as_object)
+        .is_some_and(|layers| {
+            layers.values().any(|entry| {
+                entry
+                    .get("quant_algo")
+                    .and_then(Value::as_str)
+                    .is_some_and(|algo| algo.eq_ignore_ascii_case("NVFP4"))
+            })
+        })
+    {
+        return true;
+    }
+    qc.get("config_groups")
+        .and_then(Value::as_object)
+        .is_some_and(|groups| {
+            groups.values().any(|group| {
+                group
+                    .get("weights")
+                    .and_then(Value::as_object)
+                    .is_some_and(|w| {
+                        w.get("num_bits").and_then(Value::as_u64) == Some(4)
+                            && w.get("type")
+                                .and_then(Value::as_str)
+                                .is_some_and(|t| t.eq_ignore_ascii_case("float"))
+                    })
+            })
+        })
 }
 
 pub(super) fn is_hy4_flash_dir(model_dir: &Path) -> bool {

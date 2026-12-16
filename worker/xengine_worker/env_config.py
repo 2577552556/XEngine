@@ -178,6 +178,7 @@ class WorkerRuntimeConfig:
     # Serving / Speculative Decoding / Context / APC
     spec_method: str = "none"
     num_spec_tokens: int = 0
+    max_spec_batch_size: int = 0
     spec_high_batch_threshold: int = 0
     spec_high_batch_tokens: int = 0
     max_model_len: int = 32768
@@ -348,6 +349,11 @@ class WorkerRuntimeConfig:
             raise ValueError("XENGINE_NUM_SPEC_TOKENS must be in 1..=7")
         if spec_method == "none" and not 0 <= num_spec_tokens <= 7:
             raise ValueError("XENGINE_NUM_SPEC_TOKENS must be in 0..=7")
+        max_spec_batch_size = env_int("XENGINE_MAX_SPEC_BATCH_SIZE", 0, environ=env)
+        if max_spec_batch_size < 0:
+            raise ValueError(
+                f"XENGINE_MAX_SPEC_BATCH_SIZE must be >= 0 (got {max_spec_batch_size})"
+            )
         spec_high_batch_threshold = env_int("XENGINE_SPEC_HIGH_BATCH_THRESHOLD", 0, environ=env)
         if spec_high_batch_threshold < 0:
             raise ValueError(
@@ -484,6 +490,7 @@ class WorkerRuntimeConfig:
         return cls(
             spec_method=spec_method,
             num_spec_tokens=num_spec_tokens,
+            max_spec_batch_size=max_spec_batch_size,
             spec_high_batch_threshold=spec_high_batch_threshold,
             spec_high_batch_tokens=spec_high_batch_tokens,
             max_model_len=max_model_len,

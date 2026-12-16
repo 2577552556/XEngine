@@ -363,6 +363,116 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
     )
     .expect("dsv41 ascend explicit max_spec_batch_size ok");
     assert_eq!(dsv41_ascend_explicit.speculative.max_spec_batch_size, 16);
+
+    // SM120 / CUDA Qwen4 NVFP4 TP8 MTP-3 defaults max_spec_batch_size to 2 (keeps 2*4=8 verify
+    // rows inside b12x direct_micro), while explicit `--max-spec-batch-size 0`, non-NVFP4,
+    // non-TP8, non-MTP-3, and Ascend/SAIL stay uncapped (0).
+    let qwen4_nvfp4_dir = TempModelDir(std::env::temp_dir().join(format!(
+        "xengine_serve_qwen4_nvfp4_mtp_cap_{}",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&qwen4_nvfp4_dir.0).expect("create qwen4 nvfp4 temp dir");
+    std::fs::write(
+        qwen4_nvfp4_dir.0.join("config.json"),
+        r#"{"model_type":"qwen4_exp","quantization_config":{"quant_method":"modelopt","quant_algo":"MIXED_PRECISION","quantized_layers":{"model.language_model.layers.0.mlp.experts":{"quant_algo":"NVFP4","group_size":16}}},"text_config":{"model_type":"qwen4_exp_text","hidden_size":2560,"num_hidden_layers":48}}"#,
+    )
+    .expect("write qwen4 nvfp4 config");
+    let qwen4_nvfp4_path = qwen4_nvfp4_dir.0.to_str().expect("utf8 qwen4 nvfp4 path");
+    let qwen4_sm120_tp8_mtp3 = parse_backend(
+        &[
+            "--model-dir",
+            qwen4_nvfp4_path,
+            "--world-size",
+            "8",
+            "--speculative-method",
+            "mtp",
+        ],
+        Some("sm120"),
+    )
+    .expect("qwen4 sm120 tp8 mtp3 ok");
+    assert_eq!(qwen4_sm120_tp8_mtp3.speculative.num_speculative_tokens, 3);
+    assert_eq!(qwen4_sm120_tp8_mtp3.speculative.max_spec_batch_size, 2);
+    let qwen4_sm120_uncapped = parse_backend(
+        &[
+            "--model-dir",
+            qwen4_nvfp4_path,
+            "--world-size",
+            "8",
+            "--speculative-method",
+            "mtp",
+            "--max-spec-batch-size",
+            "0",
+        ],
+        Some("sm120"),
+    )
+    .expect("qwen4 sm120 mtp uncapped ok");
+    assert_eq!(qwen4_sm120_uncapped.speculative.max_spec_batch_size, 0);
+    let qwen4_sm120_tp4_mtp3 = parse_backend(
+        &[
+            "--model-dir",
+            qwen4_nvfp4_path,
+            "--world-size",
+            "4",
+            "--speculative-method",
+            "mtp",
+        ],
+        Some("sm120"),
+    )
+    .expect("qwen4 sm120 tp4 mtp3 ok");
+    assert_eq!(qwen4_sm120_tp4_mtp3.speculative.max_spec_batch_size, 0);
+    let qwen4_sm120_tp8_mtp2 = parse_backend(
+        &[
+            "--model-dir",
+            qwen4_nvfp4_path,
+            "--world-size",
+            "8",
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "2",
+        ],
+        Some("sm120"),
+    )
+    .expect("qwen4 sm120 tp8 mtp2 ok");
+    assert_eq!(qwen4_sm120_tp8_mtp2.speculative.max_spec_batch_size, 0);
+    let qwen4_sail_mtp = parse_backend(
+        &[
+            "--model-dir",
+            qwen4_nvfp4_path,
+            "--world-size",
+            "8",
+            "--speculative-method",
+            "mtp",
+        ],
+        Some("sail"),
+    )
+    .expect("qwen4 sail mtp ok");
+    assert_eq!(qwen4_sail_mtp.speculative.max_spec_batch_size, 0);
+
+    let qwen4_bf16_dir = TempModelDir(std::env::temp_dir().join(format!(
+        "xengine_serve_qwen4_bf16_mtp_cap_{}",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&qwen4_bf16_dir.0).expect("create qwen4 bf16 temp dir");
+    std::fs::write(
+        qwen4_bf16_dir.0.join("config.json"),
+        r#"{"model_type":"qwen4_exp","text_config":{"model_type":"qwen4_exp_text","hidden_size":2560,"num_hidden_layers":48}}"#,
+    )
+    .expect("write qwen4 bf16 config");
+    let qwen4_bf16_path = qwen4_bf16_dir.0.to_str().expect("utf8 qwen4 bf16 path");
+    let qwen4_bf16_tp8_mtp3 = parse_backend(
+        &[
+            "--model-dir",
+            qwen4_bf16_path,
+            "--world-size",
+            "8",
+            "--speculative-method",
+            "mtp",
+        ],
+        Some("sm120"),
+    )
+    .expect("qwen4 bf16 sm120 tp8 mtp3 ok");
+    assert_eq!(qwen4_bf16_tp8_mtp3.speculative.max_spec_batch_size, 0);
     assert_eq!(
         cli::resolve_runtime_backend(None, true).as_deref(),
         Some("ascend")
@@ -1100,6 +1210,15 @@ async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
     metrics.prefix_cache_queries.store(1024, Ordering::Relaxed);
     metrics.prefix_cache_hits.store(768, Ordering::Relaxed);
     metrics.prefix_cache_evictions.store(16, Ordering::Relaxed);
+    metrics
+        .apc_recurrent_checkpoints_used
+        .store(42, Ordering::Relaxed);
+    metrics
+        .apc_recurrent_checkpoints_capacity
+        .store(255, Ordering::Relaxed);
+    metrics
+        .apc_recurrent_internal_reclaims
+        .store(128, Ordering::Relaxed);
 
     let apc_state = Arc::new(AppState {
         phase: handle.state_arc(),
@@ -1140,6 +1259,18 @@ async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
     );
     assert!(
         prom.contains("xengine:prefix_cache_evictions_total 16\n"),
+        "{prom}"
+    );
+    assert!(
+        prom.contains("xengine:apc_recurrent_checkpoints_used 42\n"),
+        "{prom}"
+    );
+    assert!(
+        prom.contains("xengine:apc_recurrent_checkpoints_capacity 255\n"),
+        "{prom}"
+    );
+    assert!(
+        prom.contains("xengine:apc_recurrent_internal_reclaims_total 128\n"),
         "{prom}"
     );
 

@@ -390,3 +390,80 @@ def keyed_exponential_race_sample_numpy(
     exp_noise = -np.log(u53)
     race = np.where(p > 0.0, exp_noise / np.where(p > 0.0, p, 1.0), np.inf)
     return np.argmin(race, axis=-1).astype(np.int64) + int(vocab_offset)
+
+
+def compute_spec_scratch_pool_plan(
+    *,
+    spec_method: str,
+    max_seqs: int,
+    max_graph_bucket: int,
+    max_verify_rows: int,
+    num_spec_tokens: int,
+    max_spec_batch_size: int,
+    decode_buckets: tuple[int, ...],
+) -> tuple[int, list[int], int]:
+    """Compute `(spec_scratch_seq_capacity, verify_buckets, max_spec_graph_bucket)`.
+
+    When `max_spec_batch_size > 0` (forwarded from the scheduler's `--max-spec-batch-size` via
+    `XENGINE_MAX_SPEC_BATCH_SIZE`), sizes the speculative recurrent scratch pool strictly to
+    `min(max_seqs, max_spec_batch_size)` sequences and prunes `verify_buckets` / MTP batch-tail
+    graph capture to the smallest decode bucket covering that cap.
+    """
+    if spec_method == "none":
+        return 0, [], 0
+    if max_spec_batch_size > 0:
+        scratch_seqs = min(max_seqs, max_spec_batch_size)
+        spec_graph_cap = next(
+            (b for b in decode_buckets if b >= scratch_seqs and b <= max_graph_bucket),
+            max_graph_bucket,
+        )
+    else:
+        scratch_seqs = max_seqs
+        spec_graph_cap = max_graph_bucket
+    verify_width = max(1, num_spec_tokens) + 1
+    verify_buckets = [
+        b
+        for b in decode_buckets
+        if b <= spec_graph_cap and b * verify_width <= max_verify_rows
+    ]
+    return scratch_seqs, verify_buckets, spec_graph_cap
+
+
+def speculative_scratch_slot(
+    *,
+    num_recurrent_checkpoints: int,
+    spec_slots_per_seq: int,
+    spec_scratch_seq_capacity: int,
+    num_cached_recurrent_slots: int,
+    batch_index: int,
+    accepted: int,
+) -> int:
+    """Resolve and validate the per-sequence speculative recurrent scratch slot index.
+
+    Enforces strict per-sequence ownership (`0 <= batch_index < spec_scratch_seq_capacity`
+    and `1 <= accepted <= spec_slots_per_seq`) so an out-of-range `accepted` count can
+    never underflow into `batch_index - 1` or overflow into `batch_index + 1`.
+    """
+    if not (0 <= batch_index < spec_scratch_seq_capacity):
+        raise RuntimeError(
+            f"[Spec-Scratch-01] Invalid speculative batch_index={batch_index} "
+            f"(capacity={spec_scratch_seq_capacity}) "
+            "| scheduler/worker speculative capacity contract violated "
+            "| Fix: align --max-spec-batch-size with XENGINE_MAX_SPEC_BATCH_SIZE."
+        )
+    if not (1 <= accepted <= spec_slots_per_seq):
+        raise RuntimeError(
+            f"[Spec-Scratch-01] Invalid speculative accepted={accepted} for batch_index={batch_index} "
+            f"(expected 1..={spec_slots_per_seq}) "
+            "| per-sequence scratch slot isolation violation prevented "
+            "| Fix: verify draft length matches XENGINE_NUM_SPEC_TOKENS and skip rollback on full accept."
+        )
+    slot = num_recurrent_checkpoints + batch_index * spec_slots_per_seq + accepted - 1
+    if not (num_recurrent_checkpoints <= slot < num_cached_recurrent_slots):
+        raise RuntimeError(
+            f"[Spec-Scratch-01] Computed scratch_slot={slot} out of bounds "
+            f"[{num_recurrent_checkpoints}, {num_cached_recurrent_slots}) "
+            "| speculative scratch pool overflow prevented "
+            "| Fix: ensure cached recurrent pool covers spec_scratch_seq_capacity * spec_slots_per_seq."
+        )
+    return slot

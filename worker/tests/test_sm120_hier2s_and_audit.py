@@ -201,3 +201,203 @@ def test_dockerfile_sm120_supports_native_b12x_and_dynamic_purelib() -> None:
     assert "xe-server --help" in dockerfile
     assert 'ENTRYPOINT ["xe-server"]' in dockerfile
     assert "XENGINE_WORKER_ROOT=/opt/xengine/worker" in dockerfile
+
+
+def test_adaptive_spec_scratch_pool_plan() -> None:
+    """Wave 32: Adaptive speculative scratch pool sizes recurrent scratch slots and
+    verify/MTP CUDA Graph buckets from `XENGINE_MAX_SPEC_BATCH_SIZE` (pure CPU CI test)."""
+    from xengine_worker.spec_decode import compute_spec_scratch_pool_plan
+
+    decode_buckets = (1, 2, 4, 8, 10, 12, 16, 24, 32, 48, 64)
+
+    assert compute_spec_scratch_pool_plan(
+        spec_method="none",
+        max_seqs=64,
+        max_graph_bucket=64,
+        max_verify_rows=320,
+        num_spec_tokens=0,
+        max_spec_batch_size=0,
+        decode_buckets=decode_buckets,
+    ) == (0, [], 0)
+
+    cap0_seqs, cap0_buckets, cap0_graph = compute_spec_scratch_pool_plan(
+        spec_method="mtp",
+        max_seqs=64,
+        max_graph_bucket=64,
+        max_verify_rows=64,
+        num_spec_tokens=3,
+        max_spec_batch_size=0,
+        decode_buckets=decode_buckets,
+    )
+    assert cap0_seqs == 64
+    assert cap0_graph == 64
+    assert cap0_buckets == [1, 2, 4, 8, 10, 12, 16]
+
+    cap2_seqs, cap2_buckets, cap2_graph = compute_spec_scratch_pool_plan(
+        spec_method="mtp",
+        max_seqs=64,
+        max_graph_bucket=64,
+        max_verify_rows=320,
+        num_spec_tokens=3,
+        max_spec_batch_size=2,
+        decode_buckets=decode_buckets,
+    )
+    assert cap2_seqs == 2
+    assert cap2_graph == 2
+    assert cap2_buckets == [1, 2]
+
+    cap3_seqs, cap3_buckets, cap3_graph = compute_spec_scratch_pool_plan(
+        spec_method="mtp",
+        max_seqs=64,
+        max_graph_bucket=64,
+        max_verify_rows=320,
+        num_spec_tokens=3,
+        max_spec_batch_size=3,
+        decode_buckets=decode_buckets,
+    )
+    assert cap3_seqs == 3
+    assert cap3_graph == 4
+    assert cap3_buckets == [1, 2, 4]
+
+    cap_hi_seqs, _, _ = compute_spec_scratch_pool_plan(
+        spec_method="mtp",
+        max_seqs=16,
+        max_graph_bucket=16,
+        max_verify_rows=320,
+        num_spec_tokens=3,
+        max_spec_batch_size=64,
+        decode_buckets=decode_buckets,
+    )
+    assert cap_hi_seqs == 16
+
+
+def test_speculative_scratch_slot_per_sequence_isolation() -> None:
+    """PR #305 review: canonical `speculative_scratch_slot` must reject cross-sequence
+    underflow (`accepted=0`), cross-sequence overflow (`accepted=spec_slots_per_seq+1`),
+    negative `batch_index`, and `batch_index == capacity`."""
+    from xengine_worker.spec_decode import speculative_scratch_slot
+
+    # Valid slots for cap=2, K=3, num_recurrent_checkpoints=4 -> seq 0: [4,5,6], seq 1: [7,8,9].
+    assert (
+        speculative_scratch_slot(
+            num_recurrent_checkpoints=4,
+            spec_slots_per_seq=3,
+            spec_scratch_seq_capacity=2,
+            num_cached_recurrent_slots=10,
+            batch_index=0,
+            accepted=3,
+        )
+        == 6
+    )
+    assert (
+        speculative_scratch_slot(
+            num_recurrent_checkpoints=4,
+            spec_slots_per_seq=3,
+            spec_scratch_seq_capacity=2,
+            num_cached_recurrent_slots=10,
+            batch_index=1,
+            accepted=1,
+        )
+        == 7
+    )
+
+    for bad_bi, bad_acc in (
+        (-1, 1),  # negative batch_index
+        (2, 1),   # batch_index == capacity
+        (1, 0),   # cross-sequence underflow into seq 0 slot 2
+        (0, 4),   # cross-sequence overflow into seq 1 slot 0
+    ):
+        with pytest.raises(RuntimeError, match="Spec-Scratch-01"):
+            speculative_scratch_slot(
+                num_recurrent_checkpoints=0,
+                spec_slots_per_seq=3,
+                spec_scratch_seq_capacity=2,
+                num_cached_recurrent_slots=6,
+                batch_index=bad_bi,
+                accepted=bad_acc,
+            )
+
+
+def test_qwen4_spec_scratch_fail_closed_rollback_contract() -> None:
+    """Wave 32 + PR #305 review: linear and tree rollback must enforce per-sequence
+    isolation (`batch_index=-1`, `batch_index=capacity`, `accepted=0`, abnormal 5-row
+    input, cross-seq overflow) and validate all inputs atomically before mutating state."""
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from xengine_worker.models.qwen4_sm120 import Qwen4StepRunner
+    from xengine_worker.spec_decode import VerifiedSequence
+
+    def make_fake_runner(*, pending_tree: dict[tuple[int, int], dict[str, int]] | None = None):
+        r = SimpleNamespace(
+            _pending_tree_commits=pending_tree if pending_tree is not None else {},
+            conv_states=torch.zeros((1, 1, 4, 2, 3), dtype=torch.bfloat16),
+            ssm_states=torch.zeros((1, 1, 4, 1, 2, 2), dtype=torch.float32),
+            idx_k_tails=torch.zeros((1, 4, 3, 2), dtype=torch.bfloat16),
+            ple_tok_hist=torch.zeros((4, 2), dtype=torch.int64),
+            ple_conv_state=torch.zeros((4, 2, 9), dtype=torch.bfloat16),
+            cached_conv_states=torch.ones((1, 1, 6, 2, 3), dtype=torch.bfloat16),
+            cached_ssm_states=torch.ones((1, 1, 6, 1, 2, 2), dtype=torch.float32),
+            cached_idx_k_tails=torch.ones((1, 6, 3, 2), dtype=torch.bfloat16),
+            cached_ple_tok_hist=torch.ones((6, 2), dtype=torch.int64),
+            cached_ple_conv_state=torch.ones((6, 2, 9), dtype=torch.bfloat16),
+            num_recurrent_checkpoints=0,
+            max_seqs=3,
+            spec_slots_per_seq=3,
+            spec_scratch_seq_capacity=2,
+            num_cached_recurrent_slots=6,
+        )
+        r._speculative_scratch_slot = (
+            lambda bi, acc: Qwen4StepRunner._speculative_scratch_slot(r, bi, acc)
+        )
+        r._plan_speculative_rollbacks = (
+            lambda verified, padded_width=0: Qwen4StepRunner._plan_speculative_rollbacks(
+                r, verified, padded_width=padded_width
+            )
+        )
+        return r
+
+    # 1. Negative test cases matching PR #305 review repros (linear rollback, padded_width=0 & 4).
+    bad_cases = [
+        ("neg_batch_index", VerifiedSequence(1, -1, (0, 1, 2, 3), [10], [0]), 0),
+        ("cap_batch_index", VerifiedSequence(2, 2, (0, 1, 2, 3), [10], [0]), 4),
+        ("full_acc_cap_bi_linear", VerifiedSequence(2, 2, (0, 1, 2, 3), [1, 2, 3, 4], [0] * 4), 0),
+        ("full_acc_cap_bi_padded", VerifiedSequence(2, 2, (0, 1, 2, 3), [1, 2, 3, 4], [0] * 4), 4),
+        ("neg_req_slot", VerifiedSequence(-1, 1, (4, 5, 6, 7), [10], [0]), 0),
+        ("dummy_req_slot", VerifiedSequence(3, 1, (4, 5, 6, 7), [10], [0]), 0),
+        ("oob_req_slot", VerifiedSequence(9, 1, (4, 5, 6, 7), [10], [0]), 4),
+        ("zero_accepted_seq1", VerifiedSequence(2, 1, (4, 5, 6, 7), [], []), 0),
+        ("five_row_cross_seq0", VerifiedSequence(1, 0, (0, 1, 2, 3, 4), [1, 2, 3, 4], [0] * 4), 0),
+        ("five_row_padded", VerifiedSequence(1, 0, (0, 1, 2, 3, 4), [1, 2, 3, 4], [0] * 4), 4),
+    ]
+    for label, bad_seq, pw in bad_cases:
+        runner = make_fake_runner()
+        valid_seq0 = VerifiedSequence(1, 0, (0, 1, 2, 3), [10], [0])
+        with pytest.raises(RuntimeError, match="Spec-Scratch-01"):
+            Qwen4StepRunner._rollback_recurrent_states(
+                runner, [valid_seq0, bad_seq], padded_width=pw
+            )
+        # Atomic validation: live states for valid_seq0 must remain completely untouched (still 0).
+        assert float(runner.ssm_states.abs().sum().item()) == 0.0, f"{label}: partial mutation!"
+        assert float(runner.conv_states.abs().sum().item()) == 0.0, f"{label}: partial mutation!"
+        assert float(runner.idx_k_tails.abs().sum().item()) == 0.0, f"{label}: partial mutation!"
+
+    # 2. Tree-rollback atomic validation: bad 2nd sequence must fail BEFORE tree commit or
+    #    any state mutation runs, leaving `_pending_tree_commits` and live tensors untouched.
+    pending = {(0, 0): {"num_seqs": 2, "n_nodes": 4}}
+    tree_runner = make_fake_runner(pending_tree=pending)
+    valid_seq0 = VerifiedSequence(1, 0, (0, 1, 2, 3), [10], [0])
+    bad_seq1 = VerifiedSequence(2, 1, (4, 5, 6, 7), [], [])
+    with pytest.raises(RuntimeError, match="Spec-Scratch-01"):
+        Qwen4StepRunner._rollback_recurrent_states(tree_runner, [valid_seq0, bad_seq1])
+    assert len(tree_runner._pending_tree_commits) == 1
+    assert float(tree_runner.idx_k_tails.abs().sum().item()) == 0.0
+    assert float(tree_runner.ple_conv_state.abs().sum().item()) == 0.0
+
+    # 3. Valid rollback for seq 0 (accepted=2 -> slot 1) succeeds cleanly and reads only slot 1.
+    ok_runner = make_fake_runner()
+    ok_runner.cached_ssm_states[:, :, 1].fill_(7.0)
+    ok_runner.cached_ssm_states[:, :, 3].fill_(99.0)  # seq 1 slot 0 must not be read
+    ok_seq0 = VerifiedSequence(1, 0, (0, 1, 2, 3), [10, 11], [0, 0])
+    Qwen4StepRunner._rollback_recurrent_states(ok_runner, [ok_seq0], padded_width=4)
+    assert float(ok_runner.ssm_states[:, :, 1].mean().item()) == 7.0

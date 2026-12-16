@@ -1,0 +1,133 @@
+{
+  "schema": "zstep.sm120.wave_profile.v1",
+  "date": "2026-12-16",
+  "hardware": "8x NVIDIA GeForce RTX 5090 (32 GiB VRAM/GPU, SM120, dual-socket 4+4 non-P2P)",
+  "model": "Qwen3.8-Flash-Next-NVFP4 (qwen4_exp, 48 layers: 36 GDN + 12 QSA, 512 experts, top-10, H=2560, 124 GiB checkpoint: ~73 GiB NVFP4 base + 51 GiB FP8 MTP/PLE)",
+  "base_commit": "7a3398c",
+  "benchmark_protocol": {
+    "client": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --dataset-name random --random-input-len 512 --random-output-len 128 --ignore-eos",
+    "serve_flags": "--world-size 8 --num-kv-pages 12288 --max-model-len 16384 --max-seqs 64 --max-step-tokens 4096 --max-prefill-chunk 2048 --no-enable-prefix-caching"
+  },
+  "falsified_hypotheses": [
+    {
+      "wave": "wave30",
+      "hypothesis": "TP4x2 dual-replica (Socket-0 GPU 0..3 + Socket-1 GPU 4..7) beats TP8 throughput on 8x 32 GiB RTX 5090",
+      "outcome": "FALSIFIED_OOM",
+      "evidence": "Even with ZSTEP_QWEN4_PLE_OFFLOAD=on and BASE (no MTP), loading TP4 sharded weights (with b12x I_local=160 zero-padded to I_pad=256) consumed 30.45 GiB / 31.36 GiB per GPU before allocating ssm_states (1.29 GiB), KV cache, or CUDA Graphs. TP4x2 is infeasible on 32 GiB RTX 5090 under current NVFP4 padded layout (target 48-96 GiB GPUs such as RTX 6000D instead)."
+    },
+    {
+      "wave": "wave30",
+      "hypothesis": "Keeping PLE tables GPU-resident (ZSTEP_QWEN4_PLE_OFFLOAD=off) improves TP8 latency/throughput",
+      "outcome": "FALSIFIED_NO_GAIN_AND_MTP_OOM",
+      "evidence": "Increased per-GPU VRAM by +6.1 GiB (23.4 -> 29.5 GiB) on TP8 BASE with negligible throughput change (-2.6% to +2.5% across c=1/4/8/32; fixed-seed AB/BA confirmed c=16 PLE=auto already achieves 901.7 tok/s vs 901.9 PLE=off). Caused OOM when combined with MTP-3 (>31.36 GiB)."
+    },
+    {
+      "wave": "wave30",
+      "hypothesis": "Extending b12x direct_micro or micro MoE backend beyond M=8 avoids the M=16 cliff",
+      "outcome": "FALSIFIED_BACKEND_LIMIT",
+      "evidence": "CUDA-Graph GPU kernel measurements (E=512, topk=10, H=2560, I_pad=128): direct_micro wins M=1..8 (9.9/13.6/15.0/23.2 us vs dynamic 50.3/51.5/52.3/54.7 us) and is unsupported for M>8; at M=16, generic micro (80.4 us) is slower than dynamic (61.5 us). Current rows<=8 cutover is already optimal."
+    },
+    {
+      "wave": "wave33a",
+      "hypothesis": "Tuning hier2s AllReduce launch_blocks (2..32), threads (256/512), or 2-stage/3-stage cutover yields significant savings",
+      "outcome": "FALSIFIED_ALREADY_OPTIMAL",
+      "evidence": "18-config CUDA-Graph 8-GPU sweep (warm P0 clocks, M=1..128, H=2560) showed current b4/t512/s2(M<=4)/s3(M>=8) is within <=0.05 ms/step (96 calls) of the global optimum across every payload size (M=1: 10.91 us / 1.05 ms, M=32: 38.01 us / 3.65 ms, M=128: 103.22 us / 9.91 ms)."
+    }
+  ],
+  "wave30_operator_microbenchmarks_cuda_graph": {
+    "b12x_nvfp4_moe_48_layers_ms": {
+      "M1_direct_micro": 0.47,
+      "M2_direct_micro": 0.65,
+      "M4_direct_micro": 0.72,
+      "M8_direct_micro": 1.12,
+      "M12_dynamic": 2.73,
+      "M16_dynamic": 2.95,
+      "M16_micro": 3.86,
+      "M24_dynamic": 4.60,
+      "M32_dynamic": 6.11,
+      "M64_dynamic": 8.55,
+      "M128_dynamic": 10.31
+    },
+    "tp8_hier2s_allreduce_96_calls_ms": {
+      "M1": 1.05,
+      "M2": 1.15,
+      "M4": 1.40,
+      "M8": 1.74,
+      "M16": 2.38,
+      "M32": 3.65,
+      "M64": 6.04,
+      "M128": 9.91
+    },
+    "tp4_intrasocket_allreduce_96_calls_ms_reference": {
+      "M1": 0.73,
+      "M4": 0.92,
+      "M8": 1.23,
+      "M16": 1.91,
+      "M32": 2.93,
+      "M64": 4.75,
+      "M128": 8.69
+    }
+  },
+  "wave31_adaptive_mtp_abba_seed42": {
+    "output_tps": {
+      "base_A":      {"c1": 172.38, "c4": 428.00, "c8": 648.07, "c16": 901.68, "c32": 1279.67},
+      "mtp3_static": {"c1": 215.55, "c4": 397.46, "c8": 533.75, "c16": 766.30, "c32":  973.35},
+      "mtp3_cap1":   {"c1": 202.37, "c4": 421.90, "c8": 618.50, "c16": 903.95, "c32": 1210.83},
+      "mtp3_cap2":   {"c1": 214.19, "c4": 414.68, "c8": 622.06, "c16": 869.94, "c32": 1289.89},
+      "mtp3_cap4":   {"c1": 209.74, "c4": 383.92, "c8": 619.76, "c16": 845.13, "c32": 1213.33},
+      "base_B":      {"c1": 171.58, "c4": 425.52, "c8": 650.57, "c16": 850.74, "c32": 1275.43}
+    },
+    "mean_tpot_ms": {
+      "base_A":      {"c1": 4.91, "c4": 6.85, "c8":  7.80, "c16": 12.24, "c32": 17.50},
+      "mtp3_static": {"c1": 3.72, "c4": 7.94, "c8": 11.35, "c16": 15.63, "c32": 25.95},
+      "mtp3_cap1":   {"c1": 4.01, "c4": 7.03, "c8":  7.86, "c16": 12.24, "c32": 18.05},
+      "mtp3_cap2":   {"c1": 3.70, "c4": 7.38, "c8":  7.82, "c16": 12.59, "c32": 18.08},
+      "mtp3_cap4":   {"c1": 3.84, "c4": 8.42, "c8":  7.88, "c16": 12.63, "c32": 19.66},
+      "base_B":      {"c1": 4.96, "c4": 6.88, "c8":  7.78, "c16": 12.56, "c32": 17.95}
+    },
+    "mean_ttft_ms": {
+      "base_A":      {"c1": 118.4, "c4": 323.5, "c8": 586.8, "c16": 710.3, "c32":  960.9},
+      "mtp3_static": {"c1": 121.2, "c4": 238.2, "c8": 355.4, "c16": 563.7, "c32":  729.0},
+      "mtp3_cap1":   {"c1": 122.2, "c4": 316.6, "c8": 653.8, "c16": 704.8, "c32": 1073.7},
+      "mtp3_cap2":   {"c1": 126.6, "c4": 291.9, "c8": 650.4, "c16": 745.7, "c32":  864.7},
+      "mtp3_cap4":   {"c1": 121.9, "c4": 205.1, "c8": 648.2, "c16": 813.0, "c32":  857.7},
+      "base_B":      {"c1": 115.9, "c4": 326.3, "c8": 583.7, "c16": 806.0, "c32":  916.4}
+    },
+    "mean_acceptance_length": {
+      "mtp3_static": 2.352,
+      "mtp3_cap1": 2.167,
+      "mtp3_cap2": 2.349,
+      "mtp3_cap4": 2.278
+    },
+    "pre_wave32_vram_mib_per_gpu": {
+      "base": 23240,
+      "mtp1": 25576,
+      "mtp2": 26480,
+      "mtp3": 27382
+    },
+    "wave32_theoretical_scratch_vram_per_gpu": {
+      "slot_breakdown_mib": {
+        "cached_ssm_states": 13.5,
+        "cached_conv_states": 0.264,
+        "cached_ple_conv_state": 0.176,
+        "cached_idx_k_tails": 0.009,
+        "total_per_slot_mib": 13.948
+      },
+      "per_spec_depth_at_max_seqs_64_mib": 892.7,
+      "measured_delta_mtp1_to_mtp2_mib": 904,
+      "measured_delta_mtp2_to_mtp3_mib": 902,
+      "slots_removed_max_seqs_64_cap_2_k_3": 186,
+      "theoretical_scratch_savings_gib_per_gpu": 2.534,
+      "theoretical_scratch_savings_gib_total_8gpu": 20.27,
+      "note": "Excludes additional CUDA Graph pool savings from pruning verify_buckets [1,2,4,8,10,12,16] -> [1,2] and mtp_batch_tail_graphs -> [2]; live 8-GPU VRAM delta to be recorded in next maintenance window."
+    },
+    "ttft_tradeoff_vs_mtp3_static_pct": {
+      "c4": "+22.5% (238.2 -> 291.9 ms)",
+      "c8": "+83.0% (355.4 -> 650.4 ms)",
+      "c16": "+32.3% (563.7 -> 745.7 ms)",
+      "c32": "+18.6% (729.0 -> 864.7 ms)",
+      "note": "Bypassing speculation above cap=2 substantially improves Output TPS (+13.5% to +32.5% at c=8..32) at the cost of higher TTFT vs static MTP-3 (similar to BASE TTFT). Single-seed AB/BA summary lacks multi-seed confidence intervals; treat as a workload-dependent policy candidate rather than a universal optimum."
+    },
+    "conclusion": "On 8x RTX 5090 (Qwen3.8-Flash-Next NVFP4, TP8, MTP-3, seed=42 AB/BA), max_spec_batch_size=2 keeps verify rows (2*4=8) strictly inside b12x direct_micro, delivering c=1 214.19 tok/s (TPOT 3.70 ms, matching static MTP-3) and c=32 1289.89 tok/s (+32.5% vs static MTP-3, matching BASE) with a documented TTFT tradeoff (+18.6% to +83.0% vs static MTP-3). Pairing cap=2 with Wave 32 Adaptive Speculative Scratch Pool eliminates 186 unused 13.948 MiB scratch slots (~2.534 GiB/GPU theoretical scratch savings, plus graph pool reduction)."
+  }
+}

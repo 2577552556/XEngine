@@ -99,7 +99,13 @@ from xengine_worker.shm_bridge import (
     StepPlanView,
     select_decode_bucket,
 )
-from xengine_worker.spec_decode import VerifiedSequence, seq_results, verify_batch
+from xengine_worker.spec_decode import (
+    VerifiedSequence,
+    compute_spec_scratch_pool_plan,
+    seq_results,
+    speculative_scratch_slot,
+    verify_batch,
+)
 
 
 def _advise_hugepage(tensor: torch.Tensor) -> None:
@@ -1194,8 +1200,30 @@ class Qwen4StepRunner:
 
         self.num_recurrent_checkpoints: int = self.runtime_config.num_recurrent_checkpoints
         self.spec_slots_per_seq: int = max(1, self.num_spec_tokens)
+        mt = self.max_step_tokens
+        ms = total_slots
+        sc = (
+            ms
+            if self.spec_method == "none"
+            else max(ms, min(mt, self.max_seqs * (self.num_spec_tokens + 1)))
+        )
+        self.max_graph_bucket: int = min(self.max_seqs, 128)
+        max_verify_rows = min(320, self.max_step_tokens, sc)
+        (
+            self.spec_scratch_seq_capacity,
+            self.verify_buckets,
+            self.max_spec_graph_bucket,
+        ) = compute_spec_scratch_pool_plan(
+            spec_method=self.spec_method,
+            max_seqs=self.max_seqs,
+            max_graph_bucket=self.max_graph_bucket,
+            max_verify_rows=max_verify_rows,
+            num_spec_tokens=self.num_spec_tokens,
+            max_spec_batch_size=self.runtime_config.max_spec_batch_size,
+            decode_buckets=DECODE_GRAPH_BUCKETS,
+        )
         self.num_cached_recurrent_slots: int = self.num_recurrent_checkpoints + (
-            self.max_seqs * self.spec_slots_per_seq if self.spec_method != "none" else 0
+            self.spec_scratch_seq_capacity * self.spec_slots_per_seq
         )
         n_ckpt = self.num_cached_recurrent_slots
         self.cached_conv_states: torch.Tensor | None = (
@@ -1247,13 +1275,6 @@ class Qwen4StepRunner:
             (n_qsa, self.num_kv_pages + 1, 4, 128), dtype=torch.bfloat16, device=self.device
         )
 
-        mt = self.max_step_tokens
-        ms = total_slots
-        sc = (
-            ms
-            if self.spec_method == "none"
-            else max(ms, min(mt, self.max_seqs * (self.num_spec_tokens + 1)))
-        )
         max_tiles = (
             max_moe_tiles_for_rows_512(mt, top_k=self.top_k)
             if self.num_experts == 512
@@ -1290,7 +1311,6 @@ class Qwen4StepRunner:
             else None
         )
 
-        self.max_graph_bucket: int = min(self.max_seqs, 128)
         db = self.max_graph_bucket
         self._dec_mode_offset: int = 4 * db
         self._dec_pt_offset: int = 4 * db + 4
@@ -1460,8 +1480,14 @@ class Qwen4StepRunner:
         self._gdn_prefill_ws: dict[str, torch.Tensor] = {}
         self._pending_tree_commits: dict[tuple[int, int], dict[str, Any]] = {}
 
-        # QSA scratch
+        # QSA scratch: micro-tile prefill scoring in 256-row chunks (keeping >= `sc` rows for
+        # single-launch decode/verify graphs) instead of allocating full `(mt, max_blocks)` FP32.
+        from xengine_worker.kernels_sm120.qsa_grid import compute_qsa_score_workspace_rows
+
         max_blocks_per_seq = max(1, self.max_pages_per_seq * 4)
+        self.qsa_score_rows: int = compute_qsa_score_workspace_rows(
+            mt, max(sc, self.max_graph_bucket)
+        )
         self.qkv_idx_buf: torch.Tensor = torch.empty(
             (mt, self.qkv_idx_cols), dtype=torch.bfloat16, device=self.device
         )
@@ -1478,7 +1504,7 @@ class Qwen4StepRunner:
             (mt, self.q_attn_cols), dtype=torch.bfloat16, device=self.device
         )
         self.qsa_scores_buf: torch.Tensor = torch.empty(
-            (mt, max_blocks_per_seq), dtype=torch.float32, device=self.device
+            (self.qsa_score_rows, max_blocks_per_seq), dtype=torch.float32, device=self.device
         )
         self.qsa_page_mask_buf: torch.Tensor = torch.zeros(
             (mt, self.max_pages_per_seq), dtype=torch.uint8, device=self.device
@@ -1719,16 +1745,6 @@ class Qwen4StepRunner:
         ]
         self._verify_compact_idx_gpu: torch.Tensor = torch.zeros(
             mt, dtype=torch.int64, device=self.device
-        )
-        max_verify_rows = min(320, self.max_step_tokens, sc)
-        self.verify_buckets: list[int] = (
-            [
-                b
-                for b in DECODE_GRAPH_BUCKETS
-                if b <= self.max_graph_bucket and b * verify_width <= max_verify_rows
-            ]
-            if self.spec_method != "none"
-            else []
         )
         if self.spec_method == "mtp":
             from xengine_worker.models.qwen4_mtp import Qwen4MtpDrafter
@@ -3013,7 +3029,7 @@ class Qwen4StepRunner:
                         qsl,
                         self.positions_gpu[:total_tokens],
                         self.req_slot_ids_gpu[:total_tokens],
-                        qsa_scores_buf=self.qsa_scores_buf[:total_tokens],
+                        qsa_scores_buf=self.qsa_scores_buf,
                         qsa_page_mask_buf=self.qsa_page_mask_buf[:total_tokens],
                         out=attn_out,
                         num_seqs=num_seqs,
@@ -3768,16 +3784,29 @@ class Qwen4StepRunner:
                     and self._restore_slot_ids_np is not None
                     and self._save_slot_ids_np is not None
                 ):
+                    if num_seqs > self.spec_scratch_seq_capacity:
+                        raise RuntimeError(
+                            f"[Spec-Scratch-01] Speculative verify batch num_seqs={num_seqs} "
+                            f"exceeds spec_scratch_seq_capacity={self.spec_scratch_seq_capacity} "
+                            f"(XENGINE_MAX_SPEC_BATCH_SIZE={self.runtime_config.max_spec_batch_size}) "
+                            "| scheduler/worker speculative capacity contract violated "
+                            "| Fix: align --max-spec-batch-size with XENGINE_MAX_SPEC_BATCH_SIZE."
+                        )
+                    if width > self.spec_slots_per_seq + 1:
+                        raise RuntimeError(
+                            f"[Spec-Scratch-01] Speculative verify width={width} exceeds "
+                            f"spec_slots_per_seq+1={self.spec_slots_per_seq + 1} "
+                            "| per-sequence scratch pool overflow prevented "
+                            "| Fix: align verify width with XENGINE_NUM_SPEC_TOKENS."
+                        )
                     self._restore_slot_ids_np[parity][:v_bucket].fill(-1)
                     save_dest = self._save_slot_ids_np[parity][:rows]
                     save_dest.fill(-1)
                     for seq_idx in range(num_seqs):
                         begin = seq_idx * width
                         for rel in range(width - 1):
-                            save_dest[begin + rel] = (
-                                self.num_recurrent_checkpoints
-                                + seq_idx * self.spec_slots_per_seq
-                                + rel
+                            save_dest[begin + rel] = self._speculative_scratch_slot(
+                                seq_idx, rel + 1
                             )
                     self.restore_slot_ids_gpu[:v_bucket].copy_(
                         self.restore_slot_ids_cpu[parity, :v_bucket], non_blocking=True
@@ -3899,17 +3928,31 @@ class Qwen4StepRunner:
                 ):
                     save_dest = self._save_slot_ids_np[parity][:total_tokens]
                     if is_spec_verify:
+                        if num_seqs > self.spec_scratch_seq_capacity:
+                            raise RuntimeError(
+                                f"[Spec-Scratch-01] Speculative verify batch num_seqs={num_seqs} "
+                                f"exceeds spec_scratch_seq_capacity={self.spec_scratch_seq_capacity} "
+                                f"(XENGINE_MAX_SPEC_BATCH_SIZE={self.runtime_config.max_spec_batch_size}) "
+                                "| scheduler/worker speculative capacity contract violated "
+                                "| Fix: align --max-spec-batch-size with XENGINE_MAX_SPEC_BATCH_SIZE."
+                            )
+                        for seq_idx in range(num_seqs):
+                            seq_rows = int(q_start_np[seq_idx + 1]) - int(q_start_np[seq_idx])
+                            if not (1 <= seq_rows <= self.spec_slots_per_seq + 1):
+                                raise RuntimeError(
+                                    f"[Spec-Scratch-01] Eager verify seq_idx={seq_idx} has "
+                                    f"rows={seq_rows} outside 1..={self.spec_slots_per_seq + 1} "
+                                    "| per-sequence scratch slot isolation violation prevented "
+                                    "| Fix: ensure draft rows match XENGINE_NUM_SPEC_TOKENS."
+                                )
                         save_dest.fill(-1)
                         self._restore_slot_ids_np[parity][:num_seqs].fill(-1)
                         for seq_idx in range(num_seqs):
                             begin = int(q_start_np[seq_idx])
                             end = int(q_start_np[seq_idx + 1])
                             for row in range(begin, end - 1):
-                                save_dest[row] = (
-                                    self.num_recurrent_checkpoints
-                                    + seq_idx * self.spec_slots_per_seq
-                                    + row
-                                    - begin
+                                save_dest[row] = self._speculative_scratch_slot(
+                                    seq_idx, row - begin + 1
                                 )
                         has_any_save = True
                     elif self.num_recurrent_checkpoints > 0:
@@ -4015,10 +4058,75 @@ class Qwen4StepRunner:
             restored_seq_indices=restored_seq_indices,
         )
 
+    def _speculative_scratch_slot(self, batch_index: int, accepted: int) -> int:
+        return speculative_scratch_slot(
+            num_recurrent_checkpoints=self.num_recurrent_checkpoints,
+            spec_slots_per_seq=self.spec_slots_per_seq,
+            spec_scratch_seq_capacity=self.spec_scratch_seq_capacity,
+            num_cached_recurrent_slots=self.num_cached_recurrent_slots,
+            batch_index=batch_index,
+            accepted=accepted,
+        )
+
+    def _plan_speculative_rollbacks(
+        self, verified: list[VerifiedSequence], *, padded_width: int = 0
+    ) -> list[tuple[VerifiedSequence, int]]:
+        """Validate all verified sequences atomically and resolve `(seq, scratch_slot)` pairs."""
+        if padded_width > 0 and padded_width > self.spec_slots_per_seq + 1:
+            raise RuntimeError(
+                f"[Spec-Scratch-01] Invalid padded_width={padded_width} "
+                f"(max={self.spec_slots_per_seq + 1}) "
+                "| per-sequence scratch pool overflow prevented "
+                "| Fix: align verify padded width with XENGINE_NUM_SPEC_TOKENS."
+            )
+        plan: list[tuple[VerifiedSequence, int]] = []
+        for sequence in verified:
+            if not (0 <= sequence.req_slot < self.max_seqs):
+                raise RuntimeError(
+                    f"[Spec-Scratch-01] Invalid rollback target req_slot={sequence.req_slot} "
+                    f"(expected 0..<{self.max_seqs}) "
+                    "| live recurrent slot corruption prevented "
+                    "| Fix: ensure verified sequence req_slot is a valid live slot (< max_seqs)."
+                )
+            if not (0 <= sequence.batch_index < self.spec_scratch_seq_capacity):
+                raise RuntimeError(
+                    f"[Spec-Scratch-01] Invalid speculative batch_index={sequence.batch_index} "
+                    f"(capacity={self.spec_scratch_seq_capacity}) "
+                    "| scheduler/worker speculative capacity contract violated "
+                    "| Fix: align --max-spec-batch-size with XENGINE_MAX_SPEC_BATCH_SIZE."
+                )
+            num_rows = len(sequence.rows)
+            num_drafts = num_rows - 1
+            num_accepted = len(sequence.accepted_tokens)
+            if not (1 <= num_rows <= self.spec_slots_per_seq + 1):
+                raise RuntimeError(
+                    f"[Spec-Scratch-01] Verified seq batch_index={sequence.batch_index} has "
+                    f"rows={num_rows} outside 1..={self.spec_slots_per_seq + 1} "
+                    "| per-sequence scratch slot isolation violation prevented "
+                    "| Fix: ensure draft length matches XENGINE_NUM_SPEC_TOKENS."
+                )
+            if not (1 <= num_accepted <= num_rows):
+                raise RuntimeError(
+                    f"[Spec-Scratch-01] Verified seq batch_index={sequence.batch_index} has "
+                    f"accepted={num_accepted} outside 1..={num_rows} "
+                    "| per-sequence scratch slot underflow/overflow prevented "
+                    "| Fix: every verified sequence must accept 1..=len(rows) tokens."
+                )
+            if padded_width > 0:
+                if num_accepted == padded_width:
+                    continue
+            elif num_drafts == 0 or num_accepted == num_rows:
+                continue
+            slot = self._speculative_scratch_slot(sequence.batch_index, num_accepted)
+            plan.append((sequence, slot))
+        return plan
+
     def _rollback_recurrent_states(
         self, verified: list[VerifiedSequence], *, padded_width: int = 0
     ) -> None:
         if self._pending_tree_commits:
+            # Validate all rollback slots atomically BEFORE mutating any GDN/PLE/QSA state.
+            rollback_plan = self._plan_speculative_rollbacks(verified, padded_width=0)
             first_batch = next(iter(self._pending_tree_commits.values()))
             num_seqs = int(first_batch["num_seqs"])
             n_nodes = int(first_batch["n_nodes"])
@@ -4026,6 +4134,13 @@ class Qwen4StepRunner:
             commit_lengths = np.zeros((num_seqs,), dtype=np.int32)
             for sequence in verified:
                 bi = sequence.batch_index
+                if not (0 <= bi < self.spec_scratch_seq_capacity):
+                    raise RuntimeError(
+                        f"[Spec-Scratch-01] Tree commit batch_index={bi} out of range "
+                        f"(capacity={self.spec_scratch_seq_capacity}) "
+                        "| scheduler/worker speculative capacity contract violated "
+                        "| Fix: align --max-spec-batch-size with XENGINE_MAX_SPEC_BATCH_SIZE."
+                    )
                 if 0 <= bi < num_seqs:
                     n_acc = min(len(sequence.accepted_tokens), n_nodes)
                     commit_lengths[bi] = n_acc
@@ -4040,17 +4155,7 @@ class Qwen4StepRunner:
                     commit_lengths=commit_lengths,
                 )
             self._pending_tree_commits.clear()
-            for sequence in verified:
-                num_drafts = len(sequence.rows) - 1
-                num_accepted = len(sequence.accepted_tokens)
-                if num_drafts <= 0 or num_accepted > num_drafts:
-                    continue
-                scratch_slot = (
-                    self.num_recurrent_checkpoints
-                    + sequence.batch_index * self.spec_slots_per_seq
-                    + num_accepted
-                    - 1
-                )
+            for sequence, scratch_slot in rollback_plan:
                 if self.cached_idx_k_tails is not None:
                     self.idx_k_tails[:, sequence.req_slot].copy_(
                         self.cached_idx_k_tails[:, scratch_slot]
@@ -4070,20 +4175,9 @@ class Qwen4StepRunner:
             or self.cached_idx_k_tails is None
         ):
             raise RuntimeError("speculative verification requires recurrent scratch states")
-        for sequence in verified:
-            num_drafts = len(sequence.rows) - 1
-            num_accepted = len(sequence.accepted_tokens)
-            if padded_width > 0:
-                if num_accepted <= 0 or num_accepted >= padded_width:
-                    continue
-            elif num_drafts <= 0 or num_accepted > num_drafts:
-                continue
-            scratch_slot = (
-                self.num_recurrent_checkpoints
-                + sequence.batch_index * self.spec_slots_per_seq
-                + num_accepted
-                - 1
-            )
+        # Validate all sequences atomically BEFORE mutating any live recurrent state.
+        rollback_plan = self._plan_speculative_rollbacks(verified, padded_width=padded_width)
+        for sequence, scratch_slot in rollback_plan:
             self.conv_states[:, :, sequence.req_slot].copy_(
                 self.cached_conv_states[:, :, scratch_slot]
             )

@@ -143,6 +143,29 @@ pub(super) fn render_metrics(state: &AppState) -> String {
             metrics.prefix_cache_hits.load(Ordering::Relaxed),
             metrics.prefix_cache_evictions.load(Ordering::Relaxed),
         );
+        let ckpt_cap = metrics
+            .apc_recurrent_checkpoints_capacity
+            .load(Ordering::Relaxed);
+        if ckpt_cap > 0 {
+            let ckpt_used = metrics
+                .apc_recurrent_checkpoints_used
+                .load(Ordering::Relaxed);
+            let ckpt_reclaims = metrics
+                .apc_recurrent_internal_reclaims
+                .load(Ordering::Relaxed);
+            out.push_str("# HELP xengine:apc_recurrent_checkpoints_used Live recurrent checkpoint slots currently allocated for hybrid APC\n# TYPE xengine:apc_recurrent_checkpoints_used gauge\n");
+            out.push_str(&format!(
+                "xengine:apc_recurrent_checkpoints_used {ckpt_used}\n"
+            ));
+            out.push_str("# HELP xengine:apc_recurrent_checkpoints_capacity Total recurrent checkpoint slot capacity for hybrid APC\n# TYPE xengine:apc_recurrent_checkpoints_capacity gauge\n");
+            out.push_str(&format!(
+                "xengine:apc_recurrent_checkpoints_capacity {ckpt_cap}\n"
+            ));
+            out.push_str("# HELP xengine:apc_recurrent_internal_reclaims_total Non-branching internal recurrent checkpoints reclaimed to protect active agent tails\n# TYPE xengine:apc_recurrent_internal_reclaims_total counter\n");
+            out.push_str(&format!(
+                "xengine:apc_recurrent_internal_reclaims_total {ckpt_reclaims}\n"
+            ));
+        }
     }
     let l2_put = metrics.shared_l2_put_blocks.load(Ordering::Relaxed);
     let l2_probes = metrics.shared_l2_pull_probes.load(Ordering::Relaxed);

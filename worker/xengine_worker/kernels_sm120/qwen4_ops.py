@@ -30,6 +30,12 @@ import triton.language as tl
 
 from xengine_worker.kernels_sm120.primitives import rmsnorm as _prim_rmsnorm
 from xengine_worker.kernels_sm120.primitives import stream_widen as _prim_stream_widen
+from xengine_worker.kernels_sm120.qsa_grid import (
+    decode_score_splits,
+    plan_qsa_prefill_score_view,
+    prefill_score_splits,
+    verify_score_splits,
+)
 
 QSA_DENSE_MAX_SEQ_LEN = 2051  # 512 blocks * 4 + 3 open tail tokens
 
@@ -2215,10 +2221,9 @@ def _qsa_score_decode_splitk_kernel(
     stride_pt_slot,
     stride_score_row,
     num_active_rows,
-    NUM_SPLITS: tl.constexpr,
 ):
-    # Parallel Block-4 indexer scoring for decode/verify: `(rows, NUM_SPLITS)` CTAs,
-    # 4 KV pages (= 16 compressed blocks) per loop iteration with bit-exact FP32 math.
+    # Parallel Block-4 indexer scoring for decode/verify: `(rows, splits)` CTAs,
+    # 4 KV pages (= 16 compressed blocks) per whole-tile strided iteration with bit-exact FP32 math.
     row = tl.program_id(0).to(tl.int64)
     split_id = tl.program_id(1).to(tl.int64)
     if row >= num_active_rows:
@@ -2231,10 +2236,11 @@ def _qsa_score_decode_splitk_kernel(
     slot = tl.load(req_slot_ids_ptr + row).to(tl.int64)
     num_blocks = vis_len // 4
     num_pages = (num_blocks + 3) // 4
-    pages_per_split = (num_pages + NUM_SPLITS - 1) // NUM_SPLITS
-    p_start = split_id * pages_per_split
-    p_end = tl.minimum(p_start + pages_per_split, num_pages)
-    if p_start >= p_end:
+    # Each CTA owns complete 4-page tiles; partial interior splits would overwrite
+    # the next CTA's scores with masked page-0 entries.
+    p_start = split_id * 4
+    p_stride = tl.num_programs(1) * 4
+    if p_start >= num_pages:
         return
 
     d128 = tl.arange(0, 128)
@@ -2249,9 +2255,9 @@ def _qsa_score_decode_splitk_kernel(
     offs_sub = tl.arange(0, 4)
     offs_b16 = tl.arange(0, 16)
 
-    for p_base in range(p_start, p_end, 4):
+    for p_base in range(p_start, num_pages, p_stride):
         p_idx = p_base + offs_p4
-        p_valid = p_idx < p_end
+        p_valid = p_idx < num_pages
         phys_p = tl.load(
             page_table_ptr + slot * stride_pt_slot + p_idx, mask=p_valid, other=0
         ).to(tl.int64)
@@ -2286,26 +2292,32 @@ def _qsa_score_prefill_tiled_kernel(
     stride_comp_page,
     stride_pt_slot,
     stride_score_row,
-    NUM_SPLITS: tl.constexpr,
+    tile_start,
+    tile_end,
 ):
-    # Tensor-Core-tiled Block-4 indexer scoring for prefill/verify:
+    # Tensor-Core-tiled Block-4 indexer scoring for prefill/verify over `[tile_start, tile_end)`:
     # 16 query rows x 4 heads = [64, 128] x [128, 32] (8 KV pages = 32 blocks) per MMA,
-    # giving 16x K-cache HBM reuse + split-K parallelism across all SMs.
+    # writing local rows `global_row - tile_start` into bounded `scores_scratch_ptr`.
     q_blk = tl.program_id(0).to(tl.int64)
     seq_idx = tl.program_id(1).to(tl.int64)
     split_id = tl.program_id(2).to(tl.int64)
 
     q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
     q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
-    q_len = q_end - q_start
-    if q_blk * 16 >= q_len:
+    t_start = tile_start.to(tl.int64)
+    t_end = tile_end.to(tl.int64)
+    eff_start = tl.maximum(q_start, t_start)
+    eff_end = tl.minimum(q_end, t_end)
+    q_len = eff_end - eff_start
+    if q_len <= 0 or q_blk * 16 >= q_len:
         return
 
     offs_m = tl.arange(0, 16)
     row_in_seq = q_blk * 16 + offs_m
     valid_m = row_in_seq < q_len
-    global_rows = q_start + row_in_seq
-    safe_rows = tl.where(valid_m, global_rows, q_start)
+    global_rows = eff_start + row_in_seq
+    safe_rows = tl.where(valid_m, global_rows, eff_start)
+    local_score_rows = safe_rows - t_start
 
     q_pos = tl.load(positions_ptr + safe_rows, mask=valid_m, other=-1).to(tl.int32)
     vis_lens = q_pos + 1
@@ -2313,15 +2325,16 @@ def _qsa_score_prefill_tiled_kernel(
     if max_vis_len <= 2051:
         return
 
-    slot = tl.load(req_slot_ids_ptr + q_start).to(tl.int64)
+    slot = tl.load(req_slot_ids_ptr + eff_start).to(tl.int64)
     row_num_blocks = vis_lens // 4
     row_sparse = valid_m & (vis_lens > 2051)
     max_num_blocks = max_vis_len // 4
     max_num_pages = (max_num_blocks + 3) // 4
-    pages_per_split = (max_num_pages + NUM_SPLITS - 1) // NUM_SPLITS
-    p_start = split_id * pages_per_split
-    p_end = tl.minimum(p_start + pages_per_split, max_num_pages)
-    if p_start >= p_end:
+    # Each CTA owns complete 8-page tiles; partial interior splits would overwrite
+    # the next CTA's scores with masked page-0 entries.
+    p_start = split_id * 8
+    p_stride = tl.num_programs(2) * 8
+    if p_start >= max_num_pages:
         return
 
     d128 = tl.arange(0, 128)
@@ -2329,7 +2342,7 @@ def _qsa_score_prefill_tiled_kernel(
     r_m = r64 // 4
     r_h = r64 % 4
     v64 = (q_blk * 16 + r_m) < q_len
-    g64 = tl.where(v64, q_start + q_blk * 16 + r_m, q_start)
+    g64 = tl.where(v64, eff_start + q_blk * 16 + r_m, eff_start)
     q_tile = tl.load(
         idx_q_ptr + g64[:, None] * stride_iq_row + r_h[:, None] * 128 + d128[None, :],
         mask=v64[:, None],
@@ -2340,9 +2353,9 @@ def _qsa_score_prefill_tiled_kernel(
     offs_sub = tl.arange(0, 4)
     offs_b32 = tl.arange(0, 32)
 
-    for p_base in range(p_start, p_end, 8):
+    for p_base in range(p_start, max_num_pages, p_stride):
         p_idx = p_base + offs_p8
-        p_valid = p_idx < p_end
+        p_valid = p_idx < max_num_pages
         phys_p = tl.load(
             page_table_ptr + slot * stride_pt_slot + p_idx, mask=p_valid, other=0
         ).to(tl.int64)
@@ -2361,7 +2374,7 @@ def _qsa_score_prefill_tiled_kernel(
         sc = tl.sum(tl.reshape(dots_pos, [16, 4, 32]), axis=1) * 0.08838834764831845
         store_mask = row_sparse[:, None] & (b_offs[None, :] < row_num_blocks[:, None])
         tl.store(
-            scores_scratch_ptr + safe_rows[:, None] * stride_score_row + b_offs[None, :],
+            scores_scratch_ptr + local_score_rows[:, None] * stride_score_row + b_offs[None, :],
             sc,
             mask=store_mask,
         )
@@ -3066,7 +3079,7 @@ def paged_qsa_decode_gated(
         else torch.empty((batch_rows, 512), dtype=torch.int32, device=q.device)
     )
     if pos_is_seqlen and query_start_loc is not None and num_seqs > 0 and max_q_len > 1:
-        tiled_splits = 64 if num_seqs <= 2 else 32
+        tiled_splits = verify_score_splits(num_seqs, int(qsa_scores_buf.shape[1]))
         _qsa_score_prefill_tiled_kernel[(triton.cdiv(max_q_len, 16), num_seqs, tiled_splits)](
             idx_q,
             idx_k_comp_cache,
@@ -3079,11 +3092,12 @@ def paged_qsa_decode_gated(
             idx_k_comp_cache.stride(0),
             page_table.stride(0),
             qsa_scores_buf.stride(0),
-            NUM_SPLITS=tiled_splits,
+            0,
+            batch_rows,
             num_warps=4,
         )
     else:
-        score_splits = 64 if batch_rows <= 4 else 32
+        score_splits = decode_score_splits(batch_rows, int(qsa_scores_buf.shape[1]))
         _qsa_score_decode_splitk_kernel[(batch_rows, score_splits)](
             idx_q,
             idx_k_comp_cache,
@@ -3096,7 +3110,6 @@ def paged_qsa_decode_gated(
             page_table.stride(0),
             qsa_scores_buf.stride(0),
             num_active_seqs,
-            NUM_SPLITS=score_splits,
             num_warps=4,
         )
     fi_topk = _flashinfer_top_k_varlen_fn()
@@ -3357,51 +3370,77 @@ def paged_qsa_prefill_varlen_gated(
     if rows == 0 or num_seqs == 0:
         return out
     is_known_dense = 0 < max_kv_len <= 2051
-    if not is_known_dense:
-        score_splits = 32
-        _qsa_score_prefill_tiled_kernel[(triton.cdiv(max_q_len, 16), num_seqs, score_splits)](
-            idx_q,
-            idx_k_comp_cache,
-            page_table,
-            query_start_loc,
-            positions,
-            req_slot_ids,
-            qsa_scores_buf,
-            idx_q.stride(0),
-            idx_k_comp_cache.stride(0),
-            page_table.stride(0),
-            qsa_scores_buf.stride(0),
-            NUM_SPLITS=score_splits,
-            num_warps=4,
+    buf_rows, buf_cols = int(qsa_scores_buf.shape[0]), int(qsa_scores_buf.shape[1])
+    score_tile_cap, eff_score_cols = plan_qsa_prefill_score_view(
+        rows,
+        max_kv_len,
+        buf_rows,
+        buf_cols,
+        is_contiguous=qsa_scores_buf.is_contiguous(),
+    )
+    if eff_score_cols != buf_cols or score_tile_cap > buf_rows:
+        active_scores_buf = qsa_scores_buf.reshape(-1)[: score_tile_cap * eff_score_cols].view(
+            score_tile_cap, eff_score_cols
         )
+    else:
+        active_scores_buf = qsa_scores_buf
+    if not is_known_dense:
         if qsa_top512_buf is not None and max_kv_len > 4096:
             fi_topk = _flashinfer_top_k_varlen_fn()
-            if fi_topk is not None and qsa_scores_buf.shape[1] >= 512:
+            use_fi = (
+                fi_topk is not None
+                and active_scores_buf.shape[1] >= 512
+                and active_scores_buf.is_contiguous()
+            )
+            vis_lens: torch.Tensor | None = None
+            if use_fi:
                 vis_lens = (
                     qsa_vis_lens_buf[:rows]
                     if qsa_vis_lens_buf is not None
                     else torch.empty((rows,), dtype=torch.int32, device=q.device)
                 )
                 torch.add(positions[:rows], 1, out=vis_lens)
-                fi_topk(
-                    qsa_scores_buf[:rows],
-                    vis_lens,
-                    512,
-                    compress_ratio=4,
-                    out_indices=qsa_top512_buf[:rows],
-                    backend="radix",
-                    workspace=fi_topk_ws,
-                )
-            else:
-                _qsa_select_top512_decode_kernel[(rows,)](
-                    qsa_scores_buf,
+            for tile_start in range(0, rows, score_tile_cap):
+                tile_end = min(rows, tile_start + score_tile_cap)
+                tile_rows = tile_end - tile_start
+                score_splits = prefill_score_splits(tile_rows, max_kv_len)
+                tile_q_blocks = triton.cdiv(min(max_q_len, tile_rows), 16)
+                _qsa_score_prefill_tiled_kernel[(tile_q_blocks, num_seqs, score_splits)](
+                    idx_q,
+                    idx_k_comp_cache,
+                    page_table,
+                    query_start_loc,
                     positions,
-                    qsa_top512_buf,
-                    qsa_scores_buf.stride(0),
-                    qsa_top512_buf.stride(0),
-                    rows,
-                    num_warps=8,
+                    req_slot_ids,
+                    active_scores_buf,
+                    idx_q.stride(0),
+                    idx_k_comp_cache.stride(0),
+                    page_table.stride(0),
+                    active_scores_buf.stride(0),
+                    tile_start,
+                    tile_end,
+                    num_warps=4,
                 )
+                if use_fi and fi_topk is not None and vis_lens is not None:
+                    fi_topk(
+                        active_scores_buf[:tile_rows],
+                        vis_lens[tile_start:tile_end],
+                        512,
+                        compress_ratio=4,
+                        out_indices=qsa_top512_buf[tile_start:tile_end],
+                        backend="radix",
+                        workspace=fi_topk_ws,
+                    )
+                else:
+                    _qsa_select_top512_decode_kernel[(tile_rows,)](
+                        active_scores_buf,
+                        positions[tile_start:tile_end],
+                        qsa_top512_buf[tile_start:tile_end],
+                        active_scores_buf.stride(0),
+                        qsa_top512_buf.stride(0),
+                        tile_rows,
+                        num_warps=8,
+                    )
             _qwen4_paged_qsa_prefill_compact_gqa_kernel[(rows, n_kv_local)](
                 q,
                 gate,
@@ -3429,18 +3468,39 @@ def paged_qsa_prefill_varlen_gated(
     has_group_mask = qsa_page_group_mask_buf is not None
     grp_buf = qsa_page_group_mask_buf if has_group_mask else qsa_page_mask_buf
     if not is_known_dense:
-        _qsa_select_top512_mask_kernel[(rows,)](
-            qsa_scores_buf,
-            positions,
-            qsa_page_mask_buf,
-            grp_buf,
-            qsa_scores_buf.stride(0),
-            qsa_page_mask_buf.stride(0),
-            grp_buf.stride(0),
-            rows,
-            HAS_GROUP_MASK=has_group_mask,
-            num_warps=4,
-        )
+        for tile_start in range(0, rows, score_tile_cap):
+            tile_end = min(rows, tile_start + score_tile_cap)
+            tile_rows = tile_end - tile_start
+            score_splits = prefill_score_splits(tile_rows, max_kv_len)
+            tile_q_blocks = triton.cdiv(min(max_q_len, tile_rows), 16)
+            _qsa_score_prefill_tiled_kernel[(tile_q_blocks, num_seqs, score_splits)](
+                idx_q,
+                idx_k_comp_cache,
+                page_table,
+                query_start_loc,
+                positions,
+                req_slot_ids,
+                active_scores_buf,
+                idx_q.stride(0),
+                idx_k_comp_cache.stride(0),
+                page_table.stride(0),
+                active_scores_buf.stride(0),
+                tile_start,
+                tile_end,
+                num_warps=4,
+            )
+            _qsa_select_top512_mask_kernel[(tile_rows,)](
+                active_scores_buf,
+                positions[tile_start:tile_end],
+                qsa_page_mask_buf[tile_start:tile_end],
+                grp_buf[tile_start:tile_end],
+                active_scores_buf.stride(0),
+                qsa_page_mask_buf.stride(0),
+                grp_buf.stride(0),
+                tile_rows,
+                HAS_GROUP_MASK=has_group_mask,
+                num_warps=4,
+            )
     grid = (triton.cdiv(max_q_len, 16), num_seqs, n_q_local)
     _qwen4_paged_qsa_prefill_varlen_gated_kernel[grid](
         q,
