@@ -137,6 +137,14 @@ pub fn is_ascend_backend_name(backend: Option<&str>) -> bool {
         .is_some_and(|b| b.eq_ignore_ascii_case("ascend") || b.eq_ignore_ascii_case("npu"))
 }
 
+pub fn is_dcu_backend_name(backend: Option<&str>) -> bool {
+    backend.map(str::trim).is_some_and(|b| {
+        b.eq_ignore_ascii_case("dcu")
+            || b.eq_ignore_ascii_case("bw1000")
+            || b.eq_ignore_ascii_case("hip")
+    })
+}
+
 pub fn is_effective_ascend_backend_from_env() -> bool {
     let resolved = resolve_runtime_backend(
         std::env::var("XENGINE_BACKEND").ok().as_deref(),

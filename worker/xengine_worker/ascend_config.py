@@ -306,9 +306,7 @@ class AscendRuntimeConfig:
         )
         no_aclnn = _parse_flag("XENGINE_ASCEND_NO_ACLNN", False, environ=env)
         aot_ops_lib = env.get("XENGINE_ASCEND_AOT_OPS_LIB", "").strip()
-        p2p_bootstrap_mode = (
-            env.get("XENGINE_ASCEND_P2P_BOOTSTRAP", "auto").strip().lower() or "auto"
-        )
+        p2p_bootstrap_mode = env.get("XENGINE_ASCEND_P2P_BOOTSTRAP", "auto").strip().lower() or "auto"
         if p2p_bootstrap_mode not in VALID_ASCEND_P2P_BOOTSTRAP_MODES:
             raise ValueError(
                 f"Unsupported XENGINE_ASCEND_P2P_BOOTSTRAP={p2p_bootstrap_mode!r}; "

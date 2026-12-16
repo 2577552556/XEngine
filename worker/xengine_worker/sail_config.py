@@ -20,7 +20,9 @@ from xengine_worker.policy_artifact import (
     load_policy_file,
 )
 
-VALID_WORKER_BACKENDS = frozenset({"auto", "cuda", "sail", "sm120", "ascend", "npu"})
+VALID_WORKER_BACKENDS = frozenset(
+    {"auto", "cuda", "sail", "sm120", "ascend", "npu", "dcu", "bw1000", "hip"}
+)
 VALID_SAIL_BACKENDS = VALID_WORKER_BACKENDS
 VALID_SAIL_SPARSE_ATTN_BACKENDS = frozenset(
     {"auto", "flash_mla", "triton_tp8", "triton_splitk", "triton_splitk_fast", "hggc_tp8"}

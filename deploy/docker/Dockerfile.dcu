@@ -1,0 +1,58 @@
+# Production Docker image for xengine on Hygon DCU BW1000_H (gfx936 / DTK 26.10)
+# Compatible with Nebula (`nebula-node --xengine-docker-image <image>`).
+#
+# Build (always pass your local DTK 26.10 + PyTorch 2.11 BASE_IMAGE):
+#   docker build \
+#     -f deploy/docker/Dockerfile.dcu \
+#     --build-arg BASE_IMAGE=<your-dtk2610-pytorch211-base-image> \
+#     --build-arg XENGINE_DCU_GFX_ARCH=gfx936 \
+#     --build-arg XENGINE_GIT_REV=$(git rev-parse HEAD) \
+#     -t xengine-dcu-bw1000:dtk2610-py3.12 .
+
+ARG RUST_IMAGE=rust:1.100-bookworm
+ARG BASE_IMAGE=ubuntu:22.04
+ARG XENGINE_DCU_GFX_ARCH=gfx936
+ARG XENGINE_GIT_REV=unknown
+
+FROM ${RUST_IMAGE} AS rust-builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release -p xe-server && \
+    strip target/release/xe-server target/release/xengine
+
+FROM ${BASE_IMAGE} AS runtime
+ARG BASE_IMAGE
+ARG XENGINE_DCU_GFX_ARCH
+ARG XENGINE_GIT_REV
+
+LABEL org.opencontainers.image.source="https://github.com/EeroEternal/XEngine" \
+      org.opencontainers.image.revision="${XENGINE_GIT_REV}" \
+      org.opencontainers.image.licenses="MIT" \
+      xengine.backend="dcu" \
+      xengine.gfx_arch="${XENGINE_DCU_GFX_ARCH}" \
+      xengine.base_image="${BASE_IMAGE}"
+
+COPY --from=rust-builder /src/target/release/xe-server /usr/local/bin/xe-server
+COPY --from=rust-builder /src/target/release/xengine /usr/local/bin/xengine
+COPY worker /opt/xengine/worker
+COPY LICENSE /opt/xengine/LICENSE
+
+# Install xengine_worker without replacing the container's DTK / PyTorch / HIP stack.
+RUN pip install --no-cache-dir --no-deps --no-build-isolation /opt/xengine/worker
+
+RUN mkdir -p /opt/xengine-jit-cache
+
+ENV XENGINE_BACKEND=dcu \
+    XENGINE_DCU_GFX_ARCH=${XENGINE_DCU_GFX_ARCH} \
+    XENGINE_DCU_ENABLE_HIP_GRAPH=1 \
+    XENGINE_WORKER_ROOT=/opt/xengine/worker \
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False \
+    HSA_ENABLE_SDMA=0 \
+    HF_HOME=/model/.cache/huggingface \
+    XDG_CACHE_HOME=/model/.cache \
+    TORCH_EXTENSIONS_DIR=/model/.cache/torch_extensions
+
+WORKDIR /opt/xengine
+ENTRYPOINT ["xe-server"]
+CMD ["serve", "--host", "0.0.0.0", "--port", "8000", "--no-enable-prefix-caching"]

@@ -20,6 +20,14 @@ from xengine_worker.ascend_config import (
     VALID_ASCEND_SPARSE_ATTN_BACKENDS as VALID_ASCEND_SPARSE_ATTN_BACKENDS,
     AscendRuntimeConfig as AscendRuntimeConfig,
 )
+from xengine_worker.dcu_config import (
+    VALID_DCU_AR_ALGOS as VALID_DCU_AR_ALGOS,
+    VALID_DCU_ATTN_BACKENDS as VALID_DCU_ATTN_BACKENDS,
+    VALID_DCU_FP8_MODES as VALID_DCU_FP8_MODES,
+    VALID_DCU_GEMM_BACKENDS as VALID_DCU_GEMM_BACKENDS,
+    VALID_DCU_MOE_BACKENDS as VALID_DCU_MOE_BACKENDS,
+    DcuRuntimeConfig as DcuRuntimeConfig,
+)
 from xengine_worker.policy_artifact import (
     PolicyLoadResult as PolicyLoadResult,
     RuntimeEnvironmentFingerprint as RuntimeEnvironmentFingerprint,
@@ -327,6 +335,27 @@ class WorkerRuntimeConfig:
     ascend_p2p_bootstrap_mode: str = "auto"
     ascend_scheduler_attention_dp_width: int = 0
 
+    # Hygon DCU BW1000 (DTK / HIP / gfx936)
+    dcu_policy_path: str = ""
+    dcu_gfx_arch: str = "gfx936"
+    dcu_ar_algo: str = "hsw_piecewise"
+    dcu_ar_blocks: int = 16
+    dcu_ar_threads: int = 256
+    dcu_ar_oneshot_max_bytes: int = 65536
+    dcu_ar_twoshot_max_bytes: int = 8388608
+    dcu_ar_fuse_rmsnorm_min_rows: int = 8
+    dcu_gemm_backend: str = "auto"
+    dcu_skinny_gemv_max_m: int = 8
+    dcu_fp8_dequant_mode: str = "lds_lut_dequant"
+    dcu_moe_backend: str = "auto"
+    dcu_attn_backend: str = "auto"
+    dcu_enable_hip_graph: bool = True
+    dcu_enable_tilelang: bool = False
+    dcu_enable_dushmem: bool = False
+    dcu_allow_synthetic_weights: bool = False
+    dcu_observe_path: str = ""
+    dcu_policy_load_result: PolicyLoadResult | None = None
+
     @classmethod
     def from_env(
         cls,
@@ -393,9 +422,7 @@ class WorkerRuntimeConfig:
         enable_driver_batch_memcpy = env_flag(
             "XENGINE_ENABLE_DRIVER_BATCH_MEMCPY", default=True, environ=env
         )
-        enable_vmm_peer_arena = env_flag(
-            "XENGINE_ENABLE_VMM_PEER_ARENA", default=False, environ=env
-        )
+        enable_vmm_peer_arena = env_flag("XENGINE_ENABLE_VMM_PEER_ARENA", default=False, environ=env)
         prefill_runahead_depth = env_int("XENGINE_PREFILL_RUNAHEAD_DEPTH", 2, environ=env)
         if prefill_runahead_depth < 0:
             raise ValueError(
@@ -467,15 +494,18 @@ class WorkerRuntimeConfig:
             strict_source=policy_strict_source,
         )
         ascend = AscendRuntimeConfig.from_env(env)
+        dcu = DcuRuntimeConfig.from_env(
+            env,
+            current_env=current_env,
+            strict_source=policy_strict_source,
+        )
 
         qwen4_mtp_max_batch_size = env_int("XENGINE_QWEN4_MTP_MAX_BATCH_SIZE", 0, environ=env)
         if qwen4_mtp_max_batch_size < 0:
             raise ValueError(
                 f"XENGINE_QWEN4_MTP_MAX_BATCH_SIZE must be >= 0 (got {qwen4_mtp_max_batch_size})"
             )
-        ep_placement_scope = (
-            env.get("XENGINE_EP_PLACEMENT_SCOPE", "group").strip().lower() or "group"
-        )
+        ep_placement_scope = env.get("XENGINE_EP_PLACEMENT_SCOPE", "group").strip().lower() or "group"
         if ep_placement_scope not in VALID_EP_PLACEMENT_SCOPES:
             raise ValueError(
                 f"Unsupported XENGINE_EP_PLACEMENT_SCOPE={ep_placement_scope!r}; "
@@ -506,9 +536,7 @@ class WorkerRuntimeConfig:
             disable_verify_graphs=env_flag(
                 "XENGINE_DISABLE_VERIFY_GRAPHS", default=False, environ=env
             ),
-            disable_draft_graphs=env_flag(
-                "XENGINE_DISABLE_DRAFT_GRAPHS", default=False, environ=env
-            ),
+            disable_draft_graphs=env_flag("XENGINE_DISABLE_DRAFT_GRAPHS", default=False, environ=env),
             enable_fused_spec_graph=env_flag(
                 "XENGINE_ENABLE_FUSED_SPEC_GRAPH", default=True, environ=env
             ),
@@ -587,9 +615,7 @@ class WorkerRuntimeConfig:
             hy4_engram_host_offload=env_flag(
                 "XENGINE_HY4_ENGRAM_HOST_OFFLOAD", default=True, environ=env
             ),
-            hy4_enable_fused_ihc=env_flag(
-                "XENGINE_HY4_ENABLE_FUSED_IHC", default=True, environ=env
-            ),
+            hy4_enable_fused_ihc=env_flag("XENGINE_HY4_ENABLE_FUSED_IHC", default=True, environ=env),
             shared_l2_backend=env.get("XENGINE_SHARED_L2_BACKEND", "").strip().lower(),
             shared_l2_master=env.get("XENGINE_SHARED_L2_MASTER", "").strip(),
             shared_l2_metadata_server=env.get("XENGINE_SHARED_L2_METADATA_SERVER", "").strip(),
@@ -599,15 +625,11 @@ class WorkerRuntimeConfig:
             shared_l2_rdma_devices=env.get("XENGINE_SHARED_L2_RDMA_DEVICES", "").strip(),
             shared_l2_local_hostname=env.get("XENGINE_SHARED_L2_LOCAL_HOSTNAME", "").strip(),
             shared_l2_segment_mb=env_int("XENGINE_SHARED_L2_SEGMENT_MB", 4096, environ=env),
-            shared_l2_local_buffer_mb=env_int(
-                "XENGINE_SHARED_L2_LOCAL_BUFFER_MB", 512, environ=env
-            ),
+            shared_l2_local_buffer_mb=env_int("XENGINE_SHARED_L2_LOCAL_BUFFER_MB", 512, environ=env),
             shared_l2_model_key=(
                 env.get("XENGINE_SHARED_L2_MODEL_KEY", "default").strip() or "default"
             ),
-            shared_l2_min_pull_tokens=env_int(
-                "XENGINE_SHARED_L2_MIN_PULL_TOKENS", 512, environ=env
-            ),
+            shared_l2_min_pull_tokens=env_int("XENGINE_SHARED_L2_MIN_PULL_TOKENS", 512, environ=env),
             exec_audit_path=exec_audit_path,
             step_trace_path=step_trace_path,
             policy_strict_source=policy_strict_source,
@@ -646,6 +668,25 @@ class WorkerRuntimeConfig:
             ascend_aot_ops_lib=ascend.aot_ops_lib,
             ascend_p2p_bootstrap_mode=ascend.p2p_bootstrap_mode,
             ascend_scheduler_attention_dp_width=ascend.scheduler_attention_dp_width,
+            dcu_policy_path=dcu.policy_path,
+            dcu_gfx_arch=dcu.gfx_arch,
+            dcu_ar_algo=dcu.ar_algo,
+            dcu_ar_blocks=dcu.ar_blocks,
+            dcu_ar_threads=dcu.ar_threads,
+            dcu_ar_oneshot_max_bytes=dcu.ar_oneshot_max_bytes,
+            dcu_ar_twoshot_max_bytes=dcu.ar_twoshot_max_bytes,
+            dcu_ar_fuse_rmsnorm_min_rows=dcu.ar_fuse_rmsnorm_min_rows,
+            dcu_gemm_backend=dcu.gemm_backend,
+            dcu_skinny_gemv_max_m=dcu.skinny_gemv_max_m,
+            dcu_fp8_dequant_mode=dcu.fp8_dequant_mode,
+            dcu_moe_backend=dcu.moe_backend,
+            dcu_attn_backend=dcu.attn_backend,
+            dcu_enable_hip_graph=dcu.enable_hip_graph,
+            dcu_enable_tilelang=dcu.enable_tilelang,
+            dcu_enable_dushmem=dcu.enable_dushmem,
+            dcu_allow_synthetic_weights=dcu.allow_synthetic_weights,
+            dcu_observe_path=dcu.observe_path,
+            dcu_policy_load_result=dcu.policy_load_result,
         )
 
     @property
@@ -752,11 +793,44 @@ class WorkerRuntimeConfig:
             scheduler_attention_dp_width=self.ascend_scheduler_attention_dp_width,
         )
 
+    @property
+    def dcu(self) -> DcuRuntimeConfig:
+        """Structured view of Hygon DCU BW1000 backend runtime settings."""
+        return DcuRuntimeConfig(
+            policy_path=self.dcu_policy_path,
+            gfx_arch=self.dcu_gfx_arch,
+            ar_algo=self.dcu_ar_algo,
+            ar_blocks=self.dcu_ar_blocks,
+            ar_threads=self.dcu_ar_threads,
+            ar_oneshot_max_bytes=self.dcu_ar_oneshot_max_bytes,
+            ar_twoshot_max_bytes=self.dcu_ar_twoshot_max_bytes,
+            ar_fuse_rmsnorm_min_rows=self.dcu_ar_fuse_rmsnorm_min_rows,
+            gemm_backend=self.dcu_gemm_backend,
+            skinny_gemv_max_m=self.dcu_skinny_gemv_max_m,
+            fp8_dequant_mode=self.dcu_fp8_dequant_mode,
+            moe_backend=self.dcu_moe_backend,
+            attn_backend=self.dcu_attn_backend,
+            enable_hip_graph=self.dcu_enable_hip_graph,
+            enable_tilelang=self.dcu_enable_tilelang,
+            enable_dushmem=self.dcu_enable_dushmem,
+            allow_synthetic_weights=self.dcu_allow_synthetic_weights,
+            observe_path=self.dcu_observe_path,
+            policy_load_result=self.dcu_policy_load_result,
+        )
+
+    def is_dcu_backend(self, *, hip_available: bool | None = None) -> bool:
+        """Resolve whether the worker targets Hygon DCU BW1000 (`True`)."""
+        if self.backend in ("dcu", "bw1000", "hip"):
+            return True
+        if self.backend in ("cuda", "sm120", "sail", "ascend", "npu"):
+            return False
+        return bool(hip_available)
+
     def is_ascend_backend(self, *, npu_available: bool | None = None) -> bool:
         """Resolve whether the worker targets Huawei Ascend NPU (`True`)."""
         if self.backend in ("ascend", "npu"):
             return True
-        if self.backend in ("cuda", "sm120", "sail"):
+        if self.backend in ("cuda", "sm120", "sail", "dcu", "bw1000", "hip"):
             return False
         return bool(npu_available)
 
@@ -764,7 +838,7 @@ class WorkerRuntimeConfig:
         """Resolve whether the worker targets T-Head SAIL (`True`) or CUDA/SM120 (`False`)."""
         if self.backend == "sail":
             return True
-        if self.backend in ("cuda", "sm120", "ascend", "npu"):
+        if self.backend in ("cuda", "sm120", "ascend", "npu", "dcu", "bw1000", "hip"):
             return False
         if device_capability is not None:
             return device_capability != (12, 0)
@@ -775,8 +849,11 @@ class WorkerRuntimeConfig:
         device_capability: tuple[int, int] | None = None,
         *,
         npu_available: bool | None = None,
+        hip_available: bool | None = None,
     ) -> str:
-        """Resolve canonical backend name (`'ascend'`, `'sail'`, or `'sm120'`)."""
+        """Resolve canonical backend name (`'dcu'`, `'ascend'`, `'sail'`, or `'sm120'`)."""
+        if self.is_dcu_backend(hip_available=hip_available):
+            return "dcu"
         if self.is_ascend_backend(npu_available=npu_available):
             return "ascend"
         return "sail" if self.is_sail_backend(device_capability) else "sm120"

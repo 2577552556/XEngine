@@ -41,9 +41,11 @@ __all__ = [
     "DeepSeekV41SailStepRunner",
     "DeepSeekV41Sm120StepRunner",
     "Hy4FlashStepRunner",
+    "Qwen35DenseDcuStepRunner",
     "Qwen35DenseSailStepRunner",
     "Qwen35MoeStepRunner",
     "Qwen4AscendStepRunner",
+    "Qwen4DcuStepRunner",
     "Qwen4ExpSailStepRunner",
     "Qwen4StepRunner",
     "SUPPORTED_MODEL_BACKENDS",
@@ -59,10 +61,13 @@ def resolve_step_runner_spec(
     *,
     device_capability: tuple[int, int] | None = None,
     npu_available: bool | None = None,
+    hip_available: bool | None = None,
 ) -> tuple[str, str]:
     """Resolve `(backend_kind, runner_class_name)` with explicit capability boundaries."""
     backend_kind = runtime_config.resolve_backend(
-        device_capability, npu_available=npu_available
+        device_capability,
+        npu_available=npu_available,
+        hip_available=hip_available,
     )
     cap = lookup_capability(backend_kind, model_type)
     return (cap.backend, cap.runner_class)
@@ -82,12 +87,14 @@ def instantiate_step_runner(
     runtime_config: WorkerRuntimeConfig,
     device_capability: tuple[int, int] | None = None,
     npu_available: bool | None = None,
+    hip_available: bool | None = None,
 ) -> object:
     backend_kind, cls_name = resolve_step_runner_spec(
         model_type,
         runtime_config,
         device_capability=device_capability,
         npu_available=npu_available,
+        hip_available=hip_available,
     )
     runner_cls = __getattr__(cls_name)
     common_kwargs = {
@@ -108,6 +115,14 @@ def __getattr__(name: str):
         from xengine_worker.models.deepseek_v41_ascend import DeepSeekV41AscendStepRunner
 
         return DeepSeekV41AscendStepRunner
+    if name == "Qwen4DcuStepRunner":
+        from xengine_worker.models.qwen4_dcu import Qwen4DcuStepRunner
+
+        return Qwen4DcuStepRunner
+    if name == "Qwen35DenseDcuStepRunner":
+        from xengine_worker.models.qwen35_dense_dcu import Qwen35DenseDcuStepRunner
+
+        return Qwen35DenseDcuStepRunner
     if name == "DeepSeekV41Sm120StepRunner":
         from xengine_worker.models.deepseek_v41_sm120 import DeepSeekV41Sm120StepRunner
 

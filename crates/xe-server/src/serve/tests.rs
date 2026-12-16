@@ -771,6 +771,77 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
         "explicit --enable-prefix-caching on hy_v4_flash must fail loudly"
     );
 
+    // Hygon DCU backend: non-Qwen4 models (e.g. Qwen3.5) keep APC & speculative decoding
+    // fail-stop, while Qwen4-35B-A3B supports verified Hybrid APC + adaptive MTP-1/2/3.
+    let dcu_default = parse_backend(&["--model-dir", "/tmp/m"], Some("dcu")).expect("dcu ok");
+    assert!(!dcu_default.enable_prefix_caching);
+    assert_eq!(
+        dcu_default.resolved_apc_geometry().expect("dcu default"),
+        (0, 0)
+    );
+    assert!(
+        parse_backend(
+            &["--model-dir", "/tmp/m", "--enable-prefix-caching"],
+            Some("dcu"),
+        )
+        .is_err(),
+        "explicit --enable-prefix-caching on non-Qwen4 dcu must fail loudly"
+    );
+    assert!(
+        parse_backend(
+            &[
+                "--model-dir",
+                "/tmp/m",
+                "--speculative-method",
+                "mtp",
+                "--num-speculative-tokens",
+                "3",
+            ],
+            Some("dcu"),
+        )
+        .is_err(),
+        "explicit --speculative-method mtp on non-Qwen4 dcu must fail loudly"
+    );
+
+    let dcu_q4_dir = TempModelDir(
+        std::env::temp_dir().join(format!("xengine_dcu_q4_cli_{}", std::process::id())),
+    );
+    std::fs::create_dir_all(&dcu_q4_dir.0).expect("dcu q4 temp dir");
+    std::fs::write(
+        dcu_q4_dir.0.join("config.json"),
+        r#"{"model_type":"qwen4_moe","num_hidden_layers":40,"text_config":{"layer_types":["linear_attention","linear_attention","linear_attention","full_attention"]}}"#,
+    )
+    .expect("write dcu q4 config");
+    let dcu_q4_path = dcu_q4_dir.0.to_str().expect("utf8 path");
+    let dcu_q4_apc_mtp = parse_backend(
+        &[
+            "--model-dir",
+            dcu_q4_path,
+            "--enable-prefix-caching",
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--max-spec-batch-size",
+            "8",
+        ],
+        Some("dcu"),
+    )
+    .expect("qwen4 dcu supports Hybrid APC and adaptive MTP");
+    assert!(dcu_q4_apc_mtp.enable_prefix_caching);
+    assert_eq!(dcu_q4_apc_mtp.speculative.method, SpeculativeMethod::Mtp);
+    assert_eq!(dcu_q4_apc_mtp.speculative.num_speculative_tokens, 3);
+    assert_eq!(dcu_q4_apc_mtp.speculative.max_spec_batch_size, 8);
+    assert!(!dcu_q4_apc_mtp.speculative.allow_stochastic_verify);
+    assert!(
+        parse_backend(
+            &["--model-dir", dcu_q4_path, "--speculative-method", "ngram",],
+            Some("dcu"),
+        )
+        .is_err(),
+        "unsupported --speculative-method ngram on Qwen4 dcu must still fail loudly"
+    );
+
     // Explicit vs default `--allreduce-blocks` / `--allreduce-threads` tracking (Issue #200):
     // Omitted flags keep explicit=false so SAIL runners honor XENGINE_SAIL_AR_* / policy JSON,
     // while explicitly passing even default numeric values (8 / 256) marks explicit=true.

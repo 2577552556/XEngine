@@ -953,12 +953,48 @@ def test_decode_graph_sampling_orthogonality_guard_catches_regression_and_allows
 
 _BACKEND_FORBIDDEN_IMPORTS: dict[str, frozenset[str]] = {
     "sail": frozenset(
-        {"kernels_sm120", "kernels_ascend", "cuda_driver", "sm120_config", "ascend_config"}
+        {
+            "kernels_sm120",
+            "kernels_ascend",
+            "kernels_dcu",
+            "cuda_driver",
+            "sm120_config",
+            "ascend_config",
+            "dcu_config",
+        }
     ),
     "ascend": frozenset(
-        {"kernels_sm120", "kernels_sail", "cuda_driver", "sm120_config", "sail_config"}
+        {
+            "kernels_sm120",
+            "kernels_sail",
+            "kernels_dcu",
+            "cuda_driver",
+            "sm120_config",
+            "sail_config",
+            "dcu_config",
+        }
     ),
-    "sm120": frozenset({"kernels_sail", "kernels_ascend", "sail_config", "ascend_config"}),
+    "dcu": frozenset(
+        {
+            "kernels_sm120",
+            "kernels_sail",
+            "kernels_ascend",
+            "cuda_driver",
+            "sm120_config",
+            "sail_config",
+            "ascend_config",
+        }
+    ),
+    "sm120": frozenset(
+        {
+            "kernels_sail",
+            "kernels_ascend",
+            "kernels_dcu",
+            "sail_config",
+            "ascend_config",
+            "dcu_config",
+        }
+    ),
 }
 
 
@@ -971,11 +1007,16 @@ def _classify_backend_owner(rel_path: str) -> str | None:
         rel_path.startswith("models/") and "_ascend" in Path(rel_path).stem
     ):
         return "ascend"
+    if rel_path.startswith("kernels_dcu/") or (
+        rel_path.startswith("models/") and "_dcu" in Path(rel_path).stem
+    ):
+        return "dcu"
     if rel_path.startswith("kernels_sm120/") or (
         rel_path.startswith("models/")
         and not Path(rel_path).stem.startswith("_")
         and "_sail" not in Path(rel_path).stem
         and "_ascend" not in Path(rel_path).stem
+        and "_dcu" not in Path(rel_path).stem
     ):
         return "sm120"
     return None
@@ -1101,7 +1142,7 @@ def test_repo_has_zero_apologetic_workaround_comments() -> None:
         rel = path.relative_to(repo_root).as_posix()
         violations.extend(scan_c_style_apologetic_comments(path.read_text(encoding="utf-8"), rel))
     for path in sorted(WORKER_PKG.glob("kernels_*/csrc/**/*")):
-        if path.is_file() and path.suffix in {".cpp", ".cu", ".cuh"}:
+        if path.is_file() and path.suffix in {".cpp", ".cu", ".cuh", ".hip"}:
             rel = path.relative_to(repo_root).as_posix()
             violations.extend(
                 scan_c_style_apologetic_comments(path.read_text(encoding="utf-8"), rel)

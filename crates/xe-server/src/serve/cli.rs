@@ -480,6 +480,7 @@ impl ServeArgs {
             .map(|b| b.trim().to_ascii_lowercase())
             .filter(|b| !b.is_empty());
         let is_ascend_backend = xe_scheduler::is_ascend_backend_name(normalized_backend.as_deref());
+        let is_dcu_backend = xe_scheduler::is_dcu_backend_name(normalized_backend.as_deref());
         let auto_dp_width = if is_dsv41 && is_ascend_backend {
             resolve_ascend_attention_dp_width(
                 env_ascend_dp_size,
@@ -569,6 +570,10 @@ impl ServeArgs {
         } else if is_qwen4 && is_ascend_backend {
             Some(
                 "--enable-prefix-caching is not yet supported for Qwen4 on Ascend backend; omit it or pass --no-enable-prefix-caching",
+            )
+        } else if is_dcu_backend && !is_qwen4 {
+            Some(
+                "--enable-prefix-caching is not yet supported on non-Qwen4 Hygon DCU models (GDN/Conv recurrent state restore unverified); omit it or pass --no-enable-prefix-caching",
             )
         } else {
             None
@@ -811,6 +816,7 @@ impl ServeArgs {
         let allow_stochastic_verify = ((is_qwen4 && speculative_method == SpeculativeMethod::Mtp)
             || (is_dsv41 && speculative_method == SpeculativeMethod::Dspark))
             && !is_ascend_backend
+            && !is_dcu_backend
             && !matches!(normalized_backend.as_deref(), Some("sail" | "ppu"));
         let speculative = SpeculativeConfig {
             method: speculative_method,
@@ -835,6 +841,15 @@ impl ServeArgs {
         }
         if speculative_method == SpeculativeMethod::Mtp && (is_dsv41 || is_hy4) {
             return Err("--speculative-method mtp requires a Qwen3.5 or Qwen4 runner".to_owned());
+        }
+        if is_dcu_backend
+            && speculative.enabled()
+            && !(is_qwen4 && speculative_method == SpeculativeMethod::Mtp)
+        {
+            return Err(format!(
+                "--speculative-method {} is not supported for this model on Hygon DCU backend (supported: none, or mtp on Qwen4)",
+                speculative_method.as_str()
+            ));
         }
         if speculative.enabled()
             && max_step_tokens < max_seqs * (speculative.num_speculative_tokens as u32 + 1)

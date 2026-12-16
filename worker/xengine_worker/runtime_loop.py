@@ -479,19 +479,26 @@ class RuntimeLoop:
                 npu_available = bool(
                     hasattr(torch, "npu") and torch.npu.is_available()
                 )
-                use_ascend = self.runtime_config.is_ascend_backend(
+                hip_available = bool(
+                    getattr(getattr(torch, "version", None), "hip", None)
+                    and torch.cuda.is_available()
+                )
+                use_dcu = self.runtime_config.is_dcu_backend(
+                    hip_available=hip_available
+                )
+                use_ascend = (not use_dcu) and self.runtime_config.is_ascend_backend(
                     npu_available=npu_available
                 )
                 dev_cap = (
                     None
-                    if use_ascend
+                    if (use_ascend or use_dcu)
                     else torch.cuda.get_device_capability(args.rank)
                 )
                 geom = self.bridge.superblock.geometry
                 diag = run_startup_diagnostics(
                     model_dir=Path(args.model_dir),
                     model_type=self.model_type,
-                    backend="ascend" if use_ascend else None,
+                    backend="dcu" if use_dcu else ("ascend" if use_ascend else None),
                     runtime_config=self.runtime_config,
                     world_size=geom.world_size,
                     pp_size=pp_size,
@@ -505,10 +512,14 @@ class RuntimeLoop:
                     print(diag.format_report(), flush=True)
                 if not diag.ok:
                     raise UnsupportedCombinationError(diag.format_report())
-                is_sail = (not use_ascend) and self.runtime_config.is_sail_backend(dev_cap)
+                is_sail = (
+                    (not use_ascend)
+                    and (not use_dcu)
+                    and self.runtime_config.is_sail_backend(dev_cap)
+                )
                 self.runtime_env = (
                     None
-                    if use_ascend
+                    if (use_ascend or use_dcu)
                     else _probe_runtime_environment(
                         model_type=self.model_type,
                         model_dir=args.model_dir,
@@ -520,15 +531,20 @@ class RuntimeLoop:
                 if (
                     self.runtime_config.sail_policy_path
                     or self.runtime_config.sm120_policy_path
+                    or self.runtime_config.dcu_policy_path
                 ):
                     self.runtime_config = WorkerRuntimeConfig.from_env(
                         current_env=self.runtime_env
                     )
                     if args.rank == 0:
                         res = (
-                            self.runtime_config.sail_policy_load_result
-                            if is_sail
-                            else self.runtime_config.sm120_policy_load_result
+                            self.runtime_config.dcu_policy_load_result
+                            if use_dcu
+                            else (
+                                self.runtime_config.sail_policy_load_result
+                                if is_sail
+                                else self.runtime_config.sm120_policy_load_result
+                            )
                         )
                         if res is not None:
                             if res.applied:
@@ -565,6 +581,7 @@ class RuntimeLoop:
                     runtime_config=self.runtime_config,
                     device_capability=dev_cap if self.runtime_config.backend == "auto" else None,
                     npu_available=npu_available,
+                    hip_available=hip_available,
                 )
                 auditor = getattr(self.runner, "exec_auditor", None)
                 if auditor is not None and self.runtime_env is not None:

@@ -295,6 +295,58 @@ fn parse_clock_mhz(raw: &str, kind: &str, line: &str) -> Result<u32> {
     })
 }
 
+fn parse_hy_smi_driver_version(stdout: &str) -> String {
+    for line in stdout.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("driver version") || lower.contains("dtk") || lower.contains("hyhal") {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                return format!("hygon-dcu:{trimmed}");
+            }
+        }
+    }
+    "hygon-dcu".to_owned()
+}
+
+fn capture_non_nvidia_driver_version() -> Result<String> {
+    if let Some(hy_out) = Command::new("hy-smi")
+        .arg("--showdriverversion")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .or_else(|| {
+            Command::new("/opt/hyhal/bin/hy-smi")
+                .arg("--showdriverversion")
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+        })
+        .or_else(|| {
+            Command::new("rocm-smi")
+                .arg("--showdriverversion")
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+        })
+    {
+        return Ok(parse_hy_smi_driver_version(&String::from_utf8_lossy(
+            &hy_out.stdout,
+        )));
+    }
+    if std::path::Path::new("/opt/dtk").is_dir() || std::path::Path::new("/dev/kfd").exists() {
+        return Ok("hygon-dcu-dtk".to_owned());
+    }
+    let npu_out = Command::new("npu-smi").arg("info").output()?;
+    let npu_txt = String::from_utf8_lossy(&npu_out.stdout);
+    let driver_version = npu_txt
+        .lines()
+        .find_map(|line| line.split("npu-smi").nth(1))
+        .and_then(|rest| rest.split_whitespace().next())
+        .map(|ver| format!("npu-smi-{ver}"))
+        .unwrap_or_else(|| "ascend-npu".to_owned());
+    Ok(driver_version)
+}
+
 impl BenchmarkProvenance {
     pub fn capture(
         seed: u64,
@@ -315,14 +367,7 @@ impl BenchmarkProvenance {
             .ok()
             .or_else(|| Command::new("ppu-smi").args(query_args).output().ok());
         let Some(gpu_output) = gpu_output else {
-            let npu_out = Command::new("npu-smi").arg("info").output()?;
-            let npu_txt = String::from_utf8_lossy(&npu_out.stdout);
-            let driver_version = npu_txt
-                .lines()
-                .find_map(|line| line.split("npu-smi").nth(1))
-                .and_then(|rest| rest.split_whitespace().next())
-                .map(|ver| format!("npu-smi-{ver}"))
-                .unwrap_or_else(|| "ascend-npu".to_owned());
+            let driver_version = capture_non_nvidia_driver_version()?;
             return Ok(Self {
                 git_commit,
                 nvidia_driver_version: driver_version,
@@ -523,4 +568,18 @@ pub(super) fn percentile_us_as_ms(samples: &[u64], pct: usize) -> f64 {
     sorted.sort_unstable();
     let idx = (sorted.len() - 1) * pct / 100;
     sorted[idx] as f64 / 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_hy_smi_driver_version;
+
+    #[test]
+    fn parses_hy_smi_driver_version_and_defaults_cleanly() {
+        assert_eq!(
+            parse_hy_smi_driver_version("Driver Version: 6.4.12-hygon\n"),
+            "hygon-dcu:Driver Version: 6.4.12-hygon"
+        );
+        assert_eq!(parse_hy_smi_driver_version("unexpected\n"), "hygon-dcu");
+    }
 }

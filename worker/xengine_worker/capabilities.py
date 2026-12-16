@@ -220,6 +220,42 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
         verified_evidence="Ascend 910C CANN 9.3 (`Qwen4-35B-A3B` BF16 + Ascend C + NPUGraph + MTP-3)",
         notes="Standalone torch_npu + Ascend C runner (4-stream HC + PLE + GDN + QSA + 256-expert MoE + MTP-3); APC auto-disabled.",
     ),
+    BackendCapability(
+        backend="dcu",
+        model_types=("qwen3_5", "qwen3_5_text"),
+        runner_class="Qwen35DenseDcuStepRunner",
+        hardware_target="Hygon DCU BW1000_H (gfx936, DTK 26.10, 64GB HBM)",
+        supported_precisions=("bf16",),
+        supported_world_sizes=(1, 2, 4, 8),
+        supported_pp_sizes=(1,),
+        supports_cuda_graph=True,
+        supports_apc=False,
+        supports_spec_methods=("none",),
+        supports_response_format=True,
+        supports_tool_calling=True,
+        requires_vllm=False,
+        required_page_block_tokens=16,
+        verified_evidence="2x BW1000_H DTK 26.04/26.10 (`Qwen3.5-0.8B` BF16 TP1/TP2 Wave64 GDN+GQA+SkinnyGEMV+HSW HIPGraph E2E, 24/24 parity)",
+        notes="Standalone DTK/HIP Wave64 dense Qwen3.5 hybrid GDN + gated GQA + Dense SwiGLU runner; APC auto-disabled until GDN recurrent state restore is verified.",
+    ),
+    BackendCapability(
+        backend="dcu",
+        model_types=("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"),
+        runner_class="Qwen4DcuStepRunner",
+        hardware_target="Hygon DCU BW1000_H (gfx936, DTK 26.10, 64GB HBM)",
+        supported_precisions=("bf16",),
+        supported_world_sizes=(1, 2, 4, 8),
+        supported_pp_sizes=(1,),
+        supports_cuda_graph=True,
+        supports_apc=True,
+        supports_spec_methods=("none", "mtp"),
+        supports_response_format=True,
+        supports_tool_calling=True,
+        requires_vllm=False,
+        required_page_block_tokens=16,
+        verified_evidence="8x/4x BW1000_H DTK 26.10 (`Qwen4-35B-A3B` BF16 TP8/TP4 MMAC MoE + parallel QSA + HSW HIPGraph + bit-exact Hybrid APC + HIPGraph MTP-1/2/3)",
+        notes="Standalone DTK/HIP Wave64 BF16 runner with piecewise HSW P2P collectives, Hybrid APC recurrent state save/restore (GDN/Conv/PLE/QSA-tail), and HIP-Graphed adaptive MTP-1/2/3.",
+    ),
 )
 
 
@@ -426,7 +462,12 @@ def run_startup_diagnostics(
             errors.append(f"failed to inspect model_dir={model_dir}: {exc}")
 
     if backend is not None and backend != "auto":
-        resolved_backend = "ascend" if backend == "npu" else backend
+        if backend == "npu":
+            resolved_backend = "ascend"
+        elif backend in ("bw1000", "hip"):
+            resolved_backend = "dcu"
+        else:
+            resolved_backend = backend
     elif runtime_config is not None:
         resolved_backend = runtime_config.resolve_backend(device_capability)
     elif device_capability == (8, 0):
@@ -524,7 +565,7 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model-type", type=str, default=None, help="Explicit model_type override")
     parser.add_argument(
         "--backend",
-        choices=("auto", "sm120", "sail", "ascend"),
+        choices=("auto", "sm120", "sail", "ascend", "dcu"),
         default="auto",
         help="Target backend (default: auto)",
     )

@@ -4536,7 +4536,11 @@ impl ServingEngine {
                 0
             };
             seq_draft_counts.push(draft_count);
-            let next_seq_len = seq.current_seq_len + 1 + draft_count;
+            let max_req_len = seq.prompt_tokens.len() + seq.target_output_len;
+            let spec_lookahead = if spec_active { eff_spec_tokens } else { 0 };
+            let next_seq_len = (seq.current_seq_len + 1 + draft_count + spec_lookahead)
+                .min(max_req_len)
+                .min(max_ctx);
             seq.ensure_kv_pages_with_cache(
                 next_seq_len,
                 page_block_tokens,
@@ -4960,8 +4964,19 @@ impl ServingEngine {
         let max_pages_per_seq = geometry.max_pages_per_seq as usize;
         let chunk_start = chunk.start;
         let chunk_end = chunk.end;
+        let max_req_len = seq.prompt_tokens.len() + seq.target_output_len;
+        let max_ctx_tokens = max_pages_per_seq * page_block_tokens;
+        // Reserve MTP lookahead KV pages on the final prefill chunk so speculative draft steps
+        // crossing a 16-token page boundary (e.g. 511 -> 512..513) never alias `dummy_page`.
+        let prefill_target_len = if sample_row_index.is_some() && self.speculative.enabled() {
+            (chunk_end + self.speculative.num_speculative_tokens)
+                .min(max_req_len)
+                .min(max_ctx_tokens)
+        } else {
+            chunk_end
+        };
         seq.ensure_kv_pages_with_cache(
-            chunk_end,
+            prefill_target_len,
             page_block_tokens,
             max_pages_per_seq,
             &self.kv_pool,

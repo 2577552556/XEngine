@@ -958,7 +958,19 @@ fn spawn_workers(
             command.env_remove("XENGINE_SHARED_L2_BACKEND");
         }
         if std::env::var_os("PYTORCH_CUDA_ALLOC_CONF").is_none() {
-            command.env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True");
+            // DTK 26.10 / PyTorch 2.11 HIP 7.2 rejects expandable_segments during HIPGraph
+            // capture & HIP IPC handle export (`hipErrorOutOfMemory`); disable it on DCU.
+            let is_dcu =
+                crate::is_dcu_backend_name(std::env::var("XENGINE_BACKEND").ok().as_deref())
+                    || std::path::Path::new("/opt/dtk").is_dir();
+            command.env(
+                "PYTORCH_CUDA_ALLOC_CONF",
+                if is_dcu {
+                    "expandable_segments:False"
+                } else {
+                    "expandable_segments:True"
+                },
+            );
         }
         if config.launch.attention_dp_width >= 1 {
             let dp_w = config.launch.attention_dp_width.clamp(1, 4);
