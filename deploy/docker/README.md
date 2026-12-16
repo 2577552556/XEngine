@@ -23,6 +23,15 @@
     -t xengine:sm120-qwen38 .
   ```
 
+- **Slim SM120 (`nvidia/cuda:13.0.1-devel-ubuntu24.04`, no `vllm`, ~22.5 GB vs ~36.3 GB)**:
+  ```bash
+  docker buildx build --builder default --provenance=false --sbom=false --load \
+    -f deploy/docker/Dockerfile.sm120-slim \
+    --build-arg XENGINE_GIT_REV=$(git rev-parse HEAD) \
+    -t xengine:sm120-slim .
+  ```
+  *(Pass `--build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/` in mainland China to accelerate `nvidia-*` / `flashinfer-python` wheels.)*
+
 - **Optional build mirrors**: Pass `--build-arg CARGO_MIRROR=<crates-mirror-url>` (or `--build-arg RUST_IMAGE=<mirrored-rust-image>`) when building behind a registry/crates mirror.
 
 ### T-Head PPU-ZW810E (SAIL 1.7 / HGGC 12.3)

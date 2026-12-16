@@ -1,0 +1,117 @@
+# Slim Production Docker image for xengine on NVIDIA SM120 (RTX 5090 / RTX 6000D)
+# Uses nvidia/cuda:13.0.1-devel-ubuntu24.04 instead of vllm/vllm-openai (~10-15 GB vs ~36 GB).
+#
+# Build:
+#   docker buildx build --builder default --provenance=false --sbom=false --load \
+#     -f deploy/docker/Dockerfile.sm120-slim \
+#     --build-arg XENGINE_GIT_REV=$(git rev-parse HEAD) \
+#     -t xengine:v1.6.16-sm120-slim .
+
+ARG RUST_IMAGE=rust:1.100-bookworm
+ARG BASE_IMAGE=nvidia/cuda:13.0.1-devel-ubuntu24.04
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cu130
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG APPLY_SM120_OVERLAY=auto
+ARG CARGO_MIRROR=""
+ARG XENGINE_GIT_REV=unknown
+
+FROM ${RUST_IMAGE} AS rust-builder
+ARG CARGO_MIRROR
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN if [ -n "${CARGO_MIRROR}" ]; then \
+      mkdir -p "${CARGO_HOME:-/usr/local/cargo}" && \
+      printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "${CARGO_MIRROR}" \
+        > "${CARGO_HOME:-/usr/local/cargo}/config.toml"; \
+    fi && \
+    cargo build --release -p xe-server && \
+    strip target/release/xe-server
+
+FROM ${BASE_IMAGE} AS runtime
+ARG BASE_IMAGE
+ARG TORCH_INDEX_URL
+ARG PIP_INDEX_URL
+ARG APPLY_SM120_OVERLAY
+ARG XENGINE_GIT_REV
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+LABEL org.opencontainers.image.source="https://github.com/EeroEternal/XEngine" \
+      org.opencontainers.image.revision="${XENGINE_GIT_REV}" \
+      xengine.backend="sm120-slim" \
+      xengine.base_image="${BASE_IMAGE}"
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      python3 \
+      python3-pip \
+      python3-dev \
+      ninja-build \
+      xz-utils \
+      ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+# Install only PyTorch CUDA 13 + Triton + FlashInfer/b12x + minimal worker deps (no vLLM).
+RUN python3 -m pip install --break-system-packages --no-cache-dir \
+      --default-timeout=300 --retries 10 \
+      --index-url "${PIP_INDEX_URL}" uv && \
+    UV_HTTP_TIMEOUT=300 uv pip install --system --break-system-packages --no-cache \
+      --index-url "${TORCH_INDEX_URL}" \
+      --extra-index-url "${PIP_INDEX_URL}" \
+      torch triton
+
+RUN UV_HTTP_TIMEOUT=300 uv pip install --system --break-system-packages --no-cache \
+      --index-url "${PIP_INDEX_URL}" \
+      flashinfer-python safetensors numpy pillow einops ninja
+
+COPY --from=rust-builder /src/target/release/xe-server /usr/local/bin/xe-server
+COPY worker /opt/xengine/worker
+COPY scripts/prepare_sm120_overlay.sh /opt/xengine/scripts/prepare_sm120_overlay.sh
+
+RUN python3 -m pip install --break-system-packages --no-cache-dir --no-deps --no-build-isolation /opt/xengine/worker
+
+RUN set -eu; \
+    NEED_OVERLAY=0; \
+    if [ "${APPLY_SM120_OVERLAY}" = "1" ]; then \
+      NEED_OVERLAY=1; \
+    elif [ "${APPLY_SM120_OVERLAY}" = "auto" ]; then \
+      if ! python3 -c "import b12x" >/dev/null 2>&1; then \
+        NEED_OVERLAY=1; \
+      fi; \
+    elif [ "${APPLY_SM120_OVERLAY}" != "0" ]; then \
+      echo "Invalid APPLY_SM120_OVERLAY=${APPLY_SM120_OVERLAY} (expected auto|0|1)" >&2; \
+      exit 1; \
+    fi; \
+    if [ "${NEED_OVERLAY}" = "1" ] && [ -f /opt/xengine/worker/third_party/flashinfer_sm120_overlay_d0cbb476.tar.xz ]; then \
+      SITE_PACKAGES="$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"; \
+      /opt/xengine/scripts/prepare_sm120_overlay.sh /tmp/fi-overlay; \
+      mkdir -p "${SITE_PACKAGES}/flashinfer"; \
+      cp -a /tmp/fi-overlay/flashinfer/. "${SITE_PACKAGES}/flashinfer/"; \
+      cp -a /tmp/fi-overlay/flashinfer/experimental/b12x/_compat/b12x "${SITE_PACKAGES}/b12x"; \
+      cp -a /tmp/fi-overlay/flashinfer/experimental/b12x/_compat/_flashinfer_filelock.py "${SITE_PACKAGES}/_flashinfer_filelock.py"; \
+      rm -rf /tmp/fi-overlay; \
+    fi
+
+# Build-time smoke check: verify xe-server binary and Python worker/b12x imports.
+RUN xe-server --help >/dev/null && \
+    python3 -c "import b12x, torch, triton, xengine_worker; print('xengine SM120 slim image verified:', torch.__version__, triton.__version__, b12x.__file__)"
+
+# Nebula-aligned cache and runtime defaults (all overridable via `docker run -e`).
+ENV XENGINE_BACKEND=cuda \
+    XENGINE_WORKER_ROOT=/opt/xengine/worker \
+    XENGINE_ENABLE_B12X=1 \
+    XENGINE_REQUIRE_B12X=1 \
+    XENGINE_REQUIRE_SM120_EXP=1 \
+    B12X_W4A8_TINY_DECODE=0 \
+    TORCH_CUDA_ARCH_LIST="12.0" \
+    HF_HOME=/model/.cache/huggingface \
+    XDG_CACHE_HOME=/model/.cache \
+    TRITON_CACHE_DIR=/model/.cache/triton \
+    TORCHINDUCTOR_CACHE_DIR=/model/.cache/torchinductor \
+    TORCH_EXTENSIONS_DIR=/model/.cache/torch_extensions \
+    FLASHINFER_WORKSPACE_BASE=/model/.cache/flashinfer
+
+WORKDIR /opt/xengine
+ENTRYPOINT ["xe-server"]
+CMD ["serve", "--host", "0.0.0.0", "--port", "8000"]
