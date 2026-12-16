@@ -458,3 +458,89 @@ def test_dcu_phase4_kernel_invariants() -> None:
     assert "if (tot == 512)" in q4_hip
     assert "def _select_qsa_num_splits(" in q4_py
     assert "runner._select_qsa_num_splits(rows)" in mtp_py
+
+
+def test_dcu_phase5_kernel_invariants() -> None:
+    """Lock down Phase-5 BW1000_H kernel invariants and prevent regressions."""
+    q4_hip = (CSRC_DIR / "dcu_qwen4_kernels.hip").read_text(encoding="utf-8")
+    q35_hip = (CSRC_DIR / "dcu_qwen35_kernels.hip").read_text(encoding="utf-8")
+    hsw_hip = (CSRC_DIR / "hsw_allreduce_kernels.hip").read_text(encoding="utf-8")
+    hsw_py = (CSRC_DIR.parent / "hsw_collectives.py").read_text(encoding="utf-8")
+
+    # 1. Wave64 warp-shuffle prefix sum in align_tiles (zero serial 256-expert loop)
+    a_start = q4_hip.index("__global__ void dcu_qwen4_moe_align_tiles_kernel(")
+    a_end = q4_hip.index("__global__ void dcu_qwen4_moe_fc1_swiglu_tiled_kernel(", a_start)
+    align_body = q4_hip[a_start:a_end]
+    assert "__shfl_up(" in align_body, "align_tiles must use Wave64 warp-shuffle prefix sum"
+    assert "for (int e = 0; e < 256; ++e)" not in align_body
+
+    # 2. HBM-channel-swizzled MMAC FC1 (N-block swizzle) & 256-col pipelined MMAC FC2 (H-group swizzle)
+    assert "(static_cast<int>(blockIdx.y) + eid) % n_blocks" in q4_hip
+    assert "const int h_group = (static_cast<int>(blockIdx.y) + eid * 3) & 7;" in q4_hip
+    assert "dim3(static_cast<unsigned int>(max_tiles), 8u)" in q4_hip
+
+    # 3. 2-barrier double-buffered 2-shot HSW AllReduce in disjoint arena region + channels
+    assert "hsw_allreduce_2shot_db_vec8_bf16_kernel" in hsw_hip
+    assert "xengine_dcu_hsw_allreduce_2shot_db_bf16" in hsw_hip
+    assert "kTwoShotDbBaseBf16 = (14u * 1024u * 1024u)" in hsw_hip
+    assert "kTwoShotDbBlkBase = 256" in hsw_hip
+    assert "xengine_dcu_hsw_allreduce_2shot_db_bf16" in hsw_py
+    # Wraparound-safe serial-number barrier check (never raw `< seq`)
+    bar_start = hsw_hip.index("hsw_block_barrier_chan(")
+    bar_end = hsw_hip.index("hsw_block_barrier(", bar_start)
+    bar_body = hsw_hip[bar_start:bar_end]
+    assert "hsw_seq_reached(" in bar_body, "HSW barrier must use wraparound-safe hsw_seq_reached"
+    assert "< seq)" not in bar_body, "HSW barrier must not use unsigned `< seq` comparison"
+    # Verify RFC-1982 modular wraparound arithmetic across UINT32_MAX -> 0
+    def _seq_reached(cur: int, seq: int) -> bool:
+        diff = (cur - seq) & 0xFFFFFFFF
+        signed = diff - 0x100000000 if diff >= 0x80000000 else diff
+        return signed >= 0
+
+    assert not _seq_reached(0xFFFFFFFE, 0xFFFFFFFF)
+    assert _seq_reached(0xFFFFFFFF, 0xFFFFFFFF)
+    assert _seq_reached(0x00000000, 0xFFFFFFFF)  # fast peer already wrapped to 0
+    assert not _seq_reached(0xFFFFFFFF, 0x00000000)  # old flag must NOT satisfy wrapped seq=0
+    assert _seq_reached(0x00000000, 0x00000000)
+    assert _seq_reached(0x00000001, 0x00000000)
+
+    # Verify legacy 2-shot staging NEVER overlaps fixed [14.0 MiB, 15.5 MiB) DB reserved region
+    # even when max_staging_bytes is configured above 16 MiB (e.g., 18 MiB or 32 MiB).
+    from typing import Any, cast
+
+    from xengine_worker.dcu_config import DcuRuntimeConfig
+    from xengine_worker.kernels_dcu.hsw_collectives import (
+        _HSW_DB_MIN_ARENA_BYTES,
+        _HSW_DB_RESERVED_OFFSET_BYTES,
+        HswP2pAllReduce,
+    )
+
+    cfg = DcuRuntimeConfig.from_env({"XENGINE_DCU_GFX_ARCH": "gfx936"})
+    for arena_mib in (8, 16, 18, 32):
+        arena_bytes = arena_mib * 1024 * 1024
+        coll = HswP2pAllReduce(
+            rank=0, world_size=8, dcu_config=cfg, max_staging_bytes=arena_bytes
+        )
+        coll._p2p_ready = True
+        coll._lib = cast(Any, object())
+        max_allowed = (
+            min(arena_bytes, _HSW_DB_RESERVED_OFFSET_BYTES) // 2
+            if arena_bytes >= _HSW_DB_MIN_ARENA_BYTES
+            else arena_bytes // 2
+        )
+        assert coll.choose_route(max_allowed) == "hsw_2shot"
+        assert coll.choose_route(max_allowed + 16) == "rccl"
+        if arena_bytes >= _HSW_DB_MIN_ARENA_BYTES:
+            assert max_allowed * 2 <= _HSW_DB_RESERVED_OFFSET_BYTES
+
+    # Ensure 2-shot DB also respects per-block blk_start partitioning (zero cross-block race)
+    db_start = hsw_hip.index("__global__ void hsw_allreduce_2shot_db_vec8_bf16_kernel(")
+    db_end = hsw_hip.index("__global__ void hsw_allreduce_residual_rmsnorm_bf16_kernel(", db_start)
+    db_body = hsw_hip[db_start:db_end]
+    assert "blk_start" in db_body and "blk_end" in db_body
+    assert "hsw_block_barrier_chan(" in db_body
+
+    # 4. High-occupancy 16-block-per-head GDN prefill/verify kernel for num_seqs <= 16
+    assert "dcu_qwen35_gdn_prefill_reg_splitv_kernel" in q35_hip
+    assert "if (num_seqs <= 16)" in q35_hip
+    assert "n_v_heads * 16" in q35_hip

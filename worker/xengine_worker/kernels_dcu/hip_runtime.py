@@ -236,6 +236,26 @@ class DcuHipKernelLibrary:
         ]
         self._lib.xengine_dcu_hsw_allreduce_2shot_bf16.restype = ci
 
+        self._lib.xengine_dcu_hsw_allreduce_2shot_db_bf16.argtypes = [
+            vp,
+            vp,
+            vpp,
+            u32pp,
+            ci,
+            ci,
+            ci,
+            ci,
+            vp,
+        ]
+        self._lib.xengine_dcu_hsw_allreduce_2shot_db_bf16.restype = ci
+
+        self._lib.xengine_dcu_hsw_seed_barrier_seq.argtypes = [
+            u32p,
+            cu32,
+            vp,
+        ]
+        self._lib.xengine_dcu_hsw_seed_barrier_seq.restype = ci
+
         self._lib.xengine_dcu_hsw_allreduce_rmsnorm_bf16.argtypes = [
             vp,
             vp,

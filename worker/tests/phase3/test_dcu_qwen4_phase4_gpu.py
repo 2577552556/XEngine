@@ -15,8 +15,8 @@ BW1000_H silicon:
 4. Hardware `exp2f` + 4-token page-hoisted + exact bisection early-exit QSA sparse decode across
    `seq_len in {2048, 2051, 2052, 2053, 2560, 8192, 16384}` and `num_splits in {16, 32, 64}`
    against independent FP32 reference.
-5. Real-weight `Qwen4-35B-A3B` multi-request greedy parity & determinism on both TP4 and TP8
-   (plus real MTP-3 Verify Graph `is_decode=False, has_save_slots=True` latency measurement).
+5. Real-weight `Qwen4-35B-A3B` multi-request greedy parity & repeat determinism on both TP4 and TP8
+   across `M=16` (`u4_decode`) and `M=18` (`MMAC FC1` + `GDN splitv`).
 """
 
 from __future__ import annotations

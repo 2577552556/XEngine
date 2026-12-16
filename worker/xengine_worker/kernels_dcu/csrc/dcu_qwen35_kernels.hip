@@ -623,6 +623,125 @@ __global__ void dcu_qwen35_gdn_prefill_reg_kernel(
   }
 }
 
+// High-occupancy 16-block-per-head register-resident GDN prefill/verify kernel (num_seqs <= 16).
+// Each Wave64 holds 2 V-rows (4 VGPRs -> zero spill, 4x CU utilization at B=1..8 MTP-3 verify).
+// Bitwise identical recurrence and checkpoint save semantics to dcu_qwen35_gdn_prefill_reg_kernel.
+__global__ void dcu_qwen35_gdn_prefill_reg_splitv_kernel(
+    const hip_bfloat16* __restrict__ qkv_conv,
+    const hip_bfloat16* __restrict__ qkvzba,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ ssm_state,
+    const int32_t* __restrict__ query_start_loc,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ req_slots,
+    float* __restrict__ gdn_raw_out,
+    const int32_t* __restrict__ save_slot_ids,
+    float* __restrict__ cached_ssm_state,
+    int stride_qkvzba,
+    int n_k_heads,
+    int n_v_heads,
+    int num_seqs) {
+  const int v_head = static_cast<int>(blockIdx.x) >> 4;
+  const int v_blk = static_cast<int>(blockIdx.x) & 15;
+  const int seq = static_cast<int>(blockIdx.y);
+  if (v_head >= n_v_heads || seq >= num_seqs) {
+    return;
+  }
+  const int q_start = query_start_loc[seq];
+  const int q_end = query_start_loc[seq + 1];
+  if (q_start >= q_end) {
+    return;
+  }
+  const int k_head = v_head / (n_v_heads / n_k_heads);
+  const int slot = req_slots[q_start];
+  const bool reset_initial = (positions[q_start] == 0);
+  float* state_head =
+      ssm_state +
+      (static_cast<size_t>(slot) * static_cast<size_t>(n_v_heads) + static_cast<size_t>(v_head)) *
+          (128u * 128u);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave_id = tid >> 6;
+  const int lane_id = tid & 63;
+  const int vi0 = v_blk * 8 + wave_id * 2;
+  const int vi1 = vi0 + 1;
+
+  float2 st0 = reset_initial
+      ? make_float2(0.0f, 0.0f)
+      : reinterpret_cast<const float2*>(state_head + static_cast<size_t>(vi0) * 128u)[lane_id];
+  float2 st1 = reset_initial
+      ? make_float2(0.0f, 0.0f)
+      : reinterpret_cast<const float2*>(state_head + static_cast<size_t>(vi1) * 128u)[lane_id];
+
+  __shared__ float s_q[128];
+  __shared__ float s_k[128];
+  __shared__ float s_wave[4];
+  __shared__ float s_scalar[2];
+
+  const int q_dim = n_k_heads * 128;
+  const int conv_dim = q_dim * 2 + n_v_heads * 128;
+
+  for (int row = q_start; row < q_end; ++row) {
+    gdn_load_qkb_lds(
+        row, v_head, k_head, qkv_conv, qkvzba, a_log, dt_bias, stride_qkvzba, n_k_heads, n_v_heads,
+        s_q, s_k, s_wave, s_scalar);
+
+    const float beta = s_scalar[0];
+    const float decay = s_scalar[1];
+    const float k0 = s_k[lane_id * 2];
+    const float k1 = s_k[lane_id * 2 + 1];
+    const float q0 = s_q[lane_id * 2];
+    const float q1 = s_q[lane_id * 2 + 1];
+
+    const hip_bfloat16* v_ptr =
+        qkv_conv + static_cast<size_t>(row) * static_cast<size_t>(conv_dim) +
+        static_cast<size_t>(q_dim * 2 + v_head * 128);
+    float* raw_out_head =
+        gdn_raw_out +
+        (static_cast<size_t>(row) * static_cast<size_t>(n_v_heads) + static_cast<size_t>(v_head)) *
+            128u;
+
+    const float v0 = static_cast<float>(v_ptr[vi0]);
+    const float v1 = static_cast<float>(v_ptr[vi1]);
+
+    st0.x *= decay;
+    st0.y *= decay;
+    const float kv_mem0 = wave64_sum(st0.x * k0 + st0.y * k1);
+    const float delta0 = (v0 - kv_mem0) * beta;
+    st0.x = fmaf(delta0, k0, st0.x);
+    st0.y = fmaf(delta0, k1, st0.y);
+    const float ov0 = wave64_sum(st0.x * q0 + st0.y * q1);
+    if (lane_id == 0) raw_out_head[vi0] = ov0;
+
+    st1.x *= decay;
+    st1.y *= decay;
+    const float kv_mem1 = wave64_sum(st1.x * k0 + st1.y * k1);
+    const float delta1 = (v1 - kv_mem1) * beta;
+    st1.x = fmaf(delta1, k0, st1.x);
+    st1.y = fmaf(delta1, k1, st1.y);
+    const float ov1 = wave64_sum(st1.x * q0 + st1.y * q1);
+    if (lane_id == 0) raw_out_head[vi1] = ov1;
+
+    if (save_slot_ids != nullptr && cached_ssm_state != nullptr) {
+      const int s_slot = save_slot_ids[row];
+      if (s_slot >= 0) {
+        float* dst_head =
+            cached_ssm_state +
+            (static_cast<size_t>(s_slot) * static_cast<size_t>(n_v_heads) +
+             static_cast<size_t>(v_head)) *
+                (128u * 128u);
+        reinterpret_cast<float2*>(dst_head + static_cast<size_t>(vi0) * 128u)[lane_id] = st0;
+        reinterpret_cast<float2*>(dst_head + static_cast<size_t>(vi1) * 128u)[lane_id] = st1;
+      }
+    }
+    __syncthreads();
+  }
+
+  reinterpret_cast<float2*>(state_head + static_cast<size_t>(vi0) * 128u)[lane_id] = st0;
+  reinterpret_cast<float2*>(state_head + static_cast<size_t>(vi1) * 128u)[lane_id] = st1;
+}
+
 // ============================================================================
 // 2e. Chunkwise WY Parallel GDN Prefill Helpers (chunk_size = 64, Wave64):
 //     - wy_prep_64: L2-norm Q/K + Hillis-Steele Wave64 prefix-sum gcum + scaled
@@ -2014,15 +2133,27 @@ hipError_t xengine_dcu_qwen35_gdn_prefill_reg_bf16(
   if (num_seqs <= 0 || total_rows <= 0 || n_v_heads <= 0 || n_k_heads <= 0) {
     return hipErrorInvalidValue;
   }
-  const dim3 grid_reg(static_cast<unsigned int>(n_v_heads * 4),
-                      static_cast<unsigned int>(num_seqs));
-  hipLaunchKernelGGL(
-      xengine_dcu::dcu_qwen35_gdn_prefill_reg_kernel, grid_reg, dim3(256u), 0, stream,
-      static_cast<const hip_bfloat16*>(qkv_conv),
-      static_cast<const hip_bfloat16*>(qkvzba),
-      a_log, dt_bias, ssm_state, query_start_loc, positions, req_slots, gdn_raw_out,
-      save_slot_ids, cached_ssm_state,
-      stride_qkvzba, n_k_heads, n_v_heads, num_seqs);
+  if (num_seqs <= 16) {
+    const dim3 grid_split(static_cast<unsigned int>(n_v_heads * 16),
+                          static_cast<unsigned int>(num_seqs));
+    hipLaunchKernelGGL(
+        xengine_dcu::dcu_qwen35_gdn_prefill_reg_splitv_kernel, grid_split, dim3(256u), 0, stream,
+        static_cast<const hip_bfloat16*>(qkv_conv),
+        static_cast<const hip_bfloat16*>(qkvzba),
+        a_log, dt_bias, ssm_state, query_start_loc, positions, req_slots, gdn_raw_out,
+        save_slot_ids, cached_ssm_state,
+        stride_qkvzba, n_k_heads, n_v_heads, num_seqs);
+  } else {
+    const dim3 grid_reg(static_cast<unsigned int>(n_v_heads * 4),
+                        static_cast<unsigned int>(num_seqs));
+    hipLaunchKernelGGL(
+        xengine_dcu::dcu_qwen35_gdn_prefill_reg_kernel, grid_reg, dim3(256u), 0, stream,
+        static_cast<const hip_bfloat16*>(qkv_conv),
+        static_cast<const hip_bfloat16*>(qkvzba),
+        a_log, dt_bias, ssm_state, query_start_loc, positions, req_slots, gdn_raw_out,
+        save_slot_ids, cached_ssm_state,
+        stride_qkvzba, n_k_heads, n_v_heads, num_seqs);
+  }
   hipError_t err = hipGetLastError();
   if (err != hipSuccess) return err;
   const int conv_dim = n_k_heads * 256 + n_v_heads * 128;
