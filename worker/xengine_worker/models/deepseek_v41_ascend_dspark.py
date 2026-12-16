@@ -277,6 +277,7 @@ class DeepSeekV41AscendDSparkDrafter:
             from xengine_worker.kernels_ascend.triton_mhc import (
                 is_triton_mhc_available,
                 triton_kv_norm_rope_scatter,
+                triton_mtp3_kv_norm_rope_scatter,
             )
 
             can_triton_ctx_kv = is_triton_mhc_available()
@@ -294,6 +295,28 @@ class DeepSeekV41AscendDSparkDrafter:
             ascend_ops.dense_bf16_gemm(mx, runner.mtp_wkv_fused_bf16, out=kv3_ctx)
         if kv3_ctx is not None:
             kv3 = kv3_ctx
+            if (
+                can_triton_ctx_kv
+                and len(runner.mtp_layers) == 3
+                and kv3.dtype == torch.bfloat16
+                and kv3.is_contiguous()
+            ):
+                triton_mtp3_kv_norm_rope_scatter(
+                    kv3[:n_ctx],
+                    runner.mtp_layers[0].kv_norm_weight,
+                    runner.mtp_layers[1].kv_norm_weight,
+                    runner.mtp_layers[2].kv_norm_weight,
+                    runner.swa_cos_sin_npu,
+                    pos_i32,
+                    base_s,
+                    runner.kv_arena,
+                    base0=runner.swa_arena_base[runner.mtp_layers[0].arena_swa_layer_idx],
+                    base1=runner.swa_arena_base[runner.mtp_layers[1].arena_swa_layer_idx],
+                    base2=runner.swa_arena_base[runner.mtp_layers[2].arena_swa_layer_idx],
+                    norm_eps=runner.norm_eps,
+                    arena_scale=runner.kv_arena_scale,
+                )
+                return
             for stg_i, stage in enumerate(runner.mtp_layers):
                 kv = runner.kv_buf[:n_ctx]
                 kv.copy_(kv3[:, stg_i * runner.head_dim : (stg_i + 1) * runner.head_dim])

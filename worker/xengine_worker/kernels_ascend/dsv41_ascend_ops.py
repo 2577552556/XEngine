@@ -4221,7 +4221,7 @@ def _sparse_mla_eager_npu(
     q: torch.Tensor,
     kv_arena: torch.Tensor,
     attn_sink: torch.Tensor,
-    topk_idxs: torch.Tensor,
+    topk_idxs: torch.Tensor | None,
     *,
     out: torch.Tensor,
     sm_scale: float,
@@ -4234,9 +4234,59 @@ def _sparse_mla_eager_npu(
     all_topk_valid: bool = False,
     kv_arena_scale: torch.Tensor | None = None,
     max_active_blocks_hint: int | None = None,
+    kv_3d_pre: torch.Tensor | None = None,
+    valid_i8_pre: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, bool]:
     """Exact AI-Core-safe pure-torch_npu reference for paged sparse MLA (`D=512`)."""
     rows, hq, dim = q.shape
+    if kv_3d_pre is not None and valid_i8_pre is not None:
+        max_topk = int(kv_3d_pre.shape[1])
+        if (
+            q.device.type == "npu"
+            and get_ascend_ops_extension() is None
+            and _detect_soc_version().startswith("Ascend950")
+            and 1 <= rows <= 128
+            and 0 < max_topk <= 768
+            and dim == 512
+            and q.dtype == torch.bfloat16
+            and out.dtype == torch.bfloat16
+            and kv_3d_pre.dtype == torch.bfloat16
+            and out.is_contiguous()
+        ):
+            from xengine_worker.kernels_ascend.triton_mhc import (
+                is_triton_mhc_available,
+                triton_attn_sink_softmax_bf16,
+                triton_inv_rope_64_inplace,
+            )
+
+            if is_triton_mhc_available():
+                scores_bf16 = torch.bmm(q, kv_3d_pre.transpose(1, 2))
+                triton_attn_sink_softmax_bf16(
+                    scores_bf16,
+                    valid_i8_pre,
+                    attn_sink,
+                    sm_scale=sm_scale,
+                )
+                torch.bmm(scores_bf16, kv_3d_pre, out=out)
+                if cos_sin is not None and positions_i32 is not None:
+                    triton_inv_rope_64_inplace(out, cos_sin, positions_i32)
+                    return out, True
+                return out, False
+        scores_f = torch.bmm(q.float(), kv_3d_pre.float().transpose(1, 2)) * sm_scale
+        valid_b = valid_i8_pre.view(rows, 1, max_topk) != 0
+        scores_f = scores_f.masked_fill(~valid_b, -1.0e30)
+        sink_f = attn_sink.float().view(1, hq, 1)
+        m_f = torch.maximum(scores_f.amax(dim=-1, keepdim=True), sink_f)
+        p_f = torch.where(valid_b, torch.exp(scores_f - m_f), torch.zeros_like(scores_f))
+        d_f = p_f.sum(dim=-1, keepdim=True) + torch.exp(sink_f - m_f)
+        probs_f = p_f / d_f.clamp(min=1.0e-30)
+        if q.device.type == "npu":
+            attn_out = torch.bmm(probs_f.to(q.dtype), kv_3d_pre.to(q.dtype))
+        else:
+            attn_out = torch.bmm(probs_f, kv_3d_pre.float()).to(q.dtype)
+        out.copy_(attn_out)
+        return out, False
+    assert topk_idxs is not None
     max_topk = topk_idxs.shape[1]
     kv_2d = kv_arena.view(-1, dim)
     is_fp8_kv = hasattr(torch, "float8_e4m3fn") and kv_arena.dtype == torch.float8_e4m3fn
@@ -5021,6 +5071,8 @@ def sparse_mla_forward(
     all_topk_valid: bool = False,
     kv_arena_scale: torch.Tensor | None = None,
     max_active_blocks_hint: int | None = None,
+    kv_3d_pre: torch.Tensor | None = None,
+    valid_i8_pre: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, bool]:
     """Paged sparse MLA (`q: [M, Hq, 512]`, `kv_arena: [S, 1, 512]`, `topk_idxs: [M, K]`).
 
@@ -5029,7 +5081,9 @@ def sparse_mla_forward(
     3-slot KV ring `dsv41_mix_sparse_prefill_mla`. Otherwise falls back to FIA or AIV AscendC.
     """
     rows, hq, dim = q.shape
-    if k_topk > 0:
+    if kv_3d_pre is not None:
+        max_topk = int(kv_3d_pre.shape[1])
+    elif k_topk > 0:
         max_topk = int(k_topk)
     elif swa_base_i32 is not None:
         max_topk = int(swa_base_i32.shape[1]) + (
@@ -5111,12 +5165,15 @@ def sparse_mla_forward(
             return out
     if fuse_q_rope and cos_sin is not None and positions_i32 is not None:
         apply_rope_inplace(q, cos_sin, positions_i32, rope_dim=64, inverse=False)
-    assert topk_idxs is not None
+    assert topk_idxs is not None or (kv_3d_pre is not None and valid_i8_pre is not None)
 
     # Cube FIA (`npu_fused_infer_attention_score`) is 2.9ms across 40 layers even at B=1
     # (vs 19-57ms for AIV vector AscendC kernel), so default `auto` uses FIA for all batch sizes.
     use_ascendc = (
-        q.device.type == "npu" and backend == "ascendc" and kv_arena.dtype == torch.bfloat16
+        q.device.type == "npu"
+        and backend == "ascendc"
+        and kv_arena.dtype == torch.bfloat16
+        and kv_3d_pre is None
     )
     ext = get_ascend_ops_extension() if use_ascendc else None
     if ext is None:
@@ -5136,10 +5193,13 @@ def sparse_mla_forward(
             all_topk_valid=all_topk_valid,
             kv_arena_scale=kv_arena_scale,
             max_active_blocks_hint=max_active_blocks_hint,
+            kv_3d_pre=kv_3d_pre,
+            valid_i8_pre=valid_i8_pre,
         )
         if cos_sin is not None and positions_i32 is not None:
             return res_out, inv_done
         return res_out
+    assert topk_idxs is not None
 
     kv_2d = kv_arena.view(-1, 512)
     idx_i32 = topk_idxs.to(torch.int32) if topk_idxs.dtype != torch.int32 else topk_idxs

@@ -17,9 +17,10 @@ use crate::qwen4_tools::{
     render_qwen4_assistant_tool_calls, render_qwen4_tools_segments, reorder_qwen4_tool_results,
 };
 use crate::tools::{
-    DSML_FUNCTION_RESULTS_END, DSML_FUNCTION_RESULTS_START, ResolvedToolChoice, ToolChoice,
-    ToolDefinition, render_chatml_tool_calls, render_chatml_tools_prompt,
-    render_deepseek_tool_calls, render_deepseek_tools_prompt, validate_tools_and_choice,
+    DEEPSEEK_TOOL_RESULT_END, DEEPSEEK_TOOL_RESULT_START, ResolvedToolChoice, ToolChoice,
+    ToolDefinition, push_deepseek_assistant_text, push_deepseek_tool_calls_segments,
+    push_deepseek_tools_prompt_segments, render_chatml_tool_calls, render_chatml_tools_prompt,
+    validate_tools_and_choice,
 };
 use crate::{
     ASSISTANT_TOKEN, BOS_TOKEN, EOS_TOKEN, HY_ARGKEY_BEGIN_TOKEN, HY_ARGKEY_END_TOKEN,
@@ -332,6 +333,8 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<MessageContent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -378,10 +381,6 @@ impl ChatMessage {
             content: Some(MessageContent::Text(content.into())),
             ..Self::default()
         }
-    }
-
-    fn is_assistant_or_reminder(&self) -> bool {
-        matches!(self.role.as_str(), "assistant" | "latest_reminder")
     }
 
     fn resolved_content(&self) -> Result<String> {
@@ -487,6 +486,9 @@ impl ChatMessage {
     fn resolved_reasoning(&self) -> Result<Option<String>> {
         if let Some(rc) = &self.reasoning_content {
             return Ok(Some(rc.clone()));
+        }
+        if let Some(th) = &self.thinking {
+            return Ok(Some(th.clone()));
         }
         if let Some(r) = &self.reasoning {
             return Ok(Some(r.resolve_text()?));
@@ -628,16 +630,13 @@ fn reasoning_budget(effort: Option<&str>) -> Result<u32> {
         return Ok(75); // DEFAULT_REASONING_EFFORT = "high"
     };
     match raw.trim().to_ascii_lowercase().as_str() {
-        "none" | "off" => Ok(0),
-        "minimal" => Ok(25),
-        "low" => Ok(50),
-        "medium" => Ok(65),
-        "high" => Ok(75),
-        "xhigh" | "max" => Ok(100),
+        "minimal" | "low" => Ok(50),
+        "none" | "off" | "medium" | "high" | "xhigh" => Ok(75),
+        "max" => Ok(100),
         other => {
             let budget: u32 = other.parse().map_err(|_| {
                 TokenizerError::Invalid(format!(
-                    "invalid reasoning_effort `{raw}`: expected none/off/minimal/low/medium/high/xhigh/max or an integer in 1..=100"
+                    "invalid reasoning_effort `{raw}`: expected none/minimal/low/medium/high/xhigh/max or an integer in 1..=100"
                 ))
             })?;
             if (1..=100).contains(&budget) {
@@ -656,170 +655,415 @@ fn render_reasoning_effort(
     mode: ThinkingMode,
     effort: Option<&str>,
 ) -> Result<String> {
-    if index != 0 || mode != ThinkingMode::Thinking {
+    if index != 0 {
         return Ok(String::new());
     }
     let budget = reasoning_budget(effort)?;
+    if mode != ThinkingMode::Thinking {
+        return Ok(String::new());
+    }
     Ok(format!(
         "Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
     ))
 }
 
-fn find_last_user_index(messages: &[ChatMessage]) -> Option<usize> {
-    messages
+#[derive(Debug, Clone)]
+enum DeepSeekUserBlock {
+    Piece(ContentPiece),
+    ToolResult {
+        tool_use_id: String,
+        pieces: Vec<ContentPiece>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum DeepSeekTurn {
+    System {
+        pieces: Vec<ContentPiece>,
+    },
+    User {
+        blocks: Vec<DeepSeekUserBlock>,
+    },
+    LatestReminder {
+        pieces: Vec<ContentPiece>,
+    },
+    Assistant {
+        pieces: Vec<ContentPiece>,
+        reasoning: Option<String>,
+        tool_calls: Option<serde_json::Value>,
+        wo_eos: bool,
+    },
+}
+
+impl DeepSeekTurn {
+    fn is_assistant_or_reminder(&self) -> bool {
+        matches!(self, Self::Assistant { .. } | Self::LatestReminder { .. })
+    }
+}
+
+fn reject_deepseek_image_placeholder_in_text(text: &str, field_desc: &str) -> Result<()> {
+    if text.contains(DEEPSEEK_IMAGE_TOKEN) {
+        return Err(TokenizerError::Invalid(format!(
+            "{field_desc} contains image special token `{DEEPSEEK_IMAGE_TOKEN}`; images must be separate image content blocks"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_deepseek_block_item(
+    block: &serde_json::Value,
+    mm_cfg: Option<&MultimodalConfig>,
+) -> Result<Option<ContentPiece>> {
+    let btype = block
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    match btype {
+        "text" => {
+            let txt = block
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            reject_deepseek_image_placeholder_in_text(txt, "text content block")?;
+            if txt.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(ContentPiece::Text(txt.to_owned())))
+            }
+        }
+        "image" | "image_url" => {
+            if !mm_cfg.is_some_and(MultimodalConfig::supports_images) {
+                return Err(TokenizerError::Unsupported(format!(
+                    "multimodal content_blocks type `{btype}` is not supported"
+                )));
+            }
+            let url = block
+                .get("image_url")
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("url").and_then(serde_json::Value::as_str))
+                })
+                .or_else(|| {
+                    block.get("image").and_then(|v| {
+                        v.as_str()
+                            .or_else(|| v.get("url").and_then(serde_json::Value::as_str))
+                    })
+                })
+                .or_else(|| block.get("url").and_then(serde_json::Value::as_str))
+                .ok_or_else(|| {
+                    TokenizerError::Invalid(format!(
+                        "content_blocks entry of type `{btype}` is missing image URL"
+                    ))
+                })?;
+            Ok(Some(ContentPiece::Image {
+                url: url.to_owned(),
+            }))
+        }
+        "video" | "video_url" => Err(TokenizerError::Unsupported(format!(
+            "multimodal content_blocks type `{btype}` is not supported for DeepSeek-V4.1"
+        ))),
+        other => Err(TokenizerError::Unsupported(format!(
+            "multimodal content_blocks type `{other}` is not supported"
+        ))),
+    }
+}
+
+fn extract_deepseek_non_user_pieces(
+    message: &ChatMessage,
+    mm_cfg: Option<&MultimodalConfig>,
+) -> Result<Vec<ContentPiece>> {
+    if let Some(blocks) = &message.content_blocks {
+        let Some(arr) = blocks.as_array() else {
+            return Err(TokenizerError::Invalid(
+                "`content_blocks` must be a JSON array".to_owned(),
+            ));
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for block in arr {
+            if let Some(piece) = parse_deepseek_block_item(block, mm_cfg)? {
+                out.push(piece);
+            }
+        }
+        return Ok(out);
+    }
+    match &message.content {
+        None => Ok(Vec::new()),
+        Some(MessageContent::Text(txt)) => {
+            reject_deepseek_image_placeholder_in_text(txt, "message content")?;
+            if txt.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![ContentPiece::Text(txt.clone())])
+            }
+        }
+        Some(content) => {
+            let pieces = content.resolve_pieces(mm_cfg)?;
+            let has_image = pieces
+                .iter()
+                .any(|p| matches!(p, ContentPiece::Image { .. }));
+            for piece in &pieces {
+                match piece {
+                    ContentPiece::Text(t) => {
+                        reject_deepseek_image_placeholder_in_text(t, "text content block")?;
+                    }
+                    ContentPiece::Video { .. } => {
+                        return Err(TokenizerError::Unsupported(
+                            "multimodal content part type `video_url` is not supported for DeepSeek-V4.1"
+                                .to_owned(),
+                        ));
+                    }
+                    ContentPiece::Image { .. } => {}
+                }
+            }
+            if !has_image && pieces.len() > 1 {
+                let mut joined = String::new();
+                for p in pieces {
+                    if let ContentPiece::Text(t) = p {
+                        joined.push_str(&t);
+                    }
+                }
+                return Ok(if joined.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![ContentPiece::Text(joined)]
+                });
+            }
+            Ok(pieces)
+        }
+    }
+}
+
+fn extract_deepseek_user_blocks(
+    message: &ChatMessage,
+    mm_cfg: Option<&MultimodalConfig>,
+) -> Result<Vec<DeepSeekUserBlock>> {
+    if let Some(blocks) = &message.content_blocks {
+        let Some(arr) = blocks.as_array() else {
+            return Err(TokenizerError::Invalid(
+                "`content_blocks` must be a JSON array".to_owned(),
+            ));
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for block in arr {
+            let btype = block
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if btype == "tool_result" {
+                let tool_use_id = block
+                    .get("tool_use_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut tr_pieces = Vec::new();
+                match block.get("content") {
+                    None | Some(serde_json::Value::Null) => {}
+                    Some(serde_json::Value::String(s)) => {
+                        reject_deepseek_image_placeholder_in_text(s, "tool_result content")?;
+                        if !s.is_empty() {
+                            tr_pieces.push(ContentPiece::Text(s.clone()));
+                        }
+                    }
+                    Some(serde_json::Value::Array(sub_arr)) => {
+                        for sub in sub_arr {
+                            if let Some(p) = parse_deepseek_block_item(sub, mm_cfg)? {
+                                tr_pieces.push(p);
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        return Err(TokenizerError::Invalid(
+                            "`tool_result.content` must be a string or content block array"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                out.push(DeepSeekUserBlock::ToolResult {
+                    tool_use_id,
+                    pieces: tr_pieces,
+                });
+            } else if let Some(piece) = parse_deepseek_block_item(block, mm_cfg)? {
+                out.push(DeepSeekUserBlock::Piece(piece));
+            }
+        }
+        return Ok(out);
+    }
+    let pieces = extract_deepseek_non_user_pieces(message, mm_cfg)?;
+    Ok(pieces.into_iter().map(DeepSeekUserBlock::Piece).collect())
+}
+
+fn preprocess_deepseek_turns(
+    messages: &[ChatMessage],
+    mm_cfg: Option<&MultimodalConfig>,
+) -> Result<Vec<DeepSeekTurn>> {
+    let mut turns: Vec<DeepSeekTurn> = Vec::with_capacity(messages.len());
+    for message in messages {
+        if message.tools.is_some() {
+            return Err(TokenizerError::Unsupported(
+                "per-message `tools` is not supported; pass top-level `tools` instead".to_owned(),
+            ));
+        }
+        if message.function_call.is_some() {
+            return Err(TokenizerError::Unsupported(
+                "legacy `function_call` is not supported; use `tool_calls` instead".to_owned(),
+            ));
+        }
+        if message.tool_calls.is_some() && message.role != "assistant" {
+            return Err(TokenizerError::Invalid(
+                "`tool_calls` is only valid on `assistant` messages".to_owned(),
+            ));
+        }
+        if message.tool_call_id.is_some() && message.role != "tool" {
+            return Err(TokenizerError::Invalid(
+                "`tool_call_id` is only valid on `tool` messages".to_owned(),
+            ));
+        }
+        if message.response_format.is_some() {
+            return Err(TokenizerError::Unsupported(
+                "response_format is not supported by xengine online serving (P0)".to_owned(),
+            ));
+        }
+        if message.task.is_some() {
+            return Err(TokenizerError::Unsupported(
+                "internal task messages are not supported".to_owned(),
+            ));
+        }
+        if message.audio.is_some() {
+            return Err(TokenizerError::Unsupported(
+                "multimodal audio inputs are not supported".to_owned(),
+            ));
+        }
+        let reasoning = message.resolved_reasoning()?;
+        if let Some(ref rc) = reasoning {
+            reject_deepseek_image_placeholder_in_text(rc, "reasoning_content")?;
+        }
+        match message.role.as_str() {
+            "system" => {
+                let pieces = extract_deepseek_non_user_pieces(message, mm_cfg)?;
+                turns.push(DeepSeekTurn::System { pieces });
+            }
+            "user" => {
+                let user_blocks = extract_deepseek_user_blocks(message, mm_cfg)?;
+                if let Some(DeepSeekTurn::User { blocks }) = turns.last_mut() {
+                    blocks.extend(user_blocks);
+                } else {
+                    turns.push(DeepSeekTurn::User {
+                        blocks: user_blocks,
+                    });
+                }
+            }
+            "tool" => {
+                let tr_pieces = extract_deepseek_non_user_pieces(message, mm_cfg)?;
+                let tr_block = DeepSeekUserBlock::ToolResult {
+                    tool_use_id: message.tool_call_id.clone().unwrap_or_default(),
+                    pieces: tr_pieces,
+                };
+                if let Some(DeepSeekTurn::User { blocks }) = turns.last_mut() {
+                    blocks.push(tr_block);
+                } else {
+                    turns.push(DeepSeekTurn::User {
+                        blocks: vec![tr_block],
+                    });
+                }
+            }
+            "latest_reminder" => {
+                let pieces = extract_deepseek_non_user_pieces(message, mm_cfg)?;
+                turns.push(DeepSeekTurn::LatestReminder { pieces });
+            }
+            "assistant" => {
+                let pieces = extract_deepseek_non_user_pieces(message, mm_cfg)?;
+                turns.push(DeepSeekTurn::Assistant {
+                    pieces,
+                    reasoning,
+                    tool_calls: message.tool_calls.clone(),
+                    wo_eos: message.wo_eos,
+                });
+            }
+            other => {
+                return Err(TokenizerError::Invalid(format!("unknown role `{other}`")));
+            }
+        }
+    }
+
+    // Reorder `tool_result` blocks within merged user turns to match the preceding assistant's `tool_calls` ID order.
+    let mut last_call_order: Vec<String> = Vec::new();
+    for turn in &mut turns {
+        match turn {
+            DeepSeekTurn::Assistant {
+                tool_calls: Some(raw_calls),
+                ..
+            } => {
+                last_call_order.clear();
+                if let Some(arr) = raw_calls.as_array() {
+                    for tc in arr {
+                        let tc_id = tc
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .or_else(|| {
+                                tc.get("function")
+                                    .and_then(|f| f.get("id"))
+                                    .and_then(serde_json::Value::as_str)
+                            })
+                            .unwrap_or("");
+                        if !tc_id.is_empty() {
+                            last_call_order.push(tc_id.to_owned());
+                        }
+                    }
+                }
+            }
+            DeepSeekTurn::User { blocks } if !last_call_order.is_empty() => {
+                let tool_count = blocks
+                    .iter()
+                    .filter(|b| matches!(b, DeepSeekUserBlock::ToolResult { .. }))
+                    .count();
+                if tool_count > 1 {
+                    let mut tool_blocks: Vec<(usize, DeepSeekUserBlock)> = blocks
+                        .iter()
+                        .filter_map(|b| match b {
+                            DeepSeekUserBlock::ToolResult { tool_use_id, .. } => {
+                                let ord = last_call_order
+                                    .iter()
+                                    .position(|id| id == tool_use_id)
+                                    .unwrap_or(0);
+                                Some((ord, b.clone()))
+                            }
+                            DeepSeekUserBlock::Piece(_) => None,
+                        })
+                        .collect();
+                    tool_blocks.sort_by_key(|(ord, _)| *ord);
+                    let mut sorted_iter = tool_blocks.into_iter().map(|(_, b)| b);
+                    for slot in blocks.iter_mut() {
+                        if matches!(slot, DeepSeekUserBlock::ToolResult { .. })
+                            && let Some(next_tr) = sorted_iter.next()
+                        {
+                            *slot = next_tr;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(turns)
+}
+
+fn find_last_deepseek_user_turn(turns: &[DeepSeekTurn]) -> Option<usize> {
+    turns
         .iter()
         .enumerate()
         .rev()
-        .find(|(index, message)| message.role == "user" || (message.role == "system" && *index > 0))
-        .map(|(index, _)| index)
-}
-
-/// Drop reasoning content / assistant history before the last user turn
-/// (`_drop_thinking_messages` in the reference implementation).
-fn drop_thinking_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
-    let last_user_index = find_last_user_index(messages);
-    messages
-        .iter()
-        .enumerate()
-        .filter_map(|(index, message)| {
-            let keep_role = matches!(
-                message.role.as_str(),
-                "user" | "system" | "tool" | "latest_reminder" | "direct_search_results"
-            );
-            let after_last_user = last_user_index.is_some_and(|last| index >= last);
-            if keep_role || after_last_user {
-                Some(message.clone())
-            } else if message.role == "assistant" {
-                let mut clone = message.clone();
-                clone.reasoning_content = None;
-                Some(clone)
-            } else {
-                None
+        .find(|(idx, turn)| match turn {
+            DeepSeekTurn::System { .. } => *idx > 0,
+            DeepSeekTurn::User { blocks } => {
+                blocks.is_empty()
+                    || blocks
+                        .iter()
+                        .any(|b| matches!(b, DeepSeekUserBlock::Piece(_)))
             }
+            _ => false,
         })
-        .collect()
-}
-
-fn render_deepseek_message(
-    index: usize,
-    messages: &[ChatMessage],
-    options: &ChatTemplateOptions,
-    tools_prompt: &str,
-) -> Result<String> {
-    let message = &messages[index];
-    let last_user_index = find_last_user_index(messages);
-    let thinking = options.thinking_mode == ThinkingMode::Thinking;
-    let effort_prompt = render_reasoning_effort(
-        index,
-        options.thinking_mode,
-        options.reasoning_effort.as_deref(),
-    )?;
-    let inject_tools = index == 0 && !tools_prompt.is_empty();
-
-    let mut prompt = String::new();
-    if index == 0 && (!effort_prompt.is_empty() || inject_tools || message.role == "system") {
-        prompt.push_str(SYSTEM_TOKEN);
-    }
-    prompt.push_str(&effort_prompt);
-
-    let content = message.resolved_content()?;
-    match message.role.as_str() {
-        "system" => {
-            if index > 0 {
-                prompt.push_str(SYSTEM_TOKEN);
-            }
-            prompt.push_str(&content);
-            if inject_tools {
-                if !content.is_empty() {
-                    prompt.push_str("\n\n");
-                }
-                prompt.push_str(tools_prompt);
-            }
-        }
-        "user" => {
-            if inject_tools {
-                prompt.push_str(tools_prompt);
-            }
-            prompt.push_str(USER_TOKEN);
-            prompt.push_str(&content);
-        }
-        "latest_reminder" => {
-            if inject_tools {
-                prompt.push_str(tools_prompt);
-            }
-            prompt.push_str(LATEST_REMINDER_TOKEN);
-            prompt.push_str(&content);
-        }
-        "tool" => {
-            if inject_tools {
-                prompt.push_str(tools_prompt);
-            }
-            let prev_is_tool = index > 0 && messages[index - 1].role == "tool";
-            let next_is_tool = index + 1 < messages.len() && messages[index + 1].role == "tool";
-            if !prev_is_tool {
-                prompt.push_str(DSML_FUNCTION_RESULTS_START);
-                prompt.push('\n');
-            }
-            prompt.push_str("<result>");
-            prompt.push_str(&content);
-            prompt.push_str("</result>\n");
-            if !next_is_tool {
-                prompt.push_str(DSML_FUNCTION_RESULTS_END);
-            }
-        }
-        "assistant" => {
-            if inject_tools {
-                prompt.push_str(tools_prompt);
-            }
-            let keep_thinking = options.preserve_thinking.unwrap_or(!options.drop_thinking);
-            let thinking_part = if thinking
-                && (keep_thinking || last_user_index.is_some_and(|last| index > last))
-            {
-                format!(
-                    "{}{}",
-                    message.reasoning_content.as_deref().unwrap_or(""),
-                    THINK_END_TOKEN
-                )
-            } else {
-                String::new()
-            };
-            prompt.push_str(&thinking_part);
-            prompt.push_str(&content);
-            if let Some(raw_calls) = &message.tool_calls {
-                let dsml = render_deepseek_tool_calls(raw_calls)?;
-                if !dsml.is_empty() {
-                    if !content.is_empty() {
-                        prompt.push('\n');
-                    }
-                    prompt.push_str(&dsml);
-                }
-            }
-            if !message.wo_eos {
-                prompt.push_str(EOS_TOKEN);
-            }
-        }
-        other => {
-            return Err(TokenizerError::Invalid(format!("unknown role `{other}`")));
-        }
-    }
-
-    if index + 1 < messages.len() && !messages[index + 1].is_assistant_or_reminder() {
-        return Ok(prompt);
-    }
-
-    let is_last_in_tool_run = message.role == "tool"
-        && !(index + 1 < messages.len() && messages[index + 1].role == "tool");
-    if message.role == "user" || (message.role == "system" && index > 0) || is_last_in_tool_run {
-        prompt.push_str(ASSISTANT_TOKEN);
-        let last_user = last_user_index.unwrap_or(usize::MAX);
-        let keep_thinking = options.preserve_thinking.unwrap_or(!options.drop_thinking);
-        if thinking && (keep_thinking || index >= last_user) {
-            prompt.push_str(THINK_START_TOKEN);
-        } else {
-            prompt.push_str(THINK_END_TOKEN);
-        }
-    }
-    Ok(prompt)
+        .map(|(idx, _)| idx)
 }
 
 fn render_chatml(
@@ -1835,18 +2079,24 @@ impl ReasoningSplitter {
     }
 }
 
-fn push_deepseek_pieces(
+fn push_deepseek_plain_pieces(
     segs: &mut Vec<EncodeSegment>,
-    pending_text: &mut String,
-    pieces: Vec<ContentPiece>,
+    pieces: &[ContentPiece],
+    preserve_assistant_grounding: bool,
 ) -> Result<()> {
-    for piece in pieces {
+    for (idx, piece) in pieces.iter().enumerate() {
+        if idx > 0 {
+            segs.push(EncodeSegment::data("\n\n"));
+        }
         match piece {
-            ContentPiece::Text(t) => pending_text.push_str(&t),
-            ContentPiece::Image { url } => {
-                if !pending_text.is_empty() {
-                    segs.push(EncodeSegment::special(std::mem::take(pending_text)));
+            ContentPiece::Text(t) => {
+                if preserve_assistant_grounding {
+                    push_deepseek_assistant_text(segs, t);
+                } else {
+                    segs.push(EncodeSegment::data(t));
                 }
+            }
+            ContentPiece::Image { url } => {
                 segs.push(EncodeSegment::media_image(url, DEEPSEEK_IMAGE_TOKEN));
             }
             ContentPiece::Video { .. } => {
@@ -1860,7 +2110,8 @@ fn push_deepseek_pieces(
     Ok(())
 }
 
-/// Build token-space `EncodeSegment`s for `ChatTemplateFormat::DeepSeekV41` with optional multimodal support.
+/// Build token-space `EncodeSegment`s for `ChatTemplateFormat::DeepSeekV41` (`1214` official parity)
+/// with optional multimodal support and literal/control-token boundary isolation.
 pub fn render_deepseek_segments_with_mm(
     messages: &[ChatMessage],
     options: &ChatTemplateOptions,
@@ -1871,143 +2122,155 @@ pub fn render_deepseek_segments_with_mm(
             "messages must contain at least one entry".to_owned(),
         ));
     }
-    for message in messages {
-        message.validate_supported_with_mm(mm_cfg)?;
+    let turns = preprocess_deepseek_turns(messages, mm_cfg)?;
+    if turns.is_empty() {
+        return Err(TokenizerError::Invalid(
+            "no messages left to render".to_owned(),
+        ));
     }
     let resolved_choice =
         validate_tools_and_choice(options.tools.as_deref(), options.tool_choice.as_ref())?;
     let tools_slice = options.tools.as_deref().unwrap_or(&[]);
-    let mut tools_prompt = if matches!(resolved_choice, ResolvedToolChoice::None) {
-        String::new()
-    } else {
-        render_deepseek_tools_prompt(tools_slice, &resolved_choice)
-    };
-    note_single_tool(&mut tools_prompt, options.parallel_tool_calls);
+    let has_tools = !tools_slice.is_empty() && !matches!(resolved_choice, ResolvedToolChoice::None);
 
-    let keep_thinking = options.preserve_thinking.unwrap_or(!options.drop_thinking);
-    let effective = if options.thinking_mode == ThinkingMode::Thinking && !keep_thinking {
-        drop_thinking_messages(messages)
-    } else {
-        messages.to_vec()
+    // DeepSeek-V4.1-1214 rule: tools present anywhere disable `drop_thinking` unless
+    // `preserve_thinking` was explicitly set by the caller.
+    let effective_drop = match options.preserve_thinking {
+        Some(preserve) => !preserve,
+        None => options.drop_thinking && !has_tools,
     };
-    if effective.is_empty() {
-        return Err(TokenizerError::Invalid(
-            "no messages left to render after dropping thinking history".to_owned(),
-        ));
-    }
-
-    let last_user_index = find_last_user_index(&effective);
+    let keep_thinking = !effective_drop;
+    let last_user_index = find_last_deepseek_user_turn(&turns);
     let thinking = options.thinking_mode == ThinkingMode::Thinking;
-    let mut segs: Vec<EncodeSegment> = Vec::with_capacity(effective.len() * 4 + 4);
-    let mut buf = String::new();
+
+    let mut segs: Vec<EncodeSegment> = Vec::with_capacity(turns.len() * 6 + 4);
     if options.add_bos {
-        buf.push_str(BOS_TOKEN);
+        segs.push(EncodeSegment::special(BOS_TOKEN));
     }
 
-    for (index, message) in effective.iter().enumerate() {
+    for (index, turn) in turns.iter().enumerate() {
         let effort_prompt = render_reasoning_effort(
             index,
             options.thinking_mode,
             options.reasoning_effort.as_deref(),
         )?;
-        let inject_tools = index == 0 && !tools_prompt.is_empty();
-        if index == 0 && (!effort_prompt.is_empty() || inject_tools || message.role == "system") {
-            buf.push_str(SYSTEM_TOKEN);
+        let inject_tools = index == 0 && has_tools;
+        if index == 0
+            && (!effort_prompt.is_empty()
+                || inject_tools
+                || matches!(turn, DeepSeekTurn::System { .. }))
+        {
+            segs.push(EncodeSegment::special(SYSTEM_TOKEN));
         }
-        buf.push_str(&effort_prompt);
+        if !effort_prompt.is_empty() {
+            segs.push(EncodeSegment::data(effort_prompt));
+        }
 
-        let pieces = message.resolved_pieces(mm_cfg)?;
-        let has_content = !pieces.is_empty();
-        match message.role.as_str() {
-            "system" => {
+        match turn {
+            DeepSeekTurn::System { pieces } => {
                 if index > 0 {
-                    buf.push_str(SYSTEM_TOKEN);
+                    segs.push(EncodeSegment::special(SYSTEM_TOKEN));
                 }
-                push_deepseek_pieces(&mut segs, &mut buf, pieces)?;
+                push_deepseek_plain_pieces(&mut segs, pieces, false)?;
                 if inject_tools {
-                    if has_content {
-                        buf.push_str("\n\n");
+                    if !pieces.is_empty() {
+                        segs.push(EncodeSegment::data("\n\n"));
                     }
-                    buf.push_str(&tools_prompt);
+                    push_deepseek_tools_prompt_segments(
+                        &mut segs,
+                        tools_slice,
+                        &resolved_choice,
+                        options.parallel_tool_calls,
+                    )?;
                 }
             }
-            "user" => {
+            DeepSeekTurn::User { blocks } => {
                 if inject_tools {
-                    buf.push_str(&tools_prompt);
+                    push_deepseek_tools_prompt_segments(
+                        &mut segs,
+                        tools_slice,
+                        &resolved_choice,
+                        options.parallel_tool_calls,
+                    )?;
                 }
-                buf.push_str(USER_TOKEN);
-                push_deepseek_pieces(&mut segs, &mut buf, pieces)?;
-            }
-            "latest_reminder" => {
-                if inject_tools {
-                    buf.push_str(&tools_prompt);
-                }
-                buf.push_str(LATEST_REMINDER_TOKEN);
-                push_deepseek_pieces(&mut segs, &mut buf, pieces)?;
-            }
-            "tool" => {
-                if inject_tools {
-                    buf.push_str(&tools_prompt);
-                }
-                let prev_is_tool = index > 0 && effective[index - 1].role == "tool";
-                let next_is_tool =
-                    index + 1 < effective.len() && effective[index + 1].role == "tool";
-                if !prev_is_tool {
-                    buf.push_str(DSML_FUNCTION_RESULTS_START);
-                    buf.push('\n');
-                }
-                buf.push_str("<result>");
-                push_deepseek_pieces(&mut segs, &mut buf, pieces)?;
-                buf.push_str("</result>\n");
-                if !next_is_tool {
-                    buf.push_str(DSML_FUNCTION_RESULTS_END);
-                }
-            }
-            "assistant" => {
-                if inject_tools {
-                    buf.push_str(&tools_prompt);
-                }
-                if thinking && (keep_thinking || last_user_index.is_some_and(|last| index > last)) {
-                    buf.push_str(message.reasoning_content.as_deref().unwrap_or(""));
-                    buf.push_str(THINK_END_TOKEN);
-                }
-                push_deepseek_pieces(&mut segs, &mut buf, pieces)?;
-                if let Some(raw_calls) = &message.tool_calls {
-                    let dsml = render_deepseek_tool_calls(raw_calls)?;
-                    if !dsml.is_empty() {
-                        if has_content {
-                            buf.push('\n');
+                segs.push(EncodeSegment::special(USER_TOKEN));
+                for (b_idx, block) in blocks.iter().enumerate() {
+                    if b_idx > 0 {
+                        segs.push(EncodeSegment::data("\n\n"));
+                    }
+                    match block {
+                        DeepSeekUserBlock::Piece(piece) => {
+                            push_deepseek_plain_pieces(
+                                &mut segs,
+                                std::slice::from_ref(piece),
+                                false,
+                            )?;
                         }
-                        buf.push_str(&dsml);
+                        DeepSeekUserBlock::ToolResult { pieces, .. } => {
+                            segs.push(EncodeSegment::data(DEEPSEEK_TOOL_RESULT_START));
+                            push_deepseek_plain_pieces(&mut segs, pieces, false)?;
+                            segs.push(EncodeSegment::data(DEEPSEEK_TOOL_RESULT_END));
+                        }
                     }
                 }
-                if !message.wo_eos {
-                    buf.push_str(EOS_TOKEN);
-                }
             }
-            other => {
-                return Err(TokenizerError::Invalid(format!("unknown role `{other}`")));
+            DeepSeekTurn::LatestReminder { pieces } => {
+                if inject_tools {
+                    push_deepseek_tools_prompt_segments(
+                        &mut segs,
+                        tools_slice,
+                        &resolved_choice,
+                        options.parallel_tool_calls,
+                    )?;
+                }
+                segs.push(EncodeSegment::special(LATEST_REMINDER_TOKEN));
+                push_deepseek_plain_pieces(&mut segs, pieces, false)?;
+            }
+            DeepSeekTurn::Assistant {
+                pieces,
+                reasoning,
+                tool_calls,
+                wo_eos,
+            } => {
+                if inject_tools {
+                    push_deepseek_tools_prompt_segments(
+                        &mut segs,
+                        tools_slice,
+                        &resolved_choice,
+                        options.parallel_tool_calls,
+                    )?;
+                }
+                if thinking && (keep_thinking || last_user_index.is_none_or(|last| index > last)) {
+                    if let Some(rc) = reasoning.as_deref()
+                        && !rc.is_empty()
+                    {
+                        push_deepseek_assistant_text(&mut segs, rc);
+                    }
+                    segs.push(EncodeSegment::special(THINK_END_TOKEN));
+                }
+                push_deepseek_plain_pieces(&mut segs, pieces, true)?;
+                if let Some(raw_calls) = tool_calls {
+                    push_deepseek_tool_calls_segments(&mut segs, raw_calls, true)?;
+                }
+                if !wo_eos {
+                    segs.push(EncodeSegment::special(EOS_TOKEN));
+                }
             }
         }
 
-        if index + 1 < effective.len() && !effective[index + 1].is_assistant_or_reminder() {
+        if index + 1 < turns.len() && !turns[index + 1].is_assistant_or_reminder() {
             continue;
         }
-        let is_last_in_tool_run = message.role == "tool"
-            && !(index + 1 < effective.len() && effective[index + 1].role == "tool");
-        if message.role == "user" || (message.role == "system" && index > 0) || is_last_in_tool_run
+        if matches!(turn, DeepSeekTurn::User { .. })
+            || (matches!(turn, DeepSeekTurn::System { .. }) && index > 0)
         {
-            buf.push_str(ASSISTANT_TOKEN);
-            let last_user = last_user_index.unwrap_or(usize::MAX);
-            if thinking && (keep_thinking || index >= last_user) {
-                buf.push_str(THINK_START_TOKEN);
+            segs.push(EncodeSegment::special(ASSISTANT_TOKEN));
+            if thinking && (keep_thinking || last_user_index.is_none_or(|last| index >= last)) {
+                segs.push(EncodeSegment::special(THINK_START_TOKEN));
             } else {
-                buf.push_str(THINK_END_TOKEN);
+                segs.push(EncodeSegment::special(THINK_END_TOKEN));
             }
         }
-    }
-    if !buf.is_empty() {
-        segs.push(EncodeSegment::special(buf));
     }
     Ok(segs)
 }
@@ -2019,6 +2282,16 @@ pub fn render_chat(messages: &[ChatMessage], options: &ChatTemplateOptions) -> R
             "messages must contain at least one entry".to_owned(),
         ));
     }
+
+    if options.format == ChatTemplateFormat::DeepSeekV41 {
+        let segs = render_deepseek_segments_with_mm(messages, options, None)?;
+        let mut out = String::new();
+        for seg in segs {
+            out.push_str(&seg.text);
+        }
+        return Ok(out);
+    }
+
     for message in messages {
         message.validate_supported()?;
     }
@@ -2039,48 +2312,13 @@ pub fn render_chat(messages: &[ChatMessage], options: &ChatTemplateOptions) -> R
         return render_hy4_flash(messages, options, &resolved_choice);
     }
 
-    if options.format == ChatTemplateFormat::ChatMl {
-        let mut tools_prompt = if matches!(resolved_choice, ResolvedToolChoice::None) {
-            String::new()
-        } else {
-            render_chatml_tools_prompt(tools_slice, &resolved_choice)
-        };
-        note_single_tool(&mut tools_prompt, options.parallel_tool_calls);
-        return render_chatml(messages, options, &tools_prompt);
-    }
-
     let mut tools_prompt = if matches!(resolved_choice, ResolvedToolChoice::None) {
         String::new()
     } else {
-        render_deepseek_tools_prompt(tools_slice, &resolved_choice)
+        render_chatml_tools_prompt(tools_slice, &resolved_choice)
     };
     note_single_tool(&mut tools_prompt, options.parallel_tool_calls);
-
-    let keep_thinking = options.preserve_thinking.unwrap_or(!options.drop_thinking);
-    let effective = if options.thinking_mode == ThinkingMode::Thinking && !keep_thinking {
-        drop_thinking_messages(messages)
-    } else {
-        messages.to_vec()
-    };
-    if effective.is_empty() {
-        return Err(TokenizerError::Invalid(
-            "no messages left to render after dropping thinking history".to_owned(),
-        ));
-    }
-
-    let mut prompt = String::new();
-    if options.add_bos {
-        prompt.push_str(BOS_TOKEN);
-    }
-    for index in 0..effective.len() {
-        prompt.push_str(&render_deepseek_message(
-            index,
-            &effective,
-            options,
-            &tools_prompt,
-        )?);
-    }
-    Ok(prompt)
+    render_chatml(messages, options, &tools_prompt)
 }
 
 #[cfg(test)]
@@ -2155,7 +2393,9 @@ mod tests {
                 description: None,
                 parameters: None,
                 strict: None,
+                namespace: None,
             },
+            namespace: None,
         }];
         let mut options = ChatTemplateOptions::chat();
         options.tools = Some(tools);
@@ -2233,19 +2473,29 @@ mod tests {
     #[test]
     fn reasoning_effort_supports_standard_levels_and_rejects_invalid() {
         let messages = vec![ChatMessage::user("hi")];
+        // DeepSeek-V4.1-1214 official `effort_map`:
+        // {"none": 75, "minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 75, "max": 100}
         let med =
             render_chat(&messages, &ChatTemplateOptions::thinking(Some("medium"))).expect("medium");
-        assert!(med.contains("Reasoning Effort: 65 "));
+        assert!(med.contains("Reasoning Effort: 75 "));
         let min = render_chat(&messages, &ChatTemplateOptions::thinking(Some("minimal")))
             .expect("minimal");
-        assert!(min.contains("Reasoning Effort: 25 "));
+        assert!(min.contains("Reasoning Effort: 50 "));
         let xhigh =
             render_chat(&messages, &ChatTemplateOptions::thinking(Some("xhigh"))).expect("xhigh");
-        assert!(xhigh.contains("Reasoning Effort: 100 "));
-        let off = render_chat(&messages, &ChatTemplateOptions::thinking(Some("off"))).expect("off");
-        assert!(off.contains("Reasoning Effort: 0 "));
+        assert!(xhigh.contains("Reasoning Effort: 75 "));
+        let max_p =
+            render_chat(&messages, &ChatTemplateOptions::thinking(Some("max"))).expect("max");
+        assert!(max_p.contains("Reasoning Effort: 100 "));
+        let none_explicit_thinking =
+            render_chat(&messages, &ChatTemplateOptions::thinking(Some("none"))).expect("none");
+        assert!(none_explicit_thinking.contains("Reasoning Effort: 75 "));
         assert!(matches!(
             render_chat(&messages, &ChatTemplateOptions::thinking(Some("extreme"))),
+            Err(TokenizerError::Invalid(_))
+        ));
+        assert!(matches!(
+            render_chat(&messages, &ChatTemplateOptions::thinking(Some("0"))),
             Err(TokenizerError::Invalid(_))
         ));
         assert!(matches!(
@@ -2318,9 +2568,8 @@ mod tests {
         assert!(prompt.contains("string=\"true\">Paris</｜DSML｜ parameter>"));
         assert!(prompt.contains("string=\"false\">2</｜DSML｜ parameter>"));
         assert!(
-            prompt.contains(
-                "<function_results>\n<result>{\"temp\":20}</result>\n</function_results>"
-            )
+            prompt.contains("<｜User｜><tool_result>{\"temp\":20}</tool_result>"),
+            "expected V4.1-1214 merged user <tool_result> block, got {prompt}"
         );
         assert!(prompt.ends_with("<｜Assistant｜></think>"));
 

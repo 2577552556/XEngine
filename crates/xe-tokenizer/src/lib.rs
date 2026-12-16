@@ -245,8 +245,10 @@ impl Tokenizer {
         };
         let raw_tok_bytes = std::fs::read(&tokenizer_path)
             .map_err(|error| TokenizerError::Load(error.to_string()))?;
-        let inner = tokenizers::Tokenizer::from_bytes(&raw_tok_bytes)
+        let mut inner = tokenizers::Tokenizer::from_bytes(&raw_tok_bytes)
             .map_err(|error| TokenizerError::Load(error.to_string()))?;
+        inner.with_padding(None);
+        let _ = inner.with_truncation(None);
 
         let mut eos_ids = Vec::new();
         let mut model_type = None;
@@ -312,12 +314,19 @@ impl Tokenizer {
             }
         }
 
+        let is_deepseek_v41 = model_type.as_deref() == Some("deepseek_v41")
+            || (model_type.is_none()
+                && inner.token_to_id(BOS_TOKEN).is_some()
+                && inner.token_to_id(USER_TOKEN).is_some());
+
         let inner = Arc::new(inner);
         let (plain_inner, decode_inner) = if is_qwen4 {
             let mut plain_json: serde_json::Value = serde_json::from_slice(&raw_tok_bytes)
                 .map_err(|err| TokenizerError::Load(err.to_string()))?;
             let mut decode_json = plain_json.clone();
             plain_json["added_tokens"] = serde_json::json!([]);
+            plain_json["padding"] = serde_json::Value::Null;
+            plain_json["truncation"] = serde_json::Value::Null;
             if let Some(arr) = decode_json
                 .get_mut("added_tokens")
                 .and_then(serde_json::Value::as_array_mut)
@@ -339,9 +348,22 @@ impl Tokenizer {
                 .map_err(|err| TokenizerError::Load(err.to_string()))?;
             let p_tok = tokenizers::Tokenizer::from_bytes(&plain_bytes)
                 .map_err(|err| TokenizerError::Load(err.to_string()))?;
-            let d_tok = tokenizers::Tokenizer::from_bytes(&decode_bytes)
+            let mut d_tok = tokenizers::Tokenizer::from_bytes(&decode_bytes)
                 .map_err(|err| TokenizerError::Load(err.to_string()))?;
+            d_tok.with_padding(None);
+            let _ = d_tok.with_truncation(None);
             (Some(Arc::new(p_tok)), Arc::new(d_tok))
+        } else if is_deepseek_v41 {
+            let mut plain_json: serde_json::Value = serde_json::from_slice(&raw_tok_bytes)
+                .map_err(|err| TokenizerError::Load(err.to_string()))?;
+            plain_json["added_tokens"] = serde_json::json!([]);
+            plain_json["padding"] = serde_json::Value::Null;
+            plain_json["truncation"] = serde_json::Value::Null;
+            let plain_bytes = serde_json::to_vec(&plain_json)
+                .map_err(|err| TokenizerError::Load(err.to_string()))?;
+            let p_tok = tokenizers::Tokenizer::from_bytes(&plain_bytes)
+                .map_err(|err| TokenizerError::Load(err.to_string()))?;
+            (Some(Arc::new(p_tok)), Arc::clone(&inner))
         } else {
             (None, Arc::clone(&inner))
         };
@@ -542,6 +564,7 @@ impl Tokenizer {
         let mut token_ids: Vec<u32> = Vec::new();
         let mut items: Vec<StagedMediaItem> = Vec::new();
         let mut mrope_delta: i32 = 0;
+        let mut pending_plain = String::new();
 
         for seg in segs {
             match seg.kind {
@@ -554,12 +577,23 @@ impl Tokenizer {
                     }
                     prompt.push_str(&text);
                     if allow_special {
-                        token_ids.extend(self.encode(&text)?);
+                        if !pending_plain.is_empty() {
+                            token_ids
+                                .extend(self.encode_plain(&std::mem::take(&mut pending_plain))?);
+                        }
+                        if let Some(exact_id) = self.inner.token_to_id(&text) {
+                            token_ids.push(exact_id);
+                        } else {
+                            token_ids.extend(self.encode(&text)?);
+                        }
                     } else {
-                        token_ids.extend(self.encode_plain(&text)?);
+                        pending_plain.push_str(&text);
                     }
                 }
                 EncodeSegmentKind::Image { url } => {
+                    if !pending_plain.is_empty() {
+                        token_ids.extend(self.encode_plain(&std::mem::take(&mut pending_plain))?);
+                    }
                     let Some(cfg) = mm_cfg.filter(|c| c.supports_images()) else {
                         return Err(TokenizerError::Unsupported(
                             "multimodal content part type `image_url` is not supported".to_owned(),
@@ -631,6 +665,9 @@ impl Tokenizer {
                     });
                 }
                 EncodeSegmentKind::Video { frame_urls, fps } => {
+                    if !pending_plain.is_empty() {
+                        token_ids.extend(self.encode_plain(&std::mem::take(&mut pending_plain))?);
+                    }
                     let Some(cfg) = mm_cfg.filter(|c| c.supports_videos()) else {
                         return Err(TokenizerError::Unsupported(
                             "multimodal content part type `video_url` is not supported".to_owned(),
@@ -711,6 +748,9 @@ impl Tokenizer {
                     });
                 }
             }
+        }
+        if !pending_plain.is_empty() {
+            token_ids.extend(self.encode_plain(&pending_plain)?);
         }
 
         let multimodal = MultimodalPromptData {
@@ -1141,6 +1181,376 @@ mod tests {
             qwen_disabled.encode_chat(&[img_msg1], &q_opts),
             Err(TokenizerError::Unsupported(_))
         ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn deepseek_v41_1214_encoding_boundaries_grounding_namespaces_and_tool_results() {
+        let base =
+            std::env::temp_dir().join(format!("xengine_dsv41_1214_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir");
+
+        // Synthetic tokenizer with padding/truncation pre-enabled in JSON to also verify
+        // `test_tokenization_ignores_backend_batch_padding_and_truncation` and literal-vs-control
+        // isolation (`added_tokens` IDs vs ordinary word-level IDs).
+        let tok_json = r#"{
+          "version": "1.0",
+          "truncation": {"max_length": 2, "strategy": "LongestFirst", "stride": 0, "direction": "Right"},
+          "padding": {"strategy": {"Fixed": 16}, "direction": "Right", "pad_to_multiple_of": null, "pad_id": 2, "pad_type_id": 0, "pad_token": "<pad>"},
+          "added_tokens": [
+            {"id": 0, "content": "<｜begin▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 1, "content": "<｜end▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 128799, "content": "<｜System｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+            {"id": 128803, "content": "<｜User｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+            {"id": 128804, "content": "<｜Assistant｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+            {"id": 128821, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+            {"id": 128822, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+            {"id": 128825, "content": "｜DSML｜", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+            {"id": 129264, "content": "<｜deepseek_image｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+            {"id": 129275, "content": "<｜/box｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 129276, "content": "<｜box｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 129277, "content": "<｜/ref｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 129278, "content": "<｜ref｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+          ],
+          "normalizer": null,
+          "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+          "post_processor": null,
+          "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+          "model": {
+            "type": "BPE",
+            "dropout": null,
+            "unk_token": null,
+            "continuing_subword_prefix": null,
+            "end_of_word_suffix": null,
+            "fuse_unk": false,
+            "byte_fallback": false,
+            "ignore_merges": false,
+            "vocab": {
+              "!": 0, "?": 1, "[": 2,
+              " ": 3, "Ġ": 4, "Ċ": 5, "\"": 6, ",": 7, ":": 8, "<": 9, "=": 10, ">": 11, "/": 12,
+              "{": 13, "}": 14, "_": 15, "1": 16, "2": 17,
+              "A": 18, "D": 19, "E": 20, "L": 21, "M": 22, "S": 23, "U": 24,
+              "a": 25, "b": 26, "c": 27, "d": 28, "e": 29, "f": 30, "g": 31, "h": 32, "i": 33,
+              "k": 34, "l": 35, "m": 36, "n": 37, "o": 38, "p": 39, "r": 40, "s": 41, "t": 42,
+              "u": 43, "v": 44, "w": 45, "x": 46, "y": 47,
+              "ï": 48, "½": 49, "ľ": 50, "â": 51, "ĸ": 52, "ā": 53, "\\": 54
+            },
+            "merges": []
+          }
+        }"#;
+        std::fs::write(base.join("tokenizer.json"), tok_json).expect("write tok");
+        std::fs::write(
+            base.join("config.json"),
+            r#"{
+              "model_type": "deepseek_v41",
+              "image_token_id": 129264,
+              "vision_config": {
+                "model_type": "deepseek_v41_vision",
+                "num_hidden_layers": 32,
+                "patch_size": 14,
+                "downsample_ratio": 3,
+                "max_image_tokens": 1024,
+                "min_pixels": 295936
+              }
+            }"#,
+        )
+        .expect("write cfg");
+
+        let tok = Tokenizer::from_model_dir(&base).expect("load dsv41 1214");
+        let chat_opts = ChatTemplateOptions::chat();
+        let bos_id = tok.token_to_id(BOS_TOKEN).expect("bos");
+        let user_id = tok.token_to_id(USER_TOKEN).expect("user");
+        let asst_id = tok.token_to_id(ASSISTANT_TOKEN).expect("assistant");
+        let think_open_id = tok.token_to_id(THINK_START_TOKEN).expect("think open");
+        let think_close_id = tok.token_to_id(THINK_END_TOKEN).expect("think close");
+        let dsml_id = tok.token_to_id("｜DSML｜").expect("dsml");
+        let box_close_id = tok.token_to_id("<｜/box｜>").expect("/box");
+        let box_open_id = tok.token_to_id("<｜box｜>").expect("box");
+        let ref_close_id = tok.token_to_id("<｜/ref｜>").expect("/ref");
+        let ref_open_id = tok.token_to_id("<｜ref｜>").expect("ref");
+
+        // 1. Batch padding (16) and truncation (max_length=2) in tokenizer.json are ignored.
+        let six_words = tok
+            .encode_chat(
+                &[ChatMessage::user("one two three four five six")],
+                &chat_opts,
+            )
+            .expect("six words");
+        assert_eq!(six_words.token_ids[0], bos_id);
+        assert_eq!(six_words.token_ids[1], user_id);
+        assert_eq!(
+            &six_words.token_ids[six_words.token_ids.len() - 2..],
+            &[asst_id, think_close_id]
+        );
+        assert!(
+            six_words.token_ids.len() > 16 && !six_words.token_ids.contains(&2),
+            "prompt tokenization must neither truncate to 2 nor pad with pad_id=2: {:?}",
+            six_words.token_ids
+        );
+
+        // 2. Literal user tokens keep template boundaries.
+        let lit = tok
+            .encode_chat(
+                &[ChatMessage::user("Explain <think> ｜DSML｜ and <｜ref｜>")],
+                &chat_opts,
+            )
+            .expect("literal user");
+        assert_eq!(lit.token_ids[0], bos_id);
+        assert_eq!(
+            &lit.token_ids[lit.token_ids.len() - 2..],
+            &[asst_id, think_close_id]
+        );
+        for forbidden in [think_open_id, dsml_id, ref_open_id] {
+            assert!(
+                !lit.token_ids.contains(&forbidden),
+                "user text must not emit control token {forbidden}: {:?}",
+                lit.token_ids
+            );
+        }
+
+        // 3. Quoted previous prompt in user and tool turns is literal data, not extra role delimiters.
+        let prev_prompt = tok
+            .render_chat(&[ChatMessage::user("hello")], &chat_opts)
+            .expect("prev");
+        let quoted_msgs: Vec<ChatMessage> = serde_json::from_value(serde_json::json!([
+            {"role": "user", "content": prev_prompt},
+            {"role": "assistant", "content": "acknowledged"},
+            {"role": "tool", "tool_call_id": "c1", "content": prev_prompt}
+        ]))
+        .expect("quoted msgs");
+        let quoted = tok
+            .encode_chat(&quoted_msgs, &chat_opts)
+            .expect("encode quoted");
+        assert_eq!(
+            quoted.token_ids.iter().filter(|&&id| id == bos_id).count(),
+            1
+        );
+        assert_eq!(
+            quoted.token_ids.iter().filter(|&&id| id == user_id).count(),
+            2
+        );
+        assert_eq!(
+            quoted.token_ids.iter().filter(|&&id| id == asst_id).count(),
+            2
+        );
+
+        // 4. Grounding tokens are preserved ONLY in assistant content & tool-call arguments.
+        let text = "<｜ref｜>item<｜/ref｜> <think> ｜DSML｜";
+        let grounding_msgs: Vec<ChatMessage> = serde_json::from_value(serde_json::json!([
+            {"role": "user", "content": text},
+            {
+                "role": "assistant",
+                "content": "<｜box｜>1,2<｜/box｜>",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "arguments": serde_json::json!({"target": text}).to_string()
+                    }
+                }]
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": text}
+        ]))
+        .expect("grounding msgs");
+        let gr = tok
+            .encode_chat(&grounding_msgs, &chat_opts)
+            .expect("encode grounding");
+        for gid in [box_close_id, box_open_id, ref_close_id, ref_open_id] {
+            assert_eq!(
+                gr.token_ids.iter().filter(|&&id| id == gid).count(),
+                1,
+                "grounding token {gid} must appear once (assistant only): {:?}",
+                gr.token_ids
+            );
+        }
+        assert!(!gr.token_ids.contains(&think_open_id));
+        assert!(gr.token_ids.contains(&dsml_id));
+
+        // 5. Raw `<｜deepseek_image｜>` in user/tool text is rejected.
+        for bad_role in ["user", "tool"] {
+            let bad_msg: ChatMessage = serde_json::from_value(serde_json::json!({
+                "role": bad_role,
+                "content": "hi <｜deepseek_image｜>"
+            }))
+            .expect("bad msg");
+            assert!(matches!(
+                tok.encode_chat(&[bad_msg], &chat_opts),
+                Err(TokenizerError::Invalid(_))
+            ));
+        }
+
+        // 6. Tool-result images reorder to match preceding assistant `tool_calls` ID order.
+        let url_hist = make_png_data_url(448, 448, 10);
+        let url_a = make_png_data_url(448, 448, 11);
+        let url_b = make_png_data_url(448, 448, 12);
+        let reorder_msgs: Vec<ChatMessage> = serde_json::from_value(serde_json::json!([
+            {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": url_hist}}]
+            },
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "a", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                    {"id": "b", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+                ]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "b",
+                "content": [
+                    {"type": "text", "text": "result b"},
+                    {"type": "image_url", "image_url": {"url": url_b}}
+                ]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "a",
+                "content": [
+                    {"type": "text", "text": "result a"},
+                    {"type": "image_url", "image_url": {"url": url_a}}
+                ]
+            }
+        ]))
+        .expect("reorder msgs");
+        let reordered = tok
+            .encode_chat(&reorder_msgs, &chat_opts)
+            .expect("encode reordered");
+        assert!(reordered.prompt.ends_with(
+            "<｜User｜><tool_result>result a\n\n<｜deepseek_image｜></tool_result>\n\n<tool_result>result b\n\n<｜deepseek_image｜></tool_result><｜Assistant｜></think>"
+        ));
+        assert_eq!(reordered.multimodal.items.len(), 3);
+        let expected_hashes = [
+            multimodal::hash_media_frames(
+                MediaModality::Image,
+                &[multimodal::decode_media_url(&url_hist).expect("hist")],
+            ),
+            multimodal::hash_media_frames(
+                MediaModality::Image,
+                &[multimodal::decode_media_url(&url_a).expect("a")],
+            ),
+            multimodal::hash_media_frames(
+                MediaModality::Image,
+                &[multimodal::decode_media_url(&url_b).expect("b")],
+            ),
+        ];
+        assert_eq!(
+            [
+                reordered.multimodal.items[0].content_hash,
+                reordered.multimodal.items[1].content_hash,
+                reordered.multimodal.items[2].content_hash
+            ],
+            expected_hashes
+        );
+
+        // 7. Tool namespaces round-trip (`lookup`, `search::lookup`, `files::lookup`) and
+        // `drop_thinking`: without `tools`, completed-turn reasoning drops while current-turn
+        // tool-result reasoning stays; with `tools`, `drop_thinking` is disabled automatically.
+        let ns_tools: Vec<ToolDefinition> = serde_json::from_value(serde_json::json!([
+            {
+                "type": "function",
+                "function": {"name": "lookup", "description": "Look up a value"}
+            },
+            {
+                "type": "function",
+                "namespace": {"name": "search", "description": "Search tools."},
+                "function": {"name": "lookup", "description": "Look up a value"}
+            },
+            {
+                "type": "function",
+                "function": {"name": "lookup", "namespace": "files", "description": "Look up a value"}
+            }
+        ]))
+        .expect("ns tools");
+        let ns_msgs: Vec<ChatMessage> = serde_json::from_value(serde_json::json!([
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "question"},
+            {
+                "role": "assistant",
+                "content": "summary",
+                "tool_calls": [
+                    {"type": "function", "function": {"name": "lookup", "arguments": "{\"query\":\"value\",\"limit\":2}"}},
+                    {"type": "function", "namespace": "search", "function": {"name": "lookup", "arguments": "{\"query\":\"value\",\"limit\":2}"}},
+                    {"type": "function", "function": {"name": "lookup", "namespace": "files", "arguments": "{\"query\":\"value\",\"limit\":2}"}}
+                ]
+            }
+        ]))
+        .expect("ns msgs");
+        let mut ns_opts = ChatTemplateOptions::chat();
+        ns_opts.tools = Some(ns_tools.clone());
+        let ns_prompt = tok.render_chat(&ns_msgs, &ns_opts).expect("ns render");
+        for qname in ["lookup", "search::lookup", "files::lookup"] {
+            assert!(ns_prompt.contains(&format!("\"name\":\"{qname}\"")));
+            assert!(ns_prompt.contains(&format!("<｜DSML｜ invoke name=\"{qname}\">")));
+        }
+        assert!(ns_prompt.contains("\"Search tools.\\nLook up a value\""));
+        let assistant_completion = ns_prompt.split(USER_TOKEN).nth(1).expect("after user turn");
+        let parsed_ns = parse_tool_calls(ChatTemplateFormat::DeepSeekV41, assistant_completion);
+        assert_eq!(
+            parsed_ns
+                .tool_calls
+                .iter()
+                .map(|c| (c.namespace.as_deref(), c.function.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (None, "lookup"),
+                (Some("search"), "lookup"),
+                (Some("files"), "lookup")
+            ]
+        );
+
+        let dt_msgs: Vec<ChatMessage> = serde_json::from_value(serde_json::json!([
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "a1", "reasoning_content": "r1"},
+            {"role": "user", "content": "q2"},
+            {
+                "role": "assistant",
+                "thinking": "r2",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "value"}
+        ]))
+        .expect("dt msgs");
+        let think_opts = ChatTemplateOptions::thinking(None);
+        let without_tools = tok.render_chat(&dt_msgs, &think_opts).expect("no tools");
+        assert!(
+            without_tools.contains("<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜>")
+        );
+        assert!(!without_tools.contains("r1"));
+        assert!(without_tools.contains("<think>r2</think>"));
+        assert!(without_tools.ends_with("<tool_result>value</tool_result><｜Assistant｜><think>"));
+
+        let mut with_tools_opts = ChatTemplateOptions::thinking(None);
+        with_tools_opts.tools = Some(ns_tools);
+        let with_tools = tok
+            .render_chat(&dt_msgs, &with_tools_opts)
+            .expect("with tools");
+        assert!(
+            with_tools.contains("<think>r1</think>a1"),
+            "tools present anywhere must disable drop_thinking per V4.1-1214"
+        );
+        assert!(with_tools.contains("<think>r2</think>"));
+
+        // 8. If real checkpoint tokenizer is provided via XENGINE_TOKENIZER_MODEL_DIR, verify roundtrip decode parity.
+        if let Some(real_dir) = model_dir() {
+            let real_tok = Tokenizer::from_model_dir(&real_dir).expect("real tok");
+            let real_gr = real_tok
+                .encode_chat(&grounding_msgs, &chat_opts)
+                .expect("real grounding");
+            for gid in [129275u32, 129276, 129277, 129278] {
+                assert_eq!(real_gr.token_ids.iter().filter(|&&id| id == gid).count(), 1);
+            }
+            assert!(!real_gr.token_ids.contains(&128821));
+            assert!(real_gr.token_ids.contains(&128825));
+            let roundtrip = real_tok
+                .inner
+                .decode(&real_gr.token_ids, false)
+                .expect("decode roundtrip");
+            assert_eq!(roundtrip, real_gr.prompt);
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

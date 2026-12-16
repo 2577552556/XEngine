@@ -937,6 +937,8 @@ struct StreamOptions {
 #[derive(Debug, Default, Deserialize)]
 struct ChatTemplateKwargs {
     #[serde(default)]
+    thinking: Option<Value>,
+    #[serde(default)]
     enable_thinking: Option<Value>,
     #[serde(default)]
     thinking_mode: Option<String>,
@@ -1499,9 +1501,12 @@ fn parse_effort_value(val: &Value, name: &str) -> Result<String, String> {
 }
 
 fn parse_top_thinking_param(val: &Value) -> Result<bool, String> {
+    if let Some(flag) = val.as_bool() {
+        return Ok(flag);
+    }
     let Some(obj) = val.as_object() else {
         return Err(
-            "`thinking` must be an object like `{\"type\": \"enabled\" | \"disabled\"}`".to_owned(),
+            "`thinking` must be a boolean (`true` | `false`) or an object like `{\"type\": \"enabled\" | \"disabled\"}`".to_owned(),
         );
     };
     match obj.get("type").and_then(Value::as_str) {
@@ -1510,7 +1515,7 @@ fn parse_top_thinking_param(val: &Value) -> Result<bool, String> {
         Some(other) => Err(format!(
             "invalid `thinking.type` `{other}`: expected `enabled` or `disabled`"
         )),
-        None => Err("`thinking.type` is required when `thinking` is provided".to_owned()),
+        None => Err("`thinking.type` is required when `thinking` is an object".to_owned()),
     }
 }
 
@@ -1528,6 +1533,10 @@ fn resolve_thinking_controls(
     };
     let (kw_enable, kw_mode, kw_preserve, kw_effort) =
         if let Some(kwargs) = &request.chat_template_kwargs {
+            let kw_th = match &kwargs.thinking {
+                Some(v) if !v.is_null() => Some(parse_top_thinking_param(v)?),
+                _ => None,
+            };
             let en = match &kwargs.enable_thinking {
                 Some(v) if !v.is_null() => {
                     Some(parse_bool_field(v, "chat_template_kwargs.enable_thinking")?)
@@ -1548,7 +1557,7 @@ fn resolve_thinking_controls(
                 )?),
                 _ => None,
             };
-            (en, kwargs.thinking_mode.as_deref(), pres, eff)
+            (kw_th.or(en), kwargs.thinking_mode.as_deref(), pres, eff)
         } else {
             (None, None, None, None)
         };

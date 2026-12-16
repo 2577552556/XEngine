@@ -10,12 +10,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::chat::EncodeSegment;
 use crate::qwen4_tools::{Qwen4ToolError, Qwen4ToolStreamScanner, parse_qwen4_tool_calls};
 use crate::{
     ChatTemplateFormat, HY_ARGKEY_BEGIN_TOKEN, HY_ARGKEY_END_TOKEN, HY_ARGVALUE_BEGIN_TOKEN,
     HY_ARGVALUE_END_TOKEN, HY_TOOLCALL_BEGIN_TOKEN, HY_TOOLCALL_END_TOKEN,
-    HY_TOOLCALLS_BEGIN_TOKEN, HY_TOOLCALLS_END_TOKEN, Result, TokenizerError,
+    HY_TOOLCALLS_BEGIN_TOKEN, HY_TOOLCALLS_END_TOKEN, Result, THINK_END_TOKEN, THINK_START_TOKEN,
+    TokenizerError,
 };
+
+/// DeepSeek-V4.1 DSML control token (`encoding.py`: `dsml_token = "｜DSML｜"`).
+pub const DEEPSEEK_DSML_TOKEN: &str = "｜DSML｜";
+/// Eight DeepSeek-V4.1 visual grounding markers preserved as special tokens only inside assistant output.
+pub const DEEPSEEK_GROUNDING_TOKENS: [&str; 8] = [
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+];
 
 /// DeepSeek-V4.1 DSML tags (`encoding.py`: leading space in the tag name).
 pub const DSML_FUNCTION_CALLS_START: &str = "<｜DSML｜ calls>";
@@ -26,8 +42,40 @@ pub const DSML_INVOKE_PREFIX: &str = "<｜DSML｜ invoke ";
 pub const DSML_INVOKE_END: &str = "</｜DSML｜ invoke>";
 pub const DSML_PARAM_PREFIX: &str = "<｜DSML｜ parameter ";
 pub const DSML_PARAM_END: &str = "</｜DSML｜ parameter>";
-pub const DSML_FUNCTION_RESULTS_START: &str = "<function_results>";
-pub const DSML_FUNCTION_RESULTS_END: &str = "</function_results>";
+pub const DEEPSEEK_TOOL_RESULT_START: &str = "<tool_result>";
+pub const DEEPSEEK_TOOL_RESULT_END: &str = "</tool_result>";
+
+/// Append assistant-authored text into `segs`, preserving only the 8 `DEEPSEEK_GROUNDING_TOKENS`
+/// as special tokens while keeping all other text (including literal `<think>` or `｜DSML｜`)
+/// in `EncodeSegment::data`.
+pub fn push_deepseek_assistant_text(segs: &mut Vec<EncodeSegment>, text: &str) {
+    let mut cursor = text;
+    while !cursor.is_empty() {
+        let mut best: Option<(usize, &'static str)> = None;
+        for &gtok in &DEEPSEEK_GROUNDING_TOKENS {
+            if let Some(pos) = cursor.find(gtok) {
+                match best {
+                    None => best = Some((pos, gtok)),
+                    Some((bpos, _)) if pos < bpos => best = Some((pos, gtok)),
+                    _ => {}
+                }
+            }
+        }
+        match best {
+            Some((pos, gtok)) => {
+                if pos > 0 {
+                    segs.push(EncodeSegment::data(&cursor[..pos]));
+                }
+                segs.push(EncodeSegment::special(gtok));
+                cursor = &cursor[pos + gtok.len()..];
+            }
+            None => {
+                segs.push(EncodeSegment::data(cursor));
+                break;
+            }
+        }
+    }
+}
 
 /// ChatML / Hermes tool-call tags (Qwen2.5 / Qwen3.5).
 pub const CHATML_TOOL_CALL_START: &str = "<tool_call>";
@@ -41,7 +89,7 @@ fn next_call_id() -> String {
 }
 
 /// OpenAI `tools[].function` schema definition.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FunctionDefinition {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,6 +98,8 @@ pub struct FunctionDefinition {
     pub parameters: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<Value>,
 }
 
 /// One entry in the OpenAI `tools` request array.
@@ -58,6 +108,8 @@ pub struct ToolDefinition {
     #[serde(rename = "type")]
     pub kind: String,
     pub function: FunctionDefinition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<Value>,
 }
 
 /// Named function selector inside `tool_choice: {"type": "function", "function": {"name": "..."}}`.
@@ -154,10 +206,12 @@ pub fn validate_tools_and_choice(
                     "tool_choice.function.name must not be empty".to_owned(),
                 ));
             }
-            if !tools_slice
-                .iter()
-                .any(|t| t.function.name == named.function.name)
-            {
+            let matches_tool = tools_slice.iter().any(|t| {
+                t.function.name == named.function.name
+                    || qualify_tool_definition_for_deepseek(t)
+                        .is_ok_and(|(qname, _)| qname == named.function.name)
+            });
+            if !matches_tool {
                 return Err(TokenizerError::Invalid(format!(
                     "tool_choice function `{}` was not found in `tools`",
                     named.function.name
@@ -184,19 +238,113 @@ pub struct ToolCall {
     #[serde(rename = "type")]
     pub kind: String,
     pub function: ToolCallFunction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 impl ToolCall {
     pub fn function(name: impl Into<String>, arguments: impl Into<String>) -> Self {
+        let raw_name = name.into();
+        let (namespace, bare_name) = match raw_name.split_once("::") {
+            Some((ns, bare)) if !ns.is_empty() && !bare.is_empty() && !bare.contains("::") => {
+                (Some(ns.to_owned()), bare.to_owned())
+            }
+            _ => (None, raw_name),
+        };
         Self {
             id: next_call_id(),
             kind: "function".to_owned(),
             function: ToolCallFunction {
-                name: name.into(),
+                name: bare_name,
                 arguments: arguments.into(),
             },
+            namespace,
         }
     }
+}
+
+fn split_and_validate_tool_namespace(
+    raw_name: &str,
+    explicit_ns: Option<&str>,
+) -> Result<(Option<String>, String)> {
+    let (ns_opt, bare_name) = if let Some((prefix, bare)) = raw_name.split_once("::") {
+        if let Some(exp) = explicit_ns
+            && exp != prefix
+        {
+            return Err(TokenizerError::Invalid(format!(
+                "conflicting tool namespaces: `{exp}` != `{prefix}`"
+            )));
+        }
+        (Some(prefix.to_owned()), bare.to_owned())
+    } else {
+        (explicit_ns.map(str::to_owned), raw_name.to_owned())
+    };
+    if bare_name.contains("::") {
+        return Err(TokenizerError::Invalid(format!(
+            "tool name must not contain `::`: `{bare_name}`"
+        )));
+    }
+    if let Some(ref ns) = ns_opt
+        && ns.contains("::")
+    {
+        return Err(TokenizerError::Invalid(format!(
+            "tool namespace must not contain `::`: `{ns}`"
+        )));
+    }
+    Ok((ns_opt, bare_name))
+}
+
+fn parse_namespace_value(ns_val: Option<&Value>) -> Result<(Option<&str>, Option<&str>)> {
+    let Some(val) = ns_val.filter(|v| !v.is_null()) else {
+        return Ok((None, None));
+    };
+    match val {
+        Value::String(s) => Ok((Some(s.as_str()), None)),
+        Value::Object(map) => {
+            let Some(name) = map.get("name").and_then(Value::as_str) else {
+                return Err(TokenizerError::Invalid(
+                    "tool `namespace` object must contain a string `name`".to_owned(),
+                ));
+            };
+            let desc = map
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|d| !d.is_empty());
+            Ok((Some(name), desc))
+        }
+        _ => Err(TokenizerError::Invalid(
+            "tool `namespace` must be a string or `{\"name\": ..., \"description\": ...}`"
+                .to_owned(),
+        )),
+    }
+}
+
+fn qualify_tool_definition_for_deepseek(tool: &ToolDefinition) -> Result<(String, Value)> {
+    let eff_ns_val = tool.namespace.as_ref().or(tool.function.namespace.as_ref());
+    let (ns_name, ns_desc) = parse_namespace_value(eff_ns_val)?;
+    let (resolved_ns, bare_name) = split_and_validate_tool_namespace(&tool.function.name, ns_name)?;
+    let qualified = match resolved_ns {
+        Some(ns) => format!("{ns}::{bare_name}"),
+        None => bare_name,
+    };
+    let merged_desc = match (ns_desc, tool.function.description.as_deref()) {
+        (Some(nd), Some(fd)) => Some(format!("{nd}\n{fd}")),
+        (Some(nd), None) => Some(format!("{nd}\n")),
+        (None, Some(fd)) => Some(fd.to_owned()),
+        (None, None) => None,
+    };
+    let mut obj = Map::new();
+    obj.insert("name".to_owned(), Value::String(qualified.clone()));
+    if let Some(d) = merged_desc {
+        obj.insert("description".to_owned(), Value::String(d));
+    }
+    if let Some(p) = &tool.function.parameters {
+        obj.insert("parameters".to_owned(), p.clone());
+    }
+    if let Some(st) = tool.function.strict {
+        obj.insert("strict".to_owned(), Value::Bool(st));
+    }
+    Ok((qualified, Value::Object(obj)))
 }
 
 /// Result of parsing a complete model generation for tool calls.
@@ -206,40 +354,99 @@ pub struct ParsedToolOutput {
     pub tool_calls: Vec<ToolCall>,
 }
 
+/// Append DeepSeek-V4.1-1214 `TOOLS_TEMPLATE` segments (`｜DSML｜`, `<think>`, and `</think>` as
+/// control tokens, prose + JSON schemas as literal data).
+pub fn push_deepseek_tools_prompt_segments(
+    segs: &mut Vec<EncodeSegment>,
+    tools: &[ToolDefinition],
+    choice: &ResolvedToolChoice,
+    parallel_tool_calls: bool,
+) -> Result<()> {
+    if tools.is_empty() || matches!(choice, ResolvedToolChoice::None) {
+        return Ok(());
+    }
+    let mut schema_lines = Vec::with_capacity(tools.len());
+    for tool in tools {
+        let (_, schema_val) = qualify_tool_definition_for_deepseek(tool)?;
+        schema_lines.push(serde_json::to_string(&schema_val).unwrap_or_default());
+    }
+
+    segs.push(EncodeSegment::data(
+        "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<",
+    ));
+    segs.push(EncodeSegment::special(DEEPSEEK_DSML_TOKEN));
+    segs.push(EncodeSegment::data(
+        " calls>\" block like the following:\n\n<",
+    ));
+    segs.push(EncodeSegment::special(DEEPSEEK_DSML_TOKEN));
+    segs.push(EncodeSegment::data(" calls>\n<"));
+    segs.push(EncodeSegment::special(DEEPSEEK_DSML_TOKEN));
+    segs.push(EncodeSegment::data(" invoke name=\"$TOOL_NAME\">\n<"));
+    segs.push(EncodeSegment::special(DEEPSEEK_DSML_TOKEN));
+    segs.push(EncodeSegment::data(
+        " parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</",
+    ));
+    segs.push(EncodeSegment::special(DEEPSEEK_DSML_TOKEN));
+    segs.push(EncodeSegment::data(" parameter>\n...\n</"));
+    segs.push(EncodeSegment::special(DEEPSEEK_DSML_TOKEN));
+    segs.push(EncodeSegment::data(" invoke>\n<"));
+    segs.push(EncodeSegment::special(DEEPSEEK_DSML_TOKEN));
+    segs.push(EncodeSegment::data(
+        " invoke name=\"$TOOL_NAME2\">\n...\n</",
+    ));
+    segs.push(EncodeSegment::special(DEEPSEEK_DSML_TOKEN));
+    segs.push(EncodeSegment::data(" invoke>\n</"));
+    segs.push(EncodeSegment::special(DEEPSEEK_DSML_TOKEN));
+    segs.push(EncodeSegment::data(
+        " calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by ",
+    ));
+    segs.push(EncodeSegment::special(THINK_START_TOKEN));
+    segs.push(EncodeSegment::data(
+        "), you MUST output your complete reasoning inside ",
+    ));
+    segs.push(EncodeSegment::special(THINK_START_TOKEN));
+    segs.push(EncodeSegment::data("..."));
+    segs.push(EncodeSegment::special(THINK_END_TOKEN));
+    segs.push(EncodeSegment::data(
+        " BEFORE any tool calls or final response.\n\nOtherwise, output directly after ",
+    ));
+    segs.push(EncodeSegment::special(THINK_END_TOKEN));
+    let mut tail = format!(
+        " with tool calls or final response.\n\n### Available Tool Schemas\n\n{}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n",
+        schema_lines.join("\n")
+    );
+    match choice {
+        ResolvedToolChoice::Required => {
+            tail.push_str(
+                "You MUST invoke at least one of the available tools in your response.\n",
+            );
+        }
+        ResolvedToolChoice::Function(name) => {
+            tail.push_str(&format!(
+                "You MUST invoke the tool `{name}` in your response.\n"
+            ));
+        }
+        ResolvedToolChoice::Auto | ResolvedToolChoice::None => {}
+    }
+    if !parallel_tool_calls {
+        tail.push_str("Invoke at most one tool.\n");
+    }
+    segs.push(EncodeSegment::data(tail));
+    Ok(())
+}
+
 /// Render DeepSeek-V4.1 DSML tool definitions & calling instructions for the system frame.
 pub fn render_deepseek_tools_prompt(
     tools: &[ToolDefinition],
     choice: &ResolvedToolChoice,
 ) -> String {
-    if tools.is_empty() || matches!(choice, ResolvedToolChoice::None) {
+    let mut segs = Vec::new();
+    if push_deepseek_tools_prompt_segments(&mut segs, tools, choice, true).is_err() {
         return String::new();
     }
     let mut out = String::new();
-    out.push_str("## Tools\n\nYou have access to the following tools:\n\n");
-    for tool in tools {
-        let serialized = serde_json::to_string(&tool.function).unwrap_or_default();
-        out.push_str(&serialized);
-        out.push('\n');
-    }
-    out.push_str(
-        "\nTo invoke one or more tools, output a DSML block in this exact format:\n\
-         <｜DSML｜ calls>\n\
-         <｜DSML｜ invoke name=\"$FUNCTION_NAME\">\n\
-         <｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n\
-         </｜DSML｜ invoke>\n\
-         </｜DSML｜ calls>\n\
-         Set `string=\"true\"` for string values and `string=\"false\"` with valid JSON for numbers, booleans, arrays, or objects.",
-    );
-    match choice {
-        ResolvedToolChoice::Required => {
-            out.push_str("\nYou MUST invoke at least one of the available tools in your response.");
-        }
-        ResolvedToolChoice::Function(name) => {
-            out.push_str(&format!(
-                "\nYou MUST invoke the tool `{name}` in your response."
-            ));
-        }
-        ResolvedToolChoice::Auto | ResolvedToolChoice::None => {}
+    for seg in segs {
+        out.push_str(&seg.text);
     }
     out
 }
@@ -282,7 +489,7 @@ pub fn render_chatml_tools_prompt(tools: &[ToolDefinition], choice: &ResolvedToo
     out
 }
 
-/// Parse an OpenAI `message.tool_calls` JSON array into `(name, arguments_value)` pairs.
+/// Parse an OpenAI `message.tool_calls` JSON array into `(qualified_name, arguments_value)` pairs.
 fn extract_message_tool_calls(raw: &Value) -> Result<Vec<(String, Value)>> {
     let Some(items) = raw.as_array() else {
         return Err(TokenizerError::Invalid(
@@ -301,62 +508,107 @@ fn extract_message_tool_calls(raw: &Value) -> Result<Vec<(String, Value)>> {
                 "each entry in `tool_calls` must contain `function.name` string".to_owned(),
             ));
         };
-        let args_val = match func.get("arguments") {
+        let explicit_ns = item
+            .get("namespace")
+            .or_else(|| func.get("namespace"))
+            .filter(|v| !v.is_null());
+        let (ns_str, _) = parse_namespace_value(explicit_ns)?;
+        let (resolved_ns, bare_name) = split_and_validate_tool_namespace(name, ns_str)?;
+        let qualified_name = match resolved_ns {
+            Some(ns) => format!("{ns}::{bare_name}"),
+            None => bare_name,
+        };
+        let mut args_val = match func.get("arguments") {
             None | Some(Value::Null) => Value::Object(Map::new()),
-            Some(Value::String(s)) => {
-                if s.trim().is_empty() {
-                    Value::Object(Map::new())
-                } else {
-                    serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.clone()))
-                }
-            }
             Some(other) => other.clone(),
         };
-        parsed.push((name.to_owned(), args_val));
+        for _ in 0..2 {
+            if let Value::String(ref s) = args_val {
+                if s.trim().is_empty() {
+                    args_val = Value::Object(Map::new());
+                    break;
+                }
+                if let Ok(unwrapped) = serde_json::from_str::<Value>(s) {
+                    args_val = unwrapped;
+                    continue;
+                }
+            }
+            break;
+        }
+        parsed.push((qualified_name, args_val));
     }
     Ok(parsed)
 }
 
-/// Render historical assistant `tool_calls` into DeepSeek DSML markup.
-pub fn render_deepseek_tool_calls(raw: &Value) -> Result<String> {
+/// Append historical assistant `tool_calls` as DeepSeek-V4.1-1214 DSML segments (`\n\n<｜DSML｜ calls>...`).
+///
+/// Structural `｜DSML｜` delimiters are `EncodeSegment::special`, while parameter keys and values
+/// preserve only the 8 `DEEPSEEK_GROUNDING_TOKENS` via `push_deepseek_assistant_text`.
+pub fn push_deepseek_tool_calls_segments(
+    segs: &mut Vec<EncodeSegment>,
+    raw: &Value,
+    prepend_blank_line: bool,
+) -> Result<bool> {
     let calls = extract_message_tool_calls(raw)?;
     if calls.is_empty() {
-        return Ok(String::new());
+        return Ok(false);
     }
-    let mut out = String::new();
-    out.push_str(DSML_FUNCTION_CALLS_START);
-    out.push('\n');
+    if prepend_blank_line {
+        segs.push(EncodeSegment::data("\n\n"));
+    }
+    segs.push(EncodeSegment::data("<"));
+    segs.push(EncodeSegment::special(DEEPSEEK_DSML_TOKEN));
+    segs.push(EncodeSegment::data(" calls>\n"));
     for (name, args) in calls {
-        out.push_str(&format!("<｜DSML｜ invoke name=\"{name}\">\n"));
-        match args {
-            Value::Object(map) => {
-                for (k, v) in map {
-                    match v {
-                        Value::String(s) => {
-                            out.push_str(&format!(
-                                "<｜DSML｜ parameter name=\"{k}\" string=\"true\">{s}</｜DSML｜ parameter>\n"
-                            ));
-                        }
-                        other => {
-                            let j = serde_json::to_string(&other).unwrap_or_default();
-                            out.push_str(&format!(
-                                "<｜DSML｜ parameter name=\"{k}\" string=\"false\">{j}</｜DSML｜ parameter>\n"
-                            ));
-                        }
-                    }
+        segs.push(EncodeSegment::data("<"));
+        segs.push(EncodeSegment::special(DEEPSEEK_DSML_TOKEN));
+        segs.push(EncodeSegment::data(format!(" invoke name=\"{name}\">\n")));
+        let normalized_map: Map<String, Value> = match args {
+            Value::Object(map) => map,
+            other => {
+                let mut m = Map::new();
+                m.insert("arguments".to_owned(), other);
+                m
+            }
+        };
+        for (k, v) in normalized_map {
+            segs.push(EncodeSegment::data("<"));
+            segs.push(EncodeSegment::special(DEEPSEEK_DSML_TOKEN));
+            segs.push(EncodeSegment::data(" parameter name=\""));
+            push_deepseek_assistant_text(segs, &k);
+            match v {
+                Value::String(s) => {
+                    segs.push(EncodeSegment::data("\" string=\"true\">"));
+                    push_deepseek_assistant_text(segs, &s);
+                }
+                other => {
+                    let j = serde_json::to_string(&other).unwrap_or_default();
+                    segs.push(EncodeSegment::data("\" string=\"false\">"));
+                    push_deepseek_assistant_text(segs, &j);
                 }
             }
-            Value::String(s) if !s.is_empty() => {
-                out.push_str(&format!(
-                    "<｜DSML｜ parameter name=\"input\" string=\"true\">{s}</｜DSML｜ parameter>\n"
-                ));
-            }
-            _ => {}
+            segs.push(EncodeSegment::data("</"));
+            segs.push(EncodeSegment::special(DEEPSEEK_DSML_TOKEN));
+            segs.push(EncodeSegment::data(" parameter>\n"));
         }
-        out.push_str(DSML_INVOKE_END);
-        out.push('\n');
+        segs.push(EncodeSegment::data("</"));
+        segs.push(EncodeSegment::special(DEEPSEEK_DSML_TOKEN));
+        segs.push(EncodeSegment::data(" invoke>\n"));
     }
-    out.push_str(DSML_FUNCTION_CALLS_END);
+    segs.push(EncodeSegment::data("</"));
+    segs.push(EncodeSegment::special(DEEPSEEK_DSML_TOKEN));
+    segs.push(EncodeSegment::data(" calls>"));
+    Ok(true)
+}
+
+/// Render historical assistant `tool_calls` into DeepSeek DSML markup.
+pub fn render_deepseek_tool_calls(raw: &Value) -> Result<String> {
+    let mut segs = Vec::new();
+    push_deepseek_tool_calls_segments(&mut segs, raw, false)?;
+    let mut out = String::new();
+    for seg in segs {
+        out.push_str(&seg.text);
+    }
     Ok(out)
 }
 
@@ -586,6 +838,7 @@ fn parse_hy4_tool_calls_block(body: &str, base_idx: usize) -> Vec<ToolCall> {
                 name: func_name.to_owned(),
                 arguments,
             },
+            namespace: None,
         });
     }
     calls
@@ -898,7 +1151,9 @@ mod tests {
                     "required": ["city"]
                 })),
                 strict: None,
+                namespace: None,
             },
+            namespace: None,
         }
     }
 

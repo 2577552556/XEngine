@@ -3574,15 +3574,32 @@ def test_ascend950_wo_a_mxfp8_groups_guard() -> None:
 
 
 def test_ascend950_moe_dp2_rs_then_tp4_ar_order_guard() -> None:
-    """Verify Wave 16 DP2_RS -> add_(sh_out) -> TP4_AR order for rows >= 64."""
+    """Verify DP2_RS -> add_(sh_out) -> TP4_AR order for rows >= 1 and algebraic equivalence."""
     from pathlib import Path
+
+    import numpy as np
 
     model_src = (
         Path(__file__).resolve().parents[1] / "xengine_worker" / "models" / "deepseek_v41_ascend.py"
     ).read_text(encoding="utf-8")
-    assert "self.dp_size == 2 and rows >= 64" in model_src
+    assert "self.dp_size == 2 and self.dp_comm is not None and rows >= 1" in model_src
     assert "self.dp_comm.reduce_scatter_bf16(moe_local_all, output=moe_red)" in model_src
     assert "self.tp_comm.all_reduce_bf16(moe_red, output=moe_red)" in model_src
+
+    rng = np.random.default_rng(30)
+    for rows in (1, 5, 25):
+        moe_ranks = rng.standard_normal((2, 4, 2 * rows, 16)).astype(np.float32)
+        sh_ranks = rng.standard_normal((2, 4, rows, 16)).astype(np.float32)
+        world_in = moe_ranks.copy()
+        for dp_r in range(2):
+            world_in[dp_r, :, dp_r * rows : (dp_r + 1) * rows, :] += sh_ranks[dp_r]
+        world_sum = world_in.sum(axis=(0, 1))
+        for dp_r in range(2):
+            dp_rs = moe_ranks[:, :, dp_r * rows : (dp_r + 1) * rows, :].sum(axis=0)
+            tp_ar = (dp_rs + sh_ranks[dp_r]).sum(axis=0)
+            np.testing.assert_allclose(
+                tp_ar, world_sum[dp_r * rows : (dp_r + 1) * rows], rtol=1e-5, atol=1e-5
+            )
 
 
 def test_ascend950_wave17_ccu_ep8_sp_moe_and_pack_alignment() -> None:
@@ -5857,3 +5874,281 @@ def test_fp8_sfa_swa_plus_fragmented_mla_block_bound_and_bucket_ceiling() -> Non
             )
         assert compact_calls == []
         assert torch.isfinite(out_cpu).all()
+
+
+def test_wave30_per_row_swa_mla_kv_gather_mtp3_and_mhc_mean4_parity() -> None:
+    """Verify bit-exact parity for Wave 30 fused per-row SWA+MLA KV gather, MTP3 scatter, and mHC mean4."""
+    torch = pytest.importorskip("torch")
+    from xengine_worker.kernels_ascend import dsv41_ascend_ops as ops
+    from xengine_worker.kernels_ascend.triton_mhc import (
+        is_triton_mhc_available,
+        triton_kv_norm_rope_scatter,
+        triton_mhc_mean4_bf16,
+        triton_mtp3_kv_norm_rope_scatter,
+        triton_per_row_swa_mla_kv_gather,
+    )
+
+    torch.manual_seed(20261215)
+    dim = 512
+    rows = 10
+    k_tot = 640
+
+    # 1. CPU reference parity for `sparse_mla_forward(..., kv_3d_pre=..., valid_i8_pre=...)`
+    kv_cpu = torch.randn((2048, 1, dim), dtype=torch.bfloat16) * 0.25
+    q_cpu = torch.randn((rows, 8, dim), dtype=torch.bfloat16) * 0.25
+    sink_cpu = torch.linspace(-1.5, 1.5, 8, dtype=torch.float32)
+    ang_cpu = torch.randn((64, 32), dtype=torch.float32)
+    cos_sin_cpu = (
+        torch.stack((torch.cos(ang_cpu), torch.sin(ang_cpu)), dim=-1).flatten(-2).contiguous()
+    )
+    pos_cpu = torch.arange(rows, dtype=torch.int32) + 5
+    topk_cpu = torch.randint(-32, 2048, (rows, k_tot), dtype=torch.int32)
+    topk_cpu[0, :] = -1  # all-masked row exercises sink-only denominator
+    valid_cpu = topk_cpu >= 0
+    safe_cpu = torch.where(valid_cpu, topk_cpu, torch.zeros_like(topk_cpu)).to(torch.int64)
+    kv_3d_cpu = kv_cpu.view(-1, dim).index_select(0, safe_cpu.reshape(-1)).view(rows, k_tot, dim)
+    valid_i8_cpu = valid_cpu.to(torch.int8).view(rows, 1, k_tot).contiguous()
+
+    out_ref_cpu = torch.empty_like(q_cpu)
+    out_pre_cpu = torch.empty_like(q_cpu)
+    _, done_ref = ops.sparse_mla_forward(
+        q_cpu.clone(),
+        kv_cpu,
+        sink_cpu,
+        topk_cpu,
+        out=out_ref_cpu,
+        sm_scale=0.125,
+        cos_sin=cos_sin_cpu,
+        positions_i32=pos_cpu,
+    )
+    _, done_pre = ops.sparse_mla_forward(
+        q_cpu.clone(),
+        kv_cpu,
+        sink_cpu,
+        None,
+        out=out_pre_cpu,
+        sm_scale=0.125,
+        cos_sin=cos_sin_cpu,
+        positions_i32=pos_cpu,
+        kv_3d_pre=kv_3d_cpu,
+        valid_i8_pre=valid_i8_cpu,
+    )
+    assert done_ref == done_pre
+    assert torch.equal(out_ref_cpu, out_pre_cpu)
+
+    # Validation guards on invalid shapes/alignments
+    with pytest.raises(ValueError, match="k_tot % 32 == 0"):
+        triton_per_row_swa_mla_kv_gather(
+            kv_cpu,
+            topk_cpu[:, :128],
+            topk_cpu,
+            torch.empty((rows * 160, dim), dtype=torch.bfloat16),
+            torch.empty((rows * 160,), dtype=torch.int8),
+            rows=rows,
+            k_tot=140,
+            layer_swa_base=0,
+        )
+    with pytest.raises(ValueError, match="hidden % 1024 == 0"):
+        triton_mhc_mean4_bf16(
+            torch.empty((4, 4, 512), dtype=torch.bfloat16),
+            torch.empty((4, 512), dtype=torch.bfloat16),
+        )
+
+    if _has_npu() and is_triton_mhc_available():
+        dev = torch.device("npu:0")
+        torch.npu.set_device(dev)
+
+        # A. `triton_mhc_mean4_bf16` into strided `[rows, 3 * 5120]` buffer across all 3 slots
+        hidden = 5120
+        aux_ref = torch.zeros((17, 3 * hidden), dtype=torch.bfloat16, device=dev)
+        aux_tri = torch.zeros_like(aux_ref)
+        for slot in range(3):
+            h_s = torch.randn((17, 4, hidden), dtype=torch.bfloat16, device=dev)
+            lo = slot * hidden
+            hi = lo + hidden
+            aux_ref[:, lo:hi].copy_(h_s.float().mean(dim=1).to(torch.bfloat16))
+            triton_mhc_mean4_bf16(h_s, aux_tri, col_offset=lo)
+        assert float((aux_ref.float() - aux_tri.float()).abs().max().item()) == 0.0
+
+        # B. `triton_mtp3_kv_norm_rope_scatter` bit-exact vs 3x `triton_kv_norm_rope_scatter` (BF16 & FP8)
+        kv3 = torch.randn((19, 3 * dim), dtype=torch.bfloat16, device=dev) * 0.5
+        kvw = [torch.rand((dim,), dtype=torch.bfloat16, device=dev) + 0.5 for _ in range(3)]
+        ang_npu = torch.randn((128, 32), dtype=torch.float32, device=dev)
+        cs_npu = (
+            torch.stack((torch.cos(ang_npu), torch.sin(ang_npu)), dim=-1).flatten(-2).contiguous()
+        )
+        pos_npu = torch.arange(19, dtype=torch.int32, device=dev) + 3
+        slots_npu = torch.arange(19, dtype=torch.int32, device=dev) * 3 + 7
+        bases = (0, 256, 512)
+
+        arena_bf16_ref = torch.zeros((1024, 1, dim), dtype=torch.bfloat16, device=dev)
+        arena_bf16_tri = torch.zeros_like(arena_bf16_ref)
+        for si in range(3):
+            sl = kv3[:, si * dim : (si + 1) * dim].contiguous()
+            triton_kv_norm_rope_scatter(
+                sl,
+                kvw[si],
+                cs_npu,
+                pos_npu,
+                slots_npu,
+                arena_bf16_ref,
+                arena_base=bases[si],
+            )
+        triton_mtp3_kv_norm_rope_scatter(
+            kv3,
+            kvw[0],
+            kvw[1],
+            kvw[2],
+            cs_npu,
+            pos_npu,
+            slots_npu,
+            arena_bf16_tri,
+            base0=bases[0],
+            base1=bases[1],
+            base2=bases[2],
+        )
+        assert torch.equal(arena_bf16_ref, arena_bf16_tri)
+
+        if hasattr(torch, "float8_e4m3fn"):
+            arena_fp8_ref = torch.zeros((1024, 1, dim), dtype=torch.uint8, device=dev).view(
+                torch.float8_e4m3fn
+            )
+            arena_fp8_tri = torch.zeros((1024, 1, dim), dtype=torch.uint8, device=dev).view(
+                torch.float8_e4m3fn
+            )
+            sc_ref = torch.ones((1024,), dtype=torch.float32, device=dev)
+            sc_tri = torch.ones((1024,), dtype=torch.float32, device=dev)
+            for si in range(3):
+                sl = kv3[:, si * dim : (si + 1) * dim].contiguous()
+                triton_kv_norm_rope_scatter(
+                    sl,
+                    kvw[si],
+                    cs_npu,
+                    pos_npu,
+                    slots_npu,
+                    arena_fp8_ref,
+                    arena_base=bases[si],
+                    arena_scale=sc_ref,
+                )
+            triton_mtp3_kv_norm_rope_scatter(
+                kv3,
+                kvw[0],
+                kvw[1],
+                kvw[2],
+                cs_npu,
+                pos_npu,
+                slots_npu,
+                arena_fp8_tri,
+                base0=bases[0],
+                base1=bases[1],
+                base2=bases[2],
+                arena_scale=sc_tri,
+            )
+            assert torch.equal(arena_fp8_ref.view(torch.uint8), arena_fp8_tri.view(torch.uint8))
+            assert torch.equal(sc_ref, sc_tri)
+
+        # C. `triton_per_row_swa_mla_kv_gather` (`copy_mla=1` then cached `copy_mla=0`) + Sparse MLA BMM
+        kv_npu = torch.randn((4096, 1, dim), dtype=torch.bfloat16, device=dev) * 0.25
+        base_swa = torch.randint(-16, 512, (rows, 128), dtype=torch.int32, device=dev)
+        base_swa[0, :] = -1
+        mla_full = torch.full((rows + 6, 128 + 512), -1, dtype=torch.int32, device=dev)
+        mla_picks = torch.randint(-32, 1500, (rows, 512), dtype=torch.int32, device=dev)
+        mla_picks = torch.where(mla_picks >= 0, mla_picks + 2048, -1)
+        mla_picks[0, :] = -1
+        mla_full[:rows, 128:640] = mla_picks
+
+        gather_buf = torch.empty((81920, dim), dtype=torch.bfloat16, device=dev)
+        valid_buf = torch.empty((81920,), dtype=torch.int8, device=dev)
+        q_npu = torch.randn((rows, 16, dim), dtype=torch.bfloat16, device=dev) * 0.25
+        sink_npu = torch.linspace(-1.0, 1.0, 16, dtype=torch.float32, device=dev)
+        pos_q_npu = torch.arange(rows, dtype=torch.int32, device=dev) + 9
+
+        # Layer L0 (index_source: `copy_mla=1, write_valid=1`, `layer_swa_base=256`)
+        kv3d_l0, val_l0 = triton_per_row_swa_mla_kv_gather(
+            kv_npu,
+            base_swa,
+            mla_full,
+            gather_buf,
+            valid_buf,
+            rows=rows,
+            k_tot=640,
+            layer_swa_base=256,
+            mla_col_off=128,
+            copy_mla=1,
+            write_valid=1,
+        )
+        topk_l0 = torch.cat(
+            (torch.where(base_swa >= 0, base_swa + 256, -1), mla_full[:rows, 128:640]),
+            dim=1,
+        )
+        out_ref_l0 = torch.empty_like(q_npu)
+        out_tri_l0 = torch.empty_like(q_npu)
+        ops.sparse_mla_forward(
+            q_npu,
+            kv_npu,
+            sink_npu,
+            topk_l0,
+            out=out_ref_l0,
+            sm_scale=0.125,
+            kv_gather_buf=torch.empty_like(gather_buf),
+            cos_sin=cs_npu,
+            positions_i32=pos_q_npu,
+        )
+        ops.sparse_mla_forward(
+            q_npu,
+            kv_npu,
+            sink_npu,
+            None,
+            out=out_tri_l0,
+            sm_scale=0.125,
+            cos_sin=cs_npu,
+            positions_i32=pos_q_npu,
+            kv_3d_pre=kv3d_l0,
+            valid_i8_pre=val_l0,
+        )
+        assert torch.equal(out_ref_l0, out_tri_l0)
+
+        # Layer L1 (non-source cached MLA: `copy_mla=0, write_valid=0`, `layer_swa_base=1024`)
+        kv3d_l1, val_l1 = triton_per_row_swa_mla_kv_gather(
+            kv_npu,
+            base_swa,
+            mla_full,
+            gather_buf,
+            valid_buf,
+            rows=rows,
+            k_tot=640,
+            layer_swa_base=1024,
+            mla_col_off=128,
+            copy_mla=0,
+            write_valid=0,
+        )
+        topk_l1 = torch.cat(
+            (torch.where(base_swa >= 0, base_swa + 1024, -1), mla_full[:rows, 128:640]),
+            dim=1,
+        )
+        out_ref_l1 = torch.empty_like(q_npu)
+        out_tri_l1 = torch.empty_like(q_npu)
+        ops.sparse_mla_forward(
+            q_npu,
+            kv_npu,
+            sink_npu,
+            topk_l1,
+            out=out_ref_l1,
+            sm_scale=0.125,
+            kv_gather_buf=torch.empty_like(gather_buf),
+            cos_sin=cs_npu,
+            positions_i32=pos_q_npu,
+        )
+        ops.sparse_mla_forward(
+            q_npu,
+            kv_npu,
+            sink_npu,
+            None,
+            out=out_tri_l1,
+            sm_scale=0.125,
+            cos_sin=cs_npu,
+            positions_i32=pos_q_npu,
+            kv_3d_pre=kv3d_l1,
+            valid_i8_pre=val_l1,
+        )
+        assert torch.equal(out_ref_l1, out_tri_l1)

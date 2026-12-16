@@ -1505,7 +1505,9 @@ mod tests {
                         "additionalProperties": false
                     })),
                     strict: Some(true),
+                    namespace: None,
                 },
+                namespace: None,
             },
             ToolDefinition {
                 kind: "function".to_owned(),
@@ -1521,7 +1523,9 @@ mod tests {
                         "required": ["code"]
                     })),
                     strict: None,
+                    namespace: None,
                 },
+                namespace: None,
             },
         ]
     }
