@@ -152,3 +152,8 @@ def update_qwen4_mtp_bypass_state(
     if currently_bypassed and active_seqs <= max(1, (cap * 3) // 4):
         return False
     return currently_bypassed
+
+
+def has_nvfp4_experts(weight_map: Mapping[str, str], mlp_prefix: str) -> bool:
+    """ModelOpt mixed-precision exports may omit config_groups entirely."""
+    return f"{mlp_prefix}experts.0.gate_proj.weight_scale_2" in weight_map

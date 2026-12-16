@@ -71,6 +71,8 @@ from xengine_worker.kernels_sm120.qwen4_ops import (
     widen_streams_4x,
 )
 from xengine_worker.kernels_sm120.shm_allreduce import HostMappedShmAllReduce
+from xengine_worker.models._qwen4_common import has_nvfp4_experts
+from xengine_worker.models._qwen4_mxfp8 import decode_mxfp8, unpack_nvfp4_embedding
 from xengine_worker.models.qwen35_moe import (
     _LaunchedStep,
     _Tp8ArgmaxShmChannel,
@@ -354,7 +356,13 @@ class Qwen4QsaLayerWeights:
 class _Qwen4SafetensorReader:
     """Lazy safetensors slice reader supporting both sharded and single-file checkpoints."""
 
-    def __init__(self, model_dir: Path) -> None:
+    def __init__(self, model_dir: Path, *, quant_config: dict[str, Any] | None = None) -> None:
+        self._mxfp8_weights: set[str] = set()
+        for name, entry in ((quant_config or {}).get("quantized_layers") or {}).items():
+            if isinstance(entry, dict) and entry.get("quant_algo") == "MXFP8":
+                if entry.get("group_size") != 32:
+                    raise ValueError(f"Unsupported MXFP8 group size for {name}")
+                self._mxfp8_weights.add(f"{name}.weight")
         self.model_dir: Path = model_dir
         index_path = model_dir / "model.safetensors.index.json"
         if index_path.is_file():
@@ -379,6 +387,8 @@ class _Qwen4SafetensorReader:
         if handle is None:
             handle = safe_open(str(self.model_dir / shard_name), framework="pt", device="cpu")
             self._handles[shard_name] = handle
+        if key in self._mxfp8_weights:
+            return decode_mxfp8(handle.get_tensor(key), self.get_tensor(f"{key}_scale"))
         return handle.get_slice(key)
 
     def get_tensor(self, key: str) -> torch.Tensor:
@@ -519,8 +529,7 @@ def load_qwen4_moe_weights(
         .contiguous()
     )
 
-    nvfp4_probe_key = f"{mlp_prefix}experts.0.gate_proj.weight_scale_2"
-    if nvfp4_probe_key in reader.weight_map:
+    if has_nvfp4_experts(reader.weight_map, mlp_prefix):
         # ModelOpt NVFP4 TP=8 sliced (`inter_local=80`, zero-padded to `I_pad=128` for SM120 b12x MMA).
         # FC1 layout is `up_first`: `[0:I_pad]=up`, `[I_pad:2*I_pad]=gate`.
         i_pad = ((inter_local + 127) // 128) * 128
@@ -1023,11 +1032,10 @@ class Qwen4StepRunner:
         self.is_fp8_checkpoint: bool = (
             isinstance(qcfg, dict) and str(qcfg.get("quant_method", "")).lower() == "fp8"
         )
-        self.is_nvfp4_checkpoint: bool = (
-            isinstance(qcfg, dict)
-            and isinstance(qcfg.get("config_groups"), dict)
-            and isinstance(qcfg["config_groups"].get("group_0"), dict)
-            and int(qcfg["config_groups"]["group_0"].get("weights", {}).get("num_bits", 0)) == 4
+        reader = _Qwen4SafetensorReader(self.model_dir, quant_config=qcfg)
+        self.is_nvfp4_checkpoint = any(
+            has_nvfp4_experts(reader.weight_map, f"{reader.prefix}layers.{i}.mlp.")
+            for i in range(self.config.num_hidden_layers)
         )
         self.nvfp4_moe_quant_mode: str = "nvfp4"
         total_vram_gib = torch.cuda.get_device_properties(self.device).total_memory / (1024.0**3)
@@ -1132,7 +1140,8 @@ class Qwen4StepRunner:
         self.lm_head_weight: torch.Tensor
         self.ple: Qwen4PleWeights | None = None
         self.layers: list[Qwen4LinearLayerWeights | Qwen4QsaLayerWeights] = []
-        self._load_weights()
+        self._load_weights(reader)
+        del reader
 
         self.vision_cfg: Qwen4VisionConfig | None = (
             None
@@ -1753,11 +1762,10 @@ class Qwen4StepRunner:
         self._warmup_and_capture_decode_graphs()
         self._register_static_audit_routes()
 
-    def _load_weights(self) -> None:
+    def _load_weights(self, reader: _Qwen4SafetensorReader) -> None:
         r = self.rank
         ws = self.world_size
         g = self.n_gdn_groups
-        reader = _Qwen4SafetensorReader(self.model_dir)
         pfx = reader.prefix
 
         self.embed_weight = (
@@ -1952,10 +1960,19 @@ class Qwen4StepRunner:
         first_chunk = reader.get_slice(
             f"{ple_prefix}ple_embedding.ngram_embedding.shard_{start_shard}.weight"
         )[0:1]
+        packed_ple = first_chunk.dtype == torch.uint8
+        if packed_ple:
+            ple_head_dim *= 2
+            if ple_head_dim != self.config.ple_head_dim:
+                raise ValueError("Packed NVFP4 PLE width disagrees with model geometry")
+            global_scale = reader.get_tensor(f"{ple_scale_key}_2")
+            if global_scale.device.type != "cpu" or global_scale.numel() != 1:
+                raise ValueError("Expected one host-side NVFP4 PLE global scale")
+            ple_scale_val = float(global_scale.reshape(-1)[0])
         keep_fp8_ple = (
             first_chunk.dtype == torch.float8_e4m3fn and ple_scale_key in reader.weight_map
         )
-        if ple_scale_key in reader.weight_map:
+        if not packed_ple and ple_scale_key in reader.weight_map:
             ple_scale_t = reader.get_slice(ple_scale_key)[:].to(dtype=torch.float32).reshape(-1)
             ple_scale_val = float(ple_scale_t[0])
         shard_dtype = torch.float8_e4m3fn if keep_fp8_ple else torch.bfloat16
@@ -1973,7 +1990,17 @@ class Qwen4StepRunner:
             s_key = f"{ple_prefix}ple_embedding.ngram_embedding.shard_{s_idx}.weight"
             n_rows = shard_rows[offset_i]
             chunk = reader.get_slice(s_key)[:]
-            if keep_fp8_ple:
+            if packed_ple:
+                scales = reader.get_slice(f"{s_key}_scale")
+                for start in range(0, n_rows, 65536):
+                    end = min(start + 65536, n_rows)
+                    decoded = unpack_nvfp4_embedding(
+                        chunk[start:end].to(self.device),
+                        scales[start:end].to(self.device),
+                        ple_scale_val,
+                    )
+                    ngram_shard[cursor + start : cursor + end].copy_(decoded)
+            elif keep_fp8_ple:
                 if self.ple_host_offload:
                     ngram_shard[cursor : cursor + n_rows].copy_(chunk)
                 else:
