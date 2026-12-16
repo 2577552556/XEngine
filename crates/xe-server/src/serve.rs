@@ -1100,6 +1100,20 @@ impl TokenConstraint for Qwen4ToolTokenConstraint {
     }
 }
 
+/// OpenAI Chat Completions parameters that materially alter generation or output
+/// semantics and are not implemented by this engine. Any other unrecognized
+/// top-level JSON field (such as gateway/router passthrough metadata like
+/// `provider_id`, `metadata`, `store`, or `service_tier`) is ignored for
+/// forward compatibility with OpenAI-compatible gateways and SDKs.
+const UNSUPPORTED_SEMANTIC_PARAMS: &[&str] = &[
+    "audio",
+    "function_call",
+    "functions",
+    "logit_bias",
+    "prediction",
+    "web_search_options",
+];
+
 fn reject_unsupported(request: &ChatRequest) -> Option<Response> {
     if request.max_tokens == Some(0) || request.max_completion_tokens == Some(0) {
         return Some(error_response(
@@ -1139,12 +1153,16 @@ fn reject_unsupported(request: &ChatRequest) -> Option<Response> {
             &format!("unsupported chat_template_kwargs parameter `{unknown}`"),
         ));
     }
-    if let Some((unknown, value)) = request.extra.iter().find(|(_, v)| !v.is_null()) {
+    if let Some((unsupported, value)) = request
+        .extra
+        .iter()
+        .find(|(k, v)| !v.is_null() && UNSUPPORTED_SEMANTIC_PARAMS.contains(&k.as_str()))
+    {
         return Some(error_response(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             "invalid_parameter",
-            &format!("unsupported parameter `{unknown}` ({value})"),
+            &format!("unsupported parameter `{unsupported}` ({value})"),
         ));
     }
     None

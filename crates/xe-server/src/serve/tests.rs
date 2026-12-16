@@ -1210,6 +1210,22 @@ async fn unsupported_unknown_and_malformed_requests_return_400_json() {
         chat_body("hi", false, r#","top_logprobs":2"#),
         chat_body("hi", false, r#","logprobs":true,"top_logprobs":6"#),
         chat_body("hi", false, r#","logit_bias":{"1":5}"#),
+        chat_body("hi", false, r#","provider_id":1,"logit_bias":{"1":5}"#),
+        chat_body("hi", false, r#","functions":[{"name":"f"}]"#),
+        chat_body("hi", false, r#","function_call":"auto""#),
+        chat_body("hi", false, r#","audio":{"voice":"alloy","format":"wav"}"#),
+        chat_body(
+            "hi",
+            false,
+            r#","prediction":{"type":"content","content":"x"}"#,
+        ),
+        chat_body("hi", false, r#","web_search_options":{}"#),
+        chat_body("hi", false, r#","stream_options":{"unknown_flag":true}"#),
+        chat_body(
+            "hi",
+            false,
+            r#","chat_template_kwargs":{"unknown_kw":true}"#,
+        ),
         chat_body("hi", false, r#","stop":["a","b","c","d","e"]"#),
         r#"{"model":"other-model","messages":[{"role":"user","content":"hi"}]}"#.to_owned(),
         r#"{"messages":[]}"#.to_owned(),
@@ -1232,6 +1248,39 @@ async fn unsupported_unknown_and_malformed_requests_return_400_json() {
         assert_eq!(status, 400, "body={body} response={response}");
         assert!(response.contains("invalid_request_error"), "{response}");
         assert!(headers.to_lowercase().contains("x-request-id: req_bad_400"));
+    }
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_top_level_passthrough_parameters_are_ignored() {
+    let handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+    let state = test_state(EngineState::Ready, Some(handle.clone()));
+    let address = spawn_server(state).await;
+
+    let extra = r#","provider_id":1,"metadata":{"tenant":"trial"},"store":false,"service_tier":"default","prompt_cache_key":"k1","logit_bias":null"#;
+    for stream in [false, true] {
+        let request_body = chat_body("hi", stream, extra);
+        let (status, _, response) = tokio::task::spawn_blocking(move || {
+            http(
+                address,
+                "POST",
+                "/v1/chat/completions",
+                Some(&request_body),
+                &[("x-request-id", "req_passthrough_200")],
+            )
+        })
+        .await
+        .expect("join");
+        assert_eq!(status, 200, "stream={stream} response={response}");
+        if stream {
+            assert!(response.contains("data: [DONE]"), "{response}");
+        } else {
+            let parsed: Value = serde_json::from_str(&response).expect("json");
+            assert_eq!(parsed["object"], "chat.completion");
+        }
     }
 
     handle.shutdown();
