@@ -1559,7 +1559,7 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
     __shared__ float s_k[kMaxGdnMtpTokens][128];
     __shared__ __nv_bfloat16 s_v[kMaxGdnMtpTokens][32];
     __shared__ __nv_bfloat16 s_out[kMaxGdnMtpTokens][32];
-    __shared__ float s_partial_sq[kMaxGdnMtpTokens];
+    __shared__ float s_partial_sq[kMaxGdnMtpTokens][8];
     __shared__ float s_decay[kMaxGdnMtpTokens];
     __shared__ float s_beta[kMaxGdnMtpTokens];
     __shared__ int32_t s_save[kMaxGdnMtpTokens];
@@ -1770,10 +1770,14 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
 
     // Stage 3: Cluster-4 DSMEM partial sum-of-squares + fused Gated RMSNorm epilogue.
     for (int t = warp_id; t < w_len; t += 8) {
-        const float xf = __bfloat162float(s_out[t][lane]);
-        const float part_sq = warp_reduce_sum(xf * xf);
-        if (lane == 0) {
-            s_partial_sq[t] = part_sq;
+        // Match prefill's four consecutive channels per lane before the warp reduction.
+        if (lane < 8) {
+            const auto* v = &s_out[t][lane * 4];
+            const float x0 = __bfloat162float(v[0]);
+            const float x1 = __bfloat162float(v[1]);
+            const float x2 = __bfloat162float(v[2]);
+            const float x3 = __bfloat162float(v[3]);
+            s_partial_sq[t][lane] = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
         }
     }
     cluster.sync();
@@ -1782,11 +1786,8 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
     const int base_rank = (v_head & 1) * 4;
     const float w_val = norm_w[v_chunk * 32 + lane];
     for (int t = warp_id; t < w_len; t += 8) {
-        const float sq0 = *cluster.map_shared_rank(&s_partial_sq[t], base_rank + 0);
-        const float sq1 = *cluster.map_shared_rank(&s_partial_sq[t], base_rank + 1);
-        const float sq2 = *cluster.map_shared_rank(&s_partial_sq[t], base_rank + 2);
-        const float sq3 = *cluster.map_shared_rank(&s_partial_sq[t], base_rank + 3);
-        const float inv_rms = rsqrtf((sq0 + sq1 + sq2 + sq3) * (1.0f / 128.0f) + eps);
+        const float sq = *cluster.map_shared_rank(&s_partial_sq[t][lane % 8], base_rank + lane / 8);
+        const float inv_rms = rsqrtf(warp_reduce_sum(sq) * (1.0f / 128.0f) + eps);
         const int64_t row = q_start + t;
         const float xf = __bfloat162float(s_out[t][lane]);
         const float nf = __bfloat162float(__float2bfloat16_rn(xf * inv_rms));

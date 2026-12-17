@@ -607,7 +607,7 @@ def test_gdn_sm120_decode_alignment_and_mode_guards(monkeypatch) -> None:
         )
 
 
-def _shm_ar_add_rmsnorm_worker(rank: int, world_size: int, init_file: str, shm_name: str) -> None:
+def _shm_ar_add_rmsnorm_worker(rank: int, world_size: int, init_file: str, shm_name: str, enable_hier: bool) -> None:
     import torch.distributed as dist
 
     from xengine_worker.kernels_sm120.shm_allreduce import HostMappedShmAllReduce
@@ -623,6 +623,7 @@ def _shm_ar_add_rmsnorm_worker(rank: int, world_size: int, init_file: str, shm_n
     try:
         comm = HostMappedShmAllReduce(
             name=shm_name,
+            enable_dual_socket_hier=enable_hier,
             rank=rank,
             world_size=world_size,
             capacity_elements=128 * 5120,
@@ -638,6 +639,13 @@ def _shm_ar_add_rmsnorm_worker(rank: int, world_size: int, init_file: str, shm_n
             w_cpu = w2048.cpu() if rank == 0 else torch.empty(2048, dtype=torch.bfloat16)
             dist.broadcast(w_cpu, src=0)
             w2048 = w_cpu.to(device).contiguous()
+
+            def check_control(expected_steps: int) -> None:
+                if comm.dual_socket_hier:
+                    # All payloads here are <= 640 KiB, using only the small ring.
+                    assert comm.control[:36].cpu().tolist() == [0] * 32 + [expected_steps] * 4
+                else:
+                    assert comm.control[:8].cpu().tolist() == [expected_steps] * 8
 
             expected_steps = 0
             for m in (1, 2, 3, 4, 8, 16, 32, 64):
@@ -677,8 +685,7 @@ def _shm_ar_add_rmsnorm_worker(rank: int, world_size: int, init_file: str, shm_n
                 assert torch.equal(res_f1, res_ref), f"H=2048 M={m} residual mismatch"
                 ulp_diff = _max_bf16_ulp_diff(norm_f1, norm_ref)
                 assert ulp_diff <= 1, f"H=2048 M={m} normed_out max_bf16_ulp={ulp_diff}"
-                ctrl = comm.control[:8].cpu().tolist()
-                assert ctrl == [expected_steps] * 8, f"lockstep broken at M={m}: {ctrl}"
+                check_control(expected_steps)
 
             # 2) H=5120 (`zero_centered=False`) parity + lockstep
             w5120_cpu = (
@@ -723,7 +730,7 @@ def _shm_ar_add_rmsnorm_worker(rank: int, world_size: int, init_file: str, shm_n
                 assert torch.equal(res_f1, res_expected), f"H=5120 M={m} residual mismatch"
                 ulp_diff_5120 = _max_bf16_ulp_diff(norm_f1, norm_expected)
                 assert ulp_diff_5120 <= 1, f"H=5120 M={m} normed_out max_bf16_ulp={ulp_diff_5120}"
-                assert comm.control[:8].cpu().tolist() == [expected_steps] * 8
+                check_control(expected_steps)
         finally:
             comm.close()
     finally:
@@ -731,7 +738,8 @@ def _shm_ar_add_rmsnorm_worker(rank: int, world_size: int, init_file: str, shm_n
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires >= 2 GPUs")
-def test_shm_v5_all_reduce_add_rmsnorm_parity_and_lockstep(tmp_path) -> None:
+@pytest.mark.parametrize('enable_hier', [False, True])
+def test_shm_v5_all_reduce_add_rmsnorm_parity_and_lockstep(tmp_path, enable_hier: bool) -> None:
     import os
     import torch.multiprocessing as mp
 
@@ -740,7 +748,7 @@ def test_shm_v5_all_reduce_add_rmsnorm_parity_and_lockstep(tmp_path) -> None:
     shm_name = f"xengine_ar_norm_test_{os.getpid()}"
     mp.spawn(
         _shm_ar_add_rmsnorm_worker,
-        args=(world_size, init_file, shm_name),
+        args=(world_size, init_file, shm_name, enable_hier),
         nprocs=world_size,
         join=True,
     )
