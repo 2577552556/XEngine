@@ -678,3 +678,13 @@ def test_dsv41_host_expert_layers_opt_in() -> None:
     assert WorkerRuntimeConfig.from_env({key: "14"}).dsv41_host_expert_layers == 14
     with pytest.raises(ValueError, match=key):
         WorkerRuntimeConfig.from_env({key: "-1"})
+
+
+def test_dsv41_host_embedding_is_opt_in() -> None:
+    key = "XENGINE_DSV41_HOST_EMBEDDING"
+    assert not WorkerRuntimeConfig.from_env({}).dsv41_host_embedding
+    assert not WorkerRuntimeConfig.from_env({key: "0"}).dsv41_host_embedding
+    assert WorkerRuntimeConfig.from_env({key: "1"}).dsv41_host_embedding
+    for invalid in ("-1", "2", "maybe"):
+        with pytest.raises(ValueError, match=key):
+            WorkerRuntimeConfig.from_env({key: invalid})

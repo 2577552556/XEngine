@@ -425,3 +425,31 @@ def test_mapped_expert_storage_survives_graph_replay() -> None:
     del pinned
     graph.replay()
     assert torch.equal(dst.cpu(), torch.full((16, 16), 43, dtype=torch.uint8))
+
+
+def test_mapped_input_embedding_gather_replay() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("requires SM120 GPU")
+    from xengine_worker.kernels_sm120.shm_allreduce import map_host_embedding
+
+    with pytest.raises(ValueError, match="matrix"):
+        map_host_embedding(torch.zeros(3))
+    cpu = torch.randn(5120, 129).t()
+    ref = cpu.to(device="cuda", dtype=torch.bfloat16).contiguous()
+    view = map_host_embedding(cpu)
+    del cpu
+    assert view.shape == ref.shape and view.dtype == ref.dtype and view.is_cuda
+    tokens = torch.tensor([128, 0, 17, 17], device="cuda")
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        torch.nn.functional.embedding(tokens, view)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            result = torch.nn.functional.embedding(tokens, view)
+    torch.cuda.current_stream().wait_stream(stream)
+    for step in range(4):
+        graph.replay()
+        assert torch.equal(result, torch.nn.functional.embedding(tokens, ref))
+        tokens.add_(step + 1).remainder_(129)

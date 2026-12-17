@@ -1066,7 +1066,13 @@ class DeepSeekV41Sm120StepRunner:
                             mtp_exp_buffers[stg][3][e_id].copy_(cpu_t, non_blocking=True)
                 torch.cuda.synchronize(self.device)
 
-        self.embed_weight = loaded_cpu.pop("embed.weight").to(device=self.device, dtype=torch.bfloat16).contiguous()
+        if self.runtime_config.dsv41_host_embedding:
+            from xengine_worker.kernels_sm120.shm_allreduce import map_host_embedding
+
+            with torch.cuda.device(self.device):
+                self.embed_weight = map_host_embedding(loaded_cpu.pop("embed.weight"))
+        else:
+            self.embed_weight = loaded_cpu.pop("embed.weight").to(device=self.device, dtype=torch.bfloat16).contiguous()
         self.final_norm_weight = loaded_cpu.pop("norm.weight").to(device=self.device, dtype=torch.bfloat16).contiguous()
         self.head_weight_bf16 = loaded_cpu.pop("head.weight").to(device=self.device, dtype=torch.bfloat16).contiguous()
 

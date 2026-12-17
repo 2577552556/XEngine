@@ -1030,3 +1030,14 @@ class HostMappedShmArgmax:
             except FileNotFoundError:
                 pass
         self._closed = True
+
+
+def map_host_embedding(weight: torch.Tensor) -> torch.Tensor:
+    """Expose a BF16 input table to CUDA gathers without a device-sized copy."""
+    if weight.device.type != "cpu" or weight.ndim != 2 or not weight.numel():
+        raise ValueError("expected a nonempty CPU embedding matrix")
+    pinned = torch.empty(weight.shape, dtype=torch.bfloat16, pin_memory=True)
+    pinned.copy_(weight)
+    # The extension retains the pinned byte view through the CUDA storage deleter.
+    mapped = get_host_mapped_allreduce_extension().mapped_expert_view(pinned.view(torch.uint8))
+    return mapped.view(torch.bfloat16)
