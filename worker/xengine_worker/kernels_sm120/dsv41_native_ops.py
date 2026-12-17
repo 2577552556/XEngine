@@ -692,6 +692,134 @@ def mhc_pre_rmsnorm_sm120(
     return out
 
 
+@triton.jit
+def _fused_qkv_norm_rope_kvstore_swa_kernel(
+    wqa_kv_ptr,
+    stride_wqa,
+    q_norm_w_ptr,
+    kv_norm_w_ptr,
+    cos_sin_ptr,
+    pos_ptr,
+    qr_out_ptr,
+    stride_qr,
+    kv_arena_ptr,
+    swa_write_slots_ptr,
+    layer_swa_base,
+    valid_swa_ptr,
+    base_swa_win_slots_ptr,
+    topk_dst_ptr,
+    stride_topk,
+    q_dim: tl.constexpr,
+    kv_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+    BLOCK_KV: tl.constexpr,
+    eps: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    task = tl.program_id(1)
+
+    if task == 0:
+        offs_q = tl.arange(0, BLOCK_Q)
+        mask_q = offs_q < q_dim
+        xq = tl.load(wqa_kv_ptr + row * stride_wqa + offs_q, mask=mask_q, other=0.0).to(tl.float32)
+        wq = tl.load(q_norm_w_ptr + offs_q, mask=mask_q, other=0.0).to(tl.float32)
+        ms_q = tl.sum(xq * xq, axis=0) / float(q_dim)
+        inv_q = tl.rsqrt(ms_q + eps)
+        tl.store(qr_out_ptr + row * stride_qr + offs_q, (xq * inv_q * wq).to(tl.bfloat16), mask=mask_q)
+    elif task == 1:
+        offs_kv = tl.arange(0, BLOCK_KV)
+        mask_kv = offs_kv < kv_dim
+        xkv = tl.load(
+            wqa_kv_ptr + row * stride_wqa + q_dim + offs_kv, mask=mask_kv, other=0.0
+        ).to(tl.float32)
+        wkv = tl.load(kv_norm_w_ptr + offs_kv, mask=mask_kv, other=0.0).to(tl.float32)
+        ms_kv = tl.sum(xkv * xkv, axis=0) / float(kv_dim)
+        inv_kv = tl.rsqrt(ms_kv + eps)
+        normed_bf16 = (xkv * inv_kv * wkv).to(tl.bfloat16)
+
+        dst_slot = layer_swa_base.to(tl.int64) + tl.load(swa_write_slots_ptr + row).to(tl.int64)
+        dst_base = kv_arena_ptr + dst_slot * kv_dim
+        non_rope_dim: tl.constexpr = kv_dim - rope_dim
+        tl.store(dst_base + offs_kv, normed_bf16, mask=offs_kv < non_rope_dim)
+
+        pos = tl.maximum(tl.load(pos_ptr + row).to(tl.int64), 0)
+        pair_k = tl.arange(0, BLOCK_KV // 2)
+        pair_mask = pair_k < (rope_dim // 2)
+        cs_base = cos_sin_ptr + pos * rope_dim
+        c = tl.load(cs_base + 2 * pair_k, mask=pair_mask, other=1.0).to(tl.float32)
+        s = tl.load(cs_base + 2 * pair_k + 1, mask=pair_mask, other=0.0).to(tl.float32)
+
+        r_idx0 = non_rope_dim + 2 * pair_k
+        r_idx1 = r_idx0 + 1
+        x0_raw = tl.load(
+            wqa_kv_ptr + row * stride_wqa + q_dim + r_idx0, mask=pair_mask, other=0.0
+        ).to(tl.float32)
+        x1_raw = tl.load(
+            wqa_kv_ptr + row * stride_wqa + q_dim + r_idx1, mask=pair_mask, other=0.0
+        ).to(tl.float32)
+        w0 = tl.load(kv_norm_w_ptr + r_idx0, mask=pair_mask, other=0.0).to(tl.float32)
+        w1 = tl.load(kv_norm_w_ptr + r_idx1, mask=pair_mask, other=0.0).to(tl.float32)
+        x0 = (x0_raw * inv_kv * w0).to(tl.bfloat16).to(tl.float32)
+        x1 = (x1_raw * inv_kv * w1).to(tl.bfloat16).to(tl.float32)
+        tl.store(dst_base + r_idx0, (x0 * c - x1 * s).to(tl.bfloat16), mask=pair_mask)
+        tl.store(dst_base + r_idx1, (x0 * s + x1 * c).to(tl.bfloat16), mask=pair_mask)
+    else:
+        offs_w = tl.arange(0, 128)
+        v_flag = tl.load(valid_swa_ptr + row * 128 + offs_w).to(tl.int1)
+        b_slot = tl.load(base_swa_win_slots_ptr + row * 128 + offs_w).to(tl.int64)
+        out_slot = tl.where(v_flag, (layer_swa_base.to(tl.int64) + b_slot).to(tl.int32), -1)
+        tl.store(topk_dst_ptr + row * stride_topk + offs_w, out_slot)
+
+
+def fused_qkv_norm_rope_kvstore_swa_sm120(
+    wqa_kv_out: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    kv_norm_weight: torch.Tensor,
+    cos_sin: torch.Tensor,
+    pos_i32: torch.Tensor,
+    *,
+    qr_out: torch.Tensor,
+    kv_arena: torch.Tensor,
+    swa_write_base: torch.Tensor,
+    layer_swa_base: int,
+    valid_swa: torch.Tensor,
+    base_swa_win_slots: torch.Tensor,
+    topk_dst: torch.Tensor,
+    q_lora_rank: int = 1280,
+    head_dim: int = 512,
+    rope_dim: int = 64,
+    eps: float = 1.0e-20,
+) -> None:
+    rows = int(wqa_kv_out.shape[0])
+    if rows == 0:
+        return
+    _fused_qkv_norm_rope_kvstore_swa_kernel[(rows, 3)](
+        wqa_kv_out,
+        wqa_kv_out.stride(0),
+        q_norm_weight,
+        kv_norm_weight,
+        cos_sin,
+        pos_i32,
+        qr_out,
+        qr_out.stride(0),
+        kv_arena,
+        swa_write_base,
+        int(layer_swa_base),
+        valid_swa,
+        base_swa_win_slots,
+        topk_dst,
+        topk_dst.stride(0),
+        q_dim=q_lora_rank,
+        kv_dim=head_dim,
+        rope_dim=rope_dim,
+        BLOCK_Q=triton.next_power_of_2(q_lora_rank),
+        BLOCK_KV=triton.next_power_of_2(head_dim),
+        eps=float(eps),
+        num_warps=4,
+    )
+
+
 def mhc_post_sm120(
     sub_out: torch.Tensor,
     h_stream: torch.Tensor,
@@ -1311,6 +1439,49 @@ def indexer_paged_score_sm120(
     return scores_out
 
 
+@triton.jit
+def _indexer_map_topk_slots_kernel(
+    top_vals_ptr,
+    top_c_ptr,
+    stride_top,
+    mla_bt_ptr,
+    bt_width,
+    row_seq_ids_ptr,
+    shared_topk_ptr,
+    stride_shared,
+    mla_arena_base,
+    k_sel,
+    lat_pp: tl.constexpr,
+    index_topk: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_K)
+    in_ksel = offs < k_sel
+    t_val = tl.load(top_vals_ptr + row * stride_top + offs, mask=in_ksel, other=-1.0e30).to(
+        tl.float32
+    )
+    t_c = tl.load(top_c_ptr + row * stride_top + offs, mask=in_ksel, other=0).to(tl.int64)
+    valid_top = in_ksel & (t_val > -1.0e29)
+
+    pg_col = tl.minimum(tl.maximum(t_c // lat_pp, 0), bt_width - 1)
+    in_pg = (t_c % lat_pp).to(tl.int32)
+    seq_id = tl.load(row_seq_ids_ptr + row).to(tl.int64)
+    phys_pg = tl.load(mla_bt_ptr + seq_id * bt_width + pg_col, mask=valid_top, other=0).to(
+        tl.int32
+    )
+    slot = tl.where(
+        valid_top & (phys_pg > 0),
+        mla_arena_base.to(tl.int32) + phys_pg * lat_pp + in_pg,
+        -1,
+    )
+    tl.store(
+        shared_topk_ptr + row * stride_shared + 128 + offs,
+        slot,
+        mask=offs < index_topk,
+    )
+
+
 def indexer_select_topk_and_candidates_sm120(
     scores_red: torch.Tensor,
     mla_bt_gpu: torch.Tensor,
@@ -1373,20 +1544,22 @@ def indexer_select_topk_and_candidates_sm120(
 
     k_sel = min(index_topk, eff_max_c)
     top_vals, top_c = torch.topk(work_scores, k=k_sel, dim=-1, largest=True, sorted=False)
-    valid_top = top_vals > -1.0e29
-
-    pg_col = (top_c // lat_pp).clamp(0, mla_bt_gpu.shape[1] - 1).to(torch.int64)
-    in_pg = (top_c % lat_pp).to(torch.int32)
-    seq_2d = row_seq_ids_gpu[:rows].to(torch.int64).unsqueeze(1).expand(-1, k_sel)
-    phys_pg = mla_bt_gpu[seq_2d, pg_col].to(torch.int32)
-    arena_slots = torch.where(
-        valid_top & (phys_pg > 0),
-        int(mla_arena_base) + phys_pg * int(lat_pp) + in_pg,
-        -1,
+    _indexer_map_topk_slots_kernel[(rows,)](
+        top_vals,
+        top_c,
+        top_vals.stride(0),
+        mla_bt_gpu,
+        int(mla_bt_gpu.shape[1]),
+        row_seq_ids_gpu,
+        shared_full_topk_buf,
+        shared_full_topk_buf.stride(0),
+        int(mla_arena_base),
+        int(k_sel),
+        lat_pp=int(lat_pp),
+        index_topk=int(index_topk),
+        BLOCK_K=triton.next_power_of_2(max(16, index_topk)),
+        num_warps=4,
     )
-    shared_full_topk_buf[:rows, 128 : 128 + k_sel].copy_(arena_slots)
-    if k_sel < index_topk:
-        shared_full_topk_buf[:rows, 128 + k_sel : 128 + index_topk].fill_(-1)
     return out_cand_mask
 
 
