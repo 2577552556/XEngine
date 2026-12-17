@@ -1390,6 +1390,8 @@ def _qwen4_qsa_qkv_and_idxq_prologue_kernel(
     sin_h = tl.load(sin_cache_ptr + rope_pos * 32 + d_half).to(tl.bfloat16).to(tl.float32)
 
     base = qkv_idx_ptr + row * stride_in_row
+    # A 32-lane RoPE slice can read a different warp’s unfinished RMSNorm store.
+    # Recompute the rotated lanes from input, rounding to BF16 before RoPE.
     q_row_stride = N_Q_LOCAL * 256
     for qh in tl.static_range(0, N_Q_LOCAL):
         g_h = tl.load(base + qh * 512 + 256 + d_full)
@@ -1397,9 +1399,25 @@ def _qwen4_qsa_qkv_and_idxq_prologue_kernel(
         q_h = tl.load(base + qh * 512 + d_full).to(tl.float32)
         q_inv = tl.rsqrt(tl.sum(q_h * q_h, axis=0) * (1.0 / 256.0) + eps)
         q_dst = q_out_ptr + row * q_row_stride + qh * 256
-        tl.store(q_dst + d_full, (q_h * q_inv * qw).to(tl.bfloat16))
-        q_lo = tl.load(q_dst + d_half).to(tl.float32)
-        q_hi = tl.load(q_dst + 32 + d_half).to(tl.float32)
+        tl.store(q_dst + d_full, (q_h * q_inv * qw).to(tl.bfloat16), mask=d_full >= 64)
+        q_lo = (
+            (
+                tl.load(base + qh * 512 + d_half).to(tl.float32)
+                * q_inv
+                * (1.0 + tl.load(q_norm_w_ptr + d_half).to(tl.float32))
+            )
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+        q_hi = (
+            (
+                tl.load(base + qh * 512 + 32 + d_half).to(tl.float32)
+                * q_inv
+                * (1.0 + tl.load(q_norm_w_ptr + 32 + d_half).to(tl.float32))
+            )
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
         tl.store(q_dst + d_half, (q_lo * cos_h - q_hi * sin_h).to(tl.bfloat16))
         tl.store(q_dst + 32 + d_half, (q_hi * cos_h + q_lo * sin_h).to(tl.bfloat16))
 
@@ -1413,9 +1431,27 @@ def _qwen4_qsa_qkv_and_idxq_prologue_kernel(
         kv_dst_off = phys_page * stride_kv_page + page_off * (N_KV_LOCAL * 256) + kvh * 256
         k_h = tl.load(base + k_in_off + kvh * 256 + d_full).to(tl.float32)
         k_inv = tl.rsqrt(tl.sum(k_h * k_h, axis=0) * (1.0 / 256.0) + eps)
-        tl.store(k_cache_ptr + kv_dst_off + d_full, (k_h * k_inv * kw).to(tl.bfloat16))
-        k_lo = tl.load(k_cache_ptr + kv_dst_off + d_half).to(tl.float32)
-        k_hi = tl.load(k_cache_ptr + kv_dst_off + 32 + d_half).to(tl.float32)
+        tl.store(
+            k_cache_ptr + kv_dst_off + d_full, (k_h * k_inv * kw).to(tl.bfloat16), mask=d_full >= 64
+        )
+        k_lo = (
+            (
+                tl.load(base + k_in_off + kvh * 256 + d_half).to(tl.float32)
+                * k_inv
+                * (1.0 + tl.load(k_norm_w_ptr + d_half).to(tl.float32))
+            )
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+        k_hi = (
+            (
+                tl.load(base + k_in_off + kvh * 256 + 32 + d_half).to(tl.float32)
+                * k_inv
+                * (1.0 + tl.load(k_norm_w_ptr + 32 + d_half).to(tl.float32))
+            )
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
         tl.store(k_cache_ptr + kv_dst_off + d_half, (k_lo * cos_h - k_hi * sin_h).to(tl.bfloat16))
         tl.store(
             k_cache_ptr + kv_dst_off + 32 + d_half, (k_hi * cos_h + k_lo * sin_h).to(tl.bfloat16)
@@ -1429,12 +1465,28 @@ def _qwen4_qsa_qkv_and_idxq_prologue_kernel(
     for ih in tl.static_range(0, 4):
         iq = tl.load(base + idx_q_off + ih * 128 + d128).to(tl.float32)
         iq_inv = tl.rsqrt(tl.sum(iq * iq, axis=0) * (1.0 / 128.0) + eps)
-        tl.store(iq_out_base + ih * 128 + d128, (iq * iq_inv * iqw).to(tl.bfloat16))
-        iq_lo = tl.load(iq_out_base + ih * 128 + d_half).to(tl.float32)
-        iq_hi = tl.load(iq_out_base + ih * 128 + 32 + d_half).to(tl.float32)
         tl.store(
-            iq_out_base + ih * 128 + d_half, (iq_lo * cos_h - iq_hi * sin_h).to(tl.bfloat16)
+            iq_out_base + ih * 128 + d128, (iq * iq_inv * iqw).to(tl.bfloat16), mask=d128 >= 64
         )
+        iq_lo = (
+            (
+                tl.load(base + idx_q_off + ih * 128 + d_half).to(tl.float32)
+                * iq_inv
+                * (1.0 + tl.load(idx_q_norm_w_ptr + d_half).to(tl.float32))
+            )
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+        iq_hi = (
+            (
+                tl.load(base + idx_q_off + ih * 128 + 32 + d_half).to(tl.float32)
+                * iq_inv
+                * (1.0 + tl.load(idx_q_norm_w_ptr + 32 + d_half).to(tl.float32))
+            )
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+        tl.store(iq_out_base + ih * 128 + d_half, (iq_lo * cos_h - iq_hi * sin_h).to(tl.bfloat16))
         tl.store(
             iq_out_base + ih * 128 + 32 + d_half,
             (iq_hi * cos_h + iq_lo * sin_h).to(tl.bfloat16),

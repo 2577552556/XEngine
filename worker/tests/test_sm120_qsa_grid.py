@@ -190,3 +190,28 @@ def test_qsa_prefill_tiled_kernel_clips_row_tile_bounds() -> None:
         "bounded qsa_scores_buf requires local row indexing `safe_rows - t_start` | "
         "Fix: intersect sequence [q_start, q_end) with [tile_start, tile_end) and index locally"
     )
+
+
+def test_qsa_prologue_never_reads_output_buffers() -> None:
+    path = Path(__file__).parents[1] / "xengine_worker/kernels_sm120/qwen4_ops.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    kernel = next(
+        fn
+        for fn in tree.body
+        if isinstance(fn, ast.FunctionDef) and fn.name == "_qwen4_qsa_qkv_and_idxq_prologue_kernel"
+    )
+    outputs = {"q_out_ptr", "idx_q_out_ptr", "k_cache_ptr", "v_cache_ptr", "gate_out_ptr"}
+    for node in ast.walk(kernel):
+        if isinstance(node, ast.Assign) and any(
+            isinstance(n, ast.Name) and n.id in outputs for n in ast.walk(node.value)
+        ):
+            outputs.update(t.id for t in node.targets if isinstance(t, ast.Name))
+    for node in ast.walk(kernel):
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "tl.load":
+            assert not any(
+                isinstance(n, ast.Name) and n.id in outputs for n in ast.walk(node.args[0])
+            ), (
+                "[QSA-RoPE-01] Keep QSA destinations write-only | "
+                "a narrower load may race another warp's RMSNorm store | "
+                "Fix: compute BF16-rounded RoPE lanes from the input"
+            )
