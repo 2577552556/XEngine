@@ -1682,15 +1682,22 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
     const bool is_q_warp = (warp_id < 4);
     const int norm_widx = warp_id & 3;
     for (int t = norm_widx; t < w_len; t += 4) {
-        float4* vec4_ptr = reinterpret_cast<float4*>(is_q_warp ? s_q[t] : s_k[t]);
-        float4 v4 = vec4_ptr[lane];
-        const float sq = warp_reduce_sum(v4.x * v4.x + v4.y * v4.y + v4.z * v4.z + v4.w * v4.w);
+        // Match gdn_qk_l2norm_rows_kernel's four 32-channel reduction trees.
+        float* vec = is_q_warp ? s_q[t] : s_k[t];
+        float values[4];
+        float partial[4];
+        #pragma unroll
+        for (int part = 0; part < 4; ++part) {
+            const float v = vec[part * 32 + lane];
+            values[part] = v;
+            partial[part] = warp_reduce_sum(v * v);
+        }
+        const float sq = partial[0] + partial[1] + partial[2] + partial[3];
         const float sc = rsqrtf(sq + 1.0e-6f) * (is_q_warp ? 0.08838834764831845f : 1.0f);
-        v4.x *= sc;
-        v4.y *= sc;
-        v4.z *= sc;
-        v4.w *= sc;
-        vec4_ptr[lane] = v4;
+        #pragma unroll
+        for (int part = 0; part < 4; ++part) {
+            vec[part * 32 + lane] = values[part] * sc;
+        }
     }
     __syncthreads();
 
