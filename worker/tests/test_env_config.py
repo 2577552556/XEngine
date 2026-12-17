@@ -670,3 +670,11 @@ def test_disable_vision_env_flag_parsing() -> None:
     assert WorkerRuntimeConfig.from_env({"XENGINE_DISABLE_VISION": "true"}).disable_vision is True
     assert WorkerRuntimeConfig.from_env({"XENGINE_DISABLE_VISION": "0"}).disable_vision is False
     assert WorkerRuntimeConfig.from_env({"XENGINE_DISABLE_VISION": "off"}).disable_vision is False
+
+
+def test_dsv41_host_expert_layers_opt_in() -> None:
+    key = "XENGINE_DSV41_HOST_EXPERT_LAYERS"
+    assert WorkerRuntimeConfig.from_env({}).dsv41_host_expert_layers == 0
+    assert WorkerRuntimeConfig.from_env({key: "14"}).dsv41_host_expert_layers == 14
+    with pytest.raises(ValueError, match=key):
+        WorkerRuntimeConfig.from_env({key: "-1"})

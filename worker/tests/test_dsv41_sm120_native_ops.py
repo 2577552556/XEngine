@@ -397,3 +397,31 @@ def test_sm120_native_ops_gpu_numerical_equivalence() -> None:
             wt_sum += loc_w
         assert (owned_count == 1).all(), "Every (row, k) must be owned by exactly one EP rank"
         assert (wt_sum - tw).abs().max().item() < 1e-6
+
+
+def test_mapped_expert_storage_survives_graph_replay() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("requires SM120 GPU")
+    from xengine_worker.kernels_sm120.shm_allreduce import get_host_mapped_allreduce_extension
+
+    mapped = get_host_mapped_allreduce_extension().mapped_expert_view
+    with pytest.raises(RuntimeError, match="pinned CPU"):
+        mapped(torch.zeros(32, dtype=torch.uint8))
+    ref = torch.arange(256, dtype=torch.uint8)
+    pinned = ref.pin_memory()
+    view = mapped(pinned).view(16, 16)
+    assert view.is_cuda
+    dst = torch.empty_like(view)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        torch.bitwise_xor(view, 1, out=dst)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            torch.bitwise_xor(view, 1, out=dst)
+    stream.synchronize()
+    pinned.fill_(42)
+    del pinned
+    graph.replay()
+    assert torch.equal(dst.cpu(), torch.full((16, 16), 43, dtype=torch.uint8))

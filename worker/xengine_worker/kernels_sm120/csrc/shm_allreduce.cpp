@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <stdexcept>
 
+torch::Tensor mapped_expert_view(torch::Tensor host);
 std::uintptr_t register_mapped_host_cuda(std::uintptr_t host_address, int64_t bytes);
 void unregister_mapped_host_cuda(std::uintptr_t host_address);
 torch::Tensor alloc_ipc_buffer_cuda(int64_t bytes, torch::Tensor out_ptr_u64);
