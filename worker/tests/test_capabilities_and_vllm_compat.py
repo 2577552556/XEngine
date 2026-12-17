@@ -169,7 +169,7 @@ def test_startup_diagnostics_validates_config_topology_and_vllm_requirement(
         backend="sm120",
         world_size=8,
         pp_size=1,
-        spec_method="none",
+        spec_method="dspark",
         page_block_tokens=128,
     )
     assert dsv_diag.ok, dsv_diag.format_report()

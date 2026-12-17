@@ -597,11 +597,13 @@ def _mhc_post_kernel(
     ob = out_ptr + row * 4 * hidden_dim
     cb = comb_ptr + row * 16
     pb = post_mix_ptr + row * 4
+    # Official DeepSeek-V4.1 `Block.hc_post`: `sum_i comb[i, s] * h[i] + post[s] * sub`
+    # (column `s` of `comb`, matching `torch.sum(comb.unsqueeze(-1) * residual.unsqueeze(-2), dim=2)`).
     for s in tl.static_range(4):
-        c0 = tl.load(cb + s * 4 + 0).to(tl.float32)
-        c1 = tl.load(cb + s * 4 + 1).to(tl.float32)
-        c2 = tl.load(cb + s * 4 + 2).to(tl.float32)
-        c3 = tl.load(cb + s * 4 + 3).to(tl.float32)
+        c0 = tl.load(cb + 0 * 4 + s).to(tl.float32)
+        c1 = tl.load(cb + 1 * 4 + s).to(tl.float32)
+        c2 = tl.load(cb + 2 * 4 + s).to(tl.float32)
+        c3 = tl.load(cb + 3 * 4 + s).to(tl.float32)
         ps = tl.load(pb + s).to(tl.float32)
         val = c0 * h0 + c1 * h1 + c2 * h2 + c3 * h3 + ps * sub
         tl.store(ob + s * hidden_dim + offs, val.to(tl.bfloat16), mask=mask)
@@ -1197,13 +1199,13 @@ def _indexer_paged_score_sm120_kernel(
 
     Grid: `(rows, cdiv(eff_max_c, BLOCK_C))`.
     Computes `sum_{h in local_heads} relu(dot(q[row, h], k[c])) * w[row, h] * weight_scale`
-    with strict causal bound `c < (pos // compress_ratio)` (`cr > 1`) or `c <= pos` (`cr == 1`).
+    with strict causal bound `c < (pos + 1) // compress_ratio` (matching official `model.py`).
     Early-exits tiles strictly past `max_valid_c` without reading K-cache DRAM.
     """
     row = tl.program_id(0).to(tl.int64)
     c_tile = tl.program_id(1).to(tl.int64)
     pos = tl.load(pos_ptr + row).to(tl.int32)
-    max_valid_c = (pos // compress_ratio) if compress_ratio > 1 else (pos + 1)
+    max_valid_c = (pos + 1) // compress_ratio
 
     offs_c = c_tile * BLOCK_C + tl.arange(0, BLOCK_C)
     if c_tile * BLOCK_C >= max_valid_c:
@@ -1340,9 +1342,7 @@ def indexer_select_topk_and_candidates_sm120(
         work_scores = scores_red
     else:
         c_idx = torch.arange(eff_max_c, dtype=torch.int32, device=scores_red.device).unsqueeze(0)
-        max_valid_c = (
-            (pos_i32 // compress_ratio) if compress_ratio > 1 else (pos_i32 + 1)
-        ).unsqueeze(1)
+        max_valid_c = ((pos_i32 + 1) // compress_ratio).unsqueeze(1)
         work_scores = torch.where(c_idx < max_valid_c, scores_red, -1.0e30)
 
     out_cand_mask = candidates_mask
@@ -1355,6 +1355,11 @@ def indexer_select_topk_and_candidates_sm120(
             else:
                 padded = work_scores
             blk_max = padded.view(rows, num_blk, candidate_block_size).amax(dim=-1)
+            # Pin the query's newest partially-filled candidate block (matches `model.py` select_candidate_blocks).
+            last_blk = (
+                (((pos_i32 + 1) // compress_ratio) - 1).clamp(min=0) // candidate_block_size
+            ).clamp(max=num_blk - 1).to(torch.int64)
+            blk_max.scatter_(1, last_blk.unsqueeze(1), float("inf"))
             _, top_blks = torch.topk(blk_max, k=candidate_topk_blocks, dim=-1, largest=True, sorted=False)
             mask_blk = torch.zeros((rows, num_blk), dtype=torch.bool, device=scores_red.device)
             mask_blk.scatter_(1, top_blks, True)
@@ -1643,3 +1648,203 @@ def sparse_attn_sm120_forward(
         num_warps=4,
     )
     return out
+
+
+# ---------------------------------------------------------------------------
+# 9. Native SM120 DSpark K=5 Verify-Prep & Context-KV Epilogue Kernels
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _dspark_verify_prep_sm120_kernel(
+    out_top2_tokens_ptr,
+    verify_token_ids_ptr,
+    verify_positions_ptr,
+    verify_swa_slots_ptr,
+    seq_meta_ptr,
+    out_acc_lens_ptr,
+    ctx_swa_slots_ptr,
+    draft_tokens_ptr,
+    draft_positions_ptr,
+    draft_last_ctx_pos_ptr,
+    noise_token_id: tl.constexpr,
+    WIDTH: tl.constexpr,
+    K_DRAFT: tl.constexpr,
+):
+    """GPU-resident DSpark target verification + draft input staging (zero host sync)."""
+    s = tl.program_id(0).to(tl.int64)
+    ql64 = tl.load(seq_meta_ptr + s * 2 + 0).to(tl.int64)
+    max_ctx = tl.load(seq_meta_ptr + s * 2 + 1).to(tl.int64)
+    v_base = s * WIDTH
+    d_base = s * K_DRAFT
+
+    if ql64 <= 0:
+        tl.store(out_acc_lens_ptr + s, tl.full((), 0, dtype=tl.int32))
+        for j in tl.static_range(WIDTH):
+            tl.store(ctx_swa_slots_ptr + v_base + j, tl.full((), 0, dtype=tl.int64))
+        tl.store(draft_tokens_ptr + d_base, tl.full((), 0, dtype=tl.int32))
+        for j in tl.static_range(1, K_DRAFT):
+            tl.store(draft_tokens_ptr + d_base + j, tl.full((), noise_token_id, dtype=tl.int32))
+        for j in tl.static_range(K_DRAFT):
+            tl.store(draft_positions_ptr + d_base + j, tl.full((), j + 1, dtype=tl.int32))
+        tl.store(draft_last_ctx_pos_ptr + s, tl.full((), -1, dtype=tl.int32))
+        return
+
+    ql = tl.minimum(ql64, WIDTH).to(tl.int32)
+    acc = tl.full((), 1, dtype=tl.int32)
+    alive = tl.full((), 1, dtype=tl.int32)
+    for j in tl.static_range(1, WIDTH):
+        prev_pred = tl.load(out_top2_tokens_ptr + (v_base + j - 1) * 2).to(tl.int32)
+        cur_inp = tl.load(verify_token_ids_ptr + v_base + j).to(tl.int32)
+        matched = (j < ql) & (prev_pred == cur_inp)
+        alive = tl.where(matched, alive, 0)
+        acc = tl.where(alive != 0, j + 1, acc)
+    tl.store(out_acc_lens_ptr + s, acc)
+
+    for j in tl.static_range(WIDTH):
+        p_val = tl.load(verify_positions_ptr + v_base + j).to(tl.int64)
+        valid_j = (j < acc) & (p_val >= 0) & (p_val < max_ctx)
+        sw_val = tl.load(verify_swa_slots_ptr + v_base + j).to(tl.int64)
+        tl.store(ctx_swa_slots_ptr + v_base + j, tl.where(valid_j, sw_val, 0))
+
+    last_row = v_base + (acc - 1).to(tl.int64)
+    last_p = tl.load(verify_positions_ptr + last_row).to(tl.int32)
+    anchor = tl.load(out_top2_tokens_ptr + last_row * 2).to(tl.int32)
+    pos_next = last_p.to(tl.int64) + 1
+
+    tl.store(draft_last_ctx_pos_ptr + s, last_p)
+    tl.store(draft_tokens_ptr + d_base, anchor)
+    for j in tl.static_range(1, K_DRAFT):
+        tl.store(draft_tokens_ptr + d_base + j, tl.full((), noise_token_id, dtype=tl.int32))
+
+    over_ctx = pos_next >= max_ctx
+    for j in tl.static_range(K_DRAFT):
+        q_pos = pos_next + j
+        clamped = tl.minimum(q_pos, max_ctx - 1)
+        valid_pos = tl.where(clamped >= 0, clamped, j + 1)
+        out_p = tl.where(over_ctx, j + 1, valid_pos).to(tl.int32)
+        tl.store(draft_positions_ptr + d_base + j, out_p)
+
+
+def dspark_verify_prep_sm120(
+    out_top2_tokens: torch.Tensor,
+    verify_token_ids: torch.Tensor,
+    verify_positions: torch.Tensor,
+    verify_swa_slots: torch.Tensor,
+    seq_meta: torch.Tensor,
+    *,
+    out_acc_lens: torch.Tensor,
+    ctx_swa_slots: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    draft_positions: torch.Tensor,
+    draft_last_ctx_pos: torch.Tensor,
+    b: int,
+    width: int,
+    k: int,
+    noise_token_id: int,
+) -> None:
+    """Compute accepted lengths, mask rejected context KV slots, and stage next DSpark draft."""
+    if b <= 0:
+        return
+    _dspark_verify_prep_sm120_kernel[(int(b),)](
+        out_top2_tokens,
+        verify_token_ids,
+        verify_positions,
+        verify_swa_slots,
+        seq_meta,
+        out_acc_lens,
+        ctx_swa_slots,
+        draft_tokens,
+        draft_positions,
+        draft_last_ctx_pos,
+        noise_token_id=int(noise_token_id),
+        WIDTH=int(width),
+        K_DRAFT=int(k),
+        num_warps=1,
+    )
+
+
+@triton.jit
+def _fused_mtp_ctx_kv_epilogue_sm120_kernel(
+    kv_in_ptr,
+    kv_norm_w_ptr,
+    cos_sin_ptr,
+    pos_ptr,
+    ctx_swa_slots_ptr,
+    kv_arena_ptr,
+    layer_swa_base: tl.int64,
+    dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    HALF_R: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    eps: tl.constexpr,
+):
+    """Fused RMSNorm + interleaved RoPE-64 + masked store into `kv_arena` for MTP context KV."""
+    row = tl.program_id(0).to(tl.int64)
+    slot = tl.load(ctx_swa_slots_ptr + row).to(tl.int64)
+    if slot <= 0:
+        return
+
+    offs = tl.arange(0, BLOCK_D)
+    mask = offs < dim
+    x = tl.load(kv_in_ptr + row * dim + offs, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(kv_norm_w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    ms = tl.sum(x * x, axis=0) / float(dim)
+    inv = tl.rsqrt(ms + eps)
+    y_bf16 = (x * inv * w).to(tl.bfloat16)
+
+    dst_base = kv_arena_ptr + (layer_swa_base + slot) * dim
+    nope_mask = offs < (dim - rope_dim)
+    tl.store(dst_base + offs, y_bf16, mask=nope_mask)
+
+    pos = tl.maximum(tl.load(pos_ptr + row).to(tl.int64), 0)
+    k = tl.arange(0, HALF_R)
+    cs_base = cos_sin_ptr + pos * rope_dim
+    c = tl.load(cs_base + 2 * k).to(tl.float32)
+    s = tl.load(cs_base + 2 * k + 1).to(tl.float32)
+
+    r_off = dim - rope_dim
+    x0_r = tl.load(kv_in_ptr + row * dim + r_off + 2 * k).to(tl.float32)
+    x1_r = tl.load(kv_in_ptr + row * dim + r_off + 2 * k + 1).to(tl.float32)
+    w0_r = tl.load(kv_norm_w_ptr + r_off + 2 * k).to(tl.float32)
+    w1_r = tl.load(kv_norm_w_ptr + r_off + 2 * k + 1).to(tl.float32)
+    n0 = (x0_r * inv * w0_r).to(tl.bfloat16).to(tl.float32)
+    n1 = (x1_r * inv * w1_r).to(tl.bfloat16).to(tl.float32)
+    y0 = n0 * c - n1 * s
+    y1 = n0 * s + n1 * c
+    tl.store(dst_base + r_off + 2 * k, y0.to(tl.bfloat16))
+    tl.store(dst_base + r_off + 2 * k + 1, y1.to(tl.bfloat16))
+
+
+def fused_mtp_ctx_kv_epilogue_sm120(
+    kv_in: torch.Tensor,
+    kv_norm_w: torch.Tensor,
+    cos_sin: torch.Tensor,
+    positions_i32: torch.Tensor,
+    ctx_swa_slots: torch.Tensor,
+    *,
+    kv_arena: torch.Tensor,
+    layer_swa_base: int,
+    rope_dim: int = 64,
+    eps: float = 1.0e-20,
+) -> None:
+    """Apply RMSNorm + RoPE and store valid (`slot > 0`) MTP context KV rows into `kv_arena`."""
+    rows, dim = int(kv_in.shape[0]), int(kv_in.shape[1])
+    if rows == 0:
+        return
+    block_d = triton.next_power_of_2(dim)
+    _fused_mtp_ctx_kv_epilogue_sm120_kernel[(rows,)](
+        kv_in,
+        kv_norm_w,
+        cos_sin,
+        positions_i32,
+        ctx_swa_slots,
+        kv_arena,
+        layer_swa_base=int(layer_swa_base),
+        dim=dim,
+        rope_dim=int(rope_dim),
+        HALF_R=int(rope_dim) // 2,
+        BLOCK_D=block_d,
+        eps=float(eps),
+        num_warps=4,
+    )

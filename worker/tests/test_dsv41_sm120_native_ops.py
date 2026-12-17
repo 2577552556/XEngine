@@ -20,6 +20,10 @@ _ZERO_VLLM_FILES = (
     / "xengine_worker"
     / "models"
     / "deepseek_v41_sm120.py",
+    Path(__file__).resolve().parents[1]
+    / "xengine_worker"
+    / "models"
+    / "deepseek_v41_sm120_dspark.py",
 )
 
 
@@ -48,7 +52,11 @@ def test_mxfp4_effective_intermediate_padding() -> None:
     pytest.importorskip("torch")
     pytest.importorskip("triton")
     from xengine_worker.kernels_sm120.dsv41_native_ops import mxfp4_effective_intermediate
+    from xengine_worker.models.deepseek_v41_sm120 import DeepSeekV41Sm120StepRunner
+    from xengine_worker.models.deepseek_v41_sm120_dspark import DeepSeekV41Sm120DSparkDrafter
 
+    assert DeepSeekV41Sm120StepRunner.backend_name == "sm120"
+    assert DeepSeekV41Sm120DSparkDrafter is not None
     assert mxfp4_effective_intermediate(288) == 320
     assert mxfp4_effective_intermediate(576) == 576
     assert mxfp4_effective_intermediate(256) == 256
@@ -66,10 +74,12 @@ def test_sm120_native_ops_gpu_numerical_equivalence() -> None:
         B12xMxfp4MoeExecutor,
         Sm120WorkspaceArena,
         apply_rope_inplace_sm120,
+        dspark_verify_prep_sm120,
         dsv41_router_topk_sm120,
         engram_gated_residual_sm120,
         engram_lookup_dequant_sm120,
         ep_remap_topk_sm120,
+        fused_mtp_ctx_kv_epilogue_sm120,
         indexer_paged_score_sm120,
         indexer_select_topk_and_candidates_sm120,
         mhc_mixes_sinkhorn_sm120,
@@ -145,8 +155,24 @@ def test_sm120_native_ops_gpu_numerical_equivalence() -> None:
     sub = torch.randn((rows, H), dtype=torch.bfloat16, device=device) * 0.2
     h_next = torch.empty_like(h)
     mhc_post_sm120(sub, h, post, comb.view(rows, 16), out=h_next)
-    h_next_ref = torch.einsum("bij,bjd->bid", comb, h.float()) + post.unsqueeze(-1) * sub.float().unsqueeze(1)
+    # Official DeepSeek-V4.1 `comb[i, s]` maps source stream `i` -> target stream `s`:
+    # `out[:, s, d] = sum_i comb[:, i, s] * h[:, i, d] + post[:, s] * sub[:, d]`.
+    h_next_ref = torch.einsum("bis,bid->bsd", comb, h.float()) + post.unsqueeze(-1) * sub.float().unsqueeze(1)
     assert (h_next.float() - h_next_ref).abs().max().item() < 3e-2
+
+    # Ratchet guard against transposed `comb[s, i]` bug: use an asymmetric cyclic permutation matrix.
+    perm_comb = torch.tensor(
+        [[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0]],
+        dtype=torch.float32,
+        device=device,
+    ).unsqueeze(0).expand(rows, 4, 4).contiguous()
+    h_perm_out = torch.empty_like(h)
+    mhc_post_sm120(torch.zeros_like(sub), h, torch.zeros_like(post), perm_comb.view(rows, 16), out=h_perm_out)
+    # Stream i=0 maps to s=1, i=1 -> s=2, i=2 -> s=3, i=3 -> s=0.
+    assert torch.equal(h_perm_out[:, 1], h[:, 0])
+    assert torch.equal(h_perm_out[:, 2], h[:, 1])
+    assert torch.equal(h_perm_out[:, 3], h[:, 2])
+    assert torch.equal(h_perm_out[:, 0], h[:, 3])
 
     # 5. Router Top-K (exact match to FP32 reference)
     gw = torch.randn((384, H), dtype=torch.bfloat16, device=device) * 0.05
@@ -200,24 +226,96 @@ def test_sm120_native_ops_gpu_numerical_equivalence() -> None:
     engram_gated_residual_sm120(h_eng, kv_proj, qkp)
     assert (h_eng.float() - h_eng_ref.float()).abs().max().item() < 2e-2
 
-    # 7. Indexer paged score + Top-K selection
+    # 7. Indexer paged score + Top-K selection (including odd-pos `(pos + 1) // cr` & `last_blk` pinning)
     q_idx = torch.randn((4, 4, 128), dtype=torch.bfloat16, device=device) * 0.2
     w_idx = torch.randn((4, 4), dtype=torch.bfloat16, device=device) * 0.2
     k_cache = torch.randn((8, 64, 128), dtype=torch.bfloat16, device=device) * 0.2
     mla_bt = torch.tensor([[1, 2, 3, 4]], dtype=torch.int32, device=device)
-    pos_idx = torch.tensor([100, 150, 200, 250], dtype=torch.int32, device=device)
+    pos_idx = torch.tensor([100, 101, 200, 250], dtype=torch.int32, device=device)
     scores = torch.empty((4, 160), dtype=torch.float32, device=device)
     indexer_paged_score_sm120(
         q_idx, w_idx, k_cache, mla_bt, rseq, pos_idx,
         scores_out=scores, weight_scale=1.0 / 64.0, compress_ratio=2,
         lat_pp=64, bt_width=4, eff_max_c=160,
     )
+    # Odd position `pos=101` must see `(101 + 1) // 2 = 51` latents (index 50 valid, 51 masked),
+    # while even `pos=100` sees `(100 + 1) // 2 = 50` latents (index 49 valid, 50 masked).
+    assert scores[0, 49].item() > -1.0e20 and scores[0, 50].item() < -1.0e20
+    assert scores[1, 50].item() > -1.0e20 and scores[1, 51].item() < -1.0e20
     topk_buf = torch.full((4, 640), -1, dtype=torch.int32, device=device)
     indexer_select_topk_and_candidates_sm120(
         scores, mla_bt, rseq, pos_idx,
         shared_full_topk_buf=topk_buf, compress_ratio=2, lat_pp=64, mla_arena_base=1000,
     )
     assert (topk_buf[3, 128 : 128 + 125] >= 1000).all()
+
+    # Candidate-block pinning guard: even when `last_blk` has the worst score, it MUST remain selected.
+    pin_scores = torch.full((1, 1024), 10.0, dtype=torch.float32, device=device)
+    pin_scores[0, 640:] = -1.0e30
+    pin_scores[0, 608:640] = -100.0  # last valid block (block 19 for 640 latents / block_size=32)
+    pin_bt = torch.arange(1, 17, dtype=torch.int32, device=device).unsqueeze(0)
+    pin_topk = torch.full((1, 640), -1, dtype=torch.int32, device=device)
+    cand_mask = indexer_select_topk_and_candidates_sm120(
+        pin_scores,
+        pin_bt,
+        torch.zeros((1,), dtype=torch.int32, device=device),
+        torch.tensor([1279], dtype=torch.int32, device=device),  # (1279+1)//2 = 640 latents -> last_blk=19
+        shared_full_topk_buf=pin_topk,
+        compress_ratio=2,
+        lat_pp=64,
+        mla_arena_base=1000,
+        is_candidate_source=True,
+        candidate_block_size=32,
+        candidate_topk_blocks=4,
+    )
+    assert cand_mask is not None
+    assert bool(cand_mask[0, 19].item()) is True
+
+    # 7b. DSpark fused verify-prep and MTP context-KV epilogue kernels
+    v_pred = torch.tensor(
+        [
+            [11, 0], [12, 0], [99, 0], [14, 0], [15, 0], [16, 0],  # seq0: match tok[1]=11, tok[2]=12, mismatch tok[3]=13!=99 -> acc=3
+            [21, 0], [22, 0], [23, 0], [24, 0], [25, 0], [26, 0],  # seq1: ql=3, match tok[1]=21, tok[2]=22 -> acc=3 (clamped to ql=3)
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    v_tok = torch.tensor([10, 11, 12, 13, 14, 15, 20, 21, 22, 0, 0, 0], dtype=torch.int32, device=device)
+    v_pos = torch.tensor([50, 51, 52, 53, 54, 55, 100, 101, 102, 103, 104, 105], dtype=torch.int32, device=device)
+    v_swa = torch.tensor([200, 201, 202, 203, 204, 205, 300, 301, 302, 0, 0, 0], dtype=torch.int64, device=device)
+    v_meta = torch.tensor([[6, 4096], [3, 4096]], dtype=torch.int64, device=device)
+    out_acc = torch.empty((2,), dtype=torch.int32, device=device)
+    out_ctx_swa = torch.empty((12,), dtype=torch.int64, device=device)
+    out_d_tok = torch.empty((10,), dtype=torch.int32, device=device)
+    out_d_pos = torch.empty((10,), dtype=torch.int32, device=device)
+    out_d_lcp = torch.empty((2,), dtype=torch.int32, device=device)
+    dspark_verify_prep_sm120(
+        v_pred, v_tok, v_pos, v_swa, v_meta,
+        out_acc_lens=out_acc, ctx_swa_slots=out_ctx_swa,
+        draft_tokens=out_d_tok, draft_positions=out_d_pos, draft_last_ctx_pos=out_d_lcp,
+        b=2, width=6, k=5, noise_token_id=128799,
+    )
+    assert out_acc.tolist() == [3, 3]
+    assert out_ctx_swa.tolist() == [200, 201, 202, 0, 0, 0, 300, 301, 302, 0, 0, 0]
+    assert out_d_tok.tolist() == [99, 128799, 128799, 128799, 128799, 23, 128799, 128799, 128799, 128799]
+    assert out_d_pos.tolist() == [53, 54, 55, 56, 57, 103, 104, 105, 106, 107]
+    assert out_d_lcp.tolist() == [52, 102]
+
+    mtp_kv_in = torch.randn((4, 512), dtype=torch.bfloat16, device=device) * 0.2
+    mtp_norm_w = torch.randn((512,), dtype=torch.bfloat16, device=device)
+    mtp_slots = torch.tensor([5, 0, 12, 19], dtype=torch.int64, device=device)
+    mtp_pos = torch.tensor([3, 4, 7, 11], dtype=torch.int32, device=device)
+    mtp_arena = torch.zeros((64, 512), dtype=torch.bfloat16, device=device)
+    fused_mtp_ctx_kv_epilogue_sm120(
+        mtp_kv_in, mtp_norm_w, cs, mtp_pos, mtp_slots,
+        kv_arena=mtp_arena, layer_swa_base=16, rope_dim=64, eps=1.0e-20,
+    )
+    ref_mtp = rmsnorm_bf16_sm120(mtp_kv_in, mtp_norm_w, eps=1.0e-20, out=torch.empty_like(mtp_kv_in))
+    apply_rope_inplace_sm120(ref_mtp.unsqueeze(1), cs, mtp_pos, rope_dim=64, inverse=False)
+    assert (mtp_arena[16 + 5].float() - ref_mtp[0].float()).abs().max().item() < 2e-2
+    assert (mtp_arena[16 + 12].float() - ref_mtp[2].float()).abs().max().item() < 2e-2
+    assert (mtp_arena[16 + 19].float() - ref_mtp[3].float()).abs().max().item() < 2e-2
+    assert mtp_arena[16 + 0].abs().sum().item() == 0.0
 
     # 8. Sparse MLA + SWA Attention (Split-K AND Single-Stage) with fused attn_sink
     kv_arena = torch.randn((1024, 512), dtype=torch.bfloat16, device=device) * 0.1
