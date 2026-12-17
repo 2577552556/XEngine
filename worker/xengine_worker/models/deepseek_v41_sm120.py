@@ -2908,9 +2908,7 @@ class DeepSeekV41Sm120StepRunner:
         p_max = pos_i64[q_start_np[1 : num_seqs + 1] - 1]
         active_mla_pt = (pt_np[seq_slots_np, :] + 1).astype(np.int32)
         swa_pt = (
-            self._swa_pool.map_active_windows(
-                active_mla_pt, p_min, p_max, window_tokens=max(128, int(q_lens.max()) + 128)
-            )
+            self._swa_pool.map_active_windows(active_mla_pt, p_min, p_max)
             if self._swa_pool is not None
             else active_mla_pt
         )
