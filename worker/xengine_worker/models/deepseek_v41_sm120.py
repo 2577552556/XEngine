@@ -948,6 +948,19 @@ class DeepSeekV41Sm120StepRunner:
 
         loaded_cpu: dict[str, torch.Tensor] = {}
 
+        def load_shared_w2(layer_prefix: str) -> Mxfp8LinearWeight:
+            # Both the main model and DSpark consume the same padded SwiGLU buffer.
+            base = f"{layer_prefix}.ffn.shared_experts.w2"
+            weight = prepare_mxfp8_linear_weight(
+                loaded_cpu.pop(f"{base}.weight"),
+                loaded_cpu.pop(f"{base}.scale"),
+                device=self.device,
+                pad_k=self.shared_pad_k,
+            )
+            if weight.in_features != self.inter_per_rank + self.shared_pad_k:
+                raise ValueError(f"{base} input width does not match the shared expert buffer")
+            return weight
+
         def _load_shard_cpu(
             shard_item: tuple[str, list[tuple[str, Any]]],
         ) -> list[tuple[str, Any, torch.Tensor | None]]:
@@ -1275,12 +1288,7 @@ class DeepSeekV41Sm120StepRunner:
                         else None
                     ),
                     shared_w13=sw13,
-                    shared_w2=prepare_mxfp8_linear_weight(
-                        loaded_cpu.pop(f"{prefix}.ffn.shared_experts.w2.weight"),
-                        loaded_cpu.pop(f"{prefix}.ffn.shared_experts.w2.scale"),
-                        device=self.device,
-                        pad_k=self.shared_pad_k,
-                    ),
+                    shared_w2=load_shared_w2(prefix),
                     moe_weights=moe_w,
                     top_k=self.num_experts_per_tok,
                 )
@@ -1392,11 +1400,7 @@ class DeepSeekV41Sm120StepRunner:
                         gate_bias_f32=loaded_cpu.pop(f"{mprefix}.ffn.gate.bias").to(self.device, torch.float32).contiguous(),
                         gate_bias_vl_f32=None,
                         shared_w13=sw13,
-                        shared_w2=prepare_mxfp8_linear_weight(
-                            loaded_cpu.pop(f"{mprefix}.ffn.shared_experts.w2.weight"),
-                            loaded_cpu.pop(f"{mprefix}.ffn.shared_experts.w2.scale"),
-                            device=self.device,
-                        ),
+                        shared_w2=load_shared_w2(mprefix),
                         moe_weights=mtp_moe_w,
                         top_k=self.dspark_top_k,
                         wkv_only=wkv_only,
