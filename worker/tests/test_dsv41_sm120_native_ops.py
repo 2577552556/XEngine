@@ -453,3 +453,34 @@ def test_mapped_input_embedding_gather_replay() -> None:
         graph.replay()
         assert torch.equal(result, torch.nn.functional.embedding(tokens, ref))
         tokens.add_(step + 1).remainder_(129)
+
+
+def test_prefill_compressor_ring_matches_scalar_reference() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("requires SM120 GPU")
+    from xengine_worker.kernels_sm120.dsv41_native_ops import update_prefill_compressor_ring
+
+    for pos in (0, 1, 14, 15, 126, 127, 128, 8191):
+        for width in (1, 2, 3, 15, 16, 17, 31, 128, 2048):
+            begin = 3
+            end = begin + width
+            state = torch.randn(4, 8, 2, 32)
+            gate = torch.randn(end, 64)
+            slots = torch.full((end,), 2, dtype=torch.int64)
+            positions = torch.arange(end) + pos - begin
+            rings = (positions // 2) & 7
+            valid = positions % 7 != 0
+            kv, score = torch.randn(end, 32), torch.randn(end, 32)
+            actual, k, s = state.cuda(), kv.cuda(), score.cuda()
+            update_prefill_compressor_ring(
+                actual, gate.cuda(), slots.cuda(), rings.cuda(), valid.cuda(), k, s, begin, end, pos,
+            )
+            kv[begin] = state[2, rings[begin], 0]
+            score[begin] = state[2, rings[begin], 1]
+            for row in range(max(begin, end - 16), end):
+                if valid[row] and positions[row] % 2 == 0:
+                    state[2, rings[row]] = gate[row].view(2, 32)
+            assert torch.equal(state[1:], actual[1:].cpu())
+            assert torch.equal(kv, k.cpu())
+            assert torch.equal(score, s.cpu())
