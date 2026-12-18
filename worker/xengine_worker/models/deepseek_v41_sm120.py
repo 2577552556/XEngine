@@ -18,6 +18,7 @@ decode buckets — with ZERO `vllm` runtime imports (`requires_vllm=False`):
 
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import timedelta
@@ -34,7 +35,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from xengine_worker.dsv41_tail import admit_tail, prefill_tail_key
+from xengine_worker.dsv41_tail import TailKey, prefill_tail_key, reserve_tail
 from xengine_worker.env_config import WorkerRuntimeConfig
 from xengine_worker.exec_audit import ExecutionPathAuditor
 from xengine_worker.ep_placement import (
@@ -602,9 +603,10 @@ class DeepSeekV41Sm120StepRunner:
             self.dspark_drafter = DeepSeekV41Sm120DSparkDrafter(self)
 
         # Warm up all kernels & capture pure torch.cuda.CUDAGraph decode / verify / draft buckets
-        self.tail_graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
-        self.tail_seen: dict[tuple[int, int], int] = {}
+        self.tail_graphs: dict[TailKey, torch.cuda.CUDAGraph] = {}
+        self.tail_seen: dict[TailKey, int] = {}
         self.tail_budget = self.runtime_config.dsv41_tail_graphs if self.dspark_enabled else 0
+        self.tail_recent: deque[TailKey] = deque(maxlen=2 * self.tail_budget)
         if self.tail_budget:
             self.tail_pool = torch.cuda.graph_pool_handle()
             self.tail_stream = torch.cuda.Stream(device=self.device)
@@ -3105,12 +3107,12 @@ class DeepSeekV41Sm120StepRunner:
                     elif not is_multimodal:
                         self._slot_mm_states.pop(s_slot, None)
 
-        def run_backbone() -> tuple[torch.Tensor, torch.Tensor | None]:
+        def run_backbone(bound: int) -> tuple[torch.Tensor, torch.Tensor | None]:
             return self._forward_backbone(
                 rows=total_tokens,
                 num_seqs=num_seqs,
                 qsl_gpu=self.query_start_loc_gpu[: num_seqs + 1],
-                max_seq_len_bound=max_s_len,
+                max_seq_len_bound=bound,
                 uniform_width=1 if (total_tokens == num_seqs) else 0,
                 qsl_np=q_start_np,
                 slot_np=slot_np,
@@ -3127,16 +3129,15 @@ class DeepSeekV41Sm120StepRunner:
             )
             if key is not None:
                 graph = self.tail_graphs.get(key)
-                if graph is None and len(self.tail_graphs) < self.tail_budget:
-                    if admit_tail(self.tail_seen, key):
-                        # Only the backbone is captured. Inputs are refreshed above;
-                        # both outputs are runner-owned views outside the shared pool.
-                        graph = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(graph, stream=self.tail_stream, pool=self.tail_pool):
-                            run_backbone()
-                        self.tail_graphs[key] = graph
-                        if self.rank == 0:
-                            print(f"DSpark prefill graph captured: rows={key[0]} length={key[1]}", flush=True)
+                if reserve_tail(self.tail_graphs, self.tail_seen, self.tail_recent, key, self.tail_budget):
+                    # Only the backbone is captured. Inputs are refreshed above;
+                    # both outputs are runner-owned views outside the shared pool.
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, stream=self.tail_stream, pool=self.tail_pool):
+                        run_backbone(key[1])
+                    self.tail_graphs[key] = graph
+                    if self.rank == 0:
+                        print(f"DSpark prefill graph captured: rows={key[0]} bound={key[1]} offset={key[2]}", flush=True)
         self.exec_auditor.record_graph_step(
             phase="decode" if is_decode else "prefill",
             num_tokens=total_tokens,
@@ -3144,7 +3145,7 @@ class DeepSeekV41Sm120StepRunner:
             used_graph=graph is not None,
         )
         if graph is None:
-            hidden, main_x_out = run_backbone()
+            hidden, main_x_out = run_backbone(max_s_len)
         else:
             graph.replay()
             hidden = self.decode_hidden_gpu[:total_tokens]
@@ -3352,6 +3353,7 @@ class DeepSeekV41Sm120StepRunner:
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.exchange_group)
         self.tail_seen.clear()
+        self.tail_recent.clear()
         self.tail_graphs.clear()
         self.all_keys_graphs.clear()
         self.decode_graphs.clear()
@@ -3387,6 +3389,7 @@ class DeepSeekV41Sm120StepRunner:
         if abort:
             self.signal_abort()
         self.tail_seen.clear()
+        self.tail_recent.clear()
         self.tail_graphs.clear()
         self.all_keys_graphs.clear()
         self.decode_graphs.clear()

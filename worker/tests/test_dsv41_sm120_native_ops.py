@@ -596,3 +596,44 @@ def test_stage_mapped_experts_reuses_only_selected_slots() -> None:
             for i in set(slots) - {-1}:
                 ref[i].copy_(src[i])
             assert torch.equal(dst.cpu(), ref)
+
+
+def test_tail_graph_replay_masks_extra_columns_and_refreshes_page_table() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("requires SM120 GPU")
+    from evokernels.sm120.dsv41_native_ops import indexer_paged_score_sm120
+
+    device = torch.device("cuda")
+    q = torch.ones((4, 4, 128), dtype=torch.bfloat16, device=device)
+    w = torch.ones((4, 4), dtype=torch.bfloat16, device=device)
+    keys = torch.arange(1, 130, device=device).to(torch.bfloat16)[:, None, None].expand(-1, 64, 128).contiguous()
+    pages = torch.arange(1, 129, dtype=torch.int32, device=device)[None, :]
+    seq = torch.zeros(4, dtype=torch.int32, device=device)
+    positions = torch.arange(4, dtype=torch.int32, device=device) + 11904
+    scores = torch.empty((4, 8192), device=device)
+
+    def score(out):
+        indexer_paged_score_sm120(
+            q, w, keys, pages, seq, positions, scores_out=out, weight_scale=1.0,
+            compress_ratio=2, lat_pp=64, bt_width=128, eff_max_c=out.shape[1],
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        score(scores)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            score(scores)
+    torch.cuda.current_stream().wait_stream(stream)
+    for start in (11904, 12416, 8192):
+        positions.copy_(torch.arange(4, device=device, dtype=torch.int32) + start)
+        pages.copy_(pages.flip(1))
+        exact = torch.empty((4, (start + 4) // 2), device=device)
+        score(exact)
+        scores.fill_(float("nan"))
+        graph.replay()
+        assert torch.equal(scores[:, :exact.shape[1]], exact)
+        for row in range(4):
+            assert (scores[row, (start + row + 1) // 2:] < -1.0e20).all()
