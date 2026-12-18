@@ -1,21 +1,10 @@
 # XEngine Agent Rules
 
-## Dual-Engine Synchronization (`XEngine` ↔ `zstep`)
+## Evolith promotion
 
-- `XEngine` and `zstep` are synchronized sibling engines. Any optimization, bug
-  fix, kernel improvement, or architectural hardening landed in `XEngine` MUST
-  also be synced to `zstep` (and vice versa) using `./scripts/sync_engine.sh`:
-  - Sync from `XEngine` to `zstep`:
-    `./scripts/sync_engine.sh sync --direction xengine-to-zstep --zstep-repo ../zstep --rev <rev>`
-  - Sync from `zstep` to `XEngine`:
-    `./scripts/sync_engine.sh sync --direction zstep-to-xengine --zstep-repo ../zstep --rev <rev>`
-  - Or run directly from `evolith` (supports `promote-candidate`, `sync-rev`, and `check-drift`):
-    `evolith zstep-sync-engines --mode check-drift --zstep-repo ../zstep --xengine-repo ../XEngine`
-  - Always preview with `--dry-run` first, then verify both repositories via
-    their respective `./scripts/ci_linux.sh --quiet` runs.
-- Keep identifier naming clean and bijective (`xe-*` / `xengine_worker` /
-  `XENGINE_*` / `XeLedger`) so automated bidirectional rewrites remain
-  collision-free (`./scripts/sync_engine.sh self-test`).
+XEngine is the sole source repository for Evolith campaigns. Review the native
+`candidate.xengine.patch` and its isolated `evolith/accepted-<id>` branch.
+Acceptance does not authorize deployment or publication.
 
 ## Intranet Linux CI Only (Never GitHub Actions or macOS)
 
@@ -29,8 +18,7 @@
   `ruff`, and CPU/SHM/AST `pytest` suites):
   - Directly on the intranet Linux machine: `./scripts/ci_linux.sh` (or `--local`).
   - Dispatched over `rsync + ssh` to an intranet Linux host: configure
-    `~/.config/xengine/ci_linux.env` (falls back to `~/.config/zstep/ci_linux.env`
-    for host/port/ssh-opts with default remote dir `xengine-ci`) or repo-local
+    `~/.config/xengine/ci_linux.env` or repo-local
     `.ci_linux.env` (gitignored), or pass `--host <user@intranet-linux>`.
 - **CI vs GPU test coverage boundary**: `./scripts/ci_linux.sh` runs in a
   lightweight CPU-only `.venv` (`worker[test]`, no PyTorch/CUDA) and therefore
