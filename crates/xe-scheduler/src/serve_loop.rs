@@ -730,6 +730,17 @@ fn run_loop(
         pending,
         harvest_scratch: Vec::with_capacity(max_seqs),
     };
+    let single_dp_gap = std::env::var("XENGINE_IDLE_BURST_GAP_US")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_micros)
+        .unwrap_or_default();
+    let first_gap = std::env::var("XENGINE_IDLE_FIRST_GAP_US")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_micros)
+        .unwrap_or(single_dp_gap)
+        .min(single_dp_gap);
     let idle = Duration::from_millis(2);
     let mut draining = EngineState::from_u8(state.load(Ordering::Acquire)) == EngineState::Draining;
     let mut shutting_down = false;
@@ -758,6 +769,8 @@ fn run_loop(
                             .map(|req| req.prompt_tokens.len().clamp(1, chunk_cap))
                             .sum();
                         idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+                            single_dp_gap,
+                            first_gap,
                             attention_dp_width: engine.attention_dp_width(),
                             max_prefill_coalesce_wait_ms: engine.max_prefill_coalesce_wait_ms,
                             max_seqs,
@@ -2066,6 +2079,8 @@ const IDLE_MULTI_DP_IMMEDIATE_BATCH_SEQS: usize = 32;
 
 #[derive(Debug, Clone, Copy)]
 struct IdleBurstCoalesceState {
+    single_dp_gap: Duration,
+    first_gap: Duration,
     attention_dp_width: usize,
     max_prefill_coalesce_wait_ms: u64,
     max_seqs: usize,
@@ -2080,7 +2095,7 @@ struct IdleBurstCoalesceState {
 
 fn idle_burst_coalesce_remaining(s: IdleBurstCoalesceState) -> Option<Duration> {
     let immediate_seqs = IDLE_MULTI_DP_IMMEDIATE_BATCH_SEQS.max(s.attention_dp_width * 8);
-    if s.attention_dp_width < 2
+    if s.attention_dp_width == 0
         || s.max_prefill_coalesce_wait_ms == 0
         || !s.active_empty
         || s.waiting_len == 0
@@ -2093,6 +2108,19 @@ fn idle_burst_coalesce_remaining(s: IdleBurstCoalesceState) -> Option<Duration> 
     }
     let elapsed = s.front_elapsed?;
     let max_cfg = Duration::from_millis(s.max_prefill_coalesce_wait_ms);
+    if s.attention_dp_width == 1 {
+        let budget = max_cfg.checked_sub(elapsed)?;
+        let silence = s.last_elapsed.unwrap_or(elapsed);
+        let window = if s.waiting_len == 1 {
+            s.first_gap.min(s.single_dp_gap)
+        } else {
+            s.single_dp_gap
+        };
+        return window
+            .checked_sub(silence)
+            .map(|gap| gap.min(budget))
+            .filter(|d| !d.is_zero());
+    }
     let min_probe = Duration::from_micros(IDLE_MULTI_DP_SINGLE_PROBE_US).min(max_cfg);
     if s.waiting_len == 1 {
         return min_probe.checked_sub(elapsed).filter(|d| !d.is_zero());
@@ -3655,8 +3683,107 @@ mod tests {
     }
 
     #[test]
+    fn single_dp_gap_is_bounded_by_age_and_capacity() {
+        let state = IdleBurstCoalesceState {
+            single_dp_gap: Duration::from_millis(4),
+            first_gap: Duration::from_millis(2),
+            attention_dp_width: 1,
+            max_prefill_coalesce_wait_ms: 10,
+            max_seqs: 64,
+            max_waiting: 64,
+            queued_prefill_tokens: 128,
+            max_step_tokens: 8192,
+            active_empty: true,
+            waiting_len: 3,
+            front_elapsed: Some(Duration::from_millis(6)),
+            last_elapsed: Some(Duration::from_millis(1)),
+        };
+        let wait = idle_burst_coalesce_remaining;
+        let first = IdleBurstCoalesceState {
+            waiting_len: 1,
+            front_elapsed: Some(Duration::from_millis(1)),
+            ..state
+        };
+        assert_eq!(wait(first), Some(Duration::from_millis(1)));
+        assert_eq!(
+            wait(IdleBurstCoalesceState {
+                waiting_len: 2,
+                ..first
+            }),
+            Some(Duration::from_millis(3))
+        );
+        assert_eq!(
+            wait(IdleBurstCoalesceState {
+                single_dp_gap: Duration::ZERO,
+                ..first
+            }),
+            None
+        );
+        assert_eq!(
+            wait(IdleBurstCoalesceState {
+                first_gap: Duration::from_millis(1),
+                ..first
+            }),
+            None
+        );
+        assert_eq!(
+            wait(IdleBurstCoalesceState {
+                first_gap: Duration::from_millis(9),
+                ..first
+            }),
+            Some(Duration::from_millis(3))
+        );
+        assert_eq!(wait(state), Some(Duration::from_millis(3)));
+        assert_eq!(
+            wait(IdleBurstCoalesceState {
+                front_elapsed: Some(Duration::from_millis(9)),
+                ..state
+            }),
+            Some(Duration::from_millis(1))
+        );
+        for skip in [
+            IdleBurstCoalesceState {
+                active_empty: false,
+                ..state
+            },
+            IdleBurstCoalesceState {
+                max_seqs: 3,
+                ..state
+            },
+            IdleBurstCoalesceState {
+                max_waiting: 3,
+                ..state
+            },
+            IdleBurstCoalesceState {
+                max_step_tokens: 128,
+                ..state
+            },
+            IdleBurstCoalesceState {
+                max_prefill_coalesce_wait_ms: 0,
+                ..state
+            },
+            IdleBurstCoalesceState {
+                front_elapsed: Some(Duration::from_millis(10)),
+                ..state
+            },
+            IdleBurstCoalesceState {
+                last_elapsed: Some(Duration::from_millis(4)),
+                ..state
+            },
+            IdleBurstCoalesceState {
+                single_dp_gap: Duration::ZERO,
+                ..state
+            },
+        ] {
+            assert_eq!(wait(skip), None);
+        }
+    }
+
+    #[test]
     fn idle_burst_coalesce_remaining_bounds_multi_dp_step1_window() {
         let base = IdleBurstCoalesceState {
+            single_dp_gap: Duration::ZERO,
+            first_gap: Duration::ZERO,
             attention_dp_width: 2,
             max_prefill_coalesce_wait_ms: 25,
             max_seqs: 64,
