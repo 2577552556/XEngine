@@ -560,3 +560,17 @@ def test_prefill_compressor_ring_matches_scalar_reference() -> None:
             assert torch.equal(state[1:], actual[1:].cpu())
             assert torch.equal(kv, k.cpu())
             assert torch.equal(score, s.cpu())
+
+
+def test_shared_expert_down_projection_uses_one_padded_loader() -> None:
+    runner = next(p for p in _ZERO_VLLM_FILES if p.name == "deepseek_v41_sm120.py")
+    tree = ast.parse(runner.read_text(encoding="utf-8"))
+    loaders = [n.value for n in ast.walk(tree) if isinstance(n, ast.keyword) and n.arg == "shared_w2"]
+    assert len(loaders) >= 2 and all(
+        isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+        and call.func.id == "load_shared_w2" for call in loaders
+    ), (
+        "[SM120-SHARED-W2] Main and DSpark must share the W2 loader | "
+        "why: an unpadded W2 cannot consume the padded SwiGLU buffer | "
+        "Fix: pass the layer prefix to load_shared_w2 for both paths"
+    )
