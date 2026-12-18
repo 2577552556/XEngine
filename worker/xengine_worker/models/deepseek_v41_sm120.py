@@ -66,6 +66,7 @@ from xengine_worker.kernels_sm120.dsv41_native_ops import (
     quantize_mxfp8_activations,
     rmsnorm_bf16_sm120,
     sparse_attn_sm120_forward,
+    update_prefill_compressor_ring,
     swiglu_limit_from_fused_w13_sm120,
 )
 from xengine_worker.kernels_sm120.shm_allreduce import (
@@ -415,7 +416,9 @@ class DeepSeekV41Sm120StepRunner:
             (self.max_model_len + 127) // 128,
         )
         self.decode_graph_max_seq_len = min(self.max_model_len, 4096)
-        self.long_decode_graph_max_seq_len = min(self.max_model_len, 32768)
+        self.long_decode_graph_max_seq_len = min(
+            self.max_model_len, self.runtime_config.dsv41_sm120_graph_max_len
+        )
         self.max_graph_bucket = min(
             self.max_seqs, int(bridge.superblock.max_decode_graph_seqs)
         )
@@ -1066,7 +1069,13 @@ class DeepSeekV41Sm120StepRunner:
                             mtp_exp_buffers[stg][3][e_id].copy_(cpu_t, non_blocking=True)
                 torch.cuda.synchronize(self.device)
 
-        self.embed_weight = loaded_cpu.pop("embed.weight").to(device=self.device, dtype=torch.bfloat16).contiguous()
+        if self.runtime_config.dsv41_host_embedding:
+            from xengine_worker.kernels_sm120.shm_allreduce import map_host_embedding
+
+            with torch.cuda.device(self.device):
+                self.embed_weight = map_host_embedding(loaded_cpu.pop("embed.weight"))
+        else:
+            self.embed_weight = loaded_cpu.pop("embed.weight").to(device=self.device, dtype=torch.bfloat16).contiguous()
         self.final_norm_weight = loaded_cpu.pop("norm.weight").to(device=self.device, dtype=torch.bfloat16).contiguous()
         self.head_weight_bf16 = loaded_cpu.pop("head.weight").to(device=self.device, dtype=torch.bfloat16).contiguous()
 
@@ -1734,6 +1743,7 @@ class DeepSeekV41Sm120StepRunner:
         max_seq_len_bound: int,
         uniform_width: int,
         qsl_np: np.ndarray | None,
+        pos_np: np.ndarray | None,
         candidates_mask: torch.Tensor | None,
     ) -> torch.Tensor | None:
         cr = lw.compress_ratio
@@ -1798,7 +1808,7 @@ class DeepSeekV41Sm120StepRunner:
                     prev_kv = state[odd_cs, ring_idx, 0]
                     prev_sc = state[odd_cs, ring_idx, 1]
                 else:
-                    assert qsl_np is not None
+                    assert qsl_np is not None and pos_np is not None
                     prev_rows = (self.arange_rows_i64[:rows] - 1).clamp(min=0)
                     prev_kv = c_kv.index_select(0, prev_rows)
                     prev_sc = c_sc.index_select(0, prev_rows)
@@ -1807,15 +1817,10 @@ class DeepSeekV41Sm120StepRunner:
                         s_end = int(qsl_np[s_i + 1])
                         if s_end <= s_beg:
                             continue
-                        prev_kv[s_beg] = state[c_slots[s_beg], ring_idx[s_beg], 0]
-                        prev_sc[s_beg] = state[c_slots[s_beg], ring_idx[s_beg], 1]
-                        tail_lo = max(s_beg, s_end - 16)
-                        for tr in range(tail_lo, s_end):
-                            p_tr = pos_i32[tr]
-                            ev_tr = ((p_tr & 1) == 0) & valid_write[tr]
-                            d_cs = torch.where(ev_tr, c_slots[tr], 0)
-                            state[d_cs, ring_idx[tr], 0] = c_kv[tr]
-                            state[d_cs, ring_idx[tr], 1] = c_sc[tr]
+                        update_prefill_compressor_ring(
+                            state, kv_gate, c_slots, ring_idx, valid_write, prev_kv, prev_sc,
+                            s_beg, s_end, int(pos_np[s_beg]),
+                        )
 
                 m_max = torch.maximum(prev_sc, c_sc)
                 e0 = torch.exp(prev_sc - m_max)
@@ -2088,6 +2093,7 @@ class DeepSeekV41Sm120StepRunner:
                         max_seq_len_bound=max_seq_len_bound,
                         uniform_width=uniform_width,
                         qsl_np=qsl_np,
+                        pos_np=pos_np,
                         candidates_mask=candidates_mask,
                     )
                 self.shared_full_topk_buf[:rows, :128].copy_(

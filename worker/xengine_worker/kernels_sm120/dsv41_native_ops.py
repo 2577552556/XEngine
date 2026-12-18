@@ -1848,3 +1848,32 @@ def fused_mtp_ctx_kv_epilogue_sm120(
         eps=float(eps),
         num_warps=4,
     )
+
+
+def update_prefill_compressor_ring(
+    state: torch.Tensor,
+    projections: torch.Tensor,
+    slots: torch.Tensor,
+    ring_index: torch.Tensor,
+    valid: torch.Tensor,
+    previous_kv: torch.Tensor,
+    previous_score: torch.Tensor,
+    begin: int,
+    end: int,
+    first_position: int,
+) -> None:
+    """Restore the preceding pair before a contiguous sequence overwrites its ring."""
+    first = slice(begin, begin + 1)
+    history = state[slots[first], ring_index[first]]
+    previous_kv[first] = history[:, 0]
+    previous_score[first] = history[:, 1]
+
+    # At most eight even positions survive. Each targets a distinct ring cell.
+    # Keep indices one-dimensional so CUDA never materializes a host scalar.
+    start = max(begin, end - 16)
+    start += (first_position + start - begin) & 1
+    if start >= end:
+        return
+    tail = slice(start, end, 2)
+    dest = torch.where(valid[tail], slots[tail], 0)
+    state[dest, ring_index[tail]] = projections[tail].unflatten(1, (2, state.shape[-1]))
