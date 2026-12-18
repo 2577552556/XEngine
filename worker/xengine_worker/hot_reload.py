@@ -177,6 +177,11 @@ def validate_module_name(module_name: str) -> str:
         raise ColdReloadRequiredError(
             f"hot reload only permits `{ALLOWED_MODULE_PREFIX}*` modules, got `{clean}`"
         )
+    if clean.split(".")[:2] == ["xengine_worker", "kernels_sm120"]:
+        raise ColdReloadRequiredError(
+            f"`{clean}` is a source projection. Rebuild EvoKernels and cold restart "
+            "the worker to update evokernels.sm120."
+        )
     if clean in FORBIDDEN_HOT_MODULES:
         raise ColdReloadRequiredError(
             f"core control-plane module `{clean}` cannot be hot-reloaded"
