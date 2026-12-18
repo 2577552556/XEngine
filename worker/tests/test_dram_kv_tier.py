@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from xengine_worker.env_config import WorkerRuntimeConfig
-from xengine_worker.kernels_sm120.sm_h2d import SmH2dCopier
+from evokernels.sm120.sm_h2d import SmH2dCopier
 from xengine_worker.kv_dram_tier import (
     KV_TRANSFER_DIR_D2H,
     KV_TRANSFER_DIR_H2D,
@@ -143,7 +143,7 @@ def test_host_dram_kv_tier_rejects_non_contiguous_buffer() -> None:
 
 
 def test_host_dram_kv_tier_lossless_multi_plane_codec_0ulp_and_crc32_guard() -> None:
-    from xengine_worker.kernels_sm120.kv_rans_codec import (
+    from evokernels.sm120.kv_rans_codec import (
         decode_lossless_kv_packet,
         encode_lossless_kv_packet,
     )

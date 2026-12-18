@@ -30,7 +30,7 @@ from unittest.mock import patch
 import torch
 import torch.nn.functional as F
 
-from xengine_worker.kernels_sm120.moe_router import (
+from evokernels.sm120.moe_router import (
     dsv41_sqrt_softplus_topk,
     dsv41_sqrt_softplus_topk_kernel,
 )

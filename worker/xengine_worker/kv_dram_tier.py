@@ -226,7 +226,7 @@ class HostDramKvTier:
         self._rans_gpu_crc: torch.Tensor | None = None
         self._rans_gpu_err: torch.Tensor | None = None
         if self.codec == "rans_gpu" and is_cuda:
-            from xengine_worker.kernels_sm120.kv_rans_codec import get_kv_rans_codec_extension
+            from evokernels.sm120.kv_rans_codec import get_kv_rans_codec_extension
 
             ext = get_kv_rans_codec_extension()
             slot_stride = int(ext.kv_rans_slot_stride())

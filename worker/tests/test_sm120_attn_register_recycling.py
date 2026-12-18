@@ -12,7 +12,7 @@ import tarfile
 import pytest
 
 from xengine_worker.env_config import WorkerRuntimeConfig
-from xengine_worker.kernels_sm120.mla_prefill_patch import (
+from evokernels.sm120.mla_prefill_patch import (
     _PATCH_VERSION,
     transform_prefill_mg_source,
 )
@@ -51,7 +51,7 @@ def test_mla_prefill_mg_source_transform_against_bundled_overlay() -> None:
 
 def test_nvfp4_attn_preprocess_cpu_validation() -> None:
     torch = pytest.importorskip("torch")
-    from xengine_worker.kernels_sm120.nvfp4_attn_preprocess import validate_nvfp4_qkv_inputs
+    from evokernels.sm120.nvfp4_attn_preprocess import validate_nvfp4_qkv_inputs
 
     q = torch.randn((1, 4, 128, 128), dtype=torch.bfloat16)
     k = torch.randn((1, 2, 128, 128), dtype=torch.bfloat16)
@@ -71,7 +71,7 @@ def test_nvfp4_attn_preprocess_sm120_gpu_parity(
 
     import torch.nn.functional as F
 
-    from xengine_worker.kernels_sm120.nvfp4_attn_preprocess import (
+    from evokernels.sm120.nvfp4_attn_preprocess import (
         legacy_reference_quantize_qkv_sm120,
         quantize_nvfp4_qkv_sm120,
     )

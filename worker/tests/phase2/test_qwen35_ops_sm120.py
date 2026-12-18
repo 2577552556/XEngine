@@ -31,8 +31,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from xengine_worker.kernels_sm120 import qwen35_ops
-from xengine_worker.kernels_sm120.shm_allreduce import get_host_mapped_allreduce_extension
+from evokernels.sm120 import qwen35_ops
+from evokernels.sm120.shm_allreduce import get_host_mapped_allreduce_extension
 from xengine_worker.models.qwen35_moe import _build_rope_caches
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -94,7 +94,7 @@ def test_linear_attn_prefill_matches_decode_recurrence(
     raw_p = torch.empty((seq_len, 512), device=device, dtype=torch.bfloat16)
     gated_p = torch.empty((seq_len, 512), device=device, dtype=torch.bfloat16)
 
-    monkeypatch.setenv("XENGINE_QWEN_ENABLE_FUSED_GDN", prefill_fused)
+    monkeypatch.setenv("EVOKERNELS_QWEN_ENABLE_FUSED_GDN", prefill_fused)
     qwen35_ops.linear_attn_prefill_varlen(
         qkvzba,
         conv_prefill,
@@ -113,7 +113,7 @@ def test_linear_attn_prefill_matches_decode_recurrence(
         eps=1.0e-6,
     )
 
-    monkeypatch.setenv("XENGINE_QWEN_ENABLE_FUSED_GDN", decode_fused)
+    monkeypatch.setenv("EVOKERNELS_QWEN_ENABLE_FUSED_GDN", decode_fused)
     conv_dec = torch.zeros_like(conv_prefill)
     ssm_dec = torch.zeros_like(ssm_prefill)
     step_outs = []
@@ -466,7 +466,7 @@ def test_gdn_vk_decode_modes_zero_ulp_vs_triton(
     qkv_conv_ref = torch.empty((batch_rows, 1024), device=device, dtype=torch.bfloat16)
     raw_ref = torch.empty((batch_rows, 512), device=device, dtype=torch.bfloat16)
     gated_ref = torch.full((batch_rows, 512), -99.0, device=device, dtype=torch.bfloat16)
-    monkeypatch.setenv("XENGINE_QWEN_ENABLE_FUSED_GDN", "0")
+    monkeypatch.setenv("EVOKERNELS_QWEN_ENABLE_FUSED_GDN", "0")
     qwen35_ops.linear_attn_decode_step(
         qkvzba,
         conv_ref,
@@ -488,8 +488,8 @@ def test_gdn_vk_decode_modes_zero_ulp_vs_triton(
     conv_3op = conv_init.clone()
     ssm_3op = ssm_init.clone()
     gated_3op = torch.full((batch_rows, 512), -99.0, device=device, dtype=torch.bfloat16)
-    monkeypatch.setenv("XENGINE_QWEN_ENABLE_FUSED_GDN", "1")
-    monkeypatch.setenv("XENGINE_QWEN_GDN_DECODE_MODE", "split_3op")
+    monkeypatch.setenv("EVOKERNELS_QWEN_ENABLE_FUSED_GDN", "1")
+    monkeypatch.setenv("EVOKERNELS_QWEN_GDN_DECODE_MODE", "split_3op")
     qwen35_ops.linear_attn_decode_step(
         qkvzba,
         conv_3op,
@@ -515,7 +515,7 @@ def test_gdn_vk_decode_modes_zero_ulp_vs_triton(
     qk_norm_vk = torch.empty((batch_rows, 512), device=device, dtype=torch.float32)
     raw_vk = torch.empty((batch_rows, 512), device=device, dtype=torch.bfloat16)
     gated_vk = torch.full((batch_rows, 512), -99.0, device=device, dtype=torch.bfloat16)
-    monkeypatch.setenv("XENGINE_QWEN_GDN_DECODE_MODE", mode)
+    monkeypatch.setenv("EVOKERNELS_QWEN_GDN_DECODE_MODE", mode)
     qwen35_ops.linear_attn_decode_step(
         qkvzba,
         conv_vk,
@@ -563,9 +563,9 @@ def test_gdn_sm120_decode_alignment_and_mode_guards(monkeypatch) -> None:
     gated_out = torch.empty((2, 512), device=device, dtype=torch.bfloat16)
 
     # 1) Unrecognized decode mode env flag must raise ValueError rather than silently falling back
-    monkeypatch.setenv("XENGINE_QWEN_ENABLE_FUSED_GDN", "1")
-    monkeypatch.setenv("XENGINE_QWEN_GDN_DECODE_MODE", "invalid_mode")
-    with pytest.raises(ValueError, match="XENGINE_QWEN_GDN_DECODE_MODE"):
+    monkeypatch.setenv("EVOKERNELS_QWEN_ENABLE_FUSED_GDN", "1")
+    monkeypatch.setenv("EVOKERNELS_QWEN_GDN_DECODE_MODE", "invalid_mode")
+    with pytest.raises(ValueError, match="EVOKERNELS_QWEN_GDN_DECODE_MODE"):
         qwen35_ops.linear_attn_decode_step(
             torch.zeros((2, 1544), device=device, dtype=torch.bfloat16),
             conv_state,
@@ -585,7 +585,7 @@ def test_gdn_sm120_decode_alignment_and_mode_guards(monkeypatch) -> None:
         )
 
     # 2) Misaligned row stride (`stride(0) = 1546`, not divisible by 4) must be rejected by TORCH_CHECK
-    monkeypatch.setenv("XENGINE_QWEN_GDN_DECODE_MODE", "split_3op")
+    monkeypatch.setenv("EVOKERNELS_QWEN_GDN_DECODE_MODE", "split_3op")
     unaligned_qkvzba = torch.zeros((2, 1546), device=device, dtype=torch.bfloat16)
     with pytest.raises(RuntimeError, match="stride\\(0\\) % 4 == 0"):
         qwen35_ops.linear_attn_decode_step(
@@ -610,7 +610,7 @@ def test_gdn_sm120_decode_alignment_and_mode_guards(monkeypatch) -> None:
 def _shm_ar_add_rmsnorm_worker(rank: int, world_size: int, init_file: str, shm_name: str, enable_hier: bool) -> None:
     import torch.distributed as dist
 
-    from xengine_worker.kernels_sm120.shm_allreduce import HostMappedShmAllReduce
+    from evokernels.sm120.shm_allreduce import HostMappedShmAllReduce
 
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
@@ -1023,8 +1023,8 @@ def test_linear_attn_prefill_chunk_wy_and_apc_checkpoints(
     save_ids[127] = 3
     save_ids[lens[0] + 127] = 4
 
-    monkeypatch.setenv("XENGINE_QWEN_ENABLE_FUSED_GDN", "1")
-    monkeypatch.setenv("XENGINE_QWEN_GDN_PREFILL_MODE", "recurrent")
+    monkeypatch.setenv("EVOKERNELS_QWEN_ENABLE_FUSED_GDN", "1")
+    monkeypatch.setenv("EVOKERNELS_QWEN_GDN_PREFILL_MODE", "recurrent")
     cs_ref, ss_ref = init_conv.clone(), init_ssm.clone()
     ccs_ref, css_ref = init_cconv.clone(), init_cssm.clone()
     go_ref = torch.empty((total_rows, 512), device=device, dtype=torch.bfloat16)
@@ -1054,7 +1054,7 @@ def test_linear_attn_prefill_chunk_wy_and_apc_checkpoints(
         has_save_slots=True,
     )
 
-    monkeypatch.setenv("XENGINE_QWEN_GDN_PREFILL_MODE", prefill_mode)
+    monkeypatch.setenv("EVOKERNELS_QWEN_GDN_PREFILL_MODE", prefill_mode)
     cs_got, ss_got = init_conv.clone(), init_ssm.clone()
     ccs_got, css_got = init_cconv.clone(), init_cssm.clone()
     go_got = torch.empty_like(go_ref)
@@ -1117,8 +1117,8 @@ def test_linear_attn_spec_verify_cluster4_mtp_parity(
         for r in range(width - 1):
             s_ids[b * width + r] = b * 16 + r
 
-    monkeypatch.setenv("XENGINE_QWEN_ENABLE_FUSED_GDN", "1")
-    monkeypatch.setenv("XENGINE_QWEN_GDN_PREFILL_MODE", "recurrent")
+    monkeypatch.setenv("EVOKERNELS_QWEN_ENABLE_FUSED_GDN", "1")
+    monkeypatch.setenv("EVOKERNELS_QWEN_GDN_PREFILL_MODE", "recurrent")
     cs_ref, ss_ref = init_conv.clone(), init_ssm.clone()
     ccs_ref = torch.zeros((batch_size * 16, 1024, 3), device=device, dtype=torch.bfloat16)
     css_ref = torch.zeros((batch_size * 16, 4, 128, 128), device=device, dtype=torch.float32)
@@ -1231,8 +1231,8 @@ def test_linear_attn_spec_verify_tree_wy_and_lazy_commit(
         for r in range(width - 1):
             s_ids[b * width + r] = b * 8 + r
 
-    monkeypatch.setenv("XENGINE_QWEN_ENABLE_FUSED_GDN", "1")
-    monkeypatch.setenv("XENGINE_QWEN_GDN_PREFILL_MODE", "recurrent")
+    monkeypatch.setenv("EVOKERNELS_QWEN_ENABLE_FUSED_GDN", "1")
+    monkeypatch.setenv("EVOKERNELS_QWEN_GDN_PREFILL_MODE", "recurrent")
     cs_ref, ss_ref = init_conv.clone(), init_ssm.clone()
     ccs_ref = torch.zeros((batch_size * 8, 1024, 3), device=device, dtype=torch.bfloat16)
     css_ref = torch.zeros((batch_size * 8, 4, 128, 128), device=device, dtype=torch.float32)
@@ -1320,8 +1320,8 @@ def test_gdn_bf16_state_decode_parity_vs_fp32(
     pos = torch.full((batch_size,), 37, device=device, dtype=torch.int32)
     slots = torch.arange(batch_size, device=device, dtype=torch.int32)
 
-    monkeypatch.setenv("XENGINE_QWEN_ENABLE_FUSED_GDN", "1")
-    monkeypatch.setenv("XENGINE_QWEN_GDN_DECODE_MODE", "cluster2")
+    monkeypatch.setenv("EVOKERNELS_QWEN_ENABLE_FUSED_GDN", "1")
+    monkeypatch.setenv("EVOKERNELS_QWEN_GDN_DECODE_MODE", "cluster2")
     cs_f32, ss_f32 = init_conv.clone(), init_ssm_f32.clone()
     go_f32 = torch.empty((batch_size, 512), device=device, dtype=torch.bfloat16)
     qwen35_ops.linear_attn_decode_step(
@@ -1342,8 +1342,8 @@ def test_gdn_bf16_state_decode_parity_vs_fp32(
         use_sigmoid_gate=True,
     )
 
-    monkeypatch.setenv("XENGINE_QWEN_ENABLE_FUSED_GDN", fused)
-    monkeypatch.setenv("XENGINE_QWEN_GDN_DECODE_MODE", decode_mode)
+    monkeypatch.setenv("EVOKERNELS_QWEN_ENABLE_FUSED_GDN", fused)
+    monkeypatch.setenv("EVOKERNELS_QWEN_GDN_DECODE_MODE", decode_mode)
     cs_bf16 = init_conv.clone()
     ss_bf16 = init_ssm_f32.to(torch.bfloat16)
     go_bf16 = torch.empty_like(go_f32)
@@ -1405,8 +1405,8 @@ def test_gdn_bf16_state_prefill_and_spec_verify_parity(
     save_ids[127] = 3
     save_ids[lens[0] + 127] = 4
 
-    monkeypatch.setenv("XENGINE_QWEN_ENABLE_FUSED_GDN", "1")
-    monkeypatch.setenv("XENGINE_QWEN_GDN_PREFILL_MODE", "recurrent")
+    monkeypatch.setenv("EVOKERNELS_QWEN_ENABLE_FUSED_GDN", "1")
+    monkeypatch.setenv("EVOKERNELS_QWEN_GDN_PREFILL_MODE", "recurrent")
     cs_ref, ss_ref = init_conv.clone(), init_ssm_f32.clone()
     ccs_ref, css_ref = init_cconv.clone(), init_cssm_f32.clone()
     go_ref = torch.empty((total_rows, 512), device=device, dtype=torch.bfloat16)
@@ -1436,7 +1436,7 @@ def test_gdn_bf16_state_prefill_and_spec_verify_parity(
         has_save_slots=True,
     )
 
-    monkeypatch.setenv("XENGINE_QWEN_GDN_PREFILL_MODE", prefill_mode)
+    monkeypatch.setenv("EVOKERNELS_QWEN_GDN_PREFILL_MODE", prefill_mode)
     cs_bf16, ss_bf16 = init_conv.clone(), init_ssm_f32.to(torch.bfloat16)
     ccs_bf16, css_bf16 = init_cconv.clone(), init_cssm_f32.to(torch.bfloat16)
     go_bf16 = torch.empty_like(go_ref)

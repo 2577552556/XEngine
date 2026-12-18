@@ -57,7 +57,7 @@ def test_shm_v5_ar_mhc_decode_header_layout_disjoint_from_abort_flag() -> None:
 
 def test_argmax_gather_top2_from_local_delegates_to_extension() -> None:
     torch = pytest.importorskip("torch")
-    from xengine_worker.kernels_sm120.shm_allreduce import HostMappedShmArgmax
+    from evokernels.sm120.shm_allreduce import HostMappedShmArgmax
 
     ext = MagicMock()
     ch = HostMappedShmArgmax.__new__(HostMappedShmArgmax)

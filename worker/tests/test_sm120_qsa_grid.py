@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from xengine_worker.kernels_sm120.qsa_grid import (
+from evokernels.sm120.qsa_grid import (
     QSA_PREFILL_SCORE_TILE_ROWS,
     compute_qsa_score_workspace_rows,
     decode_score_splits,

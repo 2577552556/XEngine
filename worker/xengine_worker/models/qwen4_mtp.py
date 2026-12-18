@@ -22,11 +22,11 @@ from typing import Any
 import numpy as np
 import torch
 
-from xengine_worker.kernels_sm120.qwen35_ops import (
+from evokernels.sm120.qwen35_ops import (
     skinny_linear,
     zero_centered_rmsnorm,
 )
-from xengine_worker.kernels_sm120.qwen4_ops import (
+from evokernels.sm120.qwen4_ops import (
     copy_slot_idx_k_tail,
     copy_slot_idx_k_tail_batch,
     grouped_zero_centered_rmsnorm,

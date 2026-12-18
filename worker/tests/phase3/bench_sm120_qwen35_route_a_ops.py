@@ -2933,8 +2933,8 @@ def _a1_worker(rank: int, world_size: int, port: int, shm_prefix: str, out_json_
         timeout=timedelta(minutes=5),
     )
 
-    from xengine_worker.kernels_sm120.qwen35_ops import fused_add_zero_centered_rmsnorm
-    from xengine_worker.kernels_sm120.shm_allreduce import HostMappedShmAllReduce
+    from evokernels.sm120.qwen35_ops import fused_add_zero_centered_rmsnorm
+    from evokernels.sm120.shm_allreduce import HostMappedShmAllReduce
     from flashinfer.norm import fused_add_rmsnorm as fi_fused_add_rmsnorm
 
     ext = _get_ext()
@@ -3430,7 +3430,7 @@ def run_part_a2() -> dict:
     torch.cuda.set_device(device)
     ext = _get_ext()
 
-    from xengine_worker.kernels_sm120.qwen35_ops import (
+    from evokernels.sm120.qwen35_ops import (
         _causal_conv1d_decode_kernel,
         _causal_conv1d_prefill_varlen_kernel,
         _rmsnorm_gated_silu_kernel,

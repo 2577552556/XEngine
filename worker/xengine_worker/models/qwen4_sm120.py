@@ -34,7 +34,7 @@ import torch.distributed as dist
 from safetensors import safe_open
 
 from xengine_worker.exec_audit import ExecutionPathAuditor
-from xengine_worker.kernels_sm120.qwen35_ops import (
+from evokernels.sm120.qwen35_ops import (
     get_qwen35_cuda_ext,
     allocate_b12x_nvfp4_workspaces,
     build_b12x_nvfp4_weight_views,
@@ -54,7 +54,7 @@ from xengine_worker.kernels_sm120.qwen35_ops import (
     sparse_moe_nvfp4_tp8_forward,
     sparse_moe_tp8_forward,
 )
-from xengine_worker.kernels_sm120.qwen4_ops import (
+from evokernels.sm120.qwen4_ops import (
     gather_gdn_group_outputs,
     grouped_zero_centered_rmsnorm,
     hc_combine,
@@ -70,7 +70,7 @@ from xengine_worker.kernels_sm120.qwen4_ops import (
     qwen4_qsa_prologue_varlen,
     widen_streams_4x,
 )
-from xengine_worker.kernels_sm120.shm_allreduce import HostMappedShmAllReduce
+from evokernels.sm120.shm_allreduce import HostMappedShmAllReduce
 from xengine_worker.models._qwen4_common import has_nvfp4_experts
 from xengine_worker.models._qwen4_mxfp8 import decode_mxfp8, unpack_nvfp4_embedding
 from xengine_worker.models.qwen35_moe import (
@@ -1491,7 +1491,7 @@ class Qwen4StepRunner:
 
         # QSA scratch: micro-tile prefill scoring in 256-row chunks (keeping >= `sc` rows for
         # single-launch decode/verify graphs) instead of allocating full `(mt, max_blocks)` FP32.
-        from xengine_worker.kernels_sm120.qsa_grid import compute_qsa_score_workspace_rows
+        from evokernels.sm120.qsa_grid import compute_qsa_score_workspace_rows
 
         max_blocks_per_seq = max(1, self.max_pages_per_seq * 4)
         self.qsa_score_rows: int = compute_qsa_score_workspace_rows(

@@ -1032,6 +1032,10 @@ def scan_cross_backend_imports(source: str, rel_path: str) -> list[str]:
     violations: list[str] = []
     for node in ast.walk(tree):
         imported_roots: list[str] = []
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "evokernels":
+            imported_roots.append("kernels_sm120")
+        if isinstance(node, ast.Import) and any(a.name.split(".")[0] == "evokernels" for a in node.names):
+            imported_roots.append("kernels_sm120")
         if (
             isinstance(node, ast.ImportFrom)
             and node.module

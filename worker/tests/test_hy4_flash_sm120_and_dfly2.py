@@ -105,7 +105,7 @@ def test_hy4_splitkv_mla_and_dfly_mla_canary_and_parity() -> None:
     import torch
     import torch.nn.functional as F
 
-    from xengine_worker.kernels_sm120.hy4_ops import (
+    from evokernels.sm120.hy4_ops import (
         HY4_MLA_DECODE_SPLITS,
         hy4_dfly_mla_sink_forward,
         hy4_paged_mla_sink_decode,
@@ -210,7 +210,7 @@ def test_hy4_dfly2_end_to_end_lossless_greedy_equivalence_and_zero_recompiles() 
     from safetensors.torch import save_file
     import torch
 
-    from xengine_worker.kernels_sm120 import watched_sm120_triton_kernels
+    from evokernels.sm120 import watched_sm120_triton_kernels
     from xengine_worker.models.hy4_flash_sm120 import Hy4FlashStepRunner
     from xengine_worker.shm_bridge import STEP_FLAG_DECODE_ONLY, StepHeader
 

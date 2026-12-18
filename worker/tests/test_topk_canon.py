@@ -8,7 +8,7 @@ from __future__ import annotations
 import torch
 
 from xengine_worker.env_config import WorkerRuntimeConfig
-from xengine_worker.kernels_sm120.topk_canon import canonicalize_prefill_topk
+from evokernels.sm120.topk_canon import canonicalize_prefill_topk
 
 
 def test_canonicalize_prefill_topk_breaks_boundary_ties_by_smallest_index() -> None:

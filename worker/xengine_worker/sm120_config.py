@@ -314,6 +314,11 @@ class Sm120RuntimeConfig:
     ) -> None:
         """Propagate startup SM120 FlashInfer attention flags when not already overridden."""
         target = os.environ if environ is None else environ
+        target["EVOKERNELS_QWEN_ENABLE_FUSED_GDN"] = str(int(self.qwen_enable_fused_gdn))
+        target["EVOKERNELS_QWEN_GDN_DECODE_MODE"] = self.qwen_gdn_decode_mode
+        target["EVOKERNELS_QWEN_GDN_PREFILL_MODE"] = self.qwen_gdn_prefill_mode
+        if "XENGINE_SM120_PDL" in target:
+            target["EVOKERNELS_SM120_PDL"] = target["XENGINE_SM120_PDL"]
         target.setdefault(
             "PRIMS_FMHA_ENABLE_CROSS_TILE_SCORE_RECYCLING",
             str(int(self.fp8_fmha_score_recycling)),

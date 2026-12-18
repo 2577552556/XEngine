@@ -29,7 +29,7 @@ import torch
 import torch.distributed as dist
 
 from xengine_worker.env_config import WorkerRuntimeConfig
-from xengine_worker.kernels_sm120.qwen35_ops import (
+from evokernels.sm120.qwen35_ops import (
     paged_gqa_decode_gated,
     paged_gqa_prefill_varlen_gated,
     qwen35_attn_prologue,

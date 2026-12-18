@@ -120,9 +120,9 @@ class MicroStep:
         import torch
         import torch.distributed as dist
 
-        from xengine_worker.kernels_sm120.moe_router import dsv41_sqrt_softplus_topk
-        from xengine_worker.kernels_sm120.norm_quant import rmsnorm_quantize_mxfp8_group32
-        from xengine_worker.kernels_sm120.shm_allreduce import HostMappedShmAllReduce
+        from evokernels.sm120.moe_router import dsv41_sqrt_softplus_topk
+        from evokernels.sm120.norm_quant import rmsnorm_quantize_mxfp8_group32
+        from evokernels.sm120.shm_allreduce import HostMappedShmAllReduce
 
         self._dsv41_sqrt_softplus_topk = dsv41_sqrt_softplus_topk
         self._rmsnorm_quantize_mxfp8_group32 = rmsnorm_quantize_mxfp8_group32
@@ -424,10 +424,10 @@ class RuntimeLoop:
             args,
             is_sail=base_runtime_config.is_sail_backend(),
         )
-        self.runtime_config.apply_flashinfer_attention_env()
-        if not self.runtime_config.is_sail_backend():
+        if self.runtime_config.resolve_backend() == "sm120":
+            self.runtime_config.apply_flashinfer_attention_env()
             with suppress(ImportError):
-                from xengine_worker.kernels_sm120.nvfp4_attn_preprocess import (
+                from evokernels.sm120.nvfp4_attn_preprocess import (
                     maybe_install_flashinfer_nvfp4_preprocess_patch,
                 )
 
@@ -698,8 +698,8 @@ class RuntimeLoop:
         os.eventfd_write(self.args.done_fd, 1)
 
         watched_kernels: list[tuple[str, object]] = []
-        if getattr(self.runner, "backend_name", "") not in ("sail", "ascend"):
-            from xengine_worker.kernels_sm120 import watched_sm120_triton_kernels
+        if getattr(self.runner, "backend_name", "") not in ("sail", "ascend", "dcu"):
+            from evokernels.sm120 import watched_sm120_triton_kernels
 
             watched_kernels.extend(
                 watched_sm120_triton_kernels(

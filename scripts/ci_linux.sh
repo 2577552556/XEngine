@@ -144,6 +144,11 @@ check_gpu_coverage_gap() {
   while IFS= read -r f; do
     [ -z "$f" ] && continue
     case "$f" in
+      worker/third_party/evokernels*.whl|worker/third_party/evokernels.sha256)
+        need_phase_gpu=1
+        need_dram_kv=1
+        need_topk=1
+        ;;
       worker/xengine_worker/cuda_driver.py|worker/xengine_worker/runahead.py)
         need_cuda_driver=1
         ;;
@@ -241,6 +246,8 @@ run_ci_steps() {
   run_step "cargo test --workspace --quiet" cargo test --workspace --quiet
 
   sync_venv_if_needed
+  (cd worker/third_party && sha256sum -c evokernels.sha256)
+  run_step "install offline EvoKernels" uv pip install --no-index --no-deps --reinstall --python .venv/bin/python worker/third_party/evokernels-0.2.1-py3-none-any.whl
   run_step "ruff check worker/" .venv/bin/ruff check worker/
 
   # Note: `worker[test]` on the CPU-only Linux CI host does not install PyTorch or
@@ -344,6 +351,8 @@ elif [ "$QUIET_MODE" -eq 1 ]; then
   echo "[SKIP] uv pip install -e ./worker[test] (lockfile hash unchanged)"
 fi
 
+(cd worker/third_party && sha256sum -c evokernels.sha256)
+run_step "install offline EvoKernels" uv pip install --no-index --no-deps --reinstall --python .venv/bin/python worker/third_party/evokernels-0.2.1-py3-none-any.whl
 run_step "ruff check worker/" .venv/bin/ruff check worker/
 
 run_step "pytest CPU/SHM/AST suites" .venv/bin/pytest -q --tb=short \

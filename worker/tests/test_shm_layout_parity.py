@@ -661,7 +661,7 @@ def test_runtime_loop_missing_torch_guard_allows_fake_runner_and_rejects_real_wo
     # Setting a module entry to `None` in `sys.modules` forces Python's import
     # machinery to raise `ModuleNotFoundError` deterministically even on hosts
     # where `torch` is installed.
-    monkeypatch.setitem(sys.modules, "xengine_worker.kernels_sm120.moe_router", None)
+    monkeypatch.setitem(sys.modules, "evokernels.sm120.moe_router", None)
 
     # 1. Fake runner (`model_dir == ""`) must degrade cleanly without `torch`.
     loop_fake, master_fake, plan_fd_fake, done_fd_fake, shm_path_fake = (

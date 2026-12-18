@@ -33,7 +33,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from xengine_worker.exec_audit import ExecutionPathAuditor
-from xengine_worker.kernels_sm120.hy4_ops import (
+from evokernels.sm120.hy4_ops import (
     HY4_MLA_DECODE_SPLITS,
     hy4_apply_interleaved_rope_inplace,
     hy4_clamped_swiglu,
@@ -49,9 +49,9 @@ from xengine_worker.kernels_sm120.hy4_ops import (
     hy4_write_mla_kv_cache,
     max_hy4_moe_tiles_for_pairs,
 )
-from xengine_worker.kernels_sm120.primitives.stream_widen import widen_streams_4x
-from xengine_worker.kernels_sm120.qwen35_ops import get_qwen35_cuda_ext
-from xengine_worker.kernels_sm120.shm_allreduce import HostMappedShmAllReduce
+from evokernels.sm120.primitives.stream_widen import widen_streams_4x
+from evokernels.sm120.qwen35_ops import get_qwen35_cuda_ext
+from evokernels.sm120.shm_allreduce import HostMappedShmAllReduce
 from xengine_worker.models.qwen35_moe import _Tp8ArgmaxShmChannel
 from xengine_worker.p2p_probe import P2pTopologyReport, configure_adaptive_p2p_env
 from xengine_worker.sampler import SlotPenaltyState, sample_tp8_logits
