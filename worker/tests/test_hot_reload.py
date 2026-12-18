@@ -89,6 +89,30 @@ class HotReloadManagerTests(unittest.TestCase):
         self._registered.append(name)
         return mod
 
+    def test_sm120_projection_requires_cold_restart_even_for_direct_apply(self) -> None:
+        original = "def tile(): return 256\n"
+        edited = "def tile(): return 257\n"
+        for suffix in ("", ".primitives.tile"):
+            name = "xengine_worker.kernels_sm120" + suffix
+            self.assertEqual(
+                classify_python_source_diff(name, original, edited).tier, TIER_COLD_RESTART
+            )
+            module = self._register_module(name, original)
+            runner = _FakeRunner()
+            result = HotReloadManager().handle_command(
+                {
+                    "action": "apply",
+                    "modules": [{"module_name": name, "new_source": edited}],
+                    "recapture_graphs": True,
+                },
+                runner=runner,
+            )
+            self.assertFalse(result["ok"])
+            self.assertTrue(result["cold_reload_required"])
+            self.assertIn("evokernels.sm120", result["error"])
+            self.assertEqual(module.tile(), 256)
+            self.assertEqual(runner.recapture_calls, 0)
+
     def test_apply_counters_alias_rebind_disable_and_rollback(self) -> None:
         mod_a_name = "xengine_worker._test_hr_ops"
         mod_b_name = "xengine_worker._test_hr_caller"
