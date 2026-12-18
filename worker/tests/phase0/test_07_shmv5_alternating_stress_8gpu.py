@@ -59,6 +59,7 @@ def _worker_main(
     steps_per_shape: int,
     blocks: int,
     result_file: str,
+    enable_hier: bool,
 ) -> None:
     topo = pin_process_to_device_numa(rank)
     torch.cuda.set_device(rank)
@@ -78,6 +79,7 @@ def _worker_main(
         name=f"{shm_prefix}_ar",
         rank=rank,
         world_size=world_size,
+        enable_dual_socket_hier=enable_hier,
         capacity_elements=max_rows * max_hidden,
         blocks=blocks,
         threads=256,
@@ -98,6 +100,7 @@ def _worker_main(
     row_pattern = (1, 128, 2, 64, 3, 97, 8, 33, 4, 16, 7, 128, 1, 9, 5, 65)
     ar_max_diff = 0.0
     ar_checked_steps = 0
+    small_steps = 0
 
     # Pre-build deterministic per-step inputs and exact BF16 references on GPU so
     # 4-deep back-to-back collective bursts execute with zero host stalls while
@@ -118,9 +121,15 @@ def _worker_main(
             rank_inputs.append((base_vals * my_scale).to(torch.bfloat16).contiguous())
             acc = torch.zeros((max_rows, hidden), device=device, dtype=torch.float32)
             for r in range(world_size):
+                if ar.dual_socket_hier and r == 4:
+                    socket_sum = acc.bfloat16()
+                    acc.zero_()
                 r_scale = float((s_idx + 1) * (r + 1)) * 0.125
                 acc.add_((base_vals * r_scale).to(torch.bfloat16).to(torch.float32))
-            ref_outputs.append(acc.to(torch.bfloat16).contiguous())
+            reduced = acc.bfloat16()
+            if ar.dual_socket_hier:
+                reduced = socket_sum + reduced
+            ref_outputs.append(reduced.contiguous())
 
         out_ring = [
             torch.empty((max_rows, hidden), device=device, dtype=torch.bfloat16)
@@ -149,6 +158,10 @@ def _worker_main(
 
         shape_max_diff = float(step_diffs.max().item())
         ar_checked_steps += steps_per_shape
+        small_steps += sum(
+            row_pattern[i % len(row_pattern)] * hidden <= 40960 * 8
+            for i in range(steps_per_shape)
+        )
         if shape_max_diff > ar_max_diff:
             ar_max_diff = shape_max_diff
         if shape_max_diff > 0.0:
@@ -219,11 +232,19 @@ def _worker_main(
         )
 
     torch.cuda.synchronize(device)
-    ar_ctrl = ar.control[:blocks].cpu().tolist()
+    if ar.dual_socket_hier:
+        # Independent large and small CTA rings occupy [0,32) and [32,36).
+        counters = ar.control[:36].cpu().tolist()
+        assert counters == [ar_checked_steps - small_steps] * 32 + [small_steps] * 4
+        ar_launches = counters[0] + counters[32]
+    else:
+        counters = ar.control[:blocks].cpu().tolist()
+        assert counters == [ar_checked_steps] * blocks
+        ar_launches = counters[0]
     ag_ctrl = ag.control[:blocks].cpu().tolist()
-    if len(set(ar_ctrl)) != 1 or len(set(ag_ctrl)) != 1:
+    if len(set(ag_ctrl)) != 1:
         raise RuntimeError(
-            f"[rank {rank}] Non-uniform CTA step counters: ar={ar_ctrl}, ag={ag_ctrl}"
+            f"[rank {rank}] Non-uniform CTA step counters: ar={counters}, ag={ag_ctrl}"
         )
 
     # Measure M=1..128 latency (H=4096) with fixed gridDim.x + per-block ring reuse barrier.
@@ -255,7 +276,7 @@ def _worker_main(
             "world_size": world_size,
             "blocks": blocks,
             "steps_per_shape": steps_per_shape,
-            "total_ar_launches": ar_ctrl[0],
+            "total_ar_launches": ar_launches,
             "ar_checked_steps": ar_checked_steps,
             "total_ag_launches": ag_ctrl[0],
             "ag_checked_steps": ag_checked_steps,
@@ -275,6 +296,7 @@ def run_alternating_stress(
     world_size: int = 8,
     steps_per_shape: int = 2048,
     blocks: int = 8,
+    enable_hier: bool = True,
 ) -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as tmp:
         init_file = os.path.join(tmp, "dist_init")
@@ -291,6 +313,7 @@ def run_alternating_stress(
                 steps_per_shape,
                 blocks,
                 result_file,
+                enable_hier,
             ),
             nprocs=world_size,
             join=True,
@@ -310,13 +333,14 @@ def run_alternating_stress(
     return report
 
 
-def test_shmv5_alternating_rows_8gpu() -> None:
+@pytest.mark.parametrize('enable_hier', [False, True])
+def test_shmv5_alternating_rows_8gpu(enable_hier: bool) -> None:
     if not torch.cuda.is_available() or torch.cuda.device_count() < 8:
         pytest.skip(f"Requires 8 CUDA GPUs, found {torch.cuda.device_count()}")
     cap = torch.cuda.get_device_capability(0)
     if cap != (12, 0):
         pytest.skip(f"Requires sm_120 GPUs, found {cap}")
-    report = run_alternating_stress(world_size=8, steps_per_shape=512, blocks=8)
+    report = run_alternating_stress(world_size=8, steps_per_shape=512, blocks=8, enable_hier=enable_hier)
     print(json.dumps(report, indent=2))
 
 

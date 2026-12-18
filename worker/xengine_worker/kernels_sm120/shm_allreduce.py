@@ -70,10 +70,11 @@ def get_host_mapped_allreduce_extension():
     if _EXTENSION is None:
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
         _EXTENSION = load_inline(
-            name="xengine_shm_allreduce_sm120_v39_ext",
+            name="xengine_shm_allreduce_sm120_v40_ext",
             cpp_sources=[_CPP_SOURCE],
             cuda_sources=[_CUDA_SOURCE],
             functions=[
+                "mapped_expert_view",
                 "register_mapped_host",
                 "unregister_mapped_host",
                 "alloc_ipc_buffer",
@@ -1029,3 +1030,14 @@ class HostMappedShmArgmax:
             except FileNotFoundError:
                 pass
         self._closed = True
+
+
+def map_host_embedding(weight: torch.Tensor) -> torch.Tensor:
+    """Expose a BF16 input table to CUDA gathers without a device-sized copy."""
+    if weight.device.type != "cpu" or weight.ndim != 2 or not weight.numel():
+        raise ValueError("expected a nonempty CPU embedding matrix")
+    pinned = torch.empty(weight.shape, dtype=torch.bfloat16, pin_memory=True)
+    pinned.copy_(weight)
+    # The extension retains the pinned byte view through the CUDA storage deleter.
+    mapped = get_host_mapped_allreduce_extension().mapped_expert_view(pinned.view(torch.uint8))
+    return mapped.view(torch.bfloat16)

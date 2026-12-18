@@ -228,12 +228,11 @@ class _SwaPagePool:
         active_mla_pt: np.ndarray,
         p_min: np.ndarray,
         p_max: np.ndarray,
-        *,
-        window_tokens: int = 128,
     ) -> np.ndarray:
         b, width = active_mla_pt.shape
         needed: set[int] = set()
-        c_lo_arr = np.maximum(0, (p_min - (window_tokens - 1)) // 128)
+        # The inclusive range already spans all query rows. Only the first needs history.
+        c_lo_arr = np.maximum(0, (p_min - 127) // 128)
         c_hi_arr = np.minimum(width - 1, p_max // 128)
         for i in range(b):
             lo = int(c_lo_arr[i])

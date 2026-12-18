@@ -19,6 +19,9 @@ use crate::{
     TokenizerError,
 };
 
+pub(crate) const DEEPSEEK_REQUIRED_DIRECTIVE: &str =
+    "You MUST invoke at least one of the available tools in your response.\n";
+
 /// DeepSeek-V4.1 DSML control token (`encoding.py`: `dsml_token = "｜DSML｜"`).
 pub const DEEPSEEK_DSML_TOKEN: &str = "｜DSML｜";
 /// Eight DeepSeek-V4.1 visual grounding markers preserved as special tokens only inside assistant output.
@@ -417,9 +420,7 @@ pub fn push_deepseek_tools_prompt_segments(
     );
     match choice {
         ResolvedToolChoice::Required => {
-            tail.push_str(
-                "You MUST invoke at least one of the available tools in your response.\n",
-            );
+            tail.push_str(DEEPSEEK_REQUIRED_DIRECTIVE);
         }
         ResolvedToolChoice::Function(name) => {
             tail.push_str(&format!(

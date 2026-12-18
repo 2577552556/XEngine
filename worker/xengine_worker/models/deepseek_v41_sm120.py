@@ -68,6 +68,7 @@ from xengine_worker.kernels_sm120.dsv41_native_ops import (
     quantize_mxfp8_activations,
     rmsnorm_bf16_sm120,
     sparse_attn_sm120_forward,
+    update_prefill_compressor_ring,
     swiglu_limit_from_fused_w13_sm120,
 )
 from xengine_worker.kernels_sm120.shm_allreduce import (
@@ -421,7 +422,9 @@ class DeepSeekV41Sm120StepRunner:
             (self.max_model_len + 127) // 128,
         )
         self.decode_graph_max_seq_len = min(self.max_model_len, 4096)
-        self.long_decode_graph_max_seq_len = min(self.max_model_len, 32768)
+        self.long_decode_graph_max_seq_len = min(
+            self.max_model_len, self.runtime_config.dsv41_sm120_graph_max_len
+        )
         self.max_graph_bucket = min(
             self.max_seqs, int(bridge.superblock.max_decode_graph_seqs)
         )
@@ -681,17 +684,26 @@ class DeepSeekV41Sm120StepRunner:
         full_o_lora_dim = self.o_groups * self.o_lora_rank
         local_o_lora = self.o_local_groups * self.o_lora_rank
 
-        # Preallocate GPU expert staging buffers per layer, then immediately pack into b12x & free
+        host_layers = self.runtime_config.dsv41_host_expert_layers
+        if host_layers and (self.ep_plan is None or host_layers > self.num_layers):
+            raise ValueError("Host expert layers require node EP and cannot exceed model depth")
+        if host_layers:
+            from xengine_worker.kernels_sm120.shm_allreduce import get_host_mapped_allreduce_extension
+
+            mapped_view = get_host_mapped_allreduce_extension().mapped_expert_view
         use_node_ep = self.ep_plan is not None
         ep_resident = self.ep_plan.resident_experts(r) if self.ep_plan is not None else ()
         local_num_experts = len(ep_resident) if use_node_ep else self.n_routed_experts
         moe_inter_local = self.moe_inter_size if use_node_ep else ipr
         exp_buffers: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         for lid in range(self.num_layers):
+            # Keep block scales resident. Place packed bytes directly in pinned
+            # memory during loading, before any per-layer GPU repacking.
+            storage = {"device": "cpu", "pin_memory": True} if lid < host_layers else {"device": self.device}
             exp_buffers[lid] = (
-                torch.empty((local_num_experts, 2 * moe_inter_local, self.hidden_size // 2), dtype=torch.uint8, device=self.device),
+                torch.empty((local_num_experts, 2 * moe_inter_local, self.hidden_size // 2), dtype=torch.uint8, **storage),
                 torch.empty((local_num_experts, 2 * moe_inter_local, self.hidden_size // 32), dtype=torch.uint8, device=self.device),
-                torch.empty((local_num_experts, self.hidden_size, moe_inter_local // 2), dtype=torch.uint8, device=self.device),
+                torch.empty((local_num_experts, self.hidden_size, moe_inter_local // 2), dtype=torch.uint8, **storage),
                 torch.empty((local_num_experts, self.hidden_size, moe_inter_local // 32), dtype=torch.uint8, device=self.device),
             )
         mtp_exp_buffers: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
@@ -1068,7 +1080,13 @@ class DeepSeekV41Sm120StepRunner:
                             mtp_exp_buffers[stg][3][e_id].copy_(cpu_t, non_blocking=True)
                 torch.cuda.synchronize(self.device)
 
-        self.embed_weight = loaded_cpu.pop("embed.weight").to(device=self.device, dtype=torch.bfloat16).contiguous()
+        if self.runtime_config.dsv41_host_embedding:
+            from xengine_worker.kernels_sm120.shm_allreduce import map_host_embedding
+
+            with torch.cuda.device(self.device):
+                self.embed_weight = map_host_embedding(loaded_cpu.pop("embed.weight"))
+        else:
+            self.embed_weight = loaded_cpu.pop("embed.weight").to(device=self.device, dtype=torch.bfloat16).contiguous()
         self.final_norm_weight = loaded_cpu.pop("norm.weight").to(device=self.device, dtype=torch.bfloat16).contiguous()
         self.head_weight_bf16 = loaded_cpu.pop("head.weight").to(device=self.device, dtype=torch.bfloat16).contiguous()
 
@@ -1174,6 +1192,9 @@ class DeepSeekV41Sm120StepRunner:
                 )
 
             w13_p, w13_s, w2_p, w2_s = exp_buffers.pop(lid)
+            if lid < host_layers:
+                w13_p = mapped_view(w13_p)
+                w2_p = mapped_view(w2_p)
             moe_w = prepare_b12x_mxfp4_moe_weights(
                 w13_p,
                 w13_s,
@@ -1185,6 +1206,10 @@ class DeepSeekV41Sm120StepRunner:
                 top_k=self.num_experts_per_tok,
                 swiglu_limit=self.swiglu_limit,
             )
+            if lid < host_layers:
+                impl = moe_w.prepared_experts._impl
+                if impl.w1_fp4.data_ptr() != w13_p.data_ptr() or impl.w2_fp4.data_ptr() != w2_p.data_ptr():
+                    raise RuntimeError("b12x repack did not retain mapped expert storage")
             del w13_p, w13_s, w2_p, w2_s
 
             # Fuse `wq_a` (1536 x 5120) + `wkv` (512 x 5120) into one [2048, 5120] MXFP8 GEMM,
@@ -1735,6 +1760,7 @@ class DeepSeekV41Sm120StepRunner:
         max_seq_len_bound: int,
         uniform_width: int,
         qsl_np: np.ndarray | None,
+        pos_np: np.ndarray | None,
         candidates_mask: torch.Tensor | None,
     ) -> torch.Tensor | None:
         cr = lw.compress_ratio
@@ -1798,7 +1824,7 @@ class DeepSeekV41Sm120StepRunner:
                     prev_kv = state[odd_cs, ring_idx, 0]
                     prev_sc = state[odd_cs, ring_idx, 1]
                 else:
-                    assert qsl_np is not None
+                    assert qsl_np is not None and pos_np is not None
                     prev_rows = (self.arange_rows_i64[:rows] - 1).clamp(min=0)
                     prev_kv = c_kv.index_select(0, prev_rows)
                     prev_sc = c_sc.index_select(0, prev_rows)
@@ -1807,15 +1833,10 @@ class DeepSeekV41Sm120StepRunner:
                         s_end = int(qsl_np[s_i + 1])
                         if s_end <= s_beg:
                             continue
-                        prev_kv[s_beg] = state[c_slots[s_beg], ring_idx[s_beg], 0]
-                        prev_sc[s_beg] = state[c_slots[s_beg], ring_idx[s_beg], 1]
-                        tail_lo = max(s_beg, s_end - 16)
-                        for tr in range(tail_lo, s_end):
-                            p_tr = pos_i32[tr]
-                            ev_tr = ((p_tr & 1) == 0) & valid_write[tr]
-                            d_cs = torch.where(ev_tr, c_slots[tr], 0)
-                            state[d_cs, ring_idx[tr], 0] = c_kv[tr]
-                            state[d_cs, ring_idx[tr], 1] = c_sc[tr]
+                        update_prefill_compressor_ring(
+                            state, kv_gate, c_slots, ring_idx, valid_write, prev_kv, prev_sc,
+                            s_beg, s_end, int(pos_np[s_beg]),
+                        )
 
                 m_max = torch.maximum(prev_sc, c_sc)
                 e0 = torch.exp(prev_sc - m_max)
@@ -2097,6 +2118,7 @@ class DeepSeekV41Sm120StepRunner:
                         max_seq_len_bound=max_seq_len_bound,
                         uniform_width=uniform_width,
                         qsl_np=qsl_np,
+                        pos_np=pos_np,
                         candidates_mask=candidates_mask,
                     )
                 self.shared_full_topk_buf[:rows, :128].copy_(
@@ -2946,9 +2968,7 @@ class DeepSeekV41Sm120StepRunner:
         p_max = pos_i64[q_start_np[1 : num_seqs + 1] - 1]
         active_mla_pt = (pt_np[seq_slots_np, :] + 1).astype(np.int32)
         swa_pt = (
-            self._swa_pool.map_active_windows(
-                active_mla_pt, p_min, p_max, window_tokens=max(128, int(q_lens.max()) + 128)
-            )
+            self._swa_pool.map_active_windows(active_mla_pt, p_min, p_max)
             if self._swa_pool is not None
             else active_mla_pt
         )

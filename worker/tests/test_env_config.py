@@ -670,3 +670,31 @@ def test_disable_vision_env_flag_parsing() -> None:
     assert WorkerRuntimeConfig.from_env({"XENGINE_DISABLE_VISION": "true"}).disable_vision is True
     assert WorkerRuntimeConfig.from_env({"XENGINE_DISABLE_VISION": "0"}).disable_vision is False
     assert WorkerRuntimeConfig.from_env({"XENGINE_DISABLE_VISION": "off"}).disable_vision is False
+
+
+def test_dsv41_host_expert_layers_opt_in() -> None:
+    key = "XENGINE_DSV41_HOST_EXPERT_LAYERS"
+    assert WorkerRuntimeConfig.from_env({}).dsv41_host_expert_layers == 0
+    assert WorkerRuntimeConfig.from_env({key: "14"}).dsv41_host_expert_layers == 14
+    with pytest.raises(ValueError, match=key):
+        WorkerRuntimeConfig.from_env({key: "-1"})
+
+
+def test_dsv41_host_embedding_is_opt_in() -> None:
+    key = "XENGINE_DSV41_HOST_EMBEDDING"
+    assert not WorkerRuntimeConfig.from_env({}).dsv41_host_embedding
+    assert not WorkerRuntimeConfig.from_env({key: "0"}).dsv41_host_embedding
+    assert WorkerRuntimeConfig.from_env({key: "1"}).dsv41_host_embedding
+    for invalid in ("-1", "2", "maybe"):
+        with pytest.raises(ValueError, match=key):
+            WorkerRuntimeConfig.from_env({key: invalid})
+
+
+def test_dsv41_sm120_long_graph_limit() -> None:
+    key = "XENGINE_DSV41_SM120_GRAPH_MAX_LEN"
+    assert WorkerRuntimeConfig.from_env({}).dsv41_sm120_graph_max_len == 32768
+    for limit in (32768, 65536):
+        assert WorkerRuntimeConfig.from_env({key: str(limit)}).dsv41_sm120_graph_max_len == limit
+    for invalid in ("", "-1", "65537", "auto"):
+        with pytest.raises(ValueError, match=key):
+            WorkerRuntimeConfig.from_env({key: invalid})

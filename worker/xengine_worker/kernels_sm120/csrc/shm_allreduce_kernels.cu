@@ -3704,6 +3704,19 @@ __global__ __launch_bounds__(640, 1) void shm_v5_ar_mhc_decode_kernel(
 }
 }  // namespace
 
+torch::Tensor mapped_expert_view(torch::Tensor host) {
+    TORCH_CHECK(host.device().is_cpu() && host.is_contiguous() &&
+                host.scalar_type() == at::kByte && host.numel() && host.is_pinned(),
+                "expected contiguous pinned CPU expert bytes");
+    int device = 0;
+    XENGINE_CUDA_CHECK(cudaGetDevice(&device));
+    void* ptr = nullptr;
+    XENGINE_CUDA_CHECK(cudaHostGetDevicePointer(&ptr, host.data_ptr(), 0));
+    // Repacked b12x views share this storage through CUDA graph replay.
+    return torch::from_blob(ptr, host.sizes(), [host](void*) {},
+        torch::TensorOptions().device(torch::kCUDA, device).dtype(torch::kUInt8));
+}
+
 std::uintptr_t register_mapped_host_cuda(std::uintptr_t host_address, int64_t bytes) {
     void* host = reinterpret_cast<void*>(host_address);
     XENGINE_CUDA_CHECK(cudaHostRegister(
