@@ -937,6 +937,8 @@ struct StreamOptions {
 #[derive(Debug, Default, Deserialize)]
 struct ChatTemplateKwargs {
     #[serde(default)]
+    deepseek_tool_suffix: bool,
+    #[serde(default)]
     thinking: Option<Value>,
     #[serde(default)]
     enable_thinking: Option<Value>,
@@ -1945,6 +1947,10 @@ async fn chat_completions(
         enable_thinking: thinking_controls.enable_thinking,
         tools: request.tools.clone(),
         tool_choice: request.tool_choice.clone(),
+        deepseek_tool_suffix: request
+            .chat_template_kwargs
+            .as_ref()
+            .is_some_and(|k| k.deepseek_tool_suffix),
         parallel_tool_calls: allow_parallel,
         ..ChatTemplateOptions::default()
     };

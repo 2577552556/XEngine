@@ -569,6 +569,9 @@ pub struct ChatTemplateOptions {
     /// Optional OpenAI `tool_choice` directive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
+    /// Place the DeepSeek required-call instruction in a final system segment.
+    #[serde(default)]
+    pub deepseek_tool_suffix: bool,
     /// OpenAI `parallel_tool_calls`. `false` asks for a single tool call.
     #[serde(default = "default_parallel_tool_calls")]
     pub parallel_tool_calls: bool,
@@ -590,6 +593,7 @@ impl Default for ChatTemplateOptions {
             add_bos: true,
             tools: None,
             tool_choice: None,
+            deepseek_tool_suffix: false,
             parallel_tool_calls: true,
         }
     }
@@ -2133,6 +2137,17 @@ pub fn render_deepseek_segments_with_mm(
     let tools_slice = options.tools.as_deref().unwrap_or(&[]);
     let has_tools = !tools_slice.is_empty() && !matches!(resolved_choice, ResolvedToolChoice::None);
 
+    // Keep the tool schema prefix identical across required and auto turns.
+    // The mandatory instruction stays in a system segment, outside user data.
+    let suffix_required = options.deepseek_tool_suffix
+        && matches!(resolved_choice, ResolvedToolChoice::Required)
+        && matches!(turns.last(), Some(DeepSeekTurn::User { .. }));
+    let schema_choice = if suffix_required {
+        &ResolvedToolChoice::Auto
+    } else {
+        &resolved_choice
+    };
+
     // DeepSeek-V4.1-1214 rule: tools present anywhere disable `drop_thinking` unless
     // `preserve_thinking` was explicitly set by the caller.
     let effective_drop = match options.preserve_thinking {
@@ -2179,7 +2194,7 @@ pub fn render_deepseek_segments_with_mm(
                     push_deepseek_tools_prompt_segments(
                         &mut segs,
                         tools_slice,
-                        &resolved_choice,
+                        schema_choice,
                         options.parallel_tool_calls,
                     )?;
                 }
@@ -2189,7 +2204,7 @@ pub fn render_deepseek_segments_with_mm(
                     push_deepseek_tools_prompt_segments(
                         &mut segs,
                         tools_slice,
-                        &resolved_choice,
+                        schema_choice,
                         options.parallel_tool_calls,
                     )?;
                 }
@@ -2219,7 +2234,7 @@ pub fn render_deepseek_segments_with_mm(
                     push_deepseek_tools_prompt_segments(
                         &mut segs,
                         tools_slice,
-                        &resolved_choice,
+                        schema_choice,
                         options.parallel_tool_calls,
                     )?;
                 }
@@ -2236,7 +2251,7 @@ pub fn render_deepseek_segments_with_mm(
                     push_deepseek_tools_prompt_segments(
                         &mut segs,
                         tools_slice,
-                        &resolved_choice,
+                        schema_choice,
                         options.parallel_tool_calls,
                     )?;
                 }
@@ -2264,6 +2279,12 @@ pub fn render_deepseek_segments_with_mm(
         if matches!(turn, DeepSeekTurn::User { .. })
             || (matches!(turn, DeepSeekTurn::System { .. }) && index > 0)
         {
+            if suffix_required && index + 1 == turns.len() {
+                segs.push(EncodeSegment::special(SYSTEM_TOKEN));
+                segs.push(EncodeSegment::data(
+                    crate::tools::DEEPSEEK_REQUIRED_DIRECTIVE,
+                ));
+            }
             segs.push(EncodeSegment::special(ASSISTANT_TOKEN));
             if thinking && (keep_thinking || last_user_index.is_none_or(|last| index >= last)) {
                 segs.push(EncodeSegment::special(THINK_START_TOKEN));
@@ -2324,6 +2345,45 @@ pub fn render_chat(messages: &[ChatMessage], options: &ChatTemplateOptions) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deepseek_required_suffix_preserves_tool_schema_and_instruction() -> Result<()> {
+        let mut opts = ChatTemplateOptions {
+            format: ChatTemplateFormat::DeepSeekV41,
+            tool_choice: Some(ToolChoice::Mode("required".into())),
+            tools: Some(serde_json::from_str(r#"[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}]"#).expect("valid tool schema")),
+            parallel_tool_calls: false,
+            ..Default::default()
+        };
+        let directive = crate::tools::DEEPSEEK_REQUIRED_DIRECTIVE;
+        for messages in [
+            vec![ChatMessage::user("trace")],
+            vec![ChatMessage::system("policy"), ChatMessage::user("trace")],
+        ] {
+            let original = render_chat(&messages, &opts)?;
+            assert!(
+                original
+                    .split_once(USER_TOKEN)
+                    .expect("user")
+                    .0
+                    .contains(directive)
+            );
+            opts.deepseek_tool_suffix = true;
+            let suffix = render_chat(&messages, &opts)?;
+            assert_eq!(suffix.matches(directive).count(), 1);
+            assert!(suffix.contains(&format!("trace{SYSTEM_TOKEN}{directive}{ASSISTANT_TOKEN}")));
+            opts.tool_choice = Some(ToolChoice::Mode("auto".into()));
+            let auto = render_chat(&messages, &opts)?;
+            assert_eq!(
+                suffix.replace(&format!("{SYSTEM_TOKEN}{directive}"), ""),
+                auto
+            );
+            opts.deepseek_tool_suffix = false;
+            assert_eq!(auto, render_chat(&messages, &opts)?);
+            opts.tool_choice = Some(ToolChoice::Mode("required".into()));
+        }
+        Ok(())
+    }
 
     #[test]
     fn thinking_completion_splits_on_close_tag() {
