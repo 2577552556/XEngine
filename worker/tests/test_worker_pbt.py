@@ -178,7 +178,7 @@ def test_pbt_swa_page_pool_when_torch_available() -> None:
         num_swa = needed_pages + rng.randint(1, 4)
         pool = _SwaPagePool(num_swa_pages=num_swa, mla_dummy_vb=mla_dummy)
 
-        swa_pt = pool.map_active_windows(active_pt, pos_min, pos_max, window_tokens=128)
+        swa_pt = pool.map_active_windows(active_pt, pos_min, pos_max)
         mapped_mla: list[int] = []
         for i in range(num_seqs):
             p_lo = max(0, (int(pos_min[i]) - 127) // 128)
@@ -363,3 +363,27 @@ def test_pbt_sample_tp8_logits_topk_hint_equivalence_when_torch_available() -> N
         assert torch.equal(fast[2], ref[2]), f"trial {trial}: runner_up tokens diverged"
         assert torch.allclose(fast[3], ref[3], atol=1e-6), f"trial {trial}: runner_up logits diverged"
 
+
+
+def test_dsv41_swa_chunk_pages_and_reuse() -> None:
+    pytest.importorskip("torch")
+    from xengine_worker.models._deepseek_v41_sail_helpers import _SwaPagePool
+
+    table = np.arange(1, 129, dtype=np.int32)[None, :]
+    for offset in range(128):
+        pool = _SwaPagePool(num_swa_pages=18, mla_dummy_vb=129)
+        prev = {}
+        for start in range(offset, 16384, 2048):
+            stop = min(start + 2048, 16384)
+            mapped = pool.map_active_windows(table, np.array([start]), np.array([stop - 1]))[0]
+            required = {pos // 128 for pos in range(max(start - 127, 0), stop)}
+            assert set(np.flatnonzero(mapped)) == required
+            slots = {col: int(mapped[col]) for col in required}
+            assert len(set(slots.values())) == len(required)
+            assert all(1 <= slot <= 18 for slot in slots.values())
+            assert all(slots[col] == prev[col] for col in prev.keys() & required)
+            prev = slots
+
+    pool = _SwaPagePool(num_swa_pages=17, mla_dummy_vb=129)
+    with pytest.raises(RuntimeError, match="SWA page pool exhausted"):
+        pool.map_active_windows(table, np.array([2049]), np.array([4096]))
