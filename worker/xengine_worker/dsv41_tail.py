@@ -18,3 +18,14 @@ def prefill_tail_key(
     ):
         return None
     return rows, length
+
+
+def admit_tail(seen: dict[tuple[int, int], int], key: tuple[int, int]) -> bool:
+    """Reserve graph slots for shapes seen beyond a cold/warm pair."""
+    count = seen.pop(key, 0)
+    if count >= 2:
+        return True
+    if len(seen) >= 1024:
+        del seen[next(iter(seen))]
+    seen[key] = count + 1
+    return False

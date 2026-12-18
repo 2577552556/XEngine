@@ -3,7 +3,7 @@
 
 import pytest
 
-from xengine_worker.dsv41_tail import prefill_tail_key
+from xengine_worker.dsv41_tail import admit_tail, prefill_tail_key
 from xengine_worker.env_config import WorkerRuntimeConfig
 
 
@@ -29,3 +29,16 @@ def test_tail_graph_shape_is_exact() -> None:
         dict(multimodal=True),
     ):
         assert prefill_tail_key(**(args | reject)) is None
+
+
+def test_tail_admission_reserves_capacity_for_repeated_shapes() -> None:
+    seen = {}
+    for _ in range(2):
+        for rows in range(2, 128):
+            assert not admit_tail(seen, (rows, 4096 + rows))
+    assert admit_tail(seen, (124, 4220))
+    assert (124, 4220) not in seen
+    for i in range(2000):
+        assert not admit_tail(seen, (29, i + 8192))
+    assert len(seen) == 1024
+    assert not admit_tail(seen, (29, 8192))

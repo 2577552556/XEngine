@@ -34,7 +34,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from xengine_worker.dsv41_tail import prefill_tail_key
+from xengine_worker.dsv41_tail import admit_tail, prefill_tail_key
 from xengine_worker.env_config import WorkerRuntimeConfig
 from xengine_worker.exec_audit import ExecutionPathAuditor
 from xengine_worker.ep_placement import (
@@ -603,7 +603,7 @@ class DeepSeekV41Sm120StepRunner:
 
         # Warm up all kernels & capture pure torch.cuda.CUDAGraph decode / verify / draft buckets
         self.tail_graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
-        self.tail_seen: dict[tuple[int, int], None] = {}
+        self.tail_seen: dict[tuple[int, int], int] = {}
         self.tail_budget = self.runtime_config.dsv41_tail_graphs if self.dspark_enabled else 0
         if self.tail_budget:
             self.tail_pool = torch.cuda.graph_pool_handle()
@@ -3128,7 +3128,7 @@ class DeepSeekV41Sm120StepRunner:
             if key is not None:
                 graph = self.tail_graphs.get(key)
                 if graph is None and len(self.tail_graphs) < self.tail_budget:
-                    if key in self.tail_seen:
+                    if admit_tail(self.tail_seen, key):
                         # Only the backbone is captured. Inputs are refreshed above;
                         # both outputs are runner-owned views outside the shared pool.
                         graph = torch.cuda.CUDAGraph()
@@ -3137,10 +3137,6 @@ class DeepSeekV41Sm120StepRunner:
                         self.tail_graphs[key] = graph
                         if self.rank == 0:
                             print(f"DSpark prefill graph captured: rows={key[0]} length={key[1]}", flush=True)
-                    else:
-                        if len(self.tail_seen) >= 1024:
-                            del self.tail_seen[next(iter(self.tail_seen))]
-                        self.tail_seen[key] = None
         self.exec_auditor.record_graph_step(
             phase="decode" if is_decode else "prefill",
             num_tokens=total_tokens,
