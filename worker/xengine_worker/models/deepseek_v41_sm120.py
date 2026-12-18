@@ -416,7 +416,9 @@ class DeepSeekV41Sm120StepRunner:
             (self.max_model_len + 127) // 128,
         )
         self.decode_graph_max_seq_len = min(self.max_model_len, 4096)
-        self.long_decode_graph_max_seq_len = min(self.max_model_len, 32768)
+        self.long_decode_graph_max_seq_len = min(
+            self.max_model_len, self.runtime_config.dsv41_sm120_graph_max_len
+        )
         self.max_graph_bucket = min(
             self.max_seqs, int(bridge.superblock.max_decode_graph_seqs)
         )
