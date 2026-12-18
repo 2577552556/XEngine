@@ -574,3 +574,25 @@ def test_shared_expert_down_projection_uses_one_padded_loader() -> None:
         "why: an unpadded W2 cannot consume the padded SwiGLU buffer | "
         "Fix: pass the layer prefix to load_shared_w2 for both paths"
     )
+
+
+def test_stage_mapped_experts_reuses_only_selected_slots() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("requires SM120 GPU")
+    from xengine_worker.kernels_sm120.dsv41_native_ops import stage_local_experts
+    from xengine_worker.kernels_sm120.shm_allreduce import get_host_mapped_allreduce_extension
+
+    mapped = get_host_mapped_allreduce_extension().mapped_expert_view
+    active = torch.empty(4, device="cuda", dtype=torch.int32)
+    targets = tuple(torch.full((4, n), 255, device="cuda", dtype=torch.uint8) for n in (8208, 4104))
+    expected = [t.cpu() for t in targets]
+    for slots in ([0, -1, 3, 0], [-1] * 4, [1, 2, 1, -1], [3, 2, 1, 0]):
+        cpu = tuple(torch.randint(0, 255, t.shape, dtype=torch.uint8, pin_memory=True) for t in targets)
+        ids = torch.tensor([slots] * 137, dtype=torch.int32, device="cuda")
+        stage_local_experts(ids, active, tuple(mapped(t) for t in cpu), targets)
+        assert active.tolist() == [int(i in slots) for i in range(4)]
+        for src, dst, ref in zip(cpu, targets, expected, strict=True):
+            for i in set(slots) - {-1}:
+                ref[i].copy_(src[i])
+            assert torch.equal(dst.cpu(), ref)

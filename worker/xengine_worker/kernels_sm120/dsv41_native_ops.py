@@ -305,6 +305,38 @@ def prepare_b12x_mxfp4_moe_weights(
     )
 
 
+@triton.jit
+def _mark_local_experts(ids, active, n, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    slot = tl.load(ids + offsets, mask=offsets < n, other=-1)
+    tl.atomic_xchg(active + tl.maximum(slot, 0), 1, mask=slot >= 0, sem="relaxed")
+
+
+@triton.jit
+def _copy_active_experts(src, dst, active, WORDS: tl.constexpr, BLOCK: tl.constexpr):
+    slot = tl.program_id(1)
+    if tl.load(active + slot) != 0:
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        off = slot * WORDS + i
+        tl.store(dst + off, tl.load(src + off, mask=i < WORDS, other=0), mask=i < WORDS)
+
+
+def stage_local_experts(
+    ids: torch.Tensor,
+    active: torch.Tensor,
+    sources: tuple[torch.Tensor, torch.Tensor],
+    targets: tuple[torch.Tensor, torch.Tensor],
+) -> None:
+    """Copy only EP-local slots on the consumer stream. Non-local IDs are -1."""
+    active.zero_()
+    _mark_local_experts[(triton.cdiv(ids.numel(), 256),)](ids, active, ids.numel(), BLOCK=256)
+    for src, dst in zip(sources, targets, strict=True):
+        words = src[0].numel() // 4
+        _copy_active_experts[(triton.cdiv(words, 1024), active.numel())](
+            src.view(torch.int32), dst.view(torch.int32), active, words, BLOCK=1024
+        )
+
+
 class B12xMxfp4MoeExecutor:
     """Per-layer `b12x` MoE execution plans sharing one pre-allocated GPU scratch pool."""
 

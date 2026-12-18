@@ -34,6 +34,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from xengine_worker.dsv41_tail import admit_tail, prefill_tail_key
 from xengine_worker.env_config import WorkerRuntimeConfig
 from xengine_worker.exec_audit import ExecutionPathAuditor
 from xengine_worker.ep_placement import (
@@ -69,6 +70,7 @@ from xengine_worker.kernels_sm120.dsv41_native_ops import (
     quantize_mxfp8_activations,
     rmsnorm_bf16_sm120,
     sparse_attn_sm120_forward,
+    stage_local_experts,
     update_prefill_compressor_ring,
     swiglu_limit_from_fused_w13_sm120,
 )
@@ -573,7 +575,7 @@ class DeepSeekV41Sm120StepRunner:
             )
         )
         self.moe_executor = B12xMxfp4MoeExecutor(
-            [lw.moe_weights for lw in self.layers],
+            [lw.moe_weights for lw in self.layers] + self.staged_weights,
             max_tokens=self.max_step_tokens,
             warmup_token_counts=moe_warmup,
             device=self.device,
@@ -600,6 +602,12 @@ class DeepSeekV41Sm120StepRunner:
             self.dspark_drafter = DeepSeekV41Sm120DSparkDrafter(self)
 
         # Warm up all kernels & capture pure torch.cuda.CUDAGraph decode / verify / draft buckets
+        self.tail_graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
+        self.tail_seen: dict[tuple[int, int], int] = {}
+        self.tail_budget = self.runtime_config.dsv41_tail_graphs if self.dspark_enabled else 0
+        if self.tail_budget:
+            self.tail_pool = torch.cuda.graph_pool_handle()
+            self.tail_stream = torch.cuda.Stream(device=self.device)
         self.decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.all_keys_bound = min(
             self.index_topk, self.candidate_topk_blocks * self.candidate_block_size,
@@ -685,6 +693,8 @@ class DeepSeekV41Sm120StepRunner:
         full_o_lora_dim = self.o_groups * self.o_lora_rank
         local_o_lora = self.o_local_groups * self.o_lora_rank
 
+        self.staged_weights: list[B12xMxfp4MoeWeights] = []
+        self.mapped_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
         host_layers = self.runtime_config.dsv41_host_expert_layers
         if host_layers and (self.ep_plan is None or host_layers > self.num_layers):
             raise ValueError("Host expert layers require node EP and cannot exceed model depth")
@@ -1224,6 +1234,28 @@ class DeepSeekV41Sm120StepRunner:
                 impl = moe_w.prepared_experts._impl
                 if impl.w1_fp4.data_ptr() != w13_p.data_ptr() or impl.w2_fp4.data_ptr() != w2_p.data_ptr():
                     raise RuntimeError("b12x repack did not retain mapped expert storage")
+                if self.runtime_config.dsv41_stage_min_rows:
+                    if not self.staged_weights:
+                        self.stage_pair = (
+                            torch.empty_like(w13_p, device=self.device),
+                            torch.empty_like(w2_p, device=self.device),
+                        )
+                        self.active_slots = torch.empty(local_num_experts, dtype=torch.int32, device=self.device)
+                    staged = prepare_b12x_mxfp4_moe_weights(
+                        self.stage_pair[0], w13_s, self.stage_pair[1], w2_s,
+                        num_experts=local_num_experts,
+                        hidden_size=self.hidden_size,
+                        inter_per_rank=moe_inter_local,
+                        top_k=self.num_experts_per_tok,
+                        swiglu_limit=self.swiglu_limit,
+                    )
+                    packed = staged.prepared_experts._impl
+                    if (packed.w1_fp4.data_ptr(), packed.w2_fp4.data_ptr()) != tuple(
+                        t.data_ptr() for t in self.stage_pair
+                    ):
+                        raise RuntimeError("b12x repacked the shared staging buffer")
+                    self.staged_weights.append(staged)
+                    self.mapped_pairs.append((w13_p, w2_p))
             del w13_p, w13_s, w2_p, w2_s
 
             # Fuse `wq_a` (1536 x 5120) + `wkv` (512 x 5120) into one [2048, 5120] MXFP8 GEMM,
@@ -2248,7 +2280,15 @@ class DeepSeekV41Sm120StepRunner:
                     out_ids=self.ep_local_topk_ids_buf[:rows],
                     out_weights=self.ep_local_topk_weights_buf[:rows],
                 )
-                self.moe_executor.run(x_norm, lw.moe_weights, ep_tw, ep_ti, routed_out)
+                weights = lw.moe_weights
+                if (
+                    lid < len(self.staged_weights)
+                    and qsl_np is not None
+                    and rows >= self.runtime_config.dsv41_stage_min_rows
+                ):
+                    stage_local_experts(ep_ti, self.active_slots, self.mapped_pairs[lid], self.stage_pair)
+                    weights = self.staged_weights[lid]
+                self.moe_executor.run(x_norm, weights, ep_tw, ep_ti, routed_out)
             else:
                 if uniform_width == 1 and not self.dspark_enabled:
                     lo = 0
@@ -3065,23 +3105,51 @@ class DeepSeekV41Sm120StepRunner:
                     elif not is_multimodal:
                         self._slot_mm_states.pop(s_slot, None)
 
+        def run_backbone() -> tuple[torch.Tensor, torch.Tensor | None]:
+            return self._forward_backbone(
+                rows=total_tokens,
+                num_seqs=num_seqs,
+                qsl_gpu=self.query_start_loc_gpu[: num_seqs + 1],
+                max_seq_len_bound=max_s_len,
+                uniform_width=1 if (total_tokens == num_seqs) else 0,
+                qsl_np=q_start_np,
+                slot_np=slot_np,
+                pos_np=pos_np,
+                is_multimodal=is_multimodal,
+            )
+
+        graph = None
+        if self.tail_budget:
+            key = prefill_tail_key(
+                rows=total_tokens, sequences=num_seqs, sample_rows=num_sample,
+                start=int(pos_np[0]), length=max_s_len, limit=self.long_decode_graph_max_seq_len,
+                decode=is_decode, multimodal=is_multimodal,
+            )
+            if key is not None:
+                graph = self.tail_graphs.get(key)
+                if graph is None and len(self.tail_graphs) < self.tail_budget:
+                    if admit_tail(self.tail_seen, key):
+                        # Only the backbone is captured. Inputs are refreshed above;
+                        # both outputs are runner-owned views outside the shared pool.
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph, stream=self.tail_stream, pool=self.tail_pool):
+                            run_backbone()
+                        self.tail_graphs[key] = graph
+                        if self.rank == 0:
+                            print(f"DSpark prefill graph captured: rows={key[0]} length={key[1]}", flush=True)
         self.exec_auditor.record_graph_step(
             phase="decode" if is_decode else "prefill",
             num_tokens=total_tokens,
-            bucket=0,
-            used_graph=False,
+            bucket=total_tokens if graph is not None else 0,
+            used_graph=graph is not None,
         )
-        hidden, main_x_out = self._forward_backbone(
-            rows=total_tokens,
-            num_seqs=num_seqs,
-            qsl_gpu=self.query_start_loc_gpu[: num_seqs + 1],
-            max_seq_len_bound=max_s_len,
-            uniform_width=1 if (total_tokens == num_seqs) else 0,
-            qsl_np=q_start_np,
-            slot_np=slot_np,
-            pos_np=pos_np,
-            is_multimodal=is_multimodal,
-        )
+        if graph is None:
+            hidden, main_x_out = run_backbone()
+        else:
+            graph.replay()
+            hidden = self.decode_hidden_gpu[:total_tokens]
+            assert self.dspark_main_x_buf is not None
+            main_x_out = self.dspark_main_x_buf[:total_tokens]
 
         # Seed DSpark context KV on non-speculative prefill/mixed/eager-decode steps
         if (
@@ -3283,6 +3351,8 @@ class DeepSeekV41Sm120StepRunner:
         """Drop and recapture SM120 CUDA Graphs in place without reloading model weights."""
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.exchange_group)
+        self.tail_seen.clear()
+        self.tail_graphs.clear()
         self.all_keys_graphs.clear()
         self.decode_graphs.clear()
         self.long_decode_graphs.clear()
@@ -3316,6 +3386,8 @@ class DeepSeekV41Sm120StepRunner:
         self.exec_auditor.flush_json()
         if abort:
             self.signal_abort()
+        self.tail_seen.clear()
+        self.tail_graphs.clear()
         self.all_keys_graphs.clear()
         self.decode_graphs.clear()
         self.long_decode_graphs.clear()
