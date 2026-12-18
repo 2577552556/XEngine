@@ -670,17 +670,26 @@ class DeepSeekV41Sm120StepRunner:
         full_o_lora_dim = self.o_groups * self.o_lora_rank
         local_o_lora = self.o_local_groups * self.o_lora_rank
 
-        # Preallocate GPU expert staging buffers per layer, then immediately pack into b12x & free
+        host_layers = self.runtime_config.dsv41_host_expert_layers
+        if host_layers and (self.ep_plan is None or host_layers > self.num_layers):
+            raise ValueError("Host expert layers require node EP and cannot exceed model depth")
+        if host_layers:
+            from xengine_worker.kernels_sm120.shm_allreduce import get_host_mapped_allreduce_extension
+
+            mapped_view = get_host_mapped_allreduce_extension().mapped_expert_view
         use_node_ep = self.ep_plan is not None
         ep_resident = self.ep_plan.resident_experts(r) if self.ep_plan is not None else ()
         local_num_experts = len(ep_resident) if use_node_ep else self.n_routed_experts
         moe_inter_local = self.moe_inter_size if use_node_ep else ipr
         exp_buffers: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         for lid in range(self.num_layers):
+            # Keep block scales resident. Place packed bytes directly in pinned
+            # memory during loading, before any per-layer GPU repacking.
+            storage = {"device": "cpu", "pin_memory": True} if lid < host_layers else {"device": self.device}
             exp_buffers[lid] = (
-                torch.empty((local_num_experts, 2 * moe_inter_local, self.hidden_size // 2), dtype=torch.uint8, device=self.device),
+                torch.empty((local_num_experts, 2 * moe_inter_local, self.hidden_size // 2), dtype=torch.uint8, **storage),
                 torch.empty((local_num_experts, 2 * moe_inter_local, self.hidden_size // 32), dtype=torch.uint8, device=self.device),
-                torch.empty((local_num_experts, self.hidden_size, moe_inter_local // 2), dtype=torch.uint8, device=self.device),
+                torch.empty((local_num_experts, self.hidden_size, moe_inter_local // 2), dtype=torch.uint8, **storage),
                 torch.empty((local_num_experts, self.hidden_size, moe_inter_local // 32), dtype=torch.uint8, device=self.device),
             )
         mtp_exp_buffers: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
@@ -1161,6 +1170,9 @@ class DeepSeekV41Sm120StepRunner:
                 )
 
             w13_p, w13_s, w2_p, w2_s = exp_buffers.pop(lid)
+            if lid < host_layers:
+                w13_p = mapped_view(w13_p)
+                w2_p = mapped_view(w2_p)
             moe_w = prepare_b12x_mxfp4_moe_weights(
                 w13_p,
                 w13_s,
@@ -1172,6 +1184,10 @@ class DeepSeekV41Sm120StepRunner:
                 top_k=self.num_experts_per_tok,
                 swiglu_limit=self.swiglu_limit,
             )
+            if lid < host_layers:
+                impl = moe_w.prepared_experts._impl
+                if impl.w1_fp4.data_ptr() != w13_p.data_ptr() or impl.w2_fp4.data_ptr() != w2_p.data_ptr():
+                    raise RuntimeError("b12x repack did not retain mapped expert storage")
             del w13_p, w13_s, w2_p, w2_s
 
             # Fuse `wq_a` (1536 x 5120) + `wkv` (512 x 5120) into one [2048, 5120] MXFP8 GEMM,

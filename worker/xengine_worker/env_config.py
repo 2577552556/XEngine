@@ -278,6 +278,7 @@ class WorkerRuntimeConfig:
     qwen4_ple_offload: str = "auto"
     qwen4_expert_offload_layers: int = -1
     disable_vision: bool = False
+    dsv41_host_expert_layers: int = 0
     ep_placement_scope: str = "group"
     ep_active_extra_replicas: int = 0
     shared_l2_backend: str = ""
@@ -505,6 +506,9 @@ class WorkerRuntimeConfig:
             raise ValueError(
                 f"XENGINE_QWEN4_MTP_MAX_BATCH_SIZE must be >= 0 (got {qwen4_mtp_max_batch_size})"
             )
+        host_layers = env_int("XENGINE_DSV41_HOST_EXPERT_LAYERS", 0, environ=env)
+        if host_layers < 0:
+            raise ValueError("XENGINE_DSV41_HOST_EXPERT_LAYERS must be >= 0")
         ep_placement_scope = env.get("XENGINE_EP_PLACEMENT_SCOPE", "group").strip().lower() or "group"
         if ep_placement_scope not in VALID_EP_PLACEMENT_SCOPES:
             raise ValueError(
@@ -610,6 +614,7 @@ class WorkerRuntimeConfig:
             qwen4_ple_offload=_parse_qwen4_ple_offload(env),
             qwen4_expert_offload_layers=_parse_qwen4_expert_offload_layers(env),
             disable_vision=env_flag("XENGINE_DISABLE_VISION", default=False, environ=env),
+            dsv41_host_expert_layers=host_layers,
             ep_placement_scope=ep_placement_scope,
             ep_active_extra_replicas=ep_active_extra_replicas,
             hy4_engram_host_offload=env_flag(

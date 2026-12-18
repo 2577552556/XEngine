@@ -70,10 +70,11 @@ def get_host_mapped_allreduce_extension():
     if _EXTENSION is None:
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
         _EXTENSION = load_inline(
-            name="xengine_shm_allreduce_sm120_v39_ext",
+            name="xengine_shm_allreduce_sm120_v40_ext",
             cpp_sources=[_CPP_SOURCE],
             cuda_sources=[_CUDA_SOURCE],
             functions=[
+                "mapped_expert_view",
                 "register_mapped_host",
                 "unregister_mapped_host",
                 "alloc_ipc_buffer",
