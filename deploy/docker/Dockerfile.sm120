@@ -24,6 +24,7 @@ ARG CARGO_MIRROR=""
 ARG XENGINE_GIT_REV=unknown
 
 FROM ${RUST_IMAGE} AS rust-builder
+ARG XENGINE_GIT_REV
 ARG CARGO_MIRROR
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -33,7 +34,7 @@ RUN if [ -n "${CARGO_MIRROR}" ]; then \
       printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "${CARGO_MIRROR}" \
         > "${CARGO_HOME:-/usr/local/cargo}/config.toml"; \
     fi && \
-    cargo build --release -p xe-server && \
+    XENGINE_GIT_SHA="$XENGINE_GIT_REV" cargo build --locked --release -p xe-server && \
     strip target/release/xe-server
 
 FROM ${BASE_IMAGE} AS runtime
