@@ -680,6 +680,14 @@ def test_dsv41_host_expert_layers_opt_in() -> None:
         WorkerRuntimeConfig.from_env({key: "-1"})
 
 
+def test_dsv41_stage_min_rows_opt_in() -> None:
+    key = "XENGINE_DSV41_STAGE_MIN_ROWS"
+    assert WorkerRuntimeConfig.from_env({}).dsv41_stage_min_rows == 0
+    assert WorkerRuntimeConfig.from_env({key: "256"}).dsv41_stage_min_rows == 256
+    with pytest.raises(ValueError, match=key):
+        WorkerRuntimeConfig.from_env({key: "-1"})
+
+
 def test_dsv41_host_embedding_is_opt_in() -> None:
     key = "XENGINE_DSV41_HOST_EMBEDDING"
     assert not WorkerRuntimeConfig.from_env({}).dsv41_host_embedding

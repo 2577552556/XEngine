@@ -69,6 +69,7 @@ from xengine_worker.kernels_sm120.dsv41_native_ops import (
     quantize_mxfp8_activations,
     rmsnorm_bf16_sm120,
     sparse_attn_sm120_forward,
+    stage_local_experts,
     update_prefill_compressor_ring,
     swiglu_limit_from_fused_w13_sm120,
 )
@@ -573,7 +574,7 @@ class DeepSeekV41Sm120StepRunner:
             )
         )
         self.moe_executor = B12xMxfp4MoeExecutor(
-            [lw.moe_weights for lw in self.layers],
+            [lw.moe_weights for lw in self.layers] + self.staged_weights,
             max_tokens=self.max_step_tokens,
             warmup_token_counts=moe_warmup,
             device=self.device,
@@ -685,6 +686,8 @@ class DeepSeekV41Sm120StepRunner:
         full_o_lora_dim = self.o_groups * self.o_lora_rank
         local_o_lora = self.o_local_groups * self.o_lora_rank
 
+        self.staged_weights: list[B12xMxfp4MoeWeights] = []
+        self.mapped_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
         host_layers = self.runtime_config.dsv41_host_expert_layers
         if host_layers and (self.ep_plan is None or host_layers > self.num_layers):
             raise ValueError("Host expert layers require node EP and cannot exceed model depth")
@@ -1224,6 +1227,28 @@ class DeepSeekV41Sm120StepRunner:
                 impl = moe_w.prepared_experts._impl
                 if impl.w1_fp4.data_ptr() != w13_p.data_ptr() or impl.w2_fp4.data_ptr() != w2_p.data_ptr():
                     raise RuntimeError("b12x repack did not retain mapped expert storage")
+                if self.runtime_config.dsv41_stage_min_rows:
+                    if not self.staged_weights:
+                        self.stage_pair = (
+                            torch.empty_like(w13_p, device=self.device),
+                            torch.empty_like(w2_p, device=self.device),
+                        )
+                        self.active_slots = torch.empty(local_num_experts, dtype=torch.int32, device=self.device)
+                    staged = prepare_b12x_mxfp4_moe_weights(
+                        self.stage_pair[0], w13_s, self.stage_pair[1], w2_s,
+                        num_experts=local_num_experts,
+                        hidden_size=self.hidden_size,
+                        inter_per_rank=moe_inter_local,
+                        top_k=self.num_experts_per_tok,
+                        swiglu_limit=self.swiglu_limit,
+                    )
+                    packed = staged.prepared_experts._impl
+                    if (packed.w1_fp4.data_ptr(), packed.w2_fp4.data_ptr()) != tuple(
+                        t.data_ptr() for t in self.stage_pair
+                    ):
+                        raise RuntimeError("b12x repacked the shared staging buffer")
+                    self.staged_weights.append(staged)
+                    self.mapped_pairs.append((w13_p, w2_p))
             del w13_p, w13_s, w2_p, w2_s
 
             # Fuse `wq_a` (1536 x 5120) + `wkv` (512 x 5120) into one [2048, 5120] MXFP8 GEMM,
@@ -2248,7 +2273,15 @@ class DeepSeekV41Sm120StepRunner:
                     out_ids=self.ep_local_topk_ids_buf[:rows],
                     out_weights=self.ep_local_topk_weights_buf[:rows],
                 )
-                self.moe_executor.run(x_norm, lw.moe_weights, ep_tw, ep_ti, routed_out)
+                weights = lw.moe_weights
+                if (
+                    lid < len(self.staged_weights)
+                    and qsl_np is not None
+                    and rows >= self.runtime_config.dsv41_stage_min_rows
+                ):
+                    stage_local_experts(ep_ti, self.active_slots, self.mapped_pairs[lid], self.stage_pair)
+                    weights = self.staged_weights[lid]
+                self.moe_executor.run(x_norm, weights, ep_tw, ep_ti, routed_out)
             else:
                 if uniform_width == 1 and not self.dspark_enabled:
                     lo = 0
