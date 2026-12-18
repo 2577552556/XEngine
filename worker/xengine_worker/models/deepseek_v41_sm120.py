@@ -56,6 +56,7 @@ from xengine_worker.kernels_sm120.dsv41_native_ops import (
     engram_gated_residual_sm120,
     engram_lookup_dequant_sm120,
     ep_remap_topk_sm120,
+    fused_qkv_norm_rope_kvstore_swa_sm120,
     indexer_paged_score_sm120,
     indexer_select_topk_and_candidates_sm120,
     mhc_mixes_sinkhorn_sm120,
@@ -1557,7 +1558,7 @@ class DeepSeekV41Sm120StepRunner:
         self.o_lora_buf = torch.empty((max_rows, self.o_local_groups * self.o_lora_rank), dtype=torch.bfloat16, device=self.device)
         self.sub_local_buf = torch.empty((max_rows, self.hidden_size), dtype=torch.bfloat16, device=self.device)
         self.sub_red_buf = torch.empty((max_rows, self.hidden_size), dtype=torch.bfloat16, device=self.device)
-        self.shared_expert_stream = torch.cuda.Stream(device=self.device)
+        self.aux_stream = torch.cuda.Stream(device=self.device)
         self.shared_out_buf = torch.empty((max_rows, self.hidden_size), dtype=torch.bfloat16, device=self.device)
         self.shared_w13_buf = torch.empty((max_rows, 2 * self.inter_per_rank), dtype=torch.bfloat16, device=self.device)
         self.shared_inter_buf = torch.empty(
@@ -2035,12 +2036,19 @@ class DeepSeekV41Sm120StepRunner:
 
         candidates_mask: torch.Tensor | None = None
         dspark_slot_idx = 0
+        use_aux_overlap = (
+            uniform_width == 1
+            and rows <= 64
+            and self.runtime_config.enable_sm120_mhc_overlap
+            and not self.dspark_enabled
+        )
+        main_stream = torch.cuda.current_stream(self.device)
 
         for lid, lw in enumerate(self.layers):
             h_cur = self.h_stream_buf[0][:rows]
             h_mid = self.h_stream_buf[1][:rows]
-            pm_cur = self.pre_mix_buf[0][:rows]
-            pm_nxt = self.pre_mix_buf[1][:rows]
+            pm_cur = self.pre_mix_buf[lid & 1][:rows]
+            pm_nxt = self.pre_mix_buf[(lid + 1) & 1][:rows]
 
             if lw.engram is not None:
                 self._run_engram_layer(
@@ -2065,35 +2073,62 @@ class DeepSeekV41Sm120StepRunner:
             attn_pre = self.tmp_pre_buf[:rows]
             attn_post = self.tmp_post_buf[:rows]
             attn_comb = self.tmp_comb_buf[:rows]
-            mhc_mixes_sinkhorn_sm120(
-                h_cur,
-                lw.hc_attn_fn_bf16,
-                lw.hc_attn_scale_f32,
-                lw.hc_attn_base_f32,
-                pre_out=attn_pre,
-                post_out=attn_post,
-                comb_out=attn_comb,
-                raw_proj_buf=self.mhc_proj_buf[:rows],
-                inv_rms_buf=self.mhc_inv_rms_buf[:rows],
-                norm_eps=self.norm_eps,
-                hc_eps=self.hc_eps,
-                sinkhorn_iters=self.hc_sinkhorn_iters,
-            )
             x_norm = self.normed_buf[:rows]
-            mhc_pre_rmsnorm_sm120(h_cur, pm_cur, lw.attn_norm_weight, out=x_norm, norm_eps=self.norm_eps)
+            if use_aux_overlap:
+                self.aux_stream.wait_stream(main_stream)
+            with torch.cuda.stream(self.aux_stream if use_aux_overlap else None):
+                mhc_mixes_sinkhorn_sm120(
+                    h_cur,
+                    lw.hc_attn_fn_bf16,
+                    lw.hc_attn_scale_f32,
+                    lw.hc_attn_base_f32,
+                    pre_out=attn_pre,
+                    post_out=attn_post,
+                    comb_out=attn_comb,
+                    raw_proj_buf=self.mhc_proj_buf[:rows],
+                    inv_rms_buf=self.mhc_inv_rms_buf[:rows],
+                    norm_eps=self.norm_eps,
+                    hc_eps=self.hc_eps,
+                    sinkhorn_iters=self.hc_sinkhorn_iters,
+                )
+
+            mhc_pre_rmsnorm_sm120(
+                h_cur,
+                pm_cur,
+                lw.attn_norm_weight,
+                out=x_norm,
+                norm_eps=self.norm_eps,
+            )
 
             cos_sin = self.comp_cos_sin_gpu if lw.compress_ratio > 0 else self.swa_cos_sin_gpu
             layer_swa_base = self.swa_arena_base[lw.arena_swa_layer_idx]
+            topk_idxs = (
+                self.swa_only_topk_buf[:rows]
+                if lw.compress_ratio == 0
+                else self.shared_full_topk_buf[:rows]
+            )
 
             wqa_kv_out = self.wq_a_kv_buf[:rows]
             mxfp8_linear(x_norm, lw.wq_a_kv, out=wqa_kv_out)
             qr = self.qr_buf[:rows]
-            rmsnorm_bf16_sm120(wqa_kv_out[:, : self.q_lora_rank], lw.q_norm_weight, eps=self.norm_eps, out=qr)
-
-            wkv_out = self.kv_buf[:rows]
-            rmsnorm_bf16_sm120(wqa_kv_out[:, self.q_lora_rank :], lw.kv_norm_weight, eps=self.norm_eps, out=wkv_out)
-            apply_rope_inplace_sm120(wkv_out.unsqueeze(1), cos_sin, pos_i32, rope_dim=64, inverse=False)
-            self.kv_arena.index_copy_(0, layer_swa_base + swa_write_base, wkv_out)
+            fused_qkv_norm_rope_kvstore_swa_sm120(
+                wqa_kv_out,
+                lw.q_norm_weight,
+                lw.kv_norm_weight,
+                cos_sin,
+                pos_i32,
+                qr_out=qr,
+                kv_arena=self.kv_arena,
+                swa_write_base=swa_write_base,
+                layer_swa_base=layer_swa_base,
+                valid_swa=valid_swa,
+                base_swa_win_slots=base_swa_win_slots,
+                topk_dst=topk_idxs,
+                q_lora_rank=self.q_lora_rank,
+                head_dim=self.head_dim,
+                rope_dim=64,
+                eps=self.norm_eps,
+            )
 
             qr_fp8, qr_sf = quantize_mxfp8_activations(qr)
             q_flat = self.q_buf[:rows].view(rows, -1)
@@ -2101,30 +2136,20 @@ class DeepSeekV41Sm120StepRunner:
             q = q_flat.view(rows, self.local_heads, self.head_dim)
             apply_rope_inplace_sm120(q, cos_sin, pos_i32, rope_dim=64, inverse=False)
 
-            if lw.compress_ratio == 0:
-                self.swa_only_topk_buf[:rows].copy_(
-                    torch.where(valid_swa, layer_swa_base + base_swa_win_slots, -1)
+            if lw.compress_ratio > 0 and (lw.compressor is not None or lw.indexer is not None):
+                candidates_mask = self._run_compressor_and_indexer(
+                    lw,
+                    x_norm,
+                    qr_fp8,
+                    qr_sf,
+                    rows=rows,
+                    num_seqs=num_seqs,
+                    max_seq_len_bound=max_seq_len_bound,
+                    uniform_width=uniform_width,
+                    qsl_np=qsl_np,
+                    pos_np=pos_np,
+                    candidates_mask=candidates_mask,
                 )
-                topk_idxs = self.swa_only_topk_buf[:rows]
-            else:
-                if lw.compressor is not None or lw.indexer is not None:
-                    candidates_mask = self._run_compressor_and_indexer(
-                        lw,
-                        x_norm,
-                        qr_fp8,
-                        qr_sf,
-                        rows=rows,
-                        num_seqs=num_seqs,
-                        max_seq_len_bound=max_seq_len_bound,
-                        uniform_width=uniform_width,
-                        qsl_np=qsl_np,
-                        pos_np=pos_np,
-                        candidates_mask=candidates_mask,
-                    )
-                self.shared_full_topk_buf[:rows, :128].copy_(
-                    torch.where(valid_swa, layer_swa_base + base_swa_win_slots, -1)
-                )
-                topk_idxs = self.shared_full_topk_buf[:rows]
 
             attn_o = self.attn_out_buf[:rows]
             sparse_attn_sm120_forward(
@@ -2153,32 +2178,37 @@ class DeepSeekV41Sm120StepRunner:
             mxfp8_linear(o_lora, lw.wo_b, out=attn_local)
             attn_red = self.sub_red_buf[:rows]
             self._all_reduce_bf16(attn_local, attn_red)
+            if use_aux_overlap:
+                main_stream.wait_stream(self.aux_stream)
             mhc_post_sm120(attn_red, h_cur, attn_post, attn_comb, out=h_mid)
 
             # --- FFN / MoE Sub-Block ---
             ffn_post = self.tmp_post_buf[:rows]
             ffn_comb = self.tmp_comb_buf[:rows]
-            mhc_mixes_sinkhorn_sm120(
+            mhc_pre_rmsnorm_sm120(
                 h_mid,
-                lw.hc_ffn_fn_bf16,
-                lw.hc_ffn_scale_f32,
-                lw.hc_ffn_base_f32,
-                pre_out=pm_nxt,
-                post_out=ffn_post,
-                comb_out=ffn_comb,
-                raw_proj_buf=self.mhc_proj_buf[:rows],
-                inv_rms_buf=self.mhc_inv_rms_buf[:rows],
+                attn_pre,
+                lw.ffn_norm_weight,
+                out=x_norm,
                 norm_eps=self.norm_eps,
-                hc_eps=self.hc_eps,
-                sinkhorn_iters=self.hc_sinkhorn_iters,
             )
-            mhc_pre_rmsnorm_sm120(h_mid, attn_pre, lw.ffn_norm_weight, out=x_norm, norm_eps=self.norm_eps)
-
-            overlap = uniform_width == 1 and self.ep_plan is None and not self.dspark_enabled
-            if overlap:
-                main_stream = torch.cuda.current_stream(self.device)
-                self.shared_expert_stream.wait_stream(main_stream)
-            with torch.cuda.stream(self.shared_expert_stream if overlap else None):
+            if use_aux_overlap:
+                self.aux_stream.wait_stream(main_stream)
+            with torch.cuda.stream(self.aux_stream if use_aux_overlap else None):
+                mhc_mixes_sinkhorn_sm120(
+                    h_mid,
+                    lw.hc_ffn_fn_bf16,
+                    lw.hc_ffn_scale_f32,
+                    lw.hc_ffn_base_f32,
+                    pre_out=pm_nxt,
+                    post_out=ffn_post,
+                    comb_out=ffn_comb,
+                    raw_proj_buf=self.mhc_proj_buf[:rows],
+                    inv_rms_buf=self.mhc_inv_rms_buf[:rows],
+                    norm_eps=self.norm_eps,
+                    hc_eps=self.hc_eps,
+                    sinkhorn_iters=self.hc_sinkhorn_iters,
+                )
                 sh_w13 = self.shared_w13_buf[:rows]
                 mxfp8_linear(x_norm, lw.shared_w13, out=sh_w13)
                 sh_inter = self.shared_inter_buf[:rows]
@@ -2229,18 +2259,17 @@ class DeepSeekV41Sm120StepRunner:
                     self.moe_executor.run(x_norm, lw.moe_weights, tw, ti, routed_out)
 
             moe_local = self.sub_local_buf[:rows]
-            if overlap:
-                main_stream.wait_stream(self.shared_expert_stream)
+            if use_aux_overlap:
+                main_stream.wait_stream(self.aux_stream)
             torch.add(shared_out, routed_out, out=moe_local)
             moe_red = self.sub_red_buf[:rows]
             self._all_reduce_bf16(moe_local, moe_red)
             mhc_post_sm120(moe_red, h_mid, ffn_post, ffn_comb, out=h_cur)
-            pm_cur.copy_(pm_nxt)
 
         final_h = self.decode_hidden_gpu[:rows]
         mhc_pre_rmsnorm_sm120(
             self.h_stream_buf[0][:rows],
-            self.pre_mix_buf[0][:rows],
+            self.pre_mix_buf[len(self.layers) & 1][:rows],
             self.final_norm_weight,
             out=final_h,
             norm_eps=self.norm_eps,
