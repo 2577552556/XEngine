@@ -95,7 +95,6 @@ XEngine/
 ├── deploy/                           # Dockerfiles (SM120 / SAIL) and Nebula deployment configs
 ├── scripts/
 │   ├── ci_linux.sh                   # Intranet Linux CI runner (Rust + Python CPU/SHM/AST gates)
-│   ├── sync_engine.sh                # Bidirectional zstep <-> XEngine code & doc synchronizer
 │   ├── prepare_sm120_overlay.sh      # SHA256-verified SM120 FlashInfer/b12x overlay unpacker
 │   └── build_ascend_aot.sh           # Ascend 910C AOT kernel builder (libxengine_ascend_ops.so)
 └── docs/
@@ -145,17 +144,11 @@ All CI runs on intranet Linux via [`./scripts/ci_linux.sh`](scripts/ci_linux.sh)
 - **Python (CPU-light, no GPU required)**: `uv pip install -e "./worker[test]"`, `ruff check worker/`, and `pytest` across SHM wire layout parity, PCIe/ACS P2P topology probing, speculative verification, `WorkerRuntimeConfig` validation, and static AST/Ascend C hot-path guards.
 - **Hardware Suites**: Run `worker/tests/phase{0,2,3}` and PyTorch-dependent suites (`test_cuda_driver_and_runahead.py`, `test_dram_kv_tier.py`, `test_topk_canon.py`) inside the target GPU/NPU runtime container.
 
-## Dual-Engine Synchronization (`XEngine` ↔ `zstep`)
+## Evolith promotion
 
-`XEngine` and `zstep` stay in lockstep via [`scripts/sync_engine.sh`](scripts/sync_engine.sh) (backed by [`scripts/sync_engine.py`](scripts/sync_engine.py)), which applies bijective path (`crates/xe-*` ↔ `crates/zs-*`, `worker/xengine_worker` ↔ `worker/zstep_worker`, organized `docs/` ↔ flat `docs/`) and identifier (`XENGINE_*` ↔ `ZSTEP_*`, `Xe*` ↔ `Zs*`) rewrites:
-
-```bash
-# Sync a commit range from zstep into XEngine (preview with --dry-run first)
-./scripts/sync_engine.sh sync --direction zstep-to-xengine --zstep-repo ../zstep --rev HEAD~1..HEAD --dry-run
-
-# Sync optimizations from XEngine back into zstep
-./scripts/sync_engine.sh sync --direction xengine-to-zstep --zstep-repo ../zstep --rev HEAD~1..HEAD
-```
+XEngine is the sole source repository for Evolith campaigns. Review the native
+`candidate.xengine.patch` and its isolated `evolith/accepted-<id>` branch.
+Acceptance does not authorize deployment or publication.
 
 ## Documentation
 

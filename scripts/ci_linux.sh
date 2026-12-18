@@ -22,17 +22,17 @@ ENV_PORT="${XENGINE_CI_PORT-}"
 ENV_DIR="${XENGINE_CI_DIR-}"
 ENV_SSH_OPTS="${XENGINE_CI_SSH_OPTS-}"
 
-for cfg in "$HOME/.config/zstep/ci_linux.env" "$HOME/.config/xengine/ci_linux.env" "$ROOT_DIR/.ci_linux.env"; do
+for cfg in "$HOME/.config/xengine/ci_linux.env" "$ROOT_DIR/.ci_linux.env"; do
   if [ -f "$cfg" ]; then
     # shellcheck disable=SC1090
     source "$cfg"
   fi
 done
 
-REMOTE_HOST="${ENV_HOST:-${XENGINE_CI_HOST:-${ZSTEP_CI_HOST-}}}"
-REMOTE_PORT="${ENV_PORT:-${XENGINE_CI_PORT:-${ZSTEP_CI_PORT:-22}}}"
+REMOTE_HOST="${ENV_HOST:-${XENGINE_CI_HOST-}}"
+REMOTE_PORT="${ENV_PORT:-${XENGINE_CI_PORT:-22}}"
 REMOTE_DIR="${ENV_DIR:-${XENGINE_CI_DIR:-xengine-ci}}"
-SSH_OPTS="${ENV_SSH_OPTS:-${XENGINE_CI_SSH_OPTS:-${ZSTEP_CI_SSH_OPTS:--o BatchMode=yes}}}"
+SSH_OPTS="${ENV_SSH_OPTS:-${XENGINE_CI_SSH_OPTS:--o BatchMode=yes}}"
 FORCE_LOCAL=0
 QUIET_MODE=0
 FORCE_SYNC=0
