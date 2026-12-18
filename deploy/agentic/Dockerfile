@@ -1,0 +1,17 @@
+ARG NEBULA_IMAGE=crpi-gypmpeezce9cnlw4.cn-hangzhou.personal.cr.aliyuncs.com/xengine/nebula@sha256:efc7ba95d0edeb99a6bd73649c74d275cdf4753d18934e3c49b5a7cb5f0fdcf1
+ARG XENGINE_IMAGE=crpi-gypmpeezce9cnlw4.cn-hangzhou.personal.cr.aliyuncs.com/xengine/xengine@sha256:314ac475b14dfc7093c4a2df225167e07895aae6cc5e02ba69c5c7d1b2c80baf
+FROM ${NEBULA_IMAGE} AS gateway
+FROM ${XENGINE_IMAGE}
+ARG XENGINE_GIT_REV
+ARG NEBULA_IMAGE
+LABEL org.opencontainers.image.revision="${XENGINE_GIT_REV}" \
+      xengine.nebula_image="${NEBULA_IMAGE}"
+COPY --from=gateway /usr/local/bin/nebula /usr/local/bin/nebula
+COPY deploy/agentic/agentic.py /opt/xengine/agentic.py
+RUN nebula up --help >/dev/null && xe-server serve --help >/dev/null
+EXPOSE 8081
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=15s --timeout=6s --start-period=30m --retries=3 \
+  CMD ["python3", "/opt/xengine/agentic.py", "health"]
+ENTRYPOINT ["python3", "-u", "/opt/xengine/agentic.py"]
+CMD ["serve"]

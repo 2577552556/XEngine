@@ -1,5 +1,7 @@
 # xengine Docker Images (`deploy/docker/`)
 
+For a single container with Nebula and EvoKernels, see the [SM120 quick start](../agentic/README.md).
+
 `xengine` ships self-contained, production-ready Docker images that bundle the compiled `xe-server` binary, the installed `xengine_worker` Python package (including SM120/SAIL/Ascend C++/CUDA/Triton sources), and optional policy defaults—requiring zero host source bind mounts.
 
 ## 1. Build Target Images
