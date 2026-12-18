@@ -24,8 +24,23 @@ curl -fsS http://127.0.0.1:8081/v1/chat/completions \
   -d '{"model":"ds41","messages":[{"role":"user","content":"Say hello."}],"max_tokens":64}'
 ```
 
-The 5090 preset uses node EP, 12 host expert layers, host embeddings, 160 KV pages, 16,384 total tokens, one sequence and 2,048-token prefill chunks. Prefix caching and speculative decoding are disabled in this conservative configuration. See [earlier eight-card measurements](https://github.com/EeroEternal/XEngine/pull/75). The exact combined image still needs validation on eight 5090 GPUs. A single 5090 cannot hold this checkpoint.
+The 5090 preset uses node EP, 12 host expert layers, host embeddings, 160 KV pages, 16,384 total tokens, one sequence and 2,048-token prefill chunks. Prefix caching and speculative decoding are disabled in this conservative configuration. See [earlier eight-card measurements](https://github.com/EeroEternal/XEngine/pull/75). The combined image passed the eight-card checks below. A single 5090 cannot hold this checkpoint.
 
 ## Other supported configurations
 
 Omit `PROFILE` for the standard XEngine defaults with prefix caching. `WORLD_SIZE` defaults to the visible GPU count, `MAX_MODEL_LEN` to 32768 and `MODEL_UID` to xengine. Select a checkpoint and memory budget appropriate for the hardware. If either service exits the container stops. The health check requires both a ready engine and a registered model.
+
+## Eight-card RTX 5090 validation
+
+The published Linux amd64 image `sha256:5a941a6b436a379b1bd0b9cb77c0b25bac1c8761cdd0bae8a022dfb2c707c053` was verified offline using eight 32 GB RTX 5090 GPUs, a host with 1 TiB RAM and the 1214 checkpoint. The authenticated Nebula gateway passed model registration, unauthorized request rejection, exact key retrieval and a tool continuation after a three-second pause. The 5090 profile disables prefix caching, so continuation checks measure routing and correct output only.
+
+The following single-request samples use random keys, repeated padding, greedy streaming and one sequence after warmup. Output TPS counts completion tokens divided by full request time. TTFT ends at the first visible content. TPOT excludes that first token.
+
+| Input tokens | Output tokens | Output TPS | TTFT ms | TPOT ms |
+|---:|---:|---:|---:|---:|
+| 44 | 32 | 42.32 | 274 | 15.57 |
+| 1,069 | 32 | 35.28 | 379 | 17.02 |
+| 12,044 | 28 | 5.94 | 4,253 | 17.06 |
+| 16,243 | 24 | 3.95 | 5,676 | 17.33 |
+
+The first 41-token request before warmup took 2,639 ms to first content, with 7.10 Output TPS and 16.02 ms TPOT. These samples do not establish concurrency or 128K support on 5090.
