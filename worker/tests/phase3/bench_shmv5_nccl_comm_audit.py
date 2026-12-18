@@ -39,7 +39,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch.utils.cpp_extension import load_inline
 
-from xengine_worker.kernels_sm120.shm_allreduce import (
+from evokernels.sm120.shm_allreduce import (
     DEFAULT_ONE_SHOT_MAX_VECS,
     HostMappedShmAllGather,
     HostMappedShmAllReduce,

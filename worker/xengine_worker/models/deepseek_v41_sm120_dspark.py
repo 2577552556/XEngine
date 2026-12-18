@@ -12,7 +12,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from xengine_worker.kernels_sm120.dsv41_native_ops import (
+from evokernels.sm120.dsv41_native_ops import (
     apply_rope_inplace_sm120,
     dspark_verify_prep_sm120,
     dsv41_router_topk_sm120,

@@ -73,7 +73,7 @@ def test_sm120_no_hardcoded_shape_tactic_tables() -> None:
 
 
 def test_select_compact_w4a8_stages_regimes_and_bounds() -> None:
-    from xengine_worker.kernels_sm120.b12x_w4a8_compact import select_compact_w4a8_stages
+    from evokernels.sm120.b12x_w4a8_compact import select_compact_w4a8_stages
 
     # n=320 -> n_tiles=3 (<4 => phase2_stages=2); proj_ctas = max_tokens * 6 * 2 * 3 = 36 * max_tokens
     assert select_compact_w4a8_stages(max_tokens=1, num_topk=6, n=320, sm_count=156) == (8, 2)
@@ -96,7 +96,7 @@ def test_select_compact_w4a8_stages_regimes_and_bounds() -> None:
 def test_mxfp4_effective_intermediate_padding() -> None:
     pytest.importorskip("torch")
     pytest.importorskip("triton")
-    from xengine_worker.kernels_sm120.dsv41_native_ops import mxfp4_effective_intermediate
+    from evokernels.sm120.dsv41_native_ops import mxfp4_effective_intermediate
     from xengine_worker.models.deepseek_v41_sm120 import DeepSeekV41Sm120StepRunner
     from xengine_worker.models.deepseek_v41_sm120_dspark import DeepSeekV41Sm120DSparkDrafter
 
@@ -115,7 +115,7 @@ def test_sm120_native_ops_gpu_numerical_equivalence() -> None:
         pytest.skip("requires CUDA GPU")
     import torch.nn.functional as F
 
-    from xengine_worker.kernels_sm120.dsv41_native_ops import (
+    from evokernels.sm120.dsv41_native_ops import (
         B12xMxfp4MoeExecutor,
         Sm120WorkspaceArena,
         apply_rope_inplace_sm120,
@@ -405,11 +405,11 @@ def test_sm120_native_ops_gpu_numerical_equivalence() -> None:
         moe_w = prepare_b12x_mxfp4_moe_weights(
             w13, s13, w2, s2, num_experts=16, hidden_size=5120, inter_per_rank=288, top_k=6
         )
-        from xengine_worker.kernels_sm120.b12x_w4a8_compact import (
+        from evokernels.sm120.b12x_w4a8_compact import (
             AdaptiveW4A8MaterializedPhase2Kernel,
             install_b12x_w4a8_compact_kernels,
         )
-        from xengine_worker.kernels_sm120.dsv41_native_ops import stable_mm
+        from evokernels.sm120.dsv41_native_ops import stable_mm
         import b12x.moe._shared.kernels.w4a8_phase2 as phase2_mod
 
         assert install_b12x_w4a8_compact_kernels() is True
@@ -479,7 +479,7 @@ def test_mapped_expert_storage_survives_graph_replay() -> None:
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
         pytest.skip("requires SM120 GPU")
-    from xengine_worker.kernels_sm120.shm_allreduce import get_host_mapped_allreduce_extension
+    from evokernels.sm120.shm_allreduce import get_host_mapped_allreduce_extension
 
     mapped = get_host_mapped_allreduce_extension().mapped_expert_view
     with pytest.raises(RuntimeError, match="pinned CPU"):
@@ -507,7 +507,7 @@ def test_mapped_input_embedding_gather_replay() -> None:
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
         pytest.skip("requires SM120 GPU")
-    from xengine_worker.kernels_sm120.shm_allreduce import map_host_embedding
+    from evokernels.sm120.shm_allreduce import map_host_embedding
 
     with pytest.raises(ValueError, match="matrix"):
         map_host_embedding(torch.zeros(3))
@@ -535,7 +535,7 @@ def test_prefill_compressor_ring_matches_scalar_reference() -> None:
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
         pytest.skip("requires SM120 GPU")
-    from xengine_worker.kernels_sm120.dsv41_native_ops import update_prefill_compressor_ring
+    from evokernels.sm120.dsv41_native_ops import update_prefill_compressor_ring
 
     for pos in (0, 1, 14, 15, 126, 127, 128, 8191):
         for width in (1, 2, 3, 15, 16, 17, 31, 128, 2048):

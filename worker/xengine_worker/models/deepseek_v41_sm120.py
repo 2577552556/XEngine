@@ -45,7 +45,7 @@ from xengine_worker.ep_placement import (
     compute_node_scoped_ep_plan,
     remap_dispatch_slots_zero_migration,
 )
-from xengine_worker.kernels_sm120.dsv41_native_ops import (
+from evokernels.sm120.dsv41_native_ops import (
     B12xMxfp4MoeExecutor,
     B12xMxfp4MoeWeights,
     Mxfp8LinearWeight,
@@ -74,7 +74,7 @@ from xengine_worker.kernels_sm120.dsv41_native_ops import (
     update_prefill_compressor_ring,
     swiglu_limit_from_fused_w13_sm120,
 )
-from xengine_worker.kernels_sm120.shm_allreduce import (
+from evokernels.sm120.shm_allreduce import (
     HostMappedShmAllGather,
     HostMappedShmAllReduce,
     HostMappedShmArgmax,
@@ -699,7 +699,7 @@ class DeepSeekV41Sm120StepRunner:
         if host_layers and (self.ep_plan is None or host_layers > self.num_layers):
             raise ValueError("Host expert layers require node EP and cannot exceed model depth")
         if host_layers:
-            from xengine_worker.kernels_sm120.shm_allreduce import get_host_mapped_allreduce_extension
+            from evokernels.sm120.shm_allreduce import get_host_mapped_allreduce_extension
 
             mapped_view = get_host_mapped_allreduce_extension().mapped_expert_view
         use_node_ep = self.ep_plan is not None
@@ -1105,7 +1105,7 @@ class DeepSeekV41Sm120StepRunner:
                 torch.cuda.synchronize(self.device)
 
         if self.runtime_config.dsv41_host_embedding:
-            from xengine_worker.kernels_sm120.shm_allreduce import map_host_embedding
+            from evokernels.sm120.shm_allreduce import map_host_embedding
 
             with torch.cuda.device(self.device):
                 self.embed_weight = map_host_embedding(loaded_cpu.pop("embed.weight"))

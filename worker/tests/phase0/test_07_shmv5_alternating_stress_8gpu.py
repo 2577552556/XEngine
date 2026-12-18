@@ -44,7 +44,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from xengine_worker.kernels_sm120.shm_allreduce import (
+from evokernels.sm120.shm_allreduce import (
     HostMappedShmAllGather,
     HostMappedShmAllReduce,
 )

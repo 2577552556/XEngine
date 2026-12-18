@@ -19,13 +19,13 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from xengine_worker.kernels_sm120.certified_lm_head import (
+from evokernels.sm120.certified_lm_head import (
     bf16_round_numpy,
     build_int8_screen_numpy,
     certified_argmax_numpy,
     exact_bf16_argmax_numpy,
 )
-from xengine_worker.kernels_sm120.tree_gdn import (
+from evokernels.sm120.tree_gdn import (
     build_ancestor_matrices_numpy,
     gdn_sequential_branch_reference_numpy,
     gdn_tree_lazy_commit_numpy,

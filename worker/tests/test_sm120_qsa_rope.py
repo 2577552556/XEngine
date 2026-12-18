@@ -10,7 +10,7 @@ def test_qsa_rope_no_destination_dependency(heads: int) -> None:
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("requires SM120")
-    from xengine_worker.kernels_sm120.qwen4_ops import (
+    from evokernels.sm120.qwen4_ops import (
         _qwen4_qsa_qkv_and_idxq_prologue_kernel as kernel,
     )
 

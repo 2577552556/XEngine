@@ -35,7 +35,7 @@ import uuid
 import torch
 import torch.distributed as dist
 
-from xengine_worker.kernels_sm120.shm_allreduce import (
+from evokernels.sm120.shm_allreduce import (
     HostMappedShmAllReduce,
     get_host_mapped_allreduce_extension,
 )

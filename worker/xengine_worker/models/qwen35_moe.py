@@ -44,7 +44,7 @@ import torch.distributed as dist
 from safetensors import safe_open
 
 from xengine_worker.exec_audit import ExecutionPathAuditor
-from xengine_worker.kernels_sm120.qwen35_ops import (
+from evokernels.sm120.qwen35_ops import (
     fused_add_zero_centered_rmsnorm,
     get_qwen35_cuda_ext,
     linear_attn_decode_step,
@@ -57,7 +57,7 @@ from xengine_worker.kernels_sm120.qwen35_ops import (
     sparse_moe_tp8_forward,
     zero_centered_rmsnorm,
 )
-from xengine_worker.kernels_sm120.shm_allreduce import (
+from evokernels.sm120.shm_allreduce import (
     ARGMAX_SHM_ABORT_OFFSET,
     HostMappedShmAllReduce,
     get_host_mapped_allreduce_extension,

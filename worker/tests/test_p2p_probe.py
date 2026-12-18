@@ -38,7 +38,7 @@ def test_cuda_ipc_mem_handle_preserves_embedded_null_bytes() -> None:
 
 @pytest.mark.skipif(torch is None, reason="Requires PyTorch")
 def test_shm_allreduce_partial_init_cleanup_preserves_exception(tmp_path: Path) -> None:
-    from xengine_worker.kernels_sm120 import shm_allreduce as sa
+    from evokernels.sm120 import shm_allreduce as sa
 
     fake_ext = object()
     with (
@@ -90,7 +90,7 @@ def test_shm_allreduce_partial_init_cleanup_preserves_exception(tmp_path: Path) 
 @pytest.mark.skipif(torch is None, reason="Requires PyTorch")
 def test_shm_allgather_attach_pxb_ipc_tracks_owner_liveness() -> None:
     from types import SimpleNamespace
-    from xengine_worker.kernels_sm120.shm_allreduce import (
+    from evokernels.sm120.shm_allreduce import (
         HostMappedShmAllGather,
         HostMappedShmAllReduce,
     )
@@ -308,7 +308,7 @@ def test_configure_adaptive_p2p_env_selects_pxb_phb_and_rejects_slow_acs(
 
 
 def _pxb_8gpu_worker(rank: int, init_file: str, shm_name: str) -> None:
-    from xengine_worker.kernels_sm120.shm_allreduce import (
+    from evokernels.sm120.shm_allreduce import (
         HostMappedShmAllGather,
         HostMappedShmAllReduce,
     )
@@ -498,7 +498,7 @@ def _pxb_8gpu_worker(rank: int, init_file: str, shm_name: str) -> None:
                 if torch.cuda.get_device_capability(device) == (12, 0) and (
                     (not use_pxb and blk == 8) or (use_pxb and blk == 32)
                 ):
-                    from xengine_worker.kernels_sm120.shm_allreduce import (
+                    from evokernels.sm120.shm_allreduce import (
                         get_host_mapped_allreduce_extension,
                     )
 
@@ -759,7 +759,7 @@ def _pxb_8gpu_worker(rank: int, init_file: str, shm_name: str) -> None:
     reason="Requires an sm_120 CUDA device",
 )
 def test_sm120_mhc_fused_kernels_parity() -> None:
-    from xengine_worker.kernels_sm120.shm_allreduce import (
+    from evokernels.sm120.shm_allreduce import (
         get_host_mapped_allreduce_extension,
     )
 

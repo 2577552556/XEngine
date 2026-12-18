@@ -20,7 +20,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from xengine_worker.kernels_sm120.hy4_ops import (
+from evokernels.sm120.hy4_ops import (
     HY4_MLA_DECODE_SPLITS,
     hy4_apply_interleaved_rope_inplace,
     hy4_clamped_swiglu,

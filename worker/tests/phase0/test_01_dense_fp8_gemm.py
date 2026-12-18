@@ -28,7 +28,7 @@ from unittest.mock import patch
 import torch
 import torch.nn.functional as F
 
-from xengine_worker.kernels_sm120.norm_quant import (
+from evokernels.sm120.norm_quant import (
     rmsnorm_quantize_mxfp8_group32,
     rmsnorm_quantize_mxfp8_group32_kernel,
 )

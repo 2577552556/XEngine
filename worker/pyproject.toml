@@ -23,6 +23,7 @@ test = [
 # CUDA 13.0) overlaid with `./scripts/prepare_sm120_overlay.sh`
 # (`worker/third_party/flashinfer_sm120_overlay_d0cbb476.tar.xz`).
 gpu = [
+    "evokernels==0.2.1",
     "torch>=2.13.0",
     "triton>=3.6.0",
     "safetensors>=0.4.5",
@@ -30,9 +31,9 @@ gpu = [
 
 [tool.setuptools.packages.find]
 include = ["xengine_worker*"]
+exclude = ["xengine_worker.kernels_sm120*"]
 
 [tool.setuptools.package-data]
-"xengine_worker.kernels_sm120" = ["csrc/*.cpp", "csrc/*.cu", "csrc/*.cuh"]
 "xengine_worker.kernels_sail" = ["csrc/*.cpp", "csrc/kernels/*.cu", "csrc/kernels/*.cuh"]
 "xengine_worker.kernels_ascend" = ["csrc/*.cpp", "csrc/CMakeLists.txt"]
 

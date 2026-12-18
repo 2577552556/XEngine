@@ -35,7 +35,7 @@ def test_hier2s_forbids_legacy_fused_add_rmsnorm_in_source() -> None:
 def test_hier2s_runtime_protocol_isolation_and_audit_routes() -> None:
     """When PyTorch is available, verify `HostMappedShmAllReduce` methods directly without GPUs."""
     torch = pytest.importorskip("torch")
-    from xengine_worker.kernels_sm120.shm_allreduce import HostMappedShmAllReduce
+    from evokernels.sm120.shm_allreduce import HostMappedShmAllReduce
 
     comm = object.__new__(HostMappedShmAllReduce)
     comm._use_shm_v5 = True

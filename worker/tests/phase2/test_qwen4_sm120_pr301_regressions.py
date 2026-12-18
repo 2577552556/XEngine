@@ -27,7 +27,7 @@ import torch.distributed as dist
 def _run_hier2s_alternating_stress_and_precision(
     rank: int, world_size: int, nccl_group: dist.ProcessGroup
 ) -> None:
-    from xengine_worker.kernels_sm120.shm_allreduce import HostMappedShmAllReduce
+    from evokernels.sm120.shm_allreduce import HostMappedShmAllReduce
 
     device = torch.device("cuda", rank)
     ar = HostMappedShmAllReduce(

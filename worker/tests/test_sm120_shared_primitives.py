@@ -66,8 +66,8 @@ def _compiled_cache_count(jit_fn: object) -> int:
 def test_rmsnorm_and_stream_widen_bit_exact_parity_across_qwen_and_hy4() -> None:
     import torch
 
-    from xengine_worker.kernels_sm120 import qwen35_ops, qwen4_ops
-    from xengine_worker.kernels_sm120.primitives import rmsnorm, stream_widen
+    from evokernels.sm120 import qwen35_ops, qwen4_ops
+    from evokernels.sm120.primitives import rmsnorm, stream_widen
 
     torch.manual_seed(20261206)
     device = torch.device("cuda:0")
@@ -142,7 +142,7 @@ def test_fp8_block128_gemm_moe_cudagraph_and_zero_recompilations() -> None:
     import torch
     import torch.nn.functional as F
 
-    from xengine_worker.kernels_sm120.primitives import fp8_block128_gemm
+    from evokernels.sm120.primitives import fp8_block128_gemm
 
     torch.manual_seed(42)
     device = torch.device("cuda:0")
@@ -219,7 +219,7 @@ def test_rope_canary_slices_and_symbolic_absorbed_mla_dsv41_and_hy4() -> None:
     import math
     import torch
 
-    from xengine_worker.kernels_sm120.primitives import mla_absorbed, rope
+    from evokernels.sm120.primitives import mla_absorbed, rope
 
     torch.manual_seed(99)
     device = torch.device("cuda:0")
