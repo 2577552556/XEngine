@@ -91,6 +91,7 @@ def prepare_mxfp8_linear_weight(
     scale_ue8m0_cpu: torch.Tensor,
     *,
     device: torch.device,
+    pad_k: int = 0,
 ) -> Mxfp8LinearWeight:
     """Upload checkpoint `[N, K]` E4M3 weight + `[N//32, K//32]` UE8M0 scale to SM120."""
     from flashinfer.quantization import block_scale_interleave
@@ -114,6 +115,13 @@ def prepare_mxfp8_linear_weight(
         raise ValueError(
             f"Expected K/32={in_f // 32} scale cols for weight {(out_f, in_f)}, got {sc_row.shape[1]}"
         )
+    if pad_k:
+        if pad_k < 0 or pad_k % 32:
+            raise ValueError("MXFP8 padding must consist of complete 32-element blocks")
+        # UE8M0 encodes unity as 127. Pad before swizzling the scale tiles.
+        w_gpu = F.pad(w_gpu.view(torch.uint8), (0, pad_k)).view(torch.float8_e4m3fn)
+        sc_row = F.pad(sc_row, (0, pad_k // 32), value=127)
+        in_f += pad_k
     sf_swz = block_scale_interleave(sc_row)
     return Mxfp8LinearWeight(
         weight_fp8=w_gpu,
@@ -232,6 +240,11 @@ def prepare_b12x_mxfp4_moe_weights(
     eff_i = mxfp4_effective_intermediate(i0)
     if eff_i != i0:
         os.environ.setdefault("B12X_W4A8_TINY_DECODE", "0")
+    from xengine_worker.kernels_sm120.b12x_w4a8_compact import (
+        install_b12x_w4a8_compact_kernels,
+    )
+
+    install_b12x_w4a8_compact_kernels()
     import flashinfer.experimental.b12x.moe.fused_moe as b_moe
 
     if eff_i != i0:
@@ -308,6 +321,11 @@ class B12xMxfp4MoeExecutor:
         )
         if any(w.eff_inter_size < 1024 for w in weights_list):
             os.environ.setdefault("B12X_W4A8_TINY_DECODE", "0")
+        from xengine_worker.kernels_sm120.b12x_w4a8_compact import (
+            install_b12x_w4a8_compact_kernels,
+        )
+
+        install_b12x_w4a8_compact_kernels()
         import flashinfer.experimental.b12x.moe.fused_moe as b_moe
 
         self._b_moe = b_moe
@@ -651,7 +669,7 @@ def mhc_mixes_sinkhorn_sm120(
     _row_inv_rms_bf16_kernel[(rows,)](
         h_flat, inv_rms_buf[:rows], dim=dim, BLOCK_D=4096, eps=float(norm_eps), num_warps=8
     )
-    torch.matmul(h_flat, hc_fn_bf16.t(), out=raw_proj_buf[:rows])
+    stable_mm(h_flat, hc_fn_bf16, raw_proj_buf[:rows], 64)
     _mhc_sinkhorn_from_proj_kernel[(rows,)](
         raw_proj_buf[:rows],
         inv_rms_buf[:rows],
@@ -869,7 +887,7 @@ def dsv41_router_topk_sm120(
     num_experts = int(gate_weight_bf16.shape[0])
     if logits_buf is not None:
         logits = logits_buf[:rows]
-        torch.matmul(x_norm, gate_weight_bf16.t(), out=logits)
+        stable_mm(x_norm, gate_weight_bf16, logits, 16)
     else:
         logits = F.linear(x_norm, gate_weight_bf16)
 
@@ -897,6 +915,7 @@ def _swiglu_limit_fused_w13_kernel(
     gu_ptr,
     out_ptr,
     inter_dim: tl.constexpr,
+    out_dim: tl.constexpr,
     BLOCK_I: tl.constexpr,
     swiglu_limit: tl.constexpr,
 ):
@@ -911,7 +930,7 @@ def _swiglu_limit_fused_w13_kernel(
         g = tl.minimum(g, swiglu_limit)
         u = tl.minimum(tl.maximum(u, -swiglu_limit), swiglu_limit)
     y = (g * tl.sigmoid(g)) * u
-    tl.store(out_ptr + row * inter_dim + offs, y.to(tl.bfloat16), mask=mask)
+    tl.store(out_ptr + row * out_dim + offs, y.to(tl.bfloat16), mask=offs < out_dim)
 
 
 def swiglu_limit_from_fused_w13_sm120(
@@ -922,14 +941,18 @@ def swiglu_limit_from_fused_w13_sm120(
 ) -> torch.Tensor:
     """Compute clamped SwiGLU from fused `[rows, 2 * inter]` `[w1; w3]` projection."""
     rows = int(gate_up.shape[0])
-    inter_dim = int(out.shape[1])
+    inter_dim = int(gate_up.shape[1]) // 2
+    out_dim = int(out.shape[1])
+    if gate_up.shape[1] % 2 or out_dim < inter_dim:
+        raise ValueError("Expected paired gate/up projections and sufficient output width")
     if rows == 0:
         return out[:0]
-    block_i = triton.next_power_of_2(inter_dim)
+    block_i = triton.next_power_of_2(out_dim)
     _swiglu_limit_fused_w13_kernel[(rows,)](
         gate_up,
         out,
         inter_dim=inter_dim,
+        out_dim=out_dim,
         BLOCK_I=block_i,
         swiglu_limit=float(swiglu_limit),
         num_warps=4,
@@ -1174,6 +1197,48 @@ def engram_gated_residual_sm120(
 # ---------------------------------------------------------------------------
 # 7. Lightning Indexer Paged Scoring, Candidate Block Masking & Top-512 Slots
 # ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _all_causal_slots_kernel(
+    pages, row_seq, positions, slots,
+    width: tl.constexpr, stride: tl.constexpr, ratio: tl.constexpr,
+    per_page: tl.constexpr, base: tl.constexpr, count: tl.constexpr, BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    seq = tl.load(row_seq + row).to(tl.int64)
+    end = (tl.load(positions + row) + 1) // ratio
+    c = tl.arange(0, BLOCK)
+    col = c // per_page
+    valid = (c < end) & (c < count) & (col < width)
+    page = tl.load(pages + seq * width + col, mask=valid, other=0)
+    values = tl.where(page > 0, base + page * per_page + c % per_page, -1)
+    tl.store(slots + row * stride + 128 + c, values, mask=c < count)
+
+
+def all_causal_slots_sm120(
+    pages: torch.Tensor,
+    row_seq: torch.Tensor,
+    positions: torch.Tensor,
+    slots: torch.Tensor,
+    *,
+    compress_ratio: int,
+    lat_pp: int,
+    mla_arena_base: int,
+) -> None:
+    """Map all causal compressed keys to pages in logical order after the SWA prefix."""
+    count = slots.shape[1] - 128
+    if count <= 0 or compress_ratio <= 0 or lat_pp <= 0:
+        raise ValueError("Invalid compressed slot geometry")
+    if not pages.is_contiguous() or slots.stride(1) != 1:
+        raise ValueError("Expected contiguous page table and dense slot columns")
+    if positions.numel() == 0:
+        return
+    _all_causal_slots_kernel[(positions.numel(),)](
+        pages, row_seq, positions, slots, pages.shape[1], slots.stride(0),
+        compress_ratio, lat_pp, mla_arena_base, count, triton.next_power_of_2(count),
+        num_warps=4,
+    )
 
 
 @triton.jit
@@ -1557,23 +1622,24 @@ def _sm120_sparse_attn_single_stage(
         in_range = t_idx < max_topk
         slots = tl.load(topk_idxs_ptr + row * max_topk + t_idx, mask=in_range, other=-1)
         valid_t = in_range & (slots >= 0)
-        safe_slots = tl.where(valid_t, slots, 0).to(tl.int64)
+        if tl.max(valid_t.to(tl.int32), axis=0) != 0:
+            safe_slots = tl.where(valid_t, slots, 0).to(tl.int64)
 
-        kv_tile = tl.load(
-            kv_arena_ptr + safe_slots[:, None] * HEAD_DIM + offs_d[None, :],
-            mask=valid_t[:, None],
-            other=0.0,
-        ).to(tl.bfloat16)
+            kv_tile = tl.load(
+                kv_arena_ptr + safe_slots[:, None] * HEAD_DIM + offs_d[None, :],
+                mask=valid_t[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
 
-        scores = tl.dot(q_tile, tl.trans(kv_tile)) * sm_scale
-        scores = tl.where(valid_t[None, :], scores, -1.0e30)
-        m_ij = tl.max(scores, axis=1)
-        m_new = tl.maximum(m_i, m_ij)
-        alpha = tl.exp(m_i - m_new)
-        p = tl.where(valid_t[None, :], tl.exp(scores - m_new[:, None]), 0.0)
-        l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc_o = acc_o * alpha[:, None] + tl.dot(p.to(tl.bfloat16), kv_tile)
-        m_i = m_new
+            scores = tl.dot(q_tile, tl.trans(kv_tile)) * sm_scale
+            scores = tl.where(valid_t[None, :], scores, -1.0e30)
+            m_ij = tl.max(scores, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(valid_t[None, :], tl.exp(scores - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc_o = acc_o * alpha[:, None] + tl.dot(p.to(tl.bfloat16), kv_tile)
+            m_i = m_new
 
     out_v = acc_o / tl.maximum(l_i, 1.0e-30)[:, None]
     tl.store(
@@ -1603,37 +1669,6 @@ def sparse_attn_sm120_forward(
 
     # Use Split-K (`num_splits=8` for 640 slots, `4` for 128 slots) for low-batch decode/verify
     # to saturate SM120's 170+ SMs; use single-stage FlashMLA for large prefill batches.
-    if rows <= 64 and max_topk >= 128:
-        num_splits = 8 if max_topk >= 512 else 4
-        if rows * num_splits * n_local_heads <= partial_m.numel():
-            _sm120_sparse_attn_splitk_stage1[(rows, num_splits)](
-                q,
-                kv_arena,
-                topk_idxs,
-                partial_acc,
-                partial_m,
-                partial_l,
-                max_topk=max_topk,
-                sm_scale=float(sm_scale),
-                N_LOCAL_HEADS=n_local_heads,
-                HEAD_DIM=head_dim,
-                NUM_SPLITS=num_splits,
-                BLOCK_K=32,
-                num_warps=4,
-            )
-            _sm120_sparse_attn_splitk_reduce[(rows, n_local_heads)](
-                partial_acc,
-                partial_m,
-                partial_l,
-                attn_sink_f32,
-                out,
-                N_LOCAL_HEADS=n_local_heads,
-                HEAD_DIM=head_dim,
-                NUM_SPLITS=num_splits,
-                num_warps=4,
-            )
-            return out
-
     _sm120_sparse_attn_single_stage[(rows,)](
         q,
         kv_arena,
@@ -1848,3 +1883,32 @@ def fused_mtp_ctx_kv_epilogue_sm120(
         eps=float(eps),
         num_warps=4,
     )
+
+
+@triton.jit(do_not_specialize=["m"])
+def _stable_tile_dot(x,w,z,m,n:tl.constexpr,k:tl.constexpr,B:tl.constexpr,S:tl.constexpr):
+    i=tl.program_id(0)*16+tl.arange(0,16)
+    j=tl.program_id(1)*B+tl.arange(0,B)
+    split=tl.program_id(2)
+    acc=tl.full((16,B),0.0,tl.float32)
+    for off in range(0,k//S,64):
+        r=split*(k//S)+off+tl.arange(0,64)
+        a=tl.load(x+i[:,None]*k+r[None,:],mask=i[:,None]<m,other=0)
+        b=tl.load(w+j[:,None]*k+r[None,:],mask=j[:,None]<n,other=0)
+        acc=tl.dot(a,tl.trans(b),acc,input_precision='ieee')
+    tl.store(z+split*m*n+i[:,None]*n+j[None,:],acc,mask=(i[:,None]<m)&(j[None,:]<n))
+@triton.jit(do_not_specialize=["N"])
+def _stable_tile_reduce(x,y,N,S:tl.constexpr,ALIGN:tl.constexpr):
+    N = N * ALIGN
+    offs=tl.program_id(0)*32+tl.arange(0,32)
+    r=tl.arange(0,S)
+    vals=tl.load(x+r[:,None]*N+offs[None,:],mask=offs[None,:]<N,other=0.)
+    tl.store(y+offs,tl.sum(vals,axis=0),mask=offs<N)
+def stable_mm(x,w,y,S,B=32):
+    m,k=x.shape
+    n=w.shape[0]
+    assert k%(64*S)==0 and x.is_contiguous() and w.is_contiguous() and y.is_contiguous()
+    scratch=torch.empty(S,m,n,dtype=torch.float32,device=x.device)
+    _stable_tile_dot[(triton.cdiv(m,16),triton.cdiv(n,B),S)](x,w,scratch,m,n,k,B,S,num_warps=2,num_stages=3)
+    _stable_tile_reduce[(triton.cdiv(m*n,32),)](scratch,y,m,S,n,num_warps=1)
+    return y

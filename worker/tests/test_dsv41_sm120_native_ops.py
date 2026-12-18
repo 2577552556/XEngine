@@ -15,6 +15,10 @@ _ZERO_VLLM_FILES = (
     Path(__file__).resolve().parents[1]
     / "xengine_worker"
     / "kernels_sm120"
+    / "b12x_w4a8_compact.py",
+    Path(__file__).resolve().parents[1]
+    / "xengine_worker"
+    / "kernels_sm120"
     / "dsv41_native_ops.py",
     Path(__file__).resolve().parents[1]
     / "xengine_worker"
@@ -46,6 +50,47 @@ def test_dsv41_native_ops_has_zero_vllm_imports() -> None:
         "why: vLLM internal APIs drift across versions and break SM120 workers | "
         f"Fix: remove {offenders}"
     )
+
+
+def test_sm120_no_hardcoded_shape_tactic_tables() -> None:
+    """Ratchet guard: SM120 kernels must derive staging from structural occupancy/tiles, not shape tables."""
+    forbidden_names = {"_MEASURED_TACTICS", "_b12x_gemm_mxfp8_runner"}
+    offenders: list[str] = []
+    for path in _ZERO_VLLM_FILES[:2]:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id in forbidden_names:
+                offenders.append(f"{path.name}:L{node.lineno}:{node.id}")
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name in forbidden_names:
+                        offenders.append(f"{path.name}:L{node.lineno}:{alias.name}")
+    assert not offenders, (
+        "[SM120-NO-SHAPE-TABLE] SM120 operators must not hardcode per-shape GEMM/MoE tactic tables | "
+        "why: hardcoded frequent-shape tables overfit one model size and call unstable private runners | "
+        f"Fix: derive kernel staging from structural SM occupancy / tile count and remove {offenders}"
+    )
+
+
+def test_select_compact_w4a8_stages_regimes_and_bounds() -> None:
+    from xengine_worker.kernels_sm120.b12x_w4a8_compact import select_compact_w4a8_stages
+
+    # n=320 -> n_tiles=3 (<4 => phase2_stages=2); proj_ctas = max_tokens * 6 * 2 * 3 = 36 * max_tokens
+    assert select_compact_w4a8_stages(max_tokens=1, num_topk=6, n=320, sm_count=156) == (8, 2)
+    assert select_compact_w4a8_stages(max_tokens=4, num_topk=6, n=320, sm_count=156) == (8, 2)
+    assert select_compact_w4a8_stages(max_tokens=8, num_topk=6, n=320, sm_count=156) == (4, 2)
+    # n=512 -> n_tiles=4 (>=4 => phase2_stages=4); proj_ctas = max_tokens * 6 * 2 * 4 = 48 * max_tokens
+    assert select_compact_w4a8_stages(max_tokens=2, num_topk=6, n=512, sm_count=156) == (8, 4)
+    assert select_compact_w4a8_stages(max_tokens=4, num_topk=6, n=512, sm_count=156) == (4, 4)
+
+    for bad in (
+        dict(max_tokens=0, num_topk=6, n=320, sm_count=156),
+        dict(max_tokens=1, num_topk=0, n=320, sm_count=156),
+        dict(max_tokens=1, num_topk=6, n=96, sm_count=156),
+        dict(max_tokens=1, num_topk=6, n=320, sm_count=0),
+    ):
+        with pytest.raises(ValueError, match="Invalid compact W4A8 geometry"):
+            select_compact_w4a8_stages(**bad)
 
 
 def test_mxfp4_effective_intermediate_padding() -> None:
@@ -360,8 +405,36 @@ def test_sm120_native_ops_gpu_numerical_equivalence() -> None:
         moe_w = prepare_b12x_mxfp4_moe_weights(
             w13, s13, w2, s2, num_experts=16, hidden_size=5120, inter_per_rank=288, top_k=6
         )
+        from xengine_worker.kernels_sm120.b12x_w4a8_compact import (
+            AdaptiveW4A8MaterializedPhase2Kernel,
+            install_b12x_w4a8_compact_kernels,
+        )
+        from xengine_worker.kernels_sm120.dsv41_native_ops import stable_mm
+        import b12x.moe._shared.kernels.w4a8_phase2 as phase2_mod
+
+        assert install_b12x_w4a8_compact_kernels() is True
+        assert phase2_mod.W4A8MaterializedPhase2Kernel is AdaptiveW4A8MaterializedPhase2Kernel
+        k_p2 = AdaptiveW4A8MaterializedPhase2Kernel(
+            source_tile_m=1,
+            deterministic_output=True,
+            direct_routes=True,
+            n64_repacked=True,
+            n64_tail=True,
+            stages=2,
+        )
+        assert k_p2.stages == 2 and k_p2.shared_bytes == 18432
+
+        # Batch-invariance check for `stable_mm`: row 0 must match bit-for-bit across M=1 and M=8.
+        x_mm = torch.randn((8, 5120), dtype=torch.bfloat16, device=device)
+        w_mm = torch.randn((384, 5120), dtype=torch.bfloat16, device=device)
+        out_m1 = torch.empty((1, 384), dtype=torch.bfloat16, device=device)
+        out_m8 = torch.empty((8, 384), dtype=torch.bfloat16, device=device)
+        stable_mm(x_mm[:1], w_mm, out_m1, 16)
+        stable_mm(x_mm, w_mm, out_m8, 16)
+        assert torch.equal(out_m1[0].view(torch.uint16), out_m8[0].view(torch.uint16))
+
         moe_exec = B12xMxfp4MoeExecutor(
-            moe_w, max_tokens=32, warmup_token_counts=(8, 32), device=device
+            moe_w, max_tokens=32, warmup_token_counts=(1, 4, 8, 32), device=device
         )
         xm = torch.randn((8, 5120), dtype=torch.bfloat16, device=device) * 0.2
         ti = torch.randint(0, 16, (8, 6), dtype=torch.int32, device=device)
@@ -369,6 +442,9 @@ def test_sm120_native_ops_gpu_numerical_equivalence() -> None:
         mo = torch.empty_like(xm)
         moe_exec.run(xm, moe_w, tw, ti, mo)
         assert torch.isfinite(mo).all() and mo.abs().sum().item() > 0.0
+        mo_single = torch.empty((1, 5120), dtype=torch.bfloat16, device=device)
+        moe_exec.run(xm[:1], moe_w, tw[:1], ti[:1], mo_single)
+        assert torch.equal(mo_single[0].view(torch.uint16), mo[0].view(torch.uint16))
 
         # 10. Node-Scoped EP `ep_remap_topk_sm120` Triton kernel single-owner & replica-split check
         from xengine_worker.ep_placement import (

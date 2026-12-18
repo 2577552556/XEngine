@@ -49,6 +49,8 @@ from xengine_worker.kernels_sm120.dsv41_native_ops import (
     B12xMxfp4MoeWeights,
     Mxfp8LinearWeight,
     Sm120WorkspaceArena,
+    all_causal_slots_sm120,
+    stable_mm,
     apply_rope_inplace_sm120,
     dsv41_router_topk_sm120,
     engram_gated_residual_sm120,
@@ -126,7 +128,7 @@ class _Sm120CompressorWeights:
     norm_weight: torch.Tensor
     wkv_weight: torch.Tensor
     wgate_weight: torch.Tensor | None
-    wkv_gate_f32: torch.Tensor | None
+    wkv_gate_bf16: torch.Tensor | None
 
 
 @dataclass
@@ -286,8 +288,12 @@ class DeepSeekV41Sm120StepRunner:
         self.vocab_size = int(tcfg["vocab_size"])
         self.vocab_per_rank = self.vocab_size // self.world_size
         self.hidden_size = int(tcfg["hidden_size"])
+        torch.backends.cuda.preferred_blas_library("cublaslt")
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (False, False)
         self.moe_inter_size = int(tcfg["moe_intermediate_size"])
         self.inter_per_rank = self.moe_inter_size // self.world_size
+        # SM120 b12x MXFP8 requires full BK128 tiles for the shared down projection.
+        self.shared_pad_k = (-self.inter_per_rank) % 128
         self.num_layers = int(tcfg["num_hidden_layers"])
         self.num_heads = int(tcfg["num_attention_heads"])
         self.local_heads = self.num_heads // self.world_size
@@ -591,6 +597,11 @@ class DeepSeekV41Sm120StepRunner:
 
         # Warm up all kernels & capture pure torch.cuda.CUDAGraph decode / verify / draft buckets
         self.decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.all_keys_bound = min(
+            self.index_topk, self.candidate_topk_blocks * self.candidate_block_size,
+            self.decode_graph_max_seq_len,
+        )
+        self.all_keys_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.long_decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.long_verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
@@ -1077,7 +1088,9 @@ class DeepSeekV41Sm120StepRunner:
                 if cr > 1:
                     cwkv_cpu = loaded_cpu.pop(f"{prefix}.attn.compressor.wkv.weight")
                     cwgate_cpu = loaded_cpu.pop(f"{prefix}.attn.compressor.wgate.weight")
-                    cwkv_gate = torch.cat([cwkv_cpu.float(), cwgate_cpu.float()], dim=0).to(self.device).contiguous()
+                    if cwkv_cpu.dtype != torch.bfloat16 or cwgate_cpu.dtype != torch.bfloat16:
+                        raise ValueError("Expected BF16 compressor weights")
+                    cwkv_gate = torch.cat([cwkv_cpu, cwgate_cpu], dim=0).to(self.device).contiguous()
                     cwkv = cwkv_gate[: self.head_dim]
                     cwgate = cwkv_gate[self.head_dim :]
                 else:
@@ -1090,7 +1103,7 @@ class DeepSeekV41Sm120StepRunner:
                     norm_weight=cn,
                     wkv_weight=cwkv,
                     wgate_weight=cwgate,
-                    wkv_gate_f32=cwkv_gate,
+                    wkv_gate_bf16=cwkv_gate,
                 )
 
             idx_w: _Sm120IndexerWeights | None = None
@@ -1240,6 +1253,7 @@ class DeepSeekV41Sm120StepRunner:
                         loaded_cpu.pop(f"{prefix}.ffn.shared_experts.w2.weight"),
                         loaded_cpu.pop(f"{prefix}.ffn.shared_experts.w2.scale"),
                         device=self.device,
+                        pad_k=self.shared_pad_k,
                     ),
                     moe_weights=moe_w,
                     top_k=self.num_experts_per_tok,
@@ -1518,9 +1532,12 @@ class DeepSeekV41Sm120StepRunner:
         self.o_lora_buf = torch.empty((max_rows, self.o_local_groups * self.o_lora_rank), dtype=torch.bfloat16, device=self.device)
         self.sub_local_buf = torch.empty((max_rows, self.hidden_size), dtype=torch.bfloat16, device=self.device)
         self.sub_red_buf = torch.empty((max_rows, self.hidden_size), dtype=torch.bfloat16, device=self.device)
+        self.shared_expert_stream = torch.cuda.Stream(device=self.device)
         self.shared_out_buf = torch.empty((max_rows, self.hidden_size), dtype=torch.bfloat16, device=self.device)
         self.shared_w13_buf = torch.empty((max_rows, 2 * self.inter_per_rank), dtype=torch.bfloat16, device=self.device)
-        self.shared_inter_buf = torch.empty((max_rows, self.inter_per_rank), dtype=torch.bfloat16, device=self.device)
+        self.shared_inter_buf = torch.empty(
+            (max_rows, self.inter_per_rank + self.shared_pad_k), dtype=torch.bfloat16, device=self.device
+        )
         self.router_logits_buf = torch.empty((max_rows, self.n_routed_experts), dtype=torch.bfloat16, device=self.device)
         self.moe_routed_buf = torch.empty((max_rows, self.hidden_size), dtype=torch.bfloat16, device=self.device)
         self.topk_weights_buf = torch.empty((max_rows, self.num_experts_per_tok), dtype=torch.float32, device=self.device)
@@ -1735,7 +1752,7 @@ class DeepSeekV41Sm120StepRunner:
         if comp is not None:
             if cr == 1:
                 lat_buf = self.kv_buf[:rows]
-                torch.matmul(x_norm, comp.wkv_weight.t(), out=lat_buf)
+                stable_mm(x_norm, comp.wkv_weight, lat_buf, 8)
                 rmsnorm_bf16_sm120(lat_buf, comp.norm_weight, eps=self.norm_eps, out=lat_buf)
                 latent = lat_buf
                 group_pos_i32 = pos_i32
@@ -1745,10 +1762,9 @@ class DeepSeekV41Sm120StepRunner:
                     0,
                 )
             else:
-                assert comp.wkv_gate_f32 is not None
-                x_f32 = x_norm.float()
+                assert comp.wkv_gate_bf16 is not None
                 kv_gate = self.comp_kv_gate_buf[:rows]
-                torch.matmul(x_f32, comp.wkv_gate_f32.t(), out=kv_gate)
+                stable_mm(x_norm, comp.wkv_gate_bf16, kv_gate, 4)
                 c_kv = kv_gate[:, : self.head_dim]
                 c_sc = kv_gate[:, self.head_dim :]
                 c_slots = self.row_comp_slots_gpu[:rows]
@@ -1845,6 +1861,15 @@ class DeepSeekV41Sm120StepRunner:
         if max_c <= 0:
             self.shared_full_topk_buf[:rows, 128:].fill_(-1)
             return None if idx.is_candidate_source else candidates_mask
+
+        # Preserve the indexer K write above for subsequent long-context steps.
+        if not self.dspark_enabled and max_seq_len_bound <= self.all_keys_bound and candidates_mask is None:
+            all_causal_slots_sm120(
+                self.mla_bt_gpu, self.row_seq_ids_gpu[:rows], pos_i32,
+                self.shared_full_topk_buf[:rows], compress_ratio=cr,
+                lat_pp=lat_pp, mla_arena_base=self.mla_arena_base[kv_src],
+            )
+            return None
 
         q_idx_flat = self.idx_q_buf[:rows].view(rows, -1)
         mxfp8_linear_from_quant(qr_fp8, qr_sf, idx.wq_b, out=q_idx_flat)
@@ -2127,13 +2152,17 @@ class DeepSeekV41Sm120StepRunner:
             )
             mhc_pre_rmsnorm_sm120(h_mid, attn_pre, lw.ffn_norm_weight, out=x_norm, norm_eps=self.norm_eps)
 
-            # Shared expert (fused [w1; w3] MXFP8 + fused clamped SwiGLU Triton kernel)
-            sh_w13 = self.shared_w13_buf[:rows]
-            mxfp8_linear(x_norm, lw.shared_w13, out=sh_w13)
-            sh_inter = self.shared_inter_buf[:rows]
-            swiglu_limit_from_fused_w13_sm120(sh_w13, out=sh_inter, swiglu_limit=self.swiglu_limit)
-            shared_out = self.shared_out_buf[:rows]
-            mxfp8_linear(sh_inter, lw.shared_w2, out=shared_out)
+            overlap = uniform_width == 1 and self.ep_plan is None and not self.dspark_enabled
+            if overlap:
+                main_stream = torch.cuda.current_stream(self.device)
+                self.shared_expert_stream.wait_stream(main_stream)
+            with torch.cuda.stream(self.shared_expert_stream if overlap else None):
+                sh_w13 = self.shared_w13_buf[:rows]
+                mxfp8_linear(x_norm, lw.shared_w13, out=sh_w13)
+                sh_inter = self.shared_inter_buf[:rows]
+                swiglu_limit_from_fused_w13_sm120(sh_w13, out=sh_inter, swiglu_limit=self.swiglu_limit)
+                shared_out = self.shared_out_buf[:rows]
+                mxfp8_linear(sh_inter, lw.shared_w2, out=shared_out)
 
             # Routed experts (fused Triton sqrtsoftplus router + `b12x` MXFP4)
             tw, ti = dsv41_router_topk_sm120(
@@ -2165,9 +2194,21 @@ class DeepSeekV41Sm120StepRunner:
                 )
                 self.moe_executor.run(x_norm, lw.moe_weights, ep_tw, ep_ti, routed_out)
             else:
-                self.moe_executor.run(x_norm, lw.moe_weights, tw, ti, routed_out)
+                if uniform_width == 1 and not self.dspark_enabled:
+                    lo = 0
+                    for width in (8, 4, 2, 1):
+                        while rows - lo >= width:
+                            hi = lo + width
+                            self.moe_executor.run(
+                                x_norm[lo:hi], lw.moe_weights, tw[lo:hi], ti[lo:hi], routed_out[lo:hi]
+                            )
+                            lo = hi
+                else:
+                    self.moe_executor.run(x_norm, lw.moe_weights, tw, ti, routed_out)
 
             moe_local = self.sub_local_buf[:rows]
+            if overlap:
+                main_stream.wait_stream(self.shared_expert_stream)
             torch.add(shared_out, routed_out, out=moe_local)
             moe_red = self.sub_red_buf[:rows]
             self._all_reduce_bf16(moe_local, moe_red)
@@ -2314,8 +2355,11 @@ class DeepSeekV41Sm120StepRunner:
                 )
             self._sample_rows_into_argmax(hidden, None, b, all_ranks=True, return_local_logits=False)
 
+        capture_all_keys = not self.dspark_enabled and 0 < self.all_keys_bound < self.decode_graph_max_seq_len
         with torch.cuda.stream(capture_stream):
             for b in self.decode_buckets:
+                if capture_all_keys:
+                    _run_bucket(b, self.all_keys_bound)
                 _run_bucket(b, self.decode_graph_max_seq_len)
             if self.long_decode_graph_max_seq_len > self.decode_graph_max_seq_len:
                 _run_bucket(max_b, self.long_decode_graph_max_seq_len)
@@ -2329,6 +2373,13 @@ class DeepSeekV41Sm120StepRunner:
             capture_stream.synchronize()
             dist.barrier(group=self.exchange_group)
             self.decode_graphs[b] = g
+            if capture_all_keys:
+                all_keys = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(all_keys, pool=graph_pool, stream=capture_stream):
+                    _run_bucket(b, self.all_keys_bound)
+                capture_stream.synchronize()
+                dist.barrier(group=self.exchange_group)
+                self.all_keys_graphs[b] = all_keys
         if self.long_decode_graph_max_seq_len > self.decode_graph_max_seq_len:
             for b in reversed(self.decode_buckets):
                 g_long = torch.cuda.CUDAGraph()
@@ -2577,7 +2628,10 @@ class DeepSeekV41Sm120StepRunner:
         decode_graph_obj: torch.cuda.CUDAGraph | None = None
         if is_decode and self.decode_graphs and num_seqs <= self.max_graph_bucket:
             cand = select_decode_bucket(num_seqs, max(self.decode_graphs))
-            if max_s_len <= self.decode_graph_max_seq_len and cand in self.decode_graphs:
+            if max_s_len <= self.all_keys_bound and cand in self.all_keys_graphs:
+                decode_bucket = cand
+                decode_graph_obj = self.all_keys_graphs[cand]
+            elif max_s_len <= self.decode_graph_max_seq_len and cand in self.decode_graphs:
                 decode_bucket = cand
                 decode_graph_obj = self.decode_graphs[cand]
             elif (
@@ -3176,6 +3230,7 @@ class DeepSeekV41Sm120StepRunner:
         """Drop and recapture SM120 CUDA Graphs in place without reloading model weights."""
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.exchange_group)
+        self.all_keys_graphs.clear()
         self.decode_graphs.clear()
         self.long_decode_graphs.clear()
         self.verify_graphs.clear()
@@ -3208,6 +3263,7 @@ class DeepSeekV41Sm120StepRunner:
         self.exec_auditor.flush_json()
         if abort:
             self.signal_abort()
+        self.all_keys_graphs.clear()
         self.decode_graphs.clear()
         self.long_decode_graphs.clear()
         self.verify_graphs.clear()
