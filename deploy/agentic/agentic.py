@@ -1,0 +1,150 @@
+"""Run the loopback engine and the authenticated Nebula gateway as one container."""
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from urllib.request import ProxyHandler, Request, build_opener
+
+
+def settings():
+    token = os.environ.get("NEBULA_TOKEN", "")
+    if not re.fullmatch(r"[a-fA-F0-9]{32,128}", token):
+        raise SystemExit("Set NEBULA_TOKEN to 32-128 hex characters, e.g. openssl rand -hex 32")
+    model = os.environ.get("MODEL_UID", "xengine")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", model):
+        raise SystemExit("MODEL_UID must be a lowercase model ID (1-63 letters, digits or hyphens)")
+    return token, model
+
+
+def ready(token, model):
+    client = build_opener(ProxyHandler({}))
+    try:
+        with client.open("http://127.0.0.1:8000/ready", timeout=2):
+            pass
+        request = Request(
+            "http://127.0.0.1:8081/v1/models", headers={"Authorization": "Bearer " + token}
+        )
+        with client.open(request, timeout=2) as response:
+            return any(m["id"] == model for m in json.load(response)["data"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def commands(token, model):
+    world = os.environ.get("WORLD_SIZE")
+    if not world:
+        devices = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"], text=True
+        )
+        world = str(len(devices.strip().splitlines()))
+    if not world.isdecimal() or int(world) < 1:
+        raise SystemExit("Expose at least one GPU or set WORLD_SIZE")
+    engine_env = {k: v for k, v in os.environ.items() if not k.startswith("NEBULA_")}
+    gateway_env = dict(
+        engine_env,
+        NEBULA_AUTH_TOKENS=token + ":viewer",
+        NEBULA_SESSION_ID_HEADERS="x-agent-session-id",
+        NEBULA_TOOL_PAUSE_TTL_MS=os.environ.get("NEBULA_TOOL_PAUSE_TTL_MS", "60000"),
+        NEBULA_REQUEST_TIMEOUT_SECS="600",
+    )
+    engine = [
+        "xe-server",
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000",
+        "--model-dir",
+        "/weights",
+        "--served-model-name",
+        model,
+        "--world-size",
+        world,
+    ]
+    profile = os.environ.get("PROFILE", "default")
+    if profile == "deepseek-v41-5090":
+        if world != "8" or os.environ.get("MAX_MODEL_LEN", "16384") != "16384":
+            raise SystemExit("deepseek-v41-5090 requires 8 GPUs and MAX_MODEL_LEN=16384")
+        engine_env["XENGINE_DSV41_HOST_EXPERT_LAYERS"] = "12"
+        engine_env["XENGINE_DSV41_HOST_EMBEDDING"] = "1"
+        engine.extend(
+            [
+                "--max-model-len",
+                "16384",
+                "--ep-placement-scope",
+                "node",
+                "--max-seqs",
+                "1",
+                "--num-kv-pages",
+                "160",
+                "--max-prefill-chunk",
+                "2048",
+                "--speculative-method",
+                "none",
+                "--no-enable-prefix-caching",
+            ]
+        )
+    elif profile == "default":
+        engine.extend(
+            ["--max-model-len", os.environ.get("MAX_MODEL_LEN", "32768"), "--enable-prefix-caching"]
+        )
+    else:
+        raise SystemExit("PROFILE must be default or deepseek-v41-5090")
+    gateway = [
+        "nebula",
+        "up",
+        "--gateway-port",
+        "8081",
+        "--xengine-url",
+        "http://127.0.0.1:8000",
+        "--xengine-model",
+        model,
+    ]
+    return [(engine, engine_env), (gateway, gateway_env)]
+
+
+def serve(token, model):
+    stopping = False
+
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    children = []
+    try:
+        for command, env in commands(token, model):
+            if stopping:
+                return 0
+            children.append(subprocess.Popen(command, env=env, start_new_session=True))
+        while not stopping:
+            for child in children:
+                if child.poll() is not None:
+                    print(f"{child.args[0]} exited with status {child.returncode}", file=sys.stderr)
+                    return 1
+            time.sleep(0.25)
+        return 0
+    finally:
+        for child in reversed(children):
+            if child.poll() is None:
+                child.send_signal(signal.SIGINT)
+        deadline = time.monotonic() + 35
+        for child in reversed(children):
+            try:
+                child.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["health"]:
+        sys.exit(0 if ready(*settings()) else 1)
+    if sys.argv[1:] != ["serve"]:
+        raise SystemExit("Use serve or health. Configuration uses environment variables.")
+    sys.exit(serve(*settings()))
