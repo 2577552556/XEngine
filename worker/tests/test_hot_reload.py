@@ -113,6 +113,36 @@ class HotReloadManagerTests(unittest.TestCase):
             self.assertEqual(module.tile(), 256)
             self.assertEqual(runner.recapture_calls, 0)
 
+    def test_rejected_batch_preserves_active_patch_and_graphs(self) -> None:
+        name = "xengine_worker._test_active"
+        module = self._register_module(name, "def tile(): return 256\n")
+        runner = _FakeRunner()
+        manager = HotReloadManager()
+
+        def apply(*names: str) -> dict:
+            return manager.handle_command(
+                {
+                    "action": "apply",
+                    "modules": [
+                        {"module_name": n, "new_source": "def tile(): return 257\n"}
+                        for n in names
+                    ],
+                },
+                runner=runner,
+            )
+
+        self.assertTrue(apply(name)["ok"])
+        active = module.tile
+        rejected = apply(name, "xengine_worker.kernels_sm120.primitives.tile")
+        self.assertFalse(rejected["ok"])
+        self.assertTrue(rejected["cold_reload_required"])
+        self.assertIs(module.tile, active)
+        self.assertEqual(module.tile(), 257)
+        self.assertEqual(runner.recapture_calls, 1)
+        self.assertTrue(manager.handle_command({"action": "rollback"}, runner=runner)["ok"])
+        self.assertEqual(module.tile(), 256)
+        self.assertEqual(runner.recapture_calls, 2)
+
     def test_apply_counters_alias_rebind_disable_and_rollback(self) -> None:
         mod_a_name = "xengine_worker._test_hr_ops"
         mod_b_name = "xengine_worker._test_hr_caller"
