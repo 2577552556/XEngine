@@ -690,6 +690,23 @@ class HotReloadManager:
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
 
+        try:
+            for entry in modules_payload:
+                if not isinstance(entry, dict) or not isinstance(entry.get("new_source"), str):
+                    raise ValueError("each module entry requires a source string")
+                validate_module_name(str(entry.get("module_name", "")))
+        except (ColdReloadRequiredError, ValueError) as exc:
+            return {
+                "ok": False,
+                "action": "apply",
+                "dirty": self._dirty,
+                "cold_reload_required": isinstance(exc, ColdReloadRequiredError),
+                "rebound_symbols": [],
+                "graph_stages": [],
+                "error": str(exc),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
         # Roll back any prior un-committed hot patch cleanly before applying a new candidate.
         if self._active is not None:
             prior = self._active
@@ -711,8 +728,6 @@ class HotReloadManager:
 
         try:
             for entry in modules_payload:
-                if not isinstance(entry, dict):
-                    raise ValueError("each module entry must be a JSON object")
                 self._rebind_module(
                     entry,
                     wrap_counters=wrap_counters,
