@@ -88,12 +88,39 @@ def commands(token, model):
                 "--no-enable-prefix-caching",
             ]
         )
+    elif profile == "deepseek-v41-5090-warm":
+        if world != "8" or os.environ.get("MAX_MODEL_LEN", "65536") != "65536":
+            raise SystemExit("deepseek-v41-5090-warm requires 8 GPUs and MAX_MODEL_LEN=65536")
+        engine_env.update(
+            XENGINE_DSV41_HOST_EXPERT_LAYERS="13",
+            XENGINE_DSV41_HOST_EMBEDDING="1",
+            XENGINE_DSV41_SM120_GRAPH_MAX_LEN="65536",
+            XENGINE_DSV41_STAGE_MIN_ROWS="512",
+            XENGINE_DSV41_TAIL_GRAPHS="8",
+            XENGINE_SWA_KV_PAGES="48",
+            XENGINE_DISABLE_VISION="1",
+            PYTORCH_ALLOC_CONF="expandable_segments:True",
+            OMP_NUM_THREADS="2",
+        )
+        engine.extend([
+            "--max-model-len", "65536",
+            "--max-seqs", "8",
+            "--max-step-tokens", "2048",
+            "--max-prefill-chunk", "2048",
+            "--max-mixed-step-tokens", "0",
+            "--num-kv-pages", "540",
+            "--ep-placement-scope", "node",
+            "--enable-prefix-caching",
+            "--speculative-method", "dspark",
+            "--num-speculative-tokens", "5",
+            "--max-spec-batch-size", "8",
+        ])
     elif profile == "default":
         engine.extend(
             ["--max-model-len", os.environ.get("MAX_MODEL_LEN", "32768"), "--enable-prefix-caching"]
         )
     else:
-        raise SystemExit("PROFILE must be default or deepseek-v41-5090")
+        raise SystemExit("PROFILE must be default, deepseek-v41-5090 or deepseek-v41-5090-warm")
     gateway = [
         "nebula",
         "up",
