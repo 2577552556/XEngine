@@ -3180,11 +3180,11 @@ class Qwen4StepRunner:
         self.idx_k_comp_caches.zero_()
 
     def _warmup_and_capture_decode_graphs(self, *, skip_prefill_warmup: bool = False) -> None:
-        # Warm up all Triton integer-specialization buckets (`1`, `2`, `5`, `16`, `32`, `128`, `2048`)
-        # across prefill varlen, FlashInfer GDN/CUTLASS MoE, HC GEMV, and parallel QSA prologue.
+        # Grouped FlashInfer GDN starts at 128 rows. Triton specializes its active
+        # row count on divisibility by 16, so shorter unaligned calls cannot warm it.
         self.page_table_gpu.fill_(self.dummy_page)
         warm_cap = min(self.max_step_tokens, self.max_pages_per_seq * 16)
-        warm_sizes = [w for w in (1, 2, 5, 16, 32, 128, 2048) if w <= warm_cap]
+        warm_sizes = [w for w in (1, 2, 5, 16, 32, 128, 129, 2048) if w <= warm_cap]
         if self.spec_method != "none":
             verify_w = self.num_spec_tokens + 1
             if verify_w <= self.max_step_tokens and verify_w not in warm_sizes:
