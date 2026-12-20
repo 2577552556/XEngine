@@ -1264,3 +1264,28 @@ def test_hotpath_ast_guard_catches_npu_stream_and_device_synchronize() -> None:
         allowed_stream_sync_counts=allowed_stream_only,
     )
     assert any("[XEngine-AST-05]" in h and "device_sync" in h for h in esc_cuda_hits), esc_cuda_hits
+
+
+def test_qwen4_grouped_gdn_warms_both_triton_row_specializations() -> None:
+    path = WORKER_PKG / "models" / "qwen4_sm120.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    warmup = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_warmup_and_capture_decode_graphs"
+    )
+    buckets = next(
+        ast.literal_eval(node.value.generators[0].iter)
+        for node in warmup.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "warm_sizes"
+        and isinstance(node.value, ast.ListComp)
+    )
+    for cap in (128, 129, 256, 2048):
+        expected = {rows % 16 == 0 for rows in range(128, cap + 1)}
+        actual = {rows % 16 == 0 for rows in buckets if 128 <= rows <= cap}
+        assert actual == expected, (
+            "[XEngine-GDN-01] Warm all reachable grouped GDN row classes | "
+            "Triton specializes active rows on 16-alignment after the 128-row dispatch threshold | "
+            "Fix: include the first aligned and unaligned grouped sizes in Qwen4 prefill warmup"
+        )
