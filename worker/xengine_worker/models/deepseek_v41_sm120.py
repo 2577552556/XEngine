@@ -2073,7 +2073,8 @@ class DeepSeekV41Sm120StepRunner:
         candidates_mask: torch.Tensor | None = None
         dspark_slot_idx = 0
         use_aux_overlap = (
-            self.runtime_config.enable_sm120_mhc_overlap
+            uniform_width == 1
+            and self.runtime_config.enable_sm120_mhc_overlap
             and not self.dspark_enabled
         )
         main_stream = torch.cuda.current_stream(self.device)
