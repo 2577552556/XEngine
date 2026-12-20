@@ -54,6 +54,7 @@ from evokernels.sm120.qwen35_ops import (
     sparse_moe_nvfp4_tp8_forward,
     sparse_moe_tp8_forward,
 )
+from evokernels.sm120.certified_lm_head import CertifiedArgmaxHead
 from evokernels.sm120.qwen4_ops import (
     gather_gdn_group_outputs,
     grouped_zero_centered_rmsnorm,
@@ -1231,6 +1232,8 @@ class Qwen4StepRunner:
             max_spec_batch_size=self.runtime_config.max_spec_batch_size,
             decode_buckets=DECODE_GRAPH_BUCKETS,
         )
+        if self.verify_buckets and 3 <= self.verify_buckets[-1] and 3 not in self.verify_buckets:
+            self.verify_buckets = tuple(sorted((*self.verify_buckets, 3)))
         self.num_cached_recurrent_slots: int = self.num_recurrent_checkpoints + (
             self.spec_scratch_seq_capacity * self.spec_slots_per_seq
         )
@@ -1781,6 +1784,15 @@ class Qwen4StepRunner:
             reader.get_slice(lm_key)[r * self.vocab_per_rank : (r + 1) * self.vocab_per_rank, :]
             .to(device=self.device, dtype=torch.bfloat16, non_blocking=True)
             .contiguous()
+        )
+        _cert_max_rows = min(64, max(32, self.max_seqs * (self.num_spec_tokens + 1)))
+        self._certified_head: CertifiedArgmaxHead | None = (
+            CertifiedArgmaxHead(self.lm_head_weight, max_rows=_cert_max_rows, kmax=128)
+            if self.world_size == 1
+            and self.lm_head_weight.device.type == "cuda"
+            and self.lm_head_weight.dtype == torch.bfloat16
+            and self.lm_head_weight.is_contiguous()
+            else None
         )
 
         lin_idx = 0
@@ -2777,6 +2789,7 @@ class Qwen4StepRunner:
         slot_np: np.ndarray | None = None,
         pos_np: np.ndarray | None = None,
         is_multimodal: bool = False,
+        use_certified: bool = True,
     ) -> None:
         eps = self.config.rms_norm_eps
         sm_scale = self.config.head_dim**-0.5
@@ -3151,16 +3164,25 @@ class Qwen4StepRunner:
                 torch.index_select(
                     mixed, 0, self.sample_rows_gpu[:num_sample_rows], out=sampled_hidden
                 )
-            logits = self.logits_local_buf[:num_sample_rows]
-            torch.matmul(sampled_hidden, self.lm_head_weight.t(), out=logits)
-            self.argmax_channel.gather_argmax(
-                logits,
-                local_top2_vals=self.local_max_vals_buf[:num_sample_rows],
-                local_top2_ids=self.local_max_ids_buf[:num_sample_rows],
-                out_tokens=self.out_tokens_gpu[:num_sample_rows],
-                out_logprob_bits=self.out_logprobs_gpu[:num_sample_rows],
-                vocab_per_rank=self.vocab_per_rank,
-            )
+            if (
+                use_certified
+                and self._certified_head is not None
+                and num_sample_rows <= self._certified_head.max_rows
+            ):
+                ids, vals = self._certified_head.forward_local_argmax(sampled_hidden)
+                self.out_tokens_gpu[:num_sample_rows, 0].copy_(ids)
+                self.out_logprobs_gpu[:num_sample_rows, 0].copy_(vals.float().view(torch.int32))
+            else:
+                logits = self.logits_local_buf[:num_sample_rows]
+                torch.matmul(sampled_hidden, self.lm_head_weight.t(), out=logits)
+                self.argmax_channel.gather_argmax(
+                    logits,
+                    local_top2_vals=self.local_max_vals_buf[:num_sample_rows],
+                    local_top2_ids=self.local_max_ids_buf[:num_sample_rows],
+                    out_tokens=self.out_tokens_gpu[:num_sample_rows],
+                    out_logprob_bits=self.out_logprobs_gpu[:num_sample_rows],
+                    vocab_per_rank=self.vocab_per_rank,
+                )
 
     def _reset_runtime_states(self) -> None:
         self.conv_states.zero_()
@@ -3730,7 +3752,7 @@ class Qwen4StepRunner:
                 and bool(np.all(pos_np[q_start_np[:-1]] > 0))
             )
             v_bucket = (
-                select_decode_bucket(num_seqs, self.verify_buckets[-1])
+                next((b for b in self.verify_buckets if num_seqs <= b), 0)
                 if (
                     header.is_dspark_verify != 0
                     and not self.runtime_config.sm120.enable_tree_gdn_wy
@@ -3738,6 +3760,7 @@ class Qwen4StepRunner:
                     and num_seqs <= self.verify_buckets[-1]
                     and num_sample == total_tokens
                     and (is_uniform_verify or is_ragged_verify)
+                    and (not is_sampling or self._certified_head is None)
                 )
                 else 0
             )
@@ -4057,6 +4080,7 @@ class Qwen4StepRunner:
                     slot_np=slot_np,
                     pos_np=pos_np,
                     is_multimodal=is_multimodal,
+                    use_certified=not is_sampling,
                 )
                 if is_sampling and num_sample > 0:
                     if is_spec_verify:

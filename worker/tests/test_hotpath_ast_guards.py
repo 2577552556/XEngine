@@ -1331,3 +1331,13 @@ def test_qwen4_mtp_wires_certified_argmax_head_for_tp1() -> None:
         assert any(c.endswith("._certified_head.forward_local_argmax") for c in calls), (
             f"[SM120-MTP] {name} must route TP1 greedy drafting through CertifiedArgmaxHead"
         )
+
+
+def test_qwen4_sm120_includes_verify_bucket_3_and_shares_certified_head() -> None:
+    """Qwen4 SM120 should capture verify bucket 3 and guard stochastic sampling on certified head."""
+    sm120_src = (WORKER_PKG / "models" / "qwen4_sm120.py").read_text(encoding="utf-8")
+    mtp_src = (WORKER_PKG / "models" / "qwen4_mtp.py").read_text(encoding="utf-8")
+    assert "3 not in self.verify_buckets" in sm120_src
+    assert "use_certified=not is_sampling" in sm120_src
+    assert "not is_sampling or self._certified_head is None" in sm120_src
+    assert 'getattr(runner, "_certified_head", None)' in mtp_src
