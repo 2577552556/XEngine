@@ -54,7 +54,7 @@ COPY scripts/prepare_sm120_overlay.sh /opt/xengine/scripts/prepare_sm120_overlay
 # Install xengine_worker into the container Python environment without pulling
 # conflicting torch/cuda wheels; runtime CUDA/PyTorch/Triton come from BASE_IMAGE.
 RUN cd /opt/xengine/worker/third_party && sha256sum -c evokernels.sha256 && \
-    python3 -m pip install --no-index --no-deps --force-reinstall evokernels-0.2.1-py3-none-any.whl && \
+    python3 -m pip install --no-index --no-deps --force-reinstall evokernels-0.2.2-py3-none-any.whl && \
     python3 -c "import evokernels.sm120"
 RUN python3 -m pip install --no-cache-dir --no-deps --no-build-isolation /opt/xengine/worker
 

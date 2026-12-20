@@ -1515,7 +1515,8 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
     int64_t stride_out_row,
     int num_cached_slots,
     float eps,
-    int gate_mode) {
+    int gate_mode,
+    int dummy_slot) {
     cg::cluster_group cluster = cg::this_cluster();
     const int64_t gi = static_cast<int64_t>(blockIdx.z);
     qkvzba += gi * 1544;
@@ -1626,7 +1627,7 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
     // All 8 CTAs in the cluster share `k_head` and read `conv_state[slot, Q/K]`; synchronize
     // across the cluster before the designated writer updates `conv_state` in-place (prevents WAR).
     cluster.sync();
-    if (write_qk_conv) {
+    if (write_qk_conv && slot != dummy_slot) {
         st_qk[0] = __float2bfloat16_rn(qk_s0);
         st_qk[1] = __float2bfloat16_rn(qk_s1);
         st_qk[2] = __float2bfloat16_rn(qk_s2);
@@ -1672,9 +1673,11 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
                 }
             }
         }
-        st_v[0] = __float2bfloat16_rn(v_s0);
-        st_v[1] = __float2bfloat16_rn(v_s1);
-        st_v[2] = __float2bfloat16_rn(v_s2);
+        if (slot != dummy_slot) {
+            st_v[0] = __float2bfloat16_rn(v_s0);
+            st_v[1] = __float2bfloat16_rn(v_s1);
+            st_v[2] = __float2bfloat16_rn(v_s2);
+        }
     }
     __syncthreads();
 
@@ -1771,7 +1774,7 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
 
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
-        store_state4_vk(state_base, v_base + r, lane, st[r]);
+        if (slot != dummy_slot) store_state4_vk(state_base, v_base + r, lane, st[r]);
     }
     __syncthreads();
 
@@ -3261,6 +3264,7 @@ void launch_gdn_verify_mtp_vk_grouped_cuda(
     int64_t stride_cached_ssm_slot,
     int64_t stride_cached_ssm_head,
     int64_t stride_out_row,
+    int dummy_slot,
     int n_groups,
     int num_cached_slots,
     int num_seqs,
@@ -3304,7 +3308,7 @@ void launch_gdn_verify_mtp_vk_grouped_cuda(
             stride_out_row,
             num_cached_slots,
             eps,
-            gate_mode);
+            gate_mode, dummy_slot);
     } else {
         gdn_verify_mtp_vk_cuda_kernel<float><<<grid, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
@@ -3336,7 +3340,7 @@ void launch_gdn_verify_mtp_vk_grouped_cuda(
             stride_out_row,
             num_cached_slots,
             eps,
-            gate_mode);
+            gate_mode, dummy_slot);
     }
     XENGINE_CUDA_CHECK(cudaGetLastError());
 }
@@ -3398,6 +3402,7 @@ void launch_gdn_verify_mtp_vk_cuda(
         stride_cached_ssm_slot,
         stride_cached_ssm_head,
         512,
+        -1,
         1,
         num_cached_slots,
         num_seqs,

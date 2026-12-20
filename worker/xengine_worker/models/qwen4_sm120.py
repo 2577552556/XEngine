@@ -2376,6 +2376,7 @@ class Qwen4StepRunner:
                 restore_slot_ids=restore_ids,
                 save_slot_ids=save_ids,
                 use_sigmoid_gate=sig_gate,
+                dummy_slot=self.dummy_slot,
             )
             if grouped_v is not None:
                 return grouped_v
@@ -2646,6 +2647,7 @@ class Qwen4StepRunner:
                     q_out=q_out,
                     gate_out=gate_out,
                     idx_q_out=idx_q,
+                    dummy_slot=self.dummy_slot,
                     k_cache=self.k_caches[lw.kv_layer_idx],
                     v_cache=self.v_caches[lw.kv_layer_idx],
                     idx_k_tail=self.idx_k_tails[lw.kv_layer_idx],
@@ -2995,6 +2997,7 @@ class Qwen4StepRunner:
                     q_out=q_out,
                     gate_out=gate_out,
                     idx_q_out=idx_q,
+                    dummy_slot=self.dummy_slot,
                     k_cache=self.k_caches[lw.kv_layer_idx],
                     v_cache=self.v_caches[lw.kv_layer_idx],
                     idx_k_tail=self.idx_k_tails[lw.kv_layer_idx],

@@ -1289,3 +1289,27 @@ def test_qwen4_grouped_gdn_warms_both_triton_row_specializations() -> None:
             "Triton specializes active rows on 16-alignment after the 128-row dispatch threshold | "
             "Fix: include the first aligned and unaligned grouped sizes in Qwen4 prefill warmup"
         )
+
+
+def test_qwen4_sm120_forwards_reserved_slot() -> None:
+    """All three state-writing paths must agree with the graph padding slot."""
+    source = WORKER_PKG / "models" / "qwen4_sm120.py"
+    writers = {
+        "qwen4_qsa_prologue_decode",
+        "qwen4_qsa_prologue_varlen",
+        "linear_attn_spec_verify_grouped",
+    }
+    seen = set()
+    for call in ast.walk(ast.parse(source.read_text())):
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+            continue
+        if call.func.id in writers:
+            seen.add(call.func.id)
+            assert any(
+                kw.arg == "dummy_slot" and ast.unparse(kw.value) == "self.dummy_slot"
+                for kw in call.keywords
+            ), (
+                f"[SM120-SLOT] {call.func.id} must receive the reserved slot | "
+                "padded rows can race on shared state | Fix: pass dummy_slot=self.dummy_slot"
+            )
+    assert seen == writers
