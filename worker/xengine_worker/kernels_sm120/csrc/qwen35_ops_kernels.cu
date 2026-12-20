@@ -162,6 +162,134 @@ __device__ __forceinline__ void merge_top2(Top2Acc& acc, const Top2Acc& other) {
     merge_candidate(acc, other.v2, other.i2);
 }
 
+struct alignas(16) Pack128Bf16Top2 {
+    union {
+        uint4 raw;
+        __nv_bfloat16 elems[8];
+    };
+};
+
+__device__ __forceinline__ Top2Acc warp_reduce_top2(Top2Acc acc) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        Top2Acc oth;
+        oth.v1 = __shfl_xor_sync(0xFFFFFFFFU, acc.v1, offset);
+        oth.i1 = __shfl_xor_sync(0xFFFFFFFFU, acc.i1, offset);
+        oth.v2 = __shfl_xor_sync(0xFFFFFFFFU, acc.v2, offset);
+        oth.i2 = __shfl_xor_sync(0xFFFFFFFFU, acc.i2, offset);
+        merge_top2(acc, oth);
+    }
+    return acc;
+}
+
+constexpr int kTop2MaxScratchRows = 256;
+constexpr int kTop2MaxSplits = 64;
+static Top2Acc* g_top2_scratch_per_dev[16] = {};
+
+static Top2Acc* get_top2_scratch_buf(cudaStream_t stream) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+        return nullptr;
+    }
+    Top2Acc* ptr = g_top2_scratch_per_dev[dev];
+    if (ptr != nullptr) {
+        return ptr;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    const size_t bytes =
+        static_cast<size_t>(kTop2MaxScratchRows) * kTop2MaxSplits * sizeof(Top2Acc);
+    if (cudaMalloc(&ptr, bytes) != cudaSuccess) {
+        return nullptr;
+    }
+    g_top2_scratch_per_dev[dev] = ptr;
+    return ptr;
+}
+
+// Two-stage Split-V 128-bit vectorized BF16 Top-2 reduction with strict `(val DESC, idx ASC)`
+// tie-breaking, saturating SMs at small batch sizes (decode / MTP draft / verify).
+__global__ void local_top2_bf16_split_vec_kernel(
+    const __nv_bfloat16* __restrict__ logits,
+    Top2Acc* __restrict__ partial_out,
+    int64_t stride_row,
+    int vocab_per_rank,
+    int splits) {
+    const int64_t row = static_cast<int64_t>(blockIdx.y);
+    const int split_id = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int n_u4 = vocab_per_rank >> 3;
+    const int chunk = (n_u4 + splits - 1) / splits;
+    const int u_start = split_id * chunk;
+    const int u_end = (u_start + chunk < n_u4) ? (u_start + chunk) : n_u4;
+    const uint4* row_u4 = reinterpret_cast<const uint4*>(logits + row * stride_row);
+
+    Top2Acc acc{-1.0e38f, -1, -1.0e38f, -1};
+    for (int u = u_start + tid; u < u_end; u += 256) {
+        Pack128Bf16Top2 p;
+        p.raw = __ldg(&row_u4[u]);
+        const int base = u << 3;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            merge_candidate(acc, __bfloat162float(p.elems[e]), base + e);
+        }
+    }
+
+    acc = warp_reduce_top2(acc);
+    __shared__ Top2Acc s_warp[8];
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) {
+        s_warp[wid] = acc;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        Top2Acc f = (lane < 8) ? s_warp[lane] : Top2Acc{-1.0e38f, -1, -1.0e38f, -1};
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            Top2Acc oth;
+            oth.v1 = __shfl_xor_sync(0xFFFFFFFFU, f.v1, offset);
+            oth.i1 = __shfl_xor_sync(0xFFFFFFFFU, f.i1, offset);
+            oth.v2 = __shfl_xor_sync(0xFFFFFFFFU, f.v2, offset);
+            oth.i2 = __shfl_xor_sync(0xFFFFFFFFU, f.i2, offset);
+            merge_top2(f, oth);
+        }
+        if (lane == 0) {
+            partial_out[row * splits + split_id] = f;
+        }
+    }
+}
+
+__global__ void local_top2_bf16_reduce_splits_kernel(
+    const Top2Acc* __restrict__ partial_in,
+    float* __restrict__ out_top2_vals,
+    int32_t* __restrict__ out_top2_ids,
+    int splits) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    Top2Acc acc = (tid < splits)
+        ? partial_in[row * splits + tid]
+        : Top2Acc{-1.0e38f, -1, -1.0e38f, -1};
+    acc = warp_reduce_top2(acc);
+    __shared__ Top2Acc s_warp[2];
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) {
+        s_warp[wid] = acc;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        Top2Acc f = s_warp[0];
+        merge_top2(f, s_warp[1]);
+        out_top2_vals[row * 2 + 0] = f.v1;
+        out_top2_vals[row * 2 + 1] = f.v2;
+        out_top2_ids[row * 2 + 0] = f.i1;
+        out_top2_ids[row * 2 + 1] = f.i2;
+    }
+}
+
 // Deterministic per-row BF16 Top-2 reduction with strict `(val DESC, idx ASC)` tie-breaking.
 __global__ void local_top2_bf16_kernel(
     const __nv_bfloat16* __restrict__ logits,
@@ -2609,6 +2737,32 @@ void launch_local_top2_bf16_cuda(
     int vocab_per_rank,
     std::uintptr_t stream_handle) {
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    const bool aligned8 = (vocab_per_rank & 7) == 0 && (stride_row & 7) == 0
+        && (reinterpret_cast<std::uintptr_t>(logits_bf16) & 15U) == 0U;
+    if (aligned8 && num_rows > 0 && num_rows <= kTop2MaxScratchRows && vocab_per_rank >= 8192) {
+        Top2Acc* scratch = get_top2_scratch_buf(stream);
+        if (scratch != nullptr) {
+            int splits = static_cast<int>(256 / num_rows);
+            if (splits > kTop2MaxSplits) splits = kTop2MaxSplits;
+            if (splits < 1) splits = 1;
+            const dim3 grid(
+                static_cast<unsigned int>(splits),
+                static_cast<unsigned int>(num_rows));
+            local_top2_bf16_split_vec_kernel<<<grid, 256, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(logits_bf16),
+                scratch,
+                stride_row,
+                vocab_per_rank,
+                splits);
+            local_top2_bf16_reduce_splits_kernel<<<static_cast<unsigned int>(num_rows), 64, 0, stream>>>(
+                scratch,
+                out_top2_vals,
+                out_top2_ids,
+                splits);
+            XENGINE_CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     local_top2_bf16_kernel<<<static_cast<unsigned int>(num_rows), 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(logits_bf16),
         out_top2_vals,
