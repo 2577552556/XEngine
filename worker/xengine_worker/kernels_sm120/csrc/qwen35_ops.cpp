@@ -413,6 +413,7 @@ void launch_gdn_verify_mtp_vk_grouped_cuda(
     int64_t stride_cached_ssm_slot,
     int64_t stride_cached_ssm_head,
     int64_t stride_out_row,
+    int dummy_slot,
     int n_groups,
     int num_cached_slots,
     int num_seqs,
@@ -1220,7 +1221,10 @@ void launch_gdn_verify_mtp_vk_grouped(
     int64_t num_seqs,
     double eps,
     std::uintptr_t stream_handle,
-    int64_t gate_mode = 0) {
+    int64_t gate_mode,
+    int64_t dummy_slot) {
+    TORCH_CHECK(dummy_slot == -1 || dummy_slot == conv_states.size(1) - 1,
+                "reserved slot must be the final slot");
     const int64_t n_groups = conv_states.size(0);
     check_gdn_grouped_common_tensors(
         qkvzba, conv_states, conv_weights, a_logs, dt_biases, ssm_states_vk,
@@ -1301,6 +1305,7 @@ void launch_gdn_verify_mtp_vk_grouped(
         stride_cached_ssm_slot,
         stride_cached_ssm_head,
         gated_out.stride(0),
+        static_cast<int>(dummy_slot),
         static_cast<int>(n_groups),
         num_cached_slots,
         static_cast<int>(num_seqs),

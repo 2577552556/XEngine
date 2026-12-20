@@ -69,6 +69,7 @@ def test_qsa_rope_no_destination_dependency(heads: int) -> None:
             pt.stride(0),
             caches[0].stride(0),
             1e-6,
+            DUMMY_SLOT=-1,
             PAGE_SIZE=16,
             N_Q_LOCAL=heads,
             N_KV_LOCAL=1,

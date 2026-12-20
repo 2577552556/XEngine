@@ -20,13 +20,13 @@ cargo build --release
 
 ### 2. Prepare the SM120 GPU Worker Environment (`8 × RTX 6000D` / `RTX 5090`)
 
-SM120 models import `evokernels.sm120` from the pinned 0.2.1 wheel. Both
+SM120 models import `evokernels.sm120` from the pinned 0.2.2 wheel. Both
 SM120 Dockerfiles install it offline. For a source checkout, run the following
 in the worker Python environment before starting the server.
 
 ```bash
 (cd worker/third_party && sha256sum -c evokernels.sha256 && \
-  python3 -m pip install --no-index --no-deps --force-reinstall evokernels-0.2.1-py3-none-any.whl)
+  python3 -m pip install --no-index --no-deps --force-reinstall evokernels-0.2.2-py3-none-any.whl)
 ```
 
 The checked-in SM120 sources remain available to Evolith and static checks.

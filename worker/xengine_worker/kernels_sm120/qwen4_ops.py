@@ -1364,6 +1364,7 @@ def _qwen4_qsa_qkv_and_idxq_prologue_kernel(
     stride_pt_slot,
     stride_kv_page,
     eps,
+    DUMMY_SLOT: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     N_Q_LOCAL: tl.constexpr = 2,
     N_KV_LOCAL: tl.constexpr = 1,
@@ -1421,43 +1422,45 @@ def _qwen4_qsa_qkv_and_idxq_prologue_kernel(
         tl.store(q_dst + d_half, (q_lo * cos_h - q_hi * sin_h).to(tl.bfloat16))
         tl.store(q_dst + 32 + d_half, (q_hi * cos_h + q_lo * sin_h).to(tl.bfloat16))
 
-    # K + partial RoPE + V write to paged cache (`[num_pages, 16, N_KV_LOCAL, 256]`)
-    page_idx = pos // PAGE_SIZE
-    page_off = pos % PAGE_SIZE
-    phys_page = tl.load(page_table_ptr + slot * stride_pt_slot + page_idx).to(tl.int64)
-    k_in_off = N_Q_LOCAL * 512
-    v_in_off = k_in_off + N_KV_LOCAL * 256
-    for kvh in tl.static_range(0, N_KV_LOCAL):
-        kv_dst_off = phys_page * stride_kv_page + page_off * (N_KV_LOCAL * 256) + kvh * 256
-        k_h = tl.load(base + k_in_off + kvh * 256 + d_full).to(tl.float32)
-        k_inv = tl.rsqrt(tl.sum(k_h * k_h, axis=0) * (1.0 / 256.0) + eps)
-        tl.store(
-            k_cache_ptr + kv_dst_off + d_full, (k_h * k_inv * kw).to(tl.bfloat16), mask=d_full >= 64
-        )
-        k_lo = (
-            (
-                tl.load(base + k_in_off + kvh * 256 + d_half).to(tl.float32)
-                * k_inv
-                * (1.0 + tl.load(k_norm_w_ptr + d_half).to(tl.float32))
+    # Graph padding shares a reserved slot. It must never compete for KV writes.
+    if slot != DUMMY_SLOT:
+        # K + partial RoPE + V write to paged cache (`[num_pages, 16, N_KV_LOCAL, 256]`)
+        page_idx = pos // PAGE_SIZE
+        page_off = pos % PAGE_SIZE
+        phys_page = tl.load(page_table_ptr + slot * stride_pt_slot + page_idx).to(tl.int64)
+        k_in_off = N_Q_LOCAL * 512
+        v_in_off = k_in_off + N_KV_LOCAL * 256
+        for kvh in tl.static_range(0, N_KV_LOCAL):
+            kv_dst_off = phys_page * stride_kv_page + page_off * (N_KV_LOCAL * 256) + kvh * 256
+            k_h = tl.load(base + k_in_off + kvh * 256 + d_full).to(tl.float32)
+            k_inv = tl.rsqrt(tl.sum(k_h * k_h, axis=0) * (1.0 / 256.0) + eps)
+            tl.store(
+                k_cache_ptr + kv_dst_off + d_full, (k_h * k_inv * kw).to(tl.bfloat16), mask=d_full >= 64
             )
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
-        k_hi = (
-            (
-                tl.load(base + k_in_off + kvh * 256 + 32 + d_half).to(tl.float32)
-                * k_inv
-                * (1.0 + tl.load(k_norm_w_ptr + 32 + d_half).to(tl.float32))
+            k_lo = (
+                (
+                    tl.load(base + k_in_off + kvh * 256 + d_half).to(tl.float32)
+                    * k_inv
+                    * (1.0 + tl.load(k_norm_w_ptr + d_half).to(tl.float32))
+                )
+                .to(tl.bfloat16)
+                .to(tl.float32)
             )
-            .to(tl.bfloat16)
-            .to(tl.float32)
-        )
-        tl.store(k_cache_ptr + kv_dst_off + d_half, (k_lo * cos_h - k_hi * sin_h).to(tl.bfloat16))
-        tl.store(
-            k_cache_ptr + kv_dst_off + 32 + d_half, (k_hi * cos_h + k_lo * sin_h).to(tl.bfloat16)
-        )
-        v_h = tl.load(base + v_in_off + kvh * 256 + d_full)
-        tl.store(v_cache_ptr + kv_dst_off + d_full, v_h)
+            k_hi = (
+                (
+                    tl.load(base + k_in_off + kvh * 256 + 32 + d_half).to(tl.float32)
+                    * k_inv
+                    * (1.0 + tl.load(k_norm_w_ptr + 32 + d_half).to(tl.float32))
+                )
+                .to(tl.bfloat16)
+                .to(tl.float32)
+            )
+            tl.store(k_cache_ptr + kv_dst_off + d_half, (k_lo * cos_h - k_hi * sin_h).to(tl.bfloat16))
+            tl.store(
+                k_cache_ptr + kv_dst_off + 32 + d_half, (k_hi * cos_h + k_lo * sin_h).to(tl.bfloat16)
+            )
+            v_h = tl.load(base + v_in_off + kvh * 256 + d_full)
+            tl.store(v_cache_ptr + kv_dst_off + d_full, v_h)
 
     # 4-head indexer Q: GemmaRMSNorm(128) + partial NeoX RoPE(64)
     idx_q_off = N_Q_LOCAL * 512 + N_KV_LOCAL * 512
@@ -1862,6 +1865,7 @@ def qwen4_qsa_prologue_decode(
     n_q_local: int = 2,
     n_kv_local: int = 1,
     rope_positions: torch.Tensor | None = None,
+    dummy_slot: int = -1,
 ) -> None:
     rows = qkv_idx.shape[0]
     if rows == 0:
@@ -1888,6 +1892,7 @@ def qwen4_qsa_prologue_decode(
         page_table.stride(0),
         k_cache.stride(0),
         eps,
+        DUMMY_SLOT=dummy_slot,
         PAGE_SIZE=16,
         N_Q_LOCAL=n_q_local,
         N_KV_LOCAL=n_kv_local,
@@ -1945,6 +1950,7 @@ def qwen4_qsa_prologue_varlen(
     max_q_len: int = 0,
     rope_positions: torch.Tensor | None = None,
     use_row_cos_sin: bool = False,
+    dummy_slot: int = -1,
 ) -> None:
     rows = qkv_idx.shape[0]
     if rows == 0 or num_seqs == 0:
@@ -1972,6 +1978,7 @@ def qwen4_qsa_prologue_varlen(
         page_table.stride(0),
         k_cache.stride(0),
         eps,
+        DUMMY_SLOT=dummy_slot,
         PAGE_SIZE=16,
         N_Q_LOCAL=n_q_local,
         N_KV_LOCAL=n_kv_local,

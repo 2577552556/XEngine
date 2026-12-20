@@ -63,7 +63,7 @@ def get_qwen35_cuda_ext():
     if _QWEN35_EXT is None:
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
         _QWEN35_EXT = load_inline(
-            name="xengine_qwen35_ops_sm120_v21_ext",
+            name="xengine_qwen35_ops_sm120_v22_ext",
             cpp_sources=[_MOE_ALIGN_CPP],
             cuda_sources=[_MOE_ALIGN_CUDA],
             functions=[
@@ -1880,6 +1880,7 @@ def linear_attn_spec_verify_grouped(
     restore_slot_ids: torch.Tensor | None = None,
     save_slot_ids: torch.Tensor | None = None,
     use_sigmoid_gate: bool = False,
+    dummy_slot: int = -1,
 ) -> torch.Tensor | None:
     """Single-launch multi-group (`grid.z = n_groups`) SM120 Cluster-8 GDN chain-MTP verify."""
     total_rows = int(qkvzba.shape[0])
@@ -1915,6 +1916,7 @@ def linear_attn_spec_verify_grouped(
         float(eps),
         stream_handle,
         1 if use_sigmoid_gate else 0,
+        dummy_slot,
     )
     return gated_out_buf[:total_rows]
 
