@@ -1313,3 +1313,21 @@ def test_qwen4_sm120_forwards_reserved_slot() -> None:
                 "padded rows can race on shared state | Fix: pass dummy_slot=self.dummy_slot"
             )
     assert seen == writers
+
+
+def test_qwen4_mtp_wires_certified_argmax_head_for_tp1() -> None:
+    """Single-GPU Qwen4 MTP drafting should use CertifiedArgmaxHead on both sample paths."""
+    source = (WORKER_PKG / "models" / "qwen4_mtp.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    methods = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name in {"_sample_into_step", "_sample_batch_into_step"}
+    }
+    assert set(methods) == {"_sample_into_step", "_sample_batch_into_step"}
+    for name, fn in methods.items():
+        calls = [ast.unparse(c.func) for c in ast.walk(fn) if isinstance(c, ast.Call)]
+        assert any(c.endswith("._certified_head.forward_local_argmax") for c in calls), (
+            f"[SM120-MTP] {name} must route TP1 greedy drafting through CertifiedArgmaxHead"
+        )

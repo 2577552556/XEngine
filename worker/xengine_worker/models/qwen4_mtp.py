@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from evokernels.sm120.certified_lm_head import CertifiedArgmaxHead
 from evokernels.sm120.qwen35_ops import (
     skinny_linear,
     zero_centered_rmsnorm,
@@ -177,6 +178,16 @@ class Qwen4MtpDrafter:
         self.batch_draft_tokens_gpu = torch.zeros((k, mb, 2), dtype=torch.int32, device=self.device)
         self.batch_draft_logprobs_gpu = torch.zeros(
             (k, mb, 2), dtype=torch.int32, device=self.device
+        )
+        # Single-GPU MTP drafting is always greedy argmax; INT8 screen + Cauchy-Schwarz
+        # BF16 rescore cuts lm_head HBM traffic ~2x with provably exact argmax.
+        self._certified_head: CertifiedArgmaxHead | None = (
+            CertifiedArgmaxHead(runner.lm_head_weight, max_rows=max(16, mb), kmax=128)
+            if runner.world_size == 1
+            and runner.lm_head_weight.device.type == "cuda"
+            and runner.lm_head_weight.dtype == torch.bfloat16
+            and runner.lm_head_weight.is_contiguous()
+            else None
         )
 
         self.mtp_graphs: dict[int, torch.cuda.CUDAGraph] = {}
@@ -490,6 +501,10 @@ class Qwen4MtpDrafter:
         return out_2048, hyper
 
     def _sample_into_step(self, hidden_1row: torch.Tensor, step_idx: int) -> None:
+        if self._certified_head is not None:
+            ids, _ = self._certified_head.forward_local_argmax(hidden_1row)
+            self.draft_out_tokens_gpu[step_idx, :1, 0].copy_(ids)
+            return
         runner = self.runner
         logits = runner.logits_local_buf[:1]
         torch.matmul(hidden_1row, runner.lm_head_weight.t(), out=logits)
@@ -505,6 +520,10 @@ class Qwen4MtpDrafter:
     def _sample_batch_into_step(
         self, hidden_rows: torch.Tensor, step_idx: int, count: int
     ) -> None:
+        if self._certified_head is not None and count <= self._certified_head.max_rows:
+            ids, _ = self._certified_head.forward_local_argmax(hidden_rows)
+            self.batch_draft_tokens_gpu[step_idx, :count, 0].copy_(ids)
+            return
         runner = self.runner
         logits = runner.logits_local_buf[:count]
         torch.matmul(hidden_rows, runner.lm_head_weight.t(), out=logits)
