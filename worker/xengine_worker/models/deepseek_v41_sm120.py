@@ -35,6 +35,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from xengine_worker import dsv41_pxb as pxb
 from xengine_worker.dsv41_tail import TailKey, prefill_tail_key, reserve_tail
 from xengine_worker.env_config import WorkerRuntimeConfig
 from xengine_worker.exec_audit import ExecutionPathAuditor
@@ -620,8 +621,36 @@ class DeepSeekV41Sm120StepRunner:
         self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.long_verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.verify_graph_main_x: dict[int, torch.Tensor | None] = {}
+        self.prefill_ar: HostMappedShmAllReduce | None = None
+        self.prefill_maps: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._capture_decode_graphs()
         self._register_static_audit_routes()
+        if self.runtime_config.dsv41_pxb_prefill:
+            if not (
+                self.world_size == pxb.OWNERS
+                and self.hidden_size == pxb.HIDDEN
+                and self.shm_ar.blocks == pxb.BASE_BLOCKS
+                and self.shm_ar.pxb_enabled
+                and self.runtime_config.shm_pxb_bfp_mode == 1
+                and self.max_step_tokens >= pxb.MIN_ROWS
+            ):
+                raise ValueError("PXB prefill requires TP8, H=5120, PXB BFP=1 and 8 base blocks")
+            # The pipeline needs independent ring counters for all 56 blocks.
+            self.prefill_ar = HostMappedShmAllReduce(
+                name=f"{allreduce_name}_prefill",
+                rank=self.rank,
+                world_size=self.world_size,
+                capacity_elements=min(self.max_step_tokens, pxb.MAX_ROWS) * pxb.HIDDEN,
+                blocks=pxb.PIPE_BLOCKS,
+                threads=self.shm_ar.threads,
+                exchange_group=self.exchange_group,
+                enable_pxb_p2p=True,
+                enable_pxb_bfp=1,
+            )
+            if not self.prefill_ar.pxb_enabled:
+                self.prefill_ar.close(abort=True)
+                self.prefill_ar = None
+                raise RuntimeError("PXB prefill ring unavailable")
         self.exec_auditor.set_stage("serving")
 
         dist.barrier(group=self.exchange_group)
@@ -1731,16 +1760,46 @@ class DeepSeekV41Sm120StepRunner:
             "lightning_indexer", "sm120_triton_replicated_32h", "sm120_triton_replicated_32h", phase="all"
         )
 
+    def _reduce_pxb_prefill(self, src: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        assert self.prefill_ar is not None
+        rows = src.shape[0]
+        if rows not in self.prefill_maps:
+            forward, inverse = pxb.owner_indices(rows)
+            if len(self.prefill_maps) >= 16:
+                del self.prefill_maps[next(iter(self.prefill_maps))]
+            self.prefill_maps[rows] = (
+                torch.as_tensor(forward, device=src.device),
+                torch.as_tensor(inverse, device=src.device),
+            )
+        forward_gpu, inverse_gpu = self.prefill_maps[rows]
+        packed = torch.index_select(src.view(-1, pxb.UNIT), 0, forward_gpu)
+        reduced = torch.empty_like(packed)
+        self.prefill_ar.all_reduce(packed, output=reduced)
+        torch.index_select(reduced, 0, inverse_gpu, out=out.view(-1, pxb.UNIT))
+        return out
+
     def _all_reduce_bf16(self, src: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         nbytes = int(src.numel()) * int(src.element_size())
         if src.numel() <= self.shm_max_ar_numel:
+            pipeline = (
+                self.prefill_ar is not None
+                and src.ndim == 2 and src.shape[1] == pxb.HIDDEN
+                and pxb.MIN_ROWS <= src.shape[0] <= min(self.max_step_tokens, pxb.MAX_ROWS)
+                and src.dtype == out.dtype == torch.bfloat16
+                and src.shape == out.shape and src.is_contiguous() and out.is_contiguous()
+                and not torch.cuda.is_current_stream_capturing()
+            )
             algo = "shm_pxb" if self.shm_ar.pxb_enabled else "shm_v5"
+            if pipeline:
+                algo = "shm_pxb_owner_prefill"
             self.exec_auditor.record_collective(
                 "all_reduce",
                 algo_configured=algo,
                 algo_executed=algo,
                 payload_bytes=nbytes,
             )
+            if pipeline:
+                return self._reduce_pxb_prefill(src, out)
             return self.shm_ar.all_reduce(src, output=out)
         self.exec_auditor.record_collective(
             "all_reduce",
@@ -3334,6 +3393,8 @@ class DeepSeekV41Sm120StepRunner:
     def signal_abort(self) -> None:
         self.argmax_channel.signal_abort()
         self.shm_ag.signal_abort()
+        if self.prefill_ar is not None:
+            self.prefill_ar.signal_abort()
         self.shm_ar.signal_abort()
 
     @torch.inference_mode()
@@ -3394,6 +3455,8 @@ class DeepSeekV41Sm120StepRunner:
             self.dram_kv_tier.close()
         self.argmax_channel.close(abort=abort)
         self.shm_ag.close(abort=abort)
+        if self.prefill_ar is not None:
+            self.prefill_ar.close(abort=abort)
         self.shm_ar.close(abort=abort)
         if not abort and dist.is_initialized():
             try:

@@ -280,6 +280,7 @@ class WorkerRuntimeConfig:
     disable_vision: bool = False
     dsv41_host_expert_layers: int = 0
     dsv41_stage_min_rows: int = 0
+    dsv41_pxb_prefill: bool = False
     dsv41_tail_graphs: int = 0
     dsv41_host_embedding: bool = False
     dsv41_sm120_graph_max_len: int = 32768
@@ -516,6 +517,9 @@ class WorkerRuntimeConfig:
         host_embedding = env.get("XENGINE_DSV41_HOST_EMBEDDING", "0").strip()
         if host_embedding not in ("0", "1"):
             raise ValueError("XENGINE_DSV41_HOST_EMBEDDING must be 0 or 1")
+        pxb_prefill = env_int("XENGINE_DSV41_PXB_PREFILL", 0, environ=env)
+        if pxb_prefill not in (0, 1):
+            raise ValueError("XENGINE_DSV41_PXB_PREFILL must be 0 or 1")
         tail_graphs = env_int("XENGINE_DSV41_TAIL_GRAPHS", 0, environ=env)
         if not 0 <= tail_graphs <= 8:
             raise ValueError("XENGINE_DSV41_TAIL_GRAPHS must be in 0..=8")
@@ -632,6 +636,7 @@ class WorkerRuntimeConfig:
             disable_vision=env_flag("XENGINE_DISABLE_VISION", default=False, environ=env),
             dsv41_host_expert_layers=host_layers,
             dsv41_stage_min_rows=stage_rows,
+            dsv41_pxb_prefill=bool(pxb_prefill),
             dsv41_tail_graphs=tail_graphs,
             dsv41_host_embedding=host_embedding == "1",
             dsv41_sm120_graph_max_len=int(graph_limit),
