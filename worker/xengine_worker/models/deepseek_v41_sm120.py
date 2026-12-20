@@ -2074,7 +2074,6 @@ class DeepSeekV41Sm120StepRunner:
         dspark_slot_idx = 0
         use_aux_overlap = (
             uniform_width == 1
-            and rows <= 64
             and self.runtime_config.enable_sm120_mhc_overlap
             and not self.dspark_enabled
         )
@@ -2290,17 +2289,7 @@ class DeepSeekV41Sm120StepRunner:
                     weights = self.staged_weights[lid]
                 self.moe_executor.run(x_norm, weights, ep_tw, ep_ti, routed_out)
             else:
-                if uniform_width == 1 and not self.dspark_enabled:
-                    lo = 0
-                    for width in (8, 4, 2, 1):
-                        while rows - lo >= width:
-                            hi = lo + width
-                            self.moe_executor.run(
-                                x_norm[lo:hi], lw.moe_weights, tw[lo:hi], ti[lo:hi], routed_out[lo:hi]
-                            )
-                            lo = hi
-                else:
-                    self.moe_executor.run(x_norm, lw.moe_weights, tw, ti, routed_out)
+                self.moe_executor.run(x_norm, lw.moe_weights, tw, ti, routed_out)
 
             moe_local = self.sub_local_buf[:rows]
             if use_aux_overlap:
