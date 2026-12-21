@@ -2046,6 +2046,44 @@ impl TokenConstraint for DummyConstraint {
 }
 
 #[test]
+fn decode_mask_scratch_resets_sparse_rows_and_preserves_unmasked_rows() {
+    struct Declined;
+    impl TokenConstraint for Declined {
+        fn fill_allowed_mask(&self, bits: &mut [u32]) -> bool {
+            bits.fill(u32::MAX);
+            false
+        }
+        fn advance(&mut self, _: u32) {}
+    }
+
+    let layout = xe_shm::ShmLayout::compute(xe_wire::ShmGeometry {
+        world_size: 1,
+        max_seqs: 2,
+        max_step_tokens: 2,
+        max_decoder_rows: 2,
+        max_pages_per_seq: 1,
+        page_block_tokens: 64,
+        spec_verify_width: 1,
+    })
+    .unwrap();
+    let name = format!("xe_decode_mask_{}", std::process::id());
+    let mut arena = xe_shm::SharedMemoryArena::create(&name, layout.total_bytes).unwrap();
+    arena.unlink_now().unwrap();
+    arena.initialize(&layout).unwrap();
+    let mut scratch = Vec::new();
+    for slot in [0, 1, 0] {
+        let mut plan = arena.plan_slot_mut(&layout, slot).unwrap();
+        plan.logit_mask_bits_mut().unwrap().fill(42);
+        assert!(!stage_decode_mask(&mut plan, 0, &Declined, &mut scratch).unwrap());
+        assert!(stage_decode_mask(&mut plan, 1, &DummyConstraint, &mut scratch).unwrap());
+        let bits = plan.logit_mask_bits_mut().unwrap();
+        assert!(bits[..LOGIT_MASK_WORDS].iter().all(|&b| b == 42));
+        assert_eq!(bits[LOGIT_MASK_WORDS], 1);
+        assert!(bits[LOGIT_MASK_WORDS + 1..].iter().all(|&b| b == 0));
+    }
+}
+
+#[test]
 fn token_constraint_disables_decode_overlap_and_pp_1f1b_pipelining() {
     let slot_pool = SlotPool::new(8);
     let now = Instant::now();

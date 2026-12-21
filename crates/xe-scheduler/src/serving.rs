@@ -854,6 +854,7 @@ pub struct ServingEngine {
     prefix_cache_evictions_pages: u64,
     shadow_page_table: Vec<i32>,
     dirty_pt_slots: [DirtyPtMask; 2],
+    decode_mask_scratch: Vec<u32>,
     step_cursor: u64,
     init_wall_us: u64,
     worker_numa_nodes: Vec<i32>,
@@ -1737,6 +1738,23 @@ fn validate_request_kv_demand_with_limits(
     Ok(())
 }
 
+fn stage_decode_mask(
+    plan: &mut xe_shm::StepPlanSlotMut<'_>,
+    row: usize,
+    constraint: &dyn TokenConstraint,
+    scratch: &mut Vec<u32>,
+) -> Result<bool> {
+    // A constraint can set only selected bits, or decline to mask this row.
+    scratch.clear();
+    scratch.resize(LOGIT_MASK_WORDS, 0);
+    if !constraint.fill_allowed_mask(scratch) {
+        return Ok(false);
+    }
+    let start = row * LOGIT_MASK_WORDS;
+    plan.logit_mask_bits_mut()?[start..start + LOGIT_MASK_WORDS].copy_from_slice(scratch);
+    Ok(true)
+}
+
 fn sync_dirty_page_table_rows(
     plan: &mut xe_shm::StepPlanSlotMut<'_>,
     step_id: u64,
@@ -1818,6 +1836,7 @@ impl ServingEngine {
             prefix_cache_evictions_pages: 0,
             shadow_page_table,
             dirty_pt_slots: EMPTY_DIRTY_PT_SLOTS,
+            decode_mask_scratch: Vec::new(),
             step_cursor: 0,
             init_wall_us,
             worker_numa_nodes,
@@ -4586,7 +4605,7 @@ impl ServingEngine {
             let mut staged_pres_pen = Vec::with_capacity(decode_active_count);
             let mut staged_freq_pen = Vec::with_capacity(decode_active_count);
             let mut staged_mask_flags = Vec::with_capacity(decode_active_count);
-            let mut staged_masks: Vec<(usize, Vec<u32>)> = Vec::new();
+            let mut plan = self.coordinator.plan_slot_mut(step_id)?;
             for (dec_idx, seq) in active
                 .iter_mut()
                 .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
@@ -4615,14 +4634,17 @@ impl ServingEngine {
                     any_penalty = true;
                 }
                 let mut row_masked = 0u8;
-                if let Some(constraint) = seq.constraint.as_ref() {
-                    let mut buf = vec![0u32; LOGIT_MASK_WORDS];
-                    if constraint.fill_allowed_mask(&mut buf) {
-                        row_masked = 1;
-                        any_logit_mask = true;
-                        any_sampling = true;
-                        staged_masks.push((num_seqs, buf));
-                    }
+                if let Some(constraint) = seq.constraint.as_ref()
+                    && stage_decode_mask(
+                        &mut plan,
+                        num_seqs,
+                        constraint.as_ref(),
+                        &mut self.decode_mask_scratch,
+                    )?
+                {
+                    row_masked = 1;
+                    any_logit_mask = true;
+                    any_sampling = true;
                 }
                 staged_qsl.push(token_cursor as i32);
                 staged_lookbacks.extend_from_slice(&lookback);
@@ -4655,7 +4677,6 @@ impl ServingEngine {
                 num_seqs += 1;
                 num_sample_rows += width;
             }
-            let mut plan = self.coordinator.plan_slot_mut(step_id)?;
             plan.token_ids_mut()?[..token_cursor].copy_from_slice(&staged_tokens);
             plan.positions_mut()?[..token_cursor].copy_from_slice(&staged_positions);
             plan.req_slot_ids_mut()?[..token_cursor].copy_from_slice(&staged_slots);
@@ -4669,13 +4690,6 @@ impl ServingEngine {
             plan.frequency_penalties_mut()?[..num_seqs].copy_from_slice(&staged_freq_pen);
             plan.penalty_reset_mask_mut()?[..num_seqs].fill(0);
             plan.logit_mask_row_flags_mut()?[..num_seqs].copy_from_slice(&staged_mask_flags);
-            if !staged_masks.is_empty() {
-                let bits = plan.logit_mask_bits_mut()?;
-                for (row, buf) in staged_masks {
-                    let base = row * LOGIT_MASK_WORDS;
-                    bits[base..base + LOGIT_MASK_WORDS].copy_from_slice(&buf);
-                }
-            }
             if has_recurrent_pool {
                 plan.compressor_slot_ids_mut()?[..num_seqs].fill(-1);
                 plan.replay_mask_mut()?[..token_cursor].fill(0xFF);
@@ -5496,7 +5510,7 @@ impl ServingEngine {
         let mut staged_pres_pen = Vec::with_capacity(if any_penalty { num_seqs } else { 0 });
         let mut staged_freq_pen = Vec::with_capacity(if any_penalty { num_seqs } else { 0 });
         let mut staged_mask_flags = Vec::with_capacity(if any_constraint { num_seqs } else { 0 });
-        let mut staged_masks: Vec<(usize, Vec<u32>)> = Vec::new();
+        let mut plan = self.coordinator.plan_slot_mut(step_id)?;
         let mut any_logit_mask = false;
         for (row_idx, seq) in active
             .iter_mut()
@@ -5535,19 +5549,20 @@ impl ServingEngine {
             }
             if any_constraint {
                 let mut row_masked = 0u8;
-                if let Some(constraint) = seq.constraint.as_ref() {
-                    let mut buf = vec![0u32; LOGIT_MASK_WORDS];
-                    if constraint.fill_allowed_mask(&mut buf) {
-                        row_masked = 1;
-                        any_logit_mask = true;
-                        staged_masks.push((row_idx, buf));
-                    }
+                if let Some(constraint) = seq.constraint.as_ref()
+                    && stage_decode_mask(
+                        &mut plan,
+                        row_idx,
+                        constraint.as_ref(),
+                        &mut self.decode_mask_scratch,
+                    )?
+                {
+                    row_masked = 1;
+                    any_logit_mask = true;
                 }
                 staged_mask_flags.push(row_masked);
             }
         }
-
-        let mut plan = self.coordinator.plan_slot_mut(step_id)?;
         if commit_tokens_immediately {
             plan.token_ids_mut()?[..num_seqs].copy_from_slice(&staged_tokens);
         }
@@ -5567,11 +5582,6 @@ impl ServingEngine {
             }
             if any_logit_mask {
                 plan.logit_mask_row_flags_mut()?[..num_seqs].copy_from_slice(&staged_mask_flags);
-                let bits = plan.logit_mask_bits_mut()?;
-                for (row, buf) in staged_masks {
-                    let base = row * LOGIT_MASK_WORDS;
-                    bits[base..base + LOGIT_MASK_WORDS].copy_from_slice(&buf);
-                }
             }
         }
         {
