@@ -450,21 +450,35 @@ __global__ void dcu_qwen35_gdn_decode_fused_kernel(
       qkv_conv + static_cast<size_t>(row) * static_cast<size_t>(conv_dim) +
       static_cast<size_t>(q_dim * 2 + v_head * 128);
 
-  for (int vi = wave_id; vi < 128; vi += 4) {
-    float2* st_row2 = reinterpret_cast<float2*>(state_head + static_cast<size_t>(vi) * 128u);
-    float2 st = reset_state ? make_float2(0.0f, 0.0f) : st_row2[lane_id];
-    st.x *= decay;
-    st.y *= decay;
-    const float kv_mem = wave64_sum(st.x * k0 + st.y * k1);
-    const float v_val = static_cast<float>(v_ptr[vi]);
-    const float delta = (v_val - kv_mem) * beta;
-    st.x = fmaf(delta, k0, st.x);
-    st.y = fmaf(delta, k1, st.y);
-    st_row2[lane_id] = st;
-    const float ov = wave64_sum(st.x * q0 + st.y * q1);
-    if (lane_id == 0) {
-      s_out[vi] = ov;
-    }
+  // 2x row-pipelined float2 SSM loads to hide HBM latency at M=16..64.
+  for (int vi0 = wave_id; vi0 < 128; vi0 += 8) {
+    const int vi1 = vi0 + 4;
+    float2* st_row0 = reinterpret_cast<float2*>(state_head + static_cast<size_t>(vi0) * 128u);
+    float2* st_row1 = reinterpret_cast<float2*>(state_head + static_cast<size_t>(vi1) * 128u);
+    float2 st0 = reset_state ? make_float2(0.0f, 0.0f) : st_row0[lane_id];
+    float2 st1 = reset_state ? make_float2(0.0f, 0.0f) : st_row1[lane_id];
+    const float v_val0 = static_cast<float>(v_ptr[vi0]);
+    const float v_val1 = static_cast<float>(v_ptr[vi1]);
+
+    st0.x *= decay;
+    st0.y *= decay;
+    const float kv_mem0 = wave64_sum(st0.x * k0 + st0.y * k1);
+    const float delta0 = (v_val0 - kv_mem0) * beta;
+    st0.x = fmaf(delta0, k0, st0.x);
+    st0.y = fmaf(delta0, k1, st0.y);
+    st_row0[lane_id] = st0;
+    const float ov0 = wave64_sum(st0.x * q0 + st0.y * q1);
+    if (lane_id == 0) s_out[vi0] = ov0;
+
+    st1.x *= decay;
+    st1.y *= decay;
+    const float kv_mem1 = wave64_sum(st1.x * k0 + st1.y * k1);
+    const float delta1 = (v_val1 - kv_mem1) * beta;
+    st1.x = fmaf(delta1, k0, st1.x);
+    st1.y = fmaf(delta1, k1, st1.y);
+    st_row1[lane_id] = st1;
+    const float ov1 = wave64_sum(st1.x * q0 + st1.y * q1);
+    if (lane_id == 0) s_out[vi1] = ov1;
   }
   __syncthreads();
 
@@ -1220,10 +1234,11 @@ __global__ void dcu_qwen35_paged_gqa_decode_kv4_splitk_kernel(
         64u;
     const uint2 q_u2 = (reinterpret_cast<const uint2*>(q_all) + q_off2)[lane];
     const hip_bfloat16* qb = reinterpret_cast<const hip_bfloat16*>(&q_u2);
-    qv[qg][0] = static_cast<float>(qb[0]);
-    qv[qg][1] = static_cast<float>(qb[1]);
-    qv[qg][2] = static_cast<float>(qb[2]);
-    qv[qg][3] = static_cast<float>(qb[3]);
+    constexpr float kScaleLog2E = 0.0625f * 1.4426950408889634f;
+    qv[qg][0] = static_cast<float>(qb[0]) * kScaleLog2E;
+    qv[qg][1] = static_cast<float>(qb[1]) * kScaleLog2E;
+    qv[qg][2] = static_cast<float>(qb[2]) * kScaleLog2E;
+    qv[qg][3] = static_cast<float>(qb[3]) * kScaleLog2E;
   }
 
   const int32_t* bt_row =
@@ -1267,17 +1282,23 @@ __global__ void dcu_qwen35_paged_gqa_decode_kv4_splitk_kernel(
 
     #pragma unroll
     for (int qg = 0; qg < 4; ++qg) {
-      const float dot = qv[qg][0] * k0 + qv[qg][1] * k1 + qv[qg][2] * k2 + qv[qg][3] * k3;
-      const float score = wave64_sum(dot) * kScale;
-      const float m_new = fmaxf(m_w[qg], score);
-      const float alpha = (l_w[qg] > 0.0f) ? expf(m_w[qg] - m_new) : 0.0f;
-      const float p = expf(score - m_new);
-      acc[qg][0] = fmaf(p, v0, acc[qg][0] * alpha);
-      acc[qg][1] = fmaf(p, v1, acc[qg][1] * alpha);
-      acc[qg][2] = fmaf(p, v2, acc[qg][2] * alpha);
-      acc[qg][3] = fmaf(p, v3, acc[qg][3] * alpha);
-      l_w[qg] = l_w[qg] * alpha + p;
-      m_w[qg] = m_new;
+      const float score = wave64_sum(qv[qg][0] * k0 + qv[qg][1] * k1 + qv[qg][2] * k2 + qv[qg][3] * k3);
+      if (score > m_w[qg]) {
+        const float alpha = (l_w[qg] > 0.0f) ? exp2f(m_w[qg] - score) : 0.0f;
+        acc[qg][0] = fmaf(acc[qg][0], alpha, v0);
+        acc[qg][1] = fmaf(acc[qg][1], alpha, v1);
+        acc[qg][2] = fmaf(acc[qg][2], alpha, v2);
+        acc[qg][3] = fmaf(acc[qg][3], alpha, v3);
+        l_w[qg] = fmaf(l_w[qg], alpha, 1.0f);
+        m_w[qg] = score;
+      } else {
+        const float p = exp2f(score - m_w[qg]);
+        acc[qg][0] = fmaf(p, v0, acc[qg][0]);
+        acc[qg][1] = fmaf(p, v1, acc[qg][1]);
+        acc[qg][2] = fmaf(p, v2, acc[qg][2]);
+        acc[qg][3] = fmaf(p, v3, acc[qg][3]);
+        l_w[qg] += p;
+      }
     }
   }
 
@@ -1310,7 +1331,7 @@ __global__ void dcu_qwen35_paged_gqa_decode_kv4_splitk_kernel(
   for (int w = 0; w < 4; ++w) {
     const float lw = s_l[qg][w];
     if (lw > 0.0f) {
-      const float sc = expf(s_m[qg][w] - m_blk);
+      const float sc = exp2f(s_m[qg][w] - m_blk);
       const float4 aw = s_acc[qg][w][lane];
       l_blk += lw * sc;
       o0 = fmaf(aw.x, sc, o0);
@@ -1341,7 +1362,8 @@ __global__ void dcu_qwen35_paged_gqa_decode_kv4_splitk_kernel(
             static_cast<size_t>(num_splits) +
         static_cast<size_t>(split_id);
     if (lane == 0) {
-      split_m[split_idx] = m_blk;
+      constexpr float kLn2 = 0.6931471805599453f;
+      split_m[split_idx] = (l_blk > 0.0f) ? (m_blk * kLn2) : -1.0e30f;
       split_l[split_idx] = l_blk;
     }
     reinterpret_cast<float4*>(split_acc + split_idx * 256u)[lane] = make_float4(o0, o1, o2, o3);
@@ -1973,6 +1995,46 @@ __global__ void dcu_top2_argmax_bf16_kernel(
   }
 }
 
+__global__ void dcu_qwen35_wy_state_update_f32_bf16_kernel(
+    float* __restrict__ s_f32,
+    const hip_bfloat16* __restrict__ ds_bf16,
+    const float* __restrict__ g_dec,
+    hip_bfloat16* __restrict__ s_bf16_out,
+    int bh,
+    int g_stride,
+    int is_init) {
+  const int b = static_cast<int>(blockIdx.y);
+  const int vec_idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (b >= bh || vec_idx >= 4096) return;
+  const size_t base = static_cast<size_t>(b) * 4096u + static_cast<size_t>(vec_idx);
+  const uint2 d_u2 = reinterpret_cast<const uint2*>(ds_bf16)[base];
+  const hip_bfloat16* db = reinterpret_cast<const hip_bfloat16*>(&d_u2);
+  float4 sn;
+  if (is_init) {
+    sn.x = static_cast<float>(db[0]);
+    sn.y = static_cast<float>(db[1]);
+    sn.z = static_cast<float>(db[2]);
+    sn.w = static_cast<float>(db[3]);
+  } else {
+    const float g = g_dec[static_cast<size_t>(b) * static_cast<size_t>(g_stride)];
+    const float4 so = reinterpret_cast<const float4*>(s_f32)[base];
+    sn.x = fmaf(so.x, g, static_cast<float>(db[0]));
+    sn.y = fmaf(so.y, g, static_cast<float>(db[1]));
+    sn.z = fmaf(so.z, g, static_cast<float>(db[2]));
+    sn.w = fmaf(so.w, g, static_cast<float>(db[3]));
+  }
+  reinterpret_cast<float4*>(s_f32)[base] = sn;
+  if (s_bf16_out != nullptr) {
+    uint2 out_u2;
+    hip_bfloat16* ob = reinterpret_cast<hip_bfloat16*>(&out_u2);
+    ob[0] = hip_bfloat16(sn.x);
+    ob[1] = hip_bfloat16(sn.y);
+    ob[2] = hip_bfloat16(sn.z);
+    ob[3] = hip_bfloat16(sn.w);
+    reinterpret_cast<uint2*>(s_bf16_out)[base] = out_u2;
+  }
+}
+
 }  // namespace xengine_dcu
 
 extern "C" {
@@ -2522,6 +2584,25 @@ hipError_t xengine_dcu_top2_argmax_bf16(
       out_logprob_bits,
       num_rows,
       vocab_size);
+  return hipGetLastError();
+}
+
+hipError_t xengine_dcu_qwen35_wy_state_update_f32_bf16(
+    float* s_f32,
+    const void* ds_bf16,
+    const float* g_dec,
+    void* s_bf16_out,
+    int bh,
+    int g_stride,
+    int is_init,
+    hipStream_t stream) {
+  if (bh <= 0) return hipErrorInvalidValue;
+  const dim3 grid(16u, static_cast<unsigned int>(bh));
+  hipLaunchKernelGGL(
+      xengine_dcu::dcu_qwen35_wy_state_update_f32_bf16_kernel,
+      grid, dim3(256u), 0, stream,
+      s_f32, static_cast<const hip_bfloat16*>(ds_bf16), g_dec,
+      static_cast<hip_bfloat16*>(s_bf16_out), bh, g_stride, is_init);
   return hipGetLastError();
 }
 

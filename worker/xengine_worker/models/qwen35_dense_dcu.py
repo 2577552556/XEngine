@@ -789,27 +789,55 @@ class Qwen35DenseDcuStepRunner:
         k_sc_v = k_sc.view(bh, num_chunks, 64, 128)
         qk_v = qk_c.view(bh, num_chunks, 64, 64)
         o_v = o_c.view(bh, num_chunks, 64, 128)
-        g_dec_v = g_dec_c.view(bh, num_chunks, 1, 1)
 
         seq_slots_g = self.prefill_seq_slots_gpu[:num_seqs]
+        s = torch.empty((bh, 128, 128), dtype=torch.float32, device=self.device)
+        s_bf16 = torch.empty((bh, 128, 128), dtype=torch.bfloat16, device=self.device)
+        ds_bf16 = torch.empty((bh, 128, 128), dtype=torch.bfloat16, device=self.device)
+        u_buf = torch.empty((bh, 64, 128), dtype=torch.bfloat16, device=self.device)
+        o_buf = torch.empty((bh, 64, 128), dtype=torch.bfloat16, device=self.device)
+        g_dec_2d = g_dec_c.view(bh, num_chunks)
+
         if all_fresh:
             u0 = uw_v[:, 0, :, :128]
-            o_v[:, 0].copy_(torch.bmm(qk_v[:, 0], u0))
-            s = torch.bmm(u0.transpose(1, 2), k_sc_v[:, 0]).to(torch.float32)
+            torch.bmm(qk_v[:, 0], u0, out=o_buf)
+            o_v[:, 0].copy_(o_buf)
+            torch.bmm(u0.transpose(1, 2), k_sc_v[:, 0], out=ds_bf16)
+            raw.xengine_dcu_qwen35_wy_state_update_f32_bf16(
+                ctypes.cast(ctypes.c_void_p(int(s.data_ptr())), f32p),
+                ctypes.c_void_p(int(ds_bf16.data_ptr())),
+                ctypes.cast(ctypes.c_void_p(int(g_dec_2d.data_ptr())), f32p),
+                ctypes.c_void_p(int(s_bf16.data_ptr()) if num_chunks > 1 else 0),
+                bh,
+                num_chunks,
+                1,
+                stream_ptr,
+            )
             start_c = 1
         else:
-            s = ssm_st.index_select(0, seq_slots_g).reshape(bh, 128, 128).clone()
+            s.copy_(ssm_st.index_select(0, seq_slots_g).reshape(bh, 128, 128))
+            s_bf16.copy_(s)
             start_c = 0
 
         for c in range(start_c, num_chunks):
-            s_bf16_t = s.to(torch.bfloat16).transpose(1, 2)
-            u_c = uw_v[:, c, :, :128]
-            w_c = uw_v[:, c, :, 128:]
-            u_tilde = torch.baddbmm(u_c, w_c, s_bf16_t, beta=1.0, alpha=-1.0)
-            o_chunk = torch.bmm(q_sc_v[:, c], s_bf16_t)
-            o_chunk.baddbmm_(qk_v[:, c], u_tilde)
-            o_v[:, c].copy_(o_chunk)
-            s.mul_(g_dec_v[:, c]).add_(torch.bmm(u_tilde.transpose(1, 2), k_sc_v[:, c]))
+            s_bf16_t = s_bf16.transpose(1, 2)
+            u_buf.copy_(uw_v[:, c, :, :128])
+            torch.baddbmm(u_buf, uw_v[:, c, :, 128:], s_bf16_t, beta=1.0, alpha=-1.0, out=u_buf)
+            torch.bmm(q_sc_v[:, c], s_bf16_t, out=o_buf)
+            o_buf.baddbmm_(qk_v[:, c], u_buf)
+            o_v[:, c].copy_(o_buf)
+            torch.bmm(u_buf.transpose(1, 2), k_sc_v[:, c], out=ds_bf16)
+            g_ptr_c = ctypes.cast(ctypes.c_void_p(int(g_dec_2d.data_ptr()) + c * 4), f32p)
+            raw.xengine_dcu_qwen35_wy_state_update_f32_bf16(
+                ctypes.cast(ctypes.c_void_p(int(s.data_ptr())), f32p),
+                ctypes.c_void_p(int(ds_bf16.data_ptr())),
+                g_ptr_c,
+                ctypes.c_void_p(int(s_bf16.data_ptr()) if c + 1 < num_chunks else 0),
+                bh,
+                num_chunks,
+                0,
+                stream_ptr,
+            )
 
         ssm_st.index_copy_(0, seq_slots_g, s.view(num_seqs, n_v, 128, 128))
 
@@ -909,7 +937,7 @@ class Qwen35DenseDcuStepRunner:
                     )
                     if err != 0:
                         raise RuntimeError(f"conv1d_decode failed: hipError_t={err}")
-                    if num_active_rows <= 4:
+                    if num_active_rows <= 8:
                         err = int(
                             raw.xengine_dcu_qwen35_gdn_decode_splitv_bf16(
                                 ctypes.c_void_p(int(self.qkv_conv_buf.data_ptr())),

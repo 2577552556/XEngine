@@ -324,6 +324,11 @@ class DcuHipKernelLibrary:
         ]
         self._lib.xengine_dcu_qwen35_wy_inv64_and_mask_bf16.restype = ci
 
+        self._lib.xengine_dcu_qwen35_wy_state_update_f32_bf16.argtypes = [
+            f32p, vp, f32p, vp, ci, ci, ci, vp
+        ]
+        self._lib.xengine_dcu_qwen35_wy_state_update_f32_bf16.restype = ci
+
         self._lib.xengine_dcu_qwen35_gated_rmsnorm_wy_bf16.argtypes = [
             vp, vp, vp, vp, ci, ci, ci, ci, ci, cf, ci, vp
         ]
