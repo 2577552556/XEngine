@@ -728,10 +728,15 @@ impl ServeArgs {
         if ready_timeout_secs == 0 || step_timeout_secs == 0 {
             return Err("--ready-timeout-secs and --step-timeout-secs must be positive".to_owned());
         }
+        let auto_qwen4_ascend_mtp = !values.contains_key("--speculative-method")
+            && is_qwen4
+            && is_ascend_backend
+            && model_has_qwen4_mtp(&model_dir)
+            && max_step_tokens >= max_seqs.saturating_mul(4);
         let speculative_method = match values
             .get("--speculative-method")
             .map(String::as_str)
-            .unwrap_or("none")
+            .unwrap_or(if auto_qwen4_ascend_mtp { "mtp" } else { "none" })
         {
             "none" => SpeculativeMethod::None,
             "ngram" => SpeculativeMethod::Ngram,
@@ -1345,6 +1350,57 @@ pub(super) fn is_qwen4_exp_dir(model_dir: &Path) -> bool {
                 .map(str::to_owned)
         })
         .is_some_and(|kind| xe_tokenizer::is_qwen4_model_type(&kind))
+}
+
+/// Whether `model_dir` is a Qwen4 checkpoint declaring MTP layers in `config.json`
+/// and (when a safetensors weight index is present) containing MTP fusion weights.
+pub(super) fn model_has_qwen4_mtp(model_dir: &Path) -> bool {
+    let config = model_dir.join("config.json");
+    let Some(value) = std::fs::read_to_string(config)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    else {
+        return false;
+    };
+    let is_qwen4 = value
+        .get("model_type")
+        .or_else(|| value.get("text_config").and_then(|tc| tc.get("model_type")))
+        .and_then(Value::as_str)
+        .is_some_and(xe_tokenizer::is_qwen4_model_type);
+    if !is_qwen4 {
+        return false;
+    }
+    let mtp_layers = value
+        .get("mtp_num_hidden_layers")
+        .or_else(|| {
+            value
+                .get("text_config")
+                .and_then(|tc| tc.get("mtp_num_hidden_layers"))
+        })
+        .or_else(|| value.get("mtp").and_then(|m| m.get("num_hidden_layers")))
+        .or_else(|| {
+            value
+                .get("text_config")
+                .and_then(|tc| tc.get("mtp"))
+                .and_then(|m| m.get("num_hidden_layers"))
+        })
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if mtp_layers == 0 {
+        return false;
+    }
+    for index_name in [
+        "model.safetensors.index.json",
+        "quant_model_weights.safetensors.index.json",
+    ] {
+        let index_path = model_dir.join(index_name);
+        if index_path.is_file() {
+            return std::fs::read_to_string(&index_path)
+                .ok()
+                .is_some_and(|raw| raw.contains("\"mtp.pre_fc_norm_embedding.weight\""));
+        }
+    }
+    true
 }
 
 pub(super) fn is_qwen4_nvfp4_dir(model_dir: &Path) -> bool {
