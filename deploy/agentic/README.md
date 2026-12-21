@@ -1,6 +1,6 @@
 # One-container SM120 inference
 
-The published Linux amd64 image includes XEngine 1.7.2, EvoKernels 0.2.1 and Nebula. Builds from this branch use EvoKernels 0.2.3. Mount the checkpoint directory read-only at `/weights`. Only the authenticated Nebula API listens on a non-loopback interface inside the container. Keep the host port on loopback.
+The published Linux amd64 image includes XEngine 1.7.3, EvoKernels 0.2.3 and Nebula. Mount the checkpoint directory read-only at `/weights`. Only the authenticated Nebula API listens on a non-loopback interface inside the container. Keep the host port on loopback.
 
 ## DeepSeek V4.1 Flash 1214 on eight RTX 5090 GPUs
 
@@ -13,7 +13,7 @@ docker run -d --name xengine --gpus all --shm-size=32g --ulimit memlock=-1 \
   --stop-timeout 45 -p 127.0.0.1:8081:8081 -e NEBULA_TOKEN \
   -e PROFILE=deepseek-v41-5090 -e MODEL_UID=ds41 \
   --mount "type=bind,source=$MODEL_DIR,target=/weights,readonly" \
-  crpi-gypmpeezce9cnlw4.cn-hangzhou.personal.cr.aliyuncs.com/xengine/xengine:v1.7.2-agentic-sm120
+  crpi-gypmpeezce9cnlw4.cn-hangzhou.personal.cr.aliyuncs.com/xengine/xengine:v1.7.3-agentic-sm120
 ```
 
 Check startup with `docker logs -f xengine`. Initial weight loading and JIT compilation can take several minutes. Wait for the container to become healthy before sending requests.
@@ -35,7 +35,7 @@ and leave `MAX_MODEL_LEN` unset or set it to 131072.
 This preset enables prefix caching and DSpark K=5, maps 15 expert layers
 and embeddings to host memory, and sets the SM120 long graph limit to
 131072. The worker default remains 32768. The v1.7.2 image fixes capacity at 1200 pages.
-In the source build the 128K preset retains 96 SWA pages and sizes KV at startup.
+In v1.7.3 the 128K preset retains 96 SWA pages and sizes KV at startup.
 Multiply the logged `num_kv_pages` by 128 for the token budget **across all
 requests**. Eight slots can share a cached prefix. Independent requests may queue.
 
@@ -87,7 +87,7 @@ The first 41-token request before warmup took 2,639 ms to first content, with 7.
 ## Build from a source checkout
 
 Build the SM120 runtime first with the 0.35.0 CUDA 13 base, then pass that local
-image to the gateway build. Use the same Git revision for both stages. Check out `v1.7.2` first to use the release dependencies.
+image to the gateway build. Use the same Git revision for both stages. Check out `v1.7.3` first to use the release dependencies.
 
 ```sh
 REV=$(git rev-parse HEAD)

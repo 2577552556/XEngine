@@ -5,7 +5,7 @@
 #   docker buildx build --builder default --provenance=false --sbom=false --load \
 #     -f deploy/docker/Dockerfile.sm120-slim \
 #     --build-arg XENGINE_GIT_REV=$(git rev-parse HEAD) \
-#     -t xengine:v1.7.2-sm120-slim .
+#     -t xengine:v1.7.3-sm120-slim .
 
 ARG RUST_IMAGE=rust:1.100-bookworm
 ARG BASE_IMAGE=nvidia/cuda:13.0.1-devel-ubuntu24.04
