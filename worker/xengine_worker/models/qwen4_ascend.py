@@ -51,6 +51,7 @@ from xengine_worker.kernels_ascend.qwen4_ascend_ops import (
     cast_weight_nz,
     choose_qsa_splitk,
     get_qwen4_ascend_ops,
+    pack_qwen4_prequant_w8a8_nz,
     quant_pack_qwen4_w8a8_nz,
     qwen4_gdn_chunk_prefill_npu,
     qwen4_moe_bf16_grouped_matmul,
@@ -212,19 +213,38 @@ class _SafetensorReader:
 
     def __init__(self, model_dir: Path) -> None:
         self.model_dir = model_dir
-        idx_path = model_dir / "model.safetensors.index.json"
         self._handles: dict[str, Any] = {}
-        if idx_path.is_file():
+        idx_path: Path | None = None
+        for candidate in (
+            "model.safetensors.index.json",
+            "quant_model_weights.safetensors.index.json",
+        ):
+            p = model_dir / candidate
+            if p.is_file():
+                idx_path = p
+                break
+        if idx_path is not None:
             raw = json.loads(idx_path.read_text(encoding="utf-8"))
             self.weight_map: dict[str, str] = dict(raw["weight_map"])
         else:
             single = model_dir / "model.safetensors"
-            if not single.is_file():
-                raise FileNotFoundError(
-                    f"Neither model.safetensors.index.json nor model.safetensors found in {model_dir}"
-                )
-            with safe_open(str(single), framework="pt", device="cpu") as f:
-                self.weight_map = {k: "model.safetensors" for k in f.keys()}
+            if single.is_file():
+                with safe_open(str(single), framework="pt", device="cpu") as f:
+                    self.weight_map = {k: "model.safetensors" for k in f.keys()}
+            else:
+                shards = sorted(model_dir.glob("*.safetensors"))
+                if not shards:
+                    raise FileNotFoundError(
+                        "Neither model.safetensors.index.json, "
+                        "quant_model_weights.safetensors.index.json, "
+                        f"nor *.safetensors found in {model_dir}"
+                    )
+                wmap: dict[str, str] = {}
+                for shard in shards:
+                    with safe_open(str(shard), framework="pt", device="cpu") as f:
+                        for k in f.keys():
+                            wmap[k] = shard.name
+                self.weight_map = wmap
 
     def has(self, key: str) -> bool:
         return key in self.weight_map
@@ -538,6 +558,9 @@ class Qwen4AscendStepRunner:
             and self.cfg.moe_intermediate_size in (512, 640)
             and self.cfg.num_experts_per_tok <= 16
         )
+        # Dual-copy hybrid W8A8 (MIX zZ + GMM NZ) adds ~14.4 GiB/rank on 48L x 512E (EP8),
+        # which exceeds 64 GiB HBM headroom alongside KV+APC pools; keep <= 256E gate and use
+        # single-copy `XENGINE_ASCEND_MOE_BACKEND=w8a8_gmm` when ablating pure GMM on 512E.
         self.use_hybrid_w8a8_gmm_prefill = (
             self.use_mix_w8a8_moe
             and self.has_grouped_matmul
@@ -790,7 +813,65 @@ class Qwen4AscendStepRunner:
 
         fused_gu_key = f"{prefix}experts.gate_up_proj"
         fused_dn_key = f"{prefix}experts.down_proj"
-        if rd.has(fused_gu_key):
+        prequant_w8a8 = not rd.has(fused_gu_key) and rd.has(
+            f"{prefix}experts.{self.e_lo}.gate_proj.weight_scale"
+        )
+        gu_slice: torch.Tensor | None = None
+        dn_slice: torch.Tensor | None = None
+        gu_i8: torch.Tensor | None = None
+        dn_i8: torch.Tensor | None = None
+        gu_sc: torch.Tensor | None = None
+        dn_sc: torch.Tensor | None = None
+
+        if prequant_w8a8:
+            gu_i8_list: list[torch.Tensor] = []
+            dn_i8_list: list[torch.Tensor] = []
+            gu_sc_list: list[torch.Tensor] = []
+            dn_sc_list: list[torch.Tensor] = []
+            has_nonzero_offset = False
+            gu_off_list: list[torch.Tensor] = []
+            dn_off_list: list[torch.Tensor] = []
+            for e in range(self.e_lo, self.e_hi):
+                eg_p = f"{prefix}experts.{e}.gate_proj"
+                eu_p = f"{prefix}experts.{e}.up_proj"
+                ed_p = f"{prefix}experts.{e}.down_proj"
+                eg = rd.get_cpu(f"{eg_p}.weight").to(torch.int8)
+                eu = rd.get_cpu(f"{eu_p}.weight").to(torch.int8)
+                ed = rd.get_cpu(f"{ed_p}.weight").to(torch.int8)
+                eg_s = rd.get_cpu(f"{eg_p}.weight_scale").to(torch.float32).reshape(-1)
+                eu_s = rd.get_cpu(f"{eu_p}.weight_scale").to(torch.float32).reshape(-1)
+                ed_s = rd.get_cpu(f"{ed_p}.weight_scale").to(torch.float32).reshape(-1)
+                gu_i8_list.append(torch.cat([eg, eu], dim=0))
+                dn_i8_list.append(ed)
+                gu_sc_list.append(torch.cat([eg_s, eu_s], dim=0))
+                dn_sc_list.append(ed_s)
+                if rd.has(f"{eg_p}.weight_offset"):
+                    eg_o = rd.get_cpu(f"{eg_p}.weight_offset").to(torch.float32).reshape(-1)
+                    eu_o = rd.get_cpu(f"{eu_p}.weight_offset").to(torch.float32).reshape(-1)
+                    ed_o = rd.get_cpu(f"{ed_p}.weight_offset").to(torch.float32).reshape(-1)
+                    if (
+                        bool(np.any(eg_o.numpy() != 0.0))
+                        or bool(np.any(eu_o.numpy() != 0.0))
+                        or bool(np.any(ed_o.numpy() != 0.0))
+                    ):
+                        has_nonzero_offset = True
+                    gu_off_list.append(torch.cat([eg_o, eu_o], dim=0))
+                    dn_off_list.append(ed_o)
+            gu_i8 = torch.stack(gu_i8_list, dim=0)
+            dn_i8 = torch.stack(dn_i8_list, dim=0)
+            gu_sc = torch.stack(gu_sc_list, dim=0)
+            dn_sc = torch.stack(dn_sc_list, dim=0)
+            if has_nonzero_offset:
+                gu_off = torch.stack(gu_off_list, dim=0).unsqueeze(-1)
+                dn_off = torch.stack(dn_off_list, dim=0).unsqueeze(-1)
+                gu_slice = ((gu_i8.to(torch.float32) - gu_off) * gu_sc.unsqueeze(-1)).to(
+                    torch.bfloat16
+                )
+                dn_slice = ((dn_i8.to(torch.float32) - dn_off) * dn_sc.unsqueeze(-1)).to(
+                    torch.bfloat16
+                )
+                prequant_w8a8 = False
+        elif rd.has(fused_gu_key):
             gu_slice = rd.get_slice(fused_gu_key)[self.e_lo : self.e_hi].to(torch.bfloat16)
             dn_slice = rd.get_slice(fused_dn_key)[self.e_lo : self.e_hi].to(torch.bfloat16)
         else:
@@ -806,20 +887,43 @@ class Qwen4AscendStepRunner:
             dn_slice = torch.stack(dn_list, dim=0)
 
         if self.use_mix_w8a8_moe:
-            if self.use_hybrid_w8a8_gmm_prefill:
-                w13_nz, w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
-                    gu_slice.to(dev), return_gmm=True, use_nz=nz
+            if prequant_w8a8:
+                assert (
+                    gu_i8 is not None
+                    and dn_i8 is not None
+                    and gu_sc is not None
+                    and dn_sc is not None
                 )
-                w2_nz, w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
-                    dn_slice.to(dev), return_gmm=True, use_nz=nz
-                )
+                if self.use_hybrid_w8a8_gmm_prefill:
+                    w13_nz, w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = pack_qwen4_prequant_w8a8_nz(
+                        gu_i8.to(dev), gu_sc.to(dev), return_gmm=True, use_nz=nz
+                    )
+                    w2_nz, w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = pack_qwen4_prequant_w8a8_nz(
+                        dn_i8.to(dev), dn_sc.to(dev), return_gmm=True, use_nz=nz
+                    )
+                else:
+                    w13_nz, w13_sc = pack_qwen4_prequant_w8a8_nz(gu_i8.to(dev), gu_sc.to(dev))
+                    w2_nz, w2_sc = pack_qwen4_prequant_w8a8_nz(dn_i8.to(dev), dn_sc.to(dev))
+                    w13_gmm_i8 = None
+                    w13_gmm_sc_bf16 = None
+                    w2_gmm_i8 = None
+                    w2_gmm_sc_bf16 = None
             else:
-                w13_nz, w13_sc = quant_pack_qwen4_w8a8_nz(gu_slice.to(dev))
-                w2_nz, w2_sc = quant_pack_qwen4_w8a8_nz(dn_slice.to(dev))
-                w13_gmm_i8 = None
-                w13_gmm_sc_bf16 = None
-                w2_gmm_i8 = None
-                w2_gmm_sc_bf16 = None
+                assert gu_slice is not None and dn_slice is not None
+                if self.use_hybrid_w8a8_gmm_prefill:
+                    w13_nz, w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
+                        gu_slice.to(dev), return_gmm=True, use_nz=nz
+                    )
+                    w2_nz, w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
+                        dn_slice.to(dev), return_gmm=True, use_nz=nz
+                    )
+                else:
+                    w13_nz, w13_sc = quant_pack_qwen4_w8a8_nz(gu_slice.to(dev))
+                    w2_nz, w2_sc = quant_pack_qwen4_w8a8_nz(dn_slice.to(dev))
+                    w13_gmm_i8 = None
+                    w13_gmm_sc_bf16 = None
+                    w2_gmm_i8 = None
+                    w2_gmm_sc_bf16 = None
             return _MoeWeights(
                 w_router_shared_t=w_router_shared_t,
                 w_shared_down_t=w_shared_down_t,
@@ -836,12 +940,27 @@ class Qwen4AscendStepRunner:
             )
 
         if self.use_w8a8_gmm_moe:
-            w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
-                gu_slice.to(dev), gmm_only=True, use_nz=nz
-            )
-            w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
-                dn_slice.to(dev), gmm_only=True, use_nz=nz
-            )
+            if prequant_w8a8:
+                assert (
+                    gu_i8 is not None
+                    and dn_i8 is not None
+                    and gu_sc is not None
+                    and dn_sc is not None
+                )
+                w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = pack_qwen4_prequant_w8a8_nz(
+                    gu_i8.to(dev), gu_sc.to(dev), gmm_only=True, use_nz=nz
+                )
+                w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = pack_qwen4_prequant_w8a8_nz(
+                    dn_i8.to(dev), dn_sc.to(dev), gmm_only=True, use_nz=nz
+                )
+            else:
+                assert gu_slice is not None and dn_slice is not None
+                w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
+                    gu_slice.to(dev), gmm_only=True, use_nz=nz
+                )
+                w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
+                    dn_slice.to(dev), gmm_only=True, use_nz=nz
+                )
             return _MoeWeights(
                 w_router_shared_t=w_router_shared_t,
                 w_shared_down_t=w_shared_down_t,
@@ -855,6 +974,16 @@ class Qwen4AscendStepRunner:
                 w2_gmm_sc_bf16=w2_gmm_sc_bf16,
             )
 
+        if prequant_w8a8:
+            assert (
+                gu_i8 is not None
+                and dn_i8 is not None
+                and gu_sc is not None
+                and dn_sc is not None
+            )
+            gu_slice = (gu_i8.to(torch.float32) * gu_sc.unsqueeze(-1)).to(torch.bfloat16)
+            dn_slice = (dn_i8.to(torch.float32) * dn_sc.unsqueeze(-1)).to(torch.bfloat16)
+        assert gu_slice is not None and dn_slice is not None
         w_experts_gu_t = cast_weight_nz(
             gu_slice.transpose(1, 2).contiguous().to(dev), enable=nz
         )
@@ -868,6 +997,39 @@ class Qwen4AscendStepRunner:
             w_experts_down_t=w_experts_down_t,
         )
 
+    def _load_linear_bf16(
+        self,
+        proj_prefix: str,
+        *,
+        row_slice: slice | None = None,
+        col_slice: slice | None = None,
+    ) -> torch.Tensor:
+        """Load linear weight `[N, K]` as BF16, dequantizing ModelSlim `W8A8_DYNAMIC` if present."""
+        rd = self._reader
+        w = rd.get_cpu(f"{proj_prefix}.weight")
+        if row_slice is not None:
+            w = w[row_slice]
+        if col_slice is not None:
+            w = w[:, col_slice]
+        sc_key = f"{proj_prefix}.weight_scale"
+        if not rd.has(sc_key):
+            return w.to(torch.bfloat16)
+        sc = rd.get_cpu(sc_key).to(torch.float32)
+        if sc.ndim == 1:
+            sc = sc.unsqueeze(-1)
+        if row_slice is not None:
+            sc = sc[row_slice]
+        wf = w.to(torch.float32)
+        off_key = f"{proj_prefix}.weight_offset"
+        if rd.has(off_key):
+            off = rd.get_cpu(off_key).to(torch.float32)
+            if off.ndim == 1:
+                off = off.unsqueeze(-1)
+            if row_slice is not None:
+                off = off[row_slice]
+            wf = wf - off
+        return (wf * sc).to(torch.bfloat16)
+
     def _load_qsa_weights(self, prefix: str, *, qsa_idx: int) -> _QsaWeights:
         rd = self._reader
         dev = self.device
@@ -879,14 +1041,18 @@ class Qwen4AscendStepRunner:
         o_lo = self.rank * self.q_out_local_dim
         o_hi = o_lo + self.q_out_local_dim
 
-        wq = rd.get_cpu(f"{prefix}q_proj.weight")[q_lo:q_hi].to(torch.bfloat16)
-        wk = rd.get_cpu(f"{prefix}k_proj.weight")[kv_lo:kv_hi].to(torch.bfloat16)
-        wv = rd.get_cpu(f"{prefix}v_proj.weight")[kv_lo:kv_hi].to(torch.bfloat16)
-        w_idx = rd.get_cpu(f"{prefix}indexer.index_qk_proj.weight").to(torch.bfloat16)
+        wq = self._load_linear_bf16(f"{prefix}q_proj", row_slice=slice(q_lo, q_hi))
+        wk = self._load_linear_bf16(f"{prefix}k_proj", row_slice=slice(kv_lo, kv_hi))
+        wv = self._load_linear_bf16(f"{prefix}v_proj", row_slice=slice(kv_lo, kv_hi))
+        w_idx = self._load_linear_bf16(f"{prefix}indexer.index_qk_proj")
         w_qkv_idx = torch.cat([wq, wk, wv, w_idx], dim=0).to(dev).contiguous()
         w_qkv_idx_t = cast_weight_nz(w_qkv_idx.transpose(0, 1).contiguous(), enable=nz)
 
-        wo = rd.get_cpu(f"{prefix}o_proj.weight")[:, o_lo:o_hi].to(torch.bfloat16).to(dev).contiguous()
+        wo = (
+            self._load_linear_bf16(f"{prefix}o_proj", col_slice=slice(o_lo, o_hi))
+            .to(dev)
+            .contiguous()
+        )
         w_o_t = cast_weight_nz(wo.transpose(0, 1).contiguous(), enable=nz)
 
         return _QsaWeights(

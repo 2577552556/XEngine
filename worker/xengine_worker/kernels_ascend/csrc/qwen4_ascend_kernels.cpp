@@ -311,7 +311,9 @@ extern "C" __global__ __aicore__ void qwen4_grouped_gemma_rmsnorm(
 }
 
 // ============================================================================
-// 2. Ungrouped GemmaRMSNorm: x [T, D], w [D] -> out [T, D] (D = 2048 or 8192)
+// 2. Ungrouped GemmaRMSNorm: x [T, D], w [D] -> out [T, D] (D = 2048, 2560, 8192, or 10240)
+//    Reuses a single BF16 IO buffer (`ioBf16`) across w/x/out so D=10240 fits in 141 KB UB
+//    (<= 148 KB arena, leaving 44 KB headroom on 192 KB Atlas A2/A3 UB).
 // ============================================================================
 extern "C" __global__ __aicore__ void qwen4_ungrouped_gemma_rmsnorm(
     GM_ADDR x_gm,
@@ -328,14 +330,12 @@ extern "C" __global__ __aicore__ void qwen4_ungrouped_gemma_rmsnorm(
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
-    pipe.InitBuffer(ub, 184 * 1024);
+    pipe.InitBuffer(ub, 148 * 1024);
     uint32_t off = 0;
-    auto wBf16 = Q4UbAlloc<bfloat16_t>(ub, D, off);
+    auto ioBf16 = Q4UbAlloc<bfloat16_t>(ub, D, off);
     auto wFp32 = Q4UbAlloc<float>(ub, D, off);
-    auto xBf16 = Q4UbAlloc<bfloat16_t>(ub, D, off);
     auto xFp32 = Q4UbAlloc<float>(ub, D, off);
     auto sqFp32 = Q4UbAlloc<float>(ub, D, off);
-    auto outBf16 = Q4UbAlloc<bfloat16_t>(ub, D, off);
     auto red = Q4UbAlloc<float>(ub, 256, off);
 
     AscendC::GlobalTensor<bfloat16_t> xG, wG, outG;
@@ -343,31 +343,30 @@ extern "C" __global__ __aicore__ void qwen4_ungrouped_gemma_rmsnorm(
     wG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(w_gm));
     outG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(out_gm));
 
-    AscendC::DataCopy(wBf16, wG, D);
+    AscendC::DataCopy(ioBf16, wG, D);
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-    AscendC::Cast(wFp32, wBf16, AscendC::RoundMode::CAST_NONE, D);
-    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Cast(wFp32, ioBf16, AscendC::RoundMode::CAST_NONE, D);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
     AscendC::Adds(wFp32, wFp32, 1.0f, D);
     AscendC::PipeBarrier<PIPE_V>();
 
     for (int32_t r = bid; r < num_rows; r += nblocks) {
         int64_t row_off = static_cast<int64_t>(r) * D;
-        AscendC::DataCopy(xBf16, xG[row_off], D);
+        AscendC::DataCopy(ioBf16, xG[row_off], D);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
 
-        AscendC::Cast(xFp32, xBf16, AscendC::RoundMode::CAST_NONE, D);
+        AscendC::Cast(xFp32, ioBf16, AscendC::RoundMode::CAST_NONE, D);
         AscendC::PipeBarrier<PIPE_V>();
         GemmaRmsNormVec(xFp32, wFp32, sqFp32, red, D, eps);
-        AscendC::Cast(outBf16, xFp32, AscendC::RoundMode::CAST_RINT, D);
+        AscendC::Cast(ioBf16, xFp32, AscendC::RoundMode::CAST_RINT, D);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-        AscendC::DataCopy(outG[row_off], outBf16, D);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+        AscendC::DataCopy(outG[row_off], ioBf16, D);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
     }
 }
 

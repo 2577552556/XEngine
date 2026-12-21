@@ -1494,6 +1494,38 @@ def quant_pack_qwen4_w8a8_nz(
     return w_mix_nz, sc_f32
 
 
+def pack_qwen4_prequant_w8a8_nz(
+    q_e_n_k_i8: torch.Tensor,
+    sc_e_n_f32: torch.Tensor,
+    *,
+    return_gmm: bool = False,
+    gmm_only: bool = False,
+    use_nz: bool = True,
+) -> tuple[torch.Tensor, ...]:
+    """Pack pre-quantized per-output-channel symmetric INT8 weights `[E, N, K]` + FP32 scales `[E, N]`.
+
+    Preserves ModelSlim `W8A8_DYNAMIC` quantized integer values and per-channel scales directly
+    without dequantize+requantize precision loss.
+    """
+    from xengine_worker.kernels_ascend.dsv41_ascend_ops import pack_cube_w8a8_nz
+
+    q = q_e_n_k_i8.to(torch.int8).contiguous()
+    sc_f32 = sc_e_n_f32.to(torch.float32)
+    if sc_f32.ndim == 3 and sc_f32.shape[-1] == 1:
+        sc_f32 = sc_f32.squeeze(-1)
+    sc_f32 = sc_f32.contiguous()
+    if gmm_only:
+        w_gmm_i8 = cast_weight_nz(q.transpose(1, 2).contiguous(), enable=use_nz)
+        sc_bf16 = sc_f32.to(torch.bfloat16).contiguous()
+        return sc_f32, w_gmm_i8, sc_bf16
+    w_mix_nz = pack_cube_w8a8_nz(q)
+    if return_gmm:
+        w_gmm_i8 = cast_weight_nz(q.transpose(1, 2).contiguous(), enable=use_nz)
+        sc_bf16 = sc_f32.to(torch.bfloat16).contiguous()
+        return w_mix_nz, sc_f32, w_gmm_i8, sc_bf16
+    return w_mix_nz, sc_f32
+
+
 def get_qwen4_ascend_ops(
     *, force_rebuild: bool = False, aot_ops_lib: str = ""
 ) -> Qwen4AscendOps:
@@ -2135,6 +2167,7 @@ __all__ = [
     "cast_weight_nz",
     "choose_qsa_splitk",
     "get_qwen4_ascend_ops",
+    "pack_qwen4_prequant_w8a8_nz",
     "quant_pack_qwen4_w8a8_nz",
     "qwen4_gdn_chunk_prefill_npu",
     "qwen4_moe_bf16_grouped_matmul",

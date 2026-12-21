@@ -567,10 +567,6 @@ impl ServeArgs {
             Some(
                 "--enable-prefix-caching is not supported on hy_v4_flash (decoupled SWA ring + Indexed MLA pools); omit it or pass --no-enable-prefix-caching",
             )
-        } else if is_qwen4 && is_ascend_backend {
-            Some(
-                "--enable-prefix-caching is not yet supported for Qwen4 on Ascend backend; omit it or pass --no-enable-prefix-caching",
-            )
         } else if is_dcu_backend && !is_qwen4 {
             Some(
                 "--enable-prefix-caching is not yet supported on non-Qwen4 Hygon DCU models (GDN/Conv recurrent state restore unverified); omit it or pass --no-enable-prefix-caching",

@@ -828,6 +828,35 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
         Some("dcu"),
     )
     .expect("qwen4 dcu supports Hybrid APC and adaptive MTP");
+
+    let ascend_q4_apc_mtp = parse_backend(
+        &[
+            "--model-dir",
+            dcu_q4_path,
+            "--world-size",
+            "8",
+            "--enable-prefix-caching",
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "1",
+        ],
+        Some("ascend"),
+    )
+    .expect("qwen4 ascend supports Hybrid APC and MTP");
+    assert!(ascend_q4_apc_mtp.enable_prefix_caching);
+    assert_eq!(
+        ascend_q4_apc_mtp
+            .resolved_apc_geometry()
+            .expect("qwen4 ascend apc"),
+        (8, 255)
+    );
+    let ascend_q4_default_apc = parse_backend(
+        &["--model-dir", dcu_q4_path, "--world-size", "8"],
+        Some("ascend"),
+    )
+    .expect("qwen4 ascend default apc");
+    assert!(ascend_q4_default_apc.enable_prefix_caching);
     assert!(dcu_q4_apc_mtp.enable_prefix_caching);
     assert_eq!(dcu_q4_apc_mtp.speculative.method, SpeculativeMethod::Mtp);
     assert_eq!(dcu_q4_apc_mtp.speculative.num_speculative_tokens, 3);
