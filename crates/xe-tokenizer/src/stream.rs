@@ -60,8 +60,8 @@ pub struct StreamDecoder {
     token_ids: Vec<u32>,
     /// Start index in `token_ids` for incremental window decoding (`0` when uncompacted).
     window_token_start: usize,
-    /// Prefix bytes of `text` committed before `window_overlap_text_len`.
-    committed_prefix: String,
+    /// Stable prefix retained in `text` when replacing the decoded window.
+    committed_prefix_len: usize,
     /// Decoded length of `token_ids[window_token_start..window_anchor_end]` inside the window.
     window_anchor_bytes: usize,
     allow_window_compaction: bool,
@@ -108,7 +108,7 @@ impl StreamDecoder {
             holdback,
             token_ids: Vec::new(),
             window_token_start: 0,
-            committed_prefix: String::new(),
+            committed_prefix_len: 0,
             window_anchor_bytes: 0,
             allow_window_compaction: false,
             text: String::new(),
@@ -166,15 +166,13 @@ impl StreamDecoder {
         if self.window_token_start == 0 {
             self.text = window_decoded;
         } else if window_decoded.len() >= self.window_anchor_bytes {
-            let mut next_text =
-                String::with_capacity(self.committed_prefix.len() + window_decoded.len());
-            next_text.push_str(&self.committed_prefix);
-            next_text.push_str(&window_decoded[self.window_anchor_bytes..]);
-            self.text = next_text;
+            self.text.truncate(self.committed_prefix_len);
+            self.text
+                .push_str(&window_decoded[self.window_anchor_bytes..]);
         } else {
             // Fallback to full-prefix decode if a custom/non-monotonic decoder altered anchor bytes.
             self.window_token_start = 0;
-            self.committed_prefix.clear();
+            self.committed_prefix_len = 0;
             self.window_anchor_bytes = 0;
             self.text = (self.decoder)(&self.token_ids);
         }
@@ -206,7 +204,7 @@ impl StreamDecoder {
         if prefix_end > self.emitted || !self.text.is_char_boundary(prefix_end) {
             return;
         }
-        self.committed_prefix = self.text[..prefix_end].to_owned();
+        self.committed_prefix_len = prefix_end;
         self.window_token_start = new_start;
         self.window_anchor_bytes = anchor_one.len();
     }
@@ -220,8 +218,8 @@ impl StreamDecoder {
     }
 
     fn drain(&mut self, flush: bool) -> StreamDelta {
-        let pending = self.text[self.emitted..].to_owned();
-        if let Some((position, stop_len)) = self.find_stop(&pending) {
+        let pending = &self.text[self.emitted..];
+        if let Some((position, stop_len)) = self.find_stop(pending) {
             let text = pending[..position].to_owned();
             self.emitted += position + stop_len;
             self.finished = Some(FinishReason::StopString);
@@ -232,7 +230,7 @@ impl StreamDecoder {
             };
         }
         if flush {
-            let text = pending;
+            let text = pending.to_owned();
             self.emitted = self.text.len();
             self.produced.push_str(&text);
             return StreamDelta {
@@ -324,6 +322,29 @@ mod tests {
         assert_eq!(stream.push(3).text, "🦀");
         assert_eq!(stream.push(4).text, "!");
         assert_eq!(stream.emitted_text(), "🦀!");
+    }
+
+    #[test]
+    fn stop_spanning_tokens_after_multiple_compactions() {
+        let mut dec = StreamDecoder::with_decoder(
+            |ids| ids.iter().map(|&id| char::from_u32(id).unwrap()).collect(),
+            vec!["终止".to_owned()],
+        );
+        dec.allow_window_compaction = true;
+        let expected = "你好🦀".repeat(64);
+        let mut out = String::new();
+        for ch in expected.chars().chain(['终']) {
+            let delta = dec.push(ch as u32);
+            assert!(!delta.is_terminal());
+            out.push_str(&delta.text);
+        }
+        assert!(dec.window_token_start > WINDOW_COMPACT_THRESHOLD);
+        let stop = dec.push('止' as u32);
+        assert_eq!(stop.finished, Some(FinishReason::StopString));
+        out.push_str(&stop.text);
+        assert_eq!(out, expected);
+        assert_eq!(dec.emitted_text(), expected);
+        assert_eq!(dec.finish(FinishReason::Length), StreamDelta::default());
     }
 
     #[test]
