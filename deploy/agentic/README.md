@@ -34,9 +34,20 @@ and leave `MAX_MODEL_LEN` unset or set it to 131072.
 
 This preset enables prefix caching and DSpark K=5, maps 15 expert layers
 and embeddings to host memory, and sets the SM120 long graph limit to
-131072. The worker default remains 32768. The 1200 KV pages hold 153600
-tokens **across all requests**. Eight slots can share a long cached prefix.
-Eight independent 128K prompts exceed this budget.
+131072. The worker default remains 32768. The v1.7.2 image fixes capacity at 1200 pages.
+In the source build the 128K preset retains 96 SWA pages and sizes KV at startup.
+Multiply the logged `num_kv_pages` by 128 for the token budget **across all
+requests**. Eight slots can share a cached prefix. Independent requests may queue.
+
+For direct DeepSeek SM120 launches, omit `--num-kv-pages` to calibrate after
+weight placement and workspace allocation. Each rank deducts existing usage
+and a graph/allocator reserve (the larger of 1 GiB and 1/32 of total memory)
+from `--gpu-memory-utilization` times total memory. The smallest rank budget
+governs all workers, subject to the existing page ceilings. The reserve is
+an estimate. An undersized budget fails startup. Explicit KV pages bypass
+calibration. With automatic KV, unset `XENGINE_SWA_KV_PAGES` for joint sizing,
+set a positive fixed pool size, or set zero for a unified pool. Use matching
+server and worker builds (shared memory protocol v8).
 
 With 96 sliding-window attention (SWA) pages, reserving three pages per
 active slot leaves 72 pages in the safe prefix LRU. A 48-page pool leaves
@@ -85,3 +96,28 @@ docker build -f deploy/docker/Dockerfile.sm120 --build-arg XENGINE_GIT_REV="$REV
 docker build -f deploy/agentic/Dockerfile --build-arg XENGINE_GIT_REV="$REV" \
   --build-arg XENGINE_IMAGE=xengine:runtime-"$REV" -t xengine:agentic-sm120-"$REV" .
 ```
+
+## Offline DeepSeek regression
+
+Run from a source checkout inside the isolated GPU container, with an idle
+local endpoint, the 1214 tokenizer mounted at `/model/tokenizer.json`, and
+the served model name `deepseek-v41-flash`. Use a fresh server for each run.
+The first run uses DSpark K=5. Restart with speculation disabled for the second.
+
+```sh
+python3 scripts/dsv41_regression.py > dspark.jsonl
+python3 scripts/dsv41_regression.py --verify dspark.jsonl
+# After restarting with --speculative-method none
+python3 scripts/dsv41_regression.py --lookup-only > target.jsonl
+python3 scripts/dsv41_regression.py --verify target.jsonl --lookup-only --no-dspark
+```
+
+The full run records one warmup, 13 cold batches and 10 shared-prefix batches
+with 512 output tokens per request. It then retrieves 17 distinct six-digit
+values from the middle of a 120K document at submitted concurrency 1, 2, 4, 8
+and 2. Verification checks all answers, prompt lengths, speculative counters,
+preemptions, observed concurrency and retained cache hits for the 120K
+shared-prefix generation batches. Short retrievals can finish between metric
+samples. Open-ended output hashes support comparisons but do not measure
+answer quality. The verifier expects XEngine metrics. Keep stdout as JSONL
+and save failed runs separately.

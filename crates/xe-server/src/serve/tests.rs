@@ -73,7 +73,7 @@ fn test_state(phase: EngineState, handle: Option<ServeLoopHandle>) -> Arc<AppSta
         max_model_len: 4096,
         page_block_tokens: 16,
         max_pages_per_seq: 256,
-        num_kv_pages: 4096,
+        num_kv_pages: AtomicUsize::new(4096),
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
@@ -291,11 +291,25 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
     assert!(dsv41_ok.enable_prefix_caching);
     assert_eq!(dsv41_ok.page_block_tokens, 128);
     assert_eq!(dsv41_ok.resolved_apc_geometry().expect("dsv41 apc"), (1, 0));
+    let auto = dsv41_ok
+        .engine_config(None)
+        .launch
+        .kv_calibration
+        .expect("auto KV");
+    assert!(auto.auto_swa);
+    assert_eq!(auto.utilization, dsv41_ok.gpu_memory_utilization);
     assert_eq!(dsv41_ok.resolved_num_kv_pages(), 10_240);
     assert_eq!(dsv41_ok.resolved_swa_kv_pages(), 2_048);
     assert_eq!(dsv41_ok.engine_config(None).launch.swa_kv_pages, 2_048);
     let dsv41_small =
         parse(&["--model-dir", dsv41_path, "--num-kv-pages", "1024"]).expect("dsv41 small kv ok");
+    assert!(
+        dsv41_small
+            .engine_config(None)
+            .launch
+            .kv_calibration
+            .is_none()
+    );
     assert_eq!(dsv41_small.resolved_num_kv_pages(), 1_024);
     assert_eq!(dsv41_small.resolved_swa_kv_pages(), 0);
     let dsv41_dram =
@@ -945,7 +959,7 @@ async fn startup_publication_and_drain_during_starting_plus_early_stream_fault()
         max_model_len: 4096,
         page_block_tokens: 16,
         max_pages_per_seq: 256,
-        num_kv_pages: 4096,
+        num_kv_pages: AtomicUsize::new(4096),
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
@@ -1360,7 +1374,7 @@ async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
         max_model_len: 4096,
         page_block_tokens: 16,
         max_pages_per_seq: 256,
-        num_kv_pages: 4096,
+        num_kv_pages: AtomicUsize::new(4096),
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
@@ -1706,7 +1720,7 @@ fn metrics_exposes_spec_decode_three_state_contract() {
         max_model_len: 4096,
         page_block_tokens: 16,
         max_pages_per_seq: 256,
-        num_kv_pages: 4096,
+        num_kv_pages: AtomicUsize::new(4096),
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
@@ -1866,7 +1880,7 @@ async fn bearer_auth_protects_v1_admin_and_metrics_while_keeping_probes_open() {
         max_model_len: 4096,
         page_block_tokens: 16,
         max_pages_per_seq: 256,
-        num_kv_pages: 4096,
+        num_kv_pages: AtomicUsize::new(4096),
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
@@ -2017,7 +2031,7 @@ async fn separate_admin_port_and_remote_peer_guard_block_unauthenticated_lan_dra
         max_model_len: 4096,
         page_block_tokens: 16,
         max_pages_per_seq: 256,
-        num_kv_pages: 4096,
+        num_kv_pages: AtomicUsize::new(4096),
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
@@ -2098,7 +2112,7 @@ async fn separate_admin_port_and_remote_peer_guard_block_unauthenticated_lan_dra
         max_model_len: 4096,
         page_block_tokens: 16,
         max_pages_per_seq: 256,
-        num_kv_pages: 4096,
+        num_kv_pages: AtomicUsize::new(4096),
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
@@ -2491,7 +2505,7 @@ async fn tool_calling_non_streaming_and_streaming_deepseek_dsml() {
         max_model_len: 4096,
         page_block_tokens: 16,
         max_pages_per_seq: 256,
-        num_kv_pages: 4096,
+        num_kv_pages: AtomicUsize::new(4096),
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
@@ -2651,7 +2665,7 @@ fn json_test_state(handle: ServeLoopHandle) -> Arc<AppState> {
         max_model_len: 4096,
         page_block_tokens: 16,
         max_pages_per_seq: 256,
-        num_kv_pages: 4096,
+        num_kv_pages: AtomicUsize::new(4096),
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
@@ -3584,7 +3598,7 @@ fn vision_test_state(
         max_model_len: 4096,
         page_block_tokens: 16,
         max_pages_per_seq: 256,
-        num_kv_pages: 4096,
+        num_kv_pages: AtomicUsize::new(4096),
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
@@ -4027,7 +4041,7 @@ async fn admin_hot_reload_enforces_opt_in_validation_and_roundtrip() {
         max_model_len: 4096,
         page_block_tokens: 16,
         max_pages_per_seq: 256,
-        num_kv_pages: 4096,
+        num_kv_pages: AtomicUsize::new(4096),
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
@@ -4143,7 +4157,7 @@ async fn admin_pd_role_hot_switches_node_scoped_ep_lut_via_serve_loop() {
         max_model_len: 4096,
         page_block_tokens: 16,
         max_pages_per_seq: 256,
-        num_kv_pages: 4096,
+        num_kv_pages: AtomicUsize::new(4096),
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),

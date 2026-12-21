@@ -36,6 +36,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from xengine_worker import dsv41_pxb as pxb
+from xengine_worker.dsv41_kv import ArenaCost, available_bytes
 from xengine_worker.dsv41_tail import TailKey, prefill_tail_key, reserve_tail
 from xengine_worker.env_config import WorkerRuntimeConfig
 from xengine_worker.exec_audit import ExecutionPathAuditor
@@ -538,8 +539,12 @@ class DeepSeekV41Sm120StepRunner:
         self._slot_mm_states: dict[int, SlotMultimodalState] = {}
         self._slot_mm_fresh: set[int] = set()
 
-        # Allocate KV arena, SWA pool, HostDramKvTier, explicit Sm120WorkspaceArena, and staging
-        self._allocate_kv_and_workspaces()
+        self._dspark_scratch_stride = (
+            max(self.max_seqs, self.max_graph_bucket, 64) * 8 if self.dspark_enabled and self.mtp_layers else 0
+        )
+        if not self.runtime_config.kv_budget_fraction:
+            self._allocate_kv(self.runtime_config.swa_kv_pages)
+        self._allocate_workspaces()
 
         # Prepare shared b12x MXFP4 MoE executor across all 40 layers
         self.decode_buckets: tuple[int, ...] = tuple(
@@ -622,6 +627,8 @@ class DeepSeekV41Sm120StepRunner:
         self.long_verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.verify_graph_main_x: dict[int, torch.Tensor | None] = {}
         self.prefill_ar: HostMappedShmAllReduce | None = None
+        if self.runtime_config.kv_budget_fraction:
+            self._calibrate_kv()
         self._capture_decode_graphs()
         self._register_static_audit_routes()
         if self.runtime_config.dsv41_pxb_prefill:
@@ -1493,11 +1500,35 @@ class DeepSeekV41Sm120StepRunner:
     # KV Arena, SWA Pool, Host DRAM L2 Tier, and Static Scratch Buffers
     # -----------------------------------------------------------------------
 
-    def _allocate_kv_and_workspaces(self) -> None:
+    def _calibrate_kv(self) -> None:
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
+        free, total = torch.cuda.mem_get_info(self.device)
+        local = available_bytes(free, total, self.runtime_config.kv_budget_fraction)
+        budget = torch.tensor([local], dtype=torch.int64, device="cpu")
+        dist.all_reduce(budget, op=dist.ReduceOp.MIN, group=self.exchange_group)
+        cost = ArenaCost(
+            mla=sum(128 // self.compress_ratios[lid] for lid in self.kv_source_layers)
+            * (self.head_dim + self.index_head_dim) * 2,
+            swa=(self.num_layers + len(self.mtp_layers)) * 128 * self.head_dim * 2,
+            scratch=self._dspark_scratch_stride * len(self.mtp_layers) * self.head_dim * 2,
+        )
+        self.num_kv_pages, swa = cost.plan(
+            int(budget[0]), context=self.bt_width, ceiling=self.num_kv_pages,
+            swa_cap=self.runtime_config.swa_kv_pages, auto_swa=self.runtime_config.auto_swa_pages,
+            slots=self.max_seqs, step=self.max_step_tokens,
+        )
+        if self.rank == 0:
+            print(f"DeepSeek KV budget={int(budget[0])} bytes across ranks "
+                  f"arena={cost.size(self.num_kv_pages, swa)} pages={self.num_kv_pages} swa={swa}", flush=True)
+        self._allocate_kv(swa)
+        self.calibrated_kv_pages = self.num_kv_pages
+        self.calibrated_swa_pages = swa
+
+    def _allocate_kv(self, env_swa: int) -> None:
         mla_dummy_vb = self.num_kv_pages + 1
         total_mla_pages = self.num_kv_pages + 2
 
-        env_swa = self.runtime_config.swa_kv_pages
         if env_swa > 0 and env_swa < self.num_kv_pages:
             self.num_swa_pages = int(env_swa)
             self._swa_pool: _SwaPagePool | None = _SwaPagePool(self.num_swa_pages, mla_dummy_vb)
@@ -1524,9 +1555,7 @@ class DeepSeekV41Sm120StepRunner:
             cursor += total_mla_pages * lat_pp
 
         self.dspark_scratch_arena_base: list[int] = []
-        self._dspark_scratch_stride: int = 0
-        if self.dspark_enabled and self.mtp_layers:
-            self._dspark_scratch_stride = max(self.max_seqs, self.max_graph_bucket, 64) * 8
+        if self._dspark_scratch_stride:
             for _ in range(len(self.mtp_layers)):
                 self.dspark_scratch_arena_base.append(cursor)
                 cursor += self._dspark_scratch_stride
@@ -1588,6 +1617,7 @@ class DeepSeekV41Sm120StepRunner:
                     kv_replicated_across_tp=True,
                 )
 
+    def _allocate_workspaces(self) -> None:
         # Rollback-free `cr=2` Compressor 8-slot ring buffer: `[3, max_seqs+1, 8, 2, 512]` FP32.
         # Slot `[..., 1, :]` stores log-scores and must start at `-1e30` (never `0.0`), matching
         # official `model.py:451` so unpopulated even slots never outweigh valid odd scores.

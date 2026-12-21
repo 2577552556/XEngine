@@ -97,7 +97,8 @@ def test_5090_128k_profile(monkeypatch):
     assert "--enable-prefix-caching" in args
     assert args[args.index("--speculative-method") + 1] == "dspark"
     assert args[args.index("--num-speculative-tokens") + 1] == "5"
-    assert args[args.index("--num-kv-pages") + 1] == "1200"
+    assert "--num-kv-pages" not in args
+    assert cfg.swa_kv_pages == 96
     seqs = int(args[args.index("--max-seqs") + 1])
     assert seqs == int(args[args.index("--max-spec-batch-size") + 1]) == 8
     # The safe LRU excludes three active pages per slot. The shared-prefix

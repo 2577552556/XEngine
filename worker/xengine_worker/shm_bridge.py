@@ -33,7 +33,7 @@ from typing import Any
 import numpy as np
 
 XENGINE_SHM_MAGIC: int = 0x5845_4E47_494E_4531
-XENGINE_PROTOCOL_VERSION: int = 7
+XENGINE_PROTOCOL_VERSION: int = 8
 SHM_SUPERBLOCK_STRUCT_BYTES: int = 128
 SHM_SUPERBLOCK_REGION_BYTES: int = 4096
 SUPERBLOCK_TOTAL_BYTES_OFFSET: int = 48
@@ -62,6 +62,8 @@ WORKER_TOTAL_VRAM_OFFSET: int = 36
 WORKER_NUMA_OFFSET: int = 40
 WORKER_TRITON_RECOMP_OFFSET: int = 44
 WORKER_WATCHED_KERNELS_OFFSET: int = 48
+WORKER_KV_PAGES_OFFSET: int = 52
+WORKER_SWA_PAGES_OFFSET: int = 56
 VEC_ALIGN: int = 256
 PAGE_ALIGN: int = 4096
 ATOMIC_ACQUIRE: int = 2
@@ -365,6 +367,8 @@ def compute_layout_hash(layout: StepPlanLayout, result_slot_stride: int) -> int:
         WORKER_NUMA_OFFSET,
         WORKER_TRITON_RECOMP_OFFSET,
         WORKER_WATCHED_KERNELS_OFFSET,
+        WORKER_KV_PAGES_OFFSET,
+        WORKER_SWA_PAGES_OFFSET,
         STEP_HEADER_FLAGS_OFFSET,
         SEQ_OUTPUT_LOGPROBS_OFFSET,
         layout.total_slot_bytes,
@@ -630,6 +634,8 @@ class ShmBridge:
         numa_node: int,
         triton_recompilations: int = 0,
         watched_kernels: int = 0,
+        kv_pages: int = 0,
+        swa_pages: int = 0,
     ) -> None:
         base = WORKER_STATES_OFFSET + rank * WORKER_STATE_BYTES
         self.store_u64(base, ready_step_id)
@@ -642,6 +648,8 @@ class ShmBridge:
         self.store_i32(base + WORKER_NUMA_OFFSET, numa_node)
         self.store_u32(base + WORKER_TRITON_RECOMP_OFFSET, triton_recompilations)
         self.store_u32(base + WORKER_WATCHED_KERNELS_OFFSET, watched_kernels)
+        self.store_u32(base + WORKER_KV_PAGES_OFFSET, kv_pages)
+        self.store_u32(base + WORKER_SWA_PAGES_OFFSET, swa_pages)
         self.store_u32(base + WORKER_STATUS_OFFSET, status_code)
 
     def array(self, *, offset: int, count: int, dtype: np.dtype) -> np.ndarray:

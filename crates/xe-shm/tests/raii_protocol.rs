@@ -217,7 +217,7 @@ fn cross_language_golden_layout_and_hash_parity() {
             ],
             total_slot_bytes: 4472832,
             result_slot_stride: 16384,
-            layout_hash: 0x266b_b533_6dbe_49b9,
+            layout_hash: 0xd908_348f_d655_b57e,
         },
         GoldenCase {
             name: "qwen35_tp8_vram32g",
@@ -229,7 +229,7 @@ fn cross_language_golden_layout_and_hash_parity() {
             ],
             total_slot_bytes: 6574080,
             result_slot_stride: 16384,
-            layout_hash: 0xce79_4324_60b1_ae1e,
+            layout_hash: 0xa02d_939f_d91a_b909,
         },
         GoldenCase {
             name: "odd_prime_bounds",
@@ -248,7 +248,7 @@ fn cross_language_golden_layout_and_hash_parity() {
             ],
             total_slot_bytes: 106496,
             result_slot_stride: 4096,
-            layout_hash: 0x3a8d_f5a0_467e_53f5,
+            layout_hash: 0xccd5_ab23_b608_2216,
         },
     ];
 

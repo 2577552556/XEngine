@@ -195,6 +195,8 @@ class WorkerRuntimeConfig:
     dram_skip_swa: bool = True
     kv_dram_codec: str = "none"
     swa_kv_pages: int = 0
+    kv_budget_fraction: float = 0.0
+    auto_swa_pages: bool = False
     enable_sm_h2d: bool = True
     enable_driver_batch_memcpy: bool = True
     enable_vmm_peer_arena: bool = False
@@ -553,6 +555,8 @@ class WorkerRuntimeConfig:
             dram_skip_swa=dram_skip_swa,
             kv_dram_codec=kv_dram_codec,
             swa_kv_pages=swa_kv_pages,
+            kv_budget_fraction=env_float("XENGINE_INTERNAL_KV_BUDGET", 0.0, environ=env),
+            auto_swa_pages=env_flag("XENGINE_INTERNAL_AUTO_SWA", default=False, environ=env),
             enable_sm_h2d=enable_sm_h2d,
             enable_driver_batch_memcpy=enable_driver_batch_memcpy,
             enable_vmm_peer_arena=enable_vmm_peer_arena,

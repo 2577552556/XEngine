@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -148,7 +148,7 @@ struct AppState {
     max_model_len: usize,
     page_block_tokens: usize,
     max_pages_per_seq: usize,
-    num_kv_pages: usize,
+    num_kv_pages: AtomicUsize,
     created_at: u64,
     started: Instant,
     request_counter: AtomicU64,
@@ -1994,7 +1994,8 @@ async fn chat_completions(
     }
     let page_demand =
         request_kv_page_demand(prompt_tokens, max_new_tokens, state.page_block_tokens);
-    if page_demand > state.max_pages_per_seq || page_demand > state.num_kv_pages {
+    let capacity = state.num_kv_pages.load(Ordering::Acquire);
+    if page_demand > state.max_pages_per_seq || page_demand > capacity {
         return with_request_id(
             error_response(
                 StatusCode::BAD_REQUEST,
@@ -2002,7 +2003,7 @@ async fn chat_completions(
                 "context_length_exceeded",
                 &format!(
                     "request requires {page_demand} KV pages, exceeding max_pages_per_seq={} or num_kv_pages={}",
-                    state.max_pages_per_seq, state.num_kv_pages
+                    state.max_pages_per_seq, capacity
                 ),
             ),
             &request_id,
@@ -2790,7 +2791,7 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         max_model_len: args.max_model_len,
         page_block_tokens: args.page_block_tokens as usize,
         max_pages_per_seq,
-        num_kv_pages,
+        num_kv_pages: AtomicUsize::new(num_kv_pages),
         created_at: now_secs(),
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
@@ -2827,7 +2828,7 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             None => None,
         };
         println!(
-            "xengine_serve git_sha={git_sha} listening={bound} admin_listening={admin_bound:?} auth_enabled={} model={} model_dir={} world_size={} page_block_tokens={} num_kv_pages={num_kv_pages} max_model_len={} max_seqs={} max_step_tokens={} kv_cache_dtype={} enable_prefix_caching={}",
+            "xengine_serve git_sha={git_sha} listening={bound} admin_listening={admin_bound:?} auth_enabled={} model={} model_dir={} world_size={} page_block_tokens={} kv_page_limit={num_kv_pages} max_model_len={} max_seqs={} max_step_tokens={} kv_cache_dtype={} enable_prefix_caching={}",
             args.api_key.is_some(),
             args.served_model_name,
             args.model_dir.display(),
@@ -2997,6 +2998,9 @@ fn launch_engine(
                 let _ = launch_done_tx.send(());
                 return;
             }
+            let (pages, swa_pages) = engine.kv_page_counts();
+            state.num_kv_pages.store(pages, Ordering::Release);
+            eprintln!("xengine_serve num_kv_pages={pages} swa_kv_pages={swa_pages}");
             engine.set_retention_table(Some(Arc::clone(&state.retention)));
             if apc_pages_per_node > 0 {
                 if let Err(error) = engine
@@ -3027,7 +3031,6 @@ fn launch_engine(
                     );
                     engine.set_prefix_event_sink(Some(publisher.sink()));
                 }
-                let swa_pages = args.resolved_swa_kv_pages();
                 if is_dsv41 && swa_pages > 0 {
                     if args.dram_tier.is_enabled() && args.dram_tier.swa_skip_replay_blocks == 0 {
                         let _ = engine.shutdown();
