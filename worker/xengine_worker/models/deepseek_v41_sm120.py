@@ -629,7 +629,16 @@ class DeepSeekV41Sm120StepRunner:
         self.prefill_ar: HostMappedShmAllReduce | None = None
         if self.runtime_config.kv_budget_fraction:
             self._calibrate_kv()
-        self._capture_decode_graphs()
+        if self.runtime_config.dsv41_decode_clusters:
+            from flashinfer.experimental.b12x.moe.fused_moe import _impl
+            from xengine_worker.dsv41_capture import decode_cluster_limit
+
+            with decode_cluster_limit(
+                _impl._MAC_CACHE, torch.cuda.current_device(), self.runtime_config.dsv41_decode_clusters
+            ):
+                self._capture_decode_graphs()
+        else:
+            self._capture_decode_graphs()
         self._register_static_audit_routes()
         if self.runtime_config.dsv41_pxb_prefill:
             if not (
@@ -3445,7 +3454,16 @@ class DeepSeekV41Sm120StepRunner:
             self.dspark_drafter.close()
         gc.collect()
         torch.cuda.empty_cache()
-        self._capture_decode_graphs()
+        if self.runtime_config.dsv41_decode_clusters:
+            from flashinfer.experimental.b12x.moe.fused_moe import _impl
+            from xengine_worker.dsv41_capture import decode_cluster_limit
+
+            with decode_cluster_limit(
+                _impl._MAC_CACHE, torch.cuda.current_device(), self.runtime_config.dsv41_decode_clusters
+            ):
+                self._capture_decode_graphs()
+        else:
+            self._capture_decode_graphs()
         stages: list[str] = []
         if self.decode_graphs:
             stages.append("decode")

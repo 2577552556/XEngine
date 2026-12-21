@@ -706,3 +706,30 @@ def test_dsv41_sm120_long_graph_limit() -> None:
     for invalid in ("", "-1", "65537", "131071", "131073", "524288", "auto"):
         with pytest.raises(ValueError, match=key):
             WorkerRuntimeConfig.from_env({key: invalid})
+
+
+def test_dsv41_decode_cluster_limit_requires_deterministic_moe():
+    key = "XENGINE_DSV41_DECODE_CLUSTERS"
+    assert WorkerRuntimeConfig.from_env({}).dsv41_decode_clusters == 0
+    for value in ("-1", "64"):
+        with pytest.raises(ValueError, match=key):
+            WorkerRuntimeConfig.from_env({key: value})
+    cfg = WorkerRuntimeConfig.from_env({key: "64", "B12X_DYNAMIC_DETERMINISTIC_OUTPUT": "1"})
+    assert cfg.dsv41_decode_clusters == 64
+
+
+def test_decode_grid_restored_after_capture_failure():
+    from xengine_worker.dsv41_capture import decode_cluster_limit
+
+    cache = {(0, "dynamic"): 170, (1, "dynamic"): 32}
+    original = cache.copy()
+    with pytest.raises(RuntimeError, match="capture failed"):
+        with decode_cluster_limit(cache, 0, 64):
+            assert cache == {(0, "dynamic"): 64, (1, "dynamic"): 32}
+            raise RuntimeError("capture failed")
+    assert cache == original
+    with decode_cluster_limit(cache, 1, 64):
+        assert cache == original
+    with pytest.raises(RuntimeError, match="warmed"):
+        with decode_cluster_limit(cache, 2, 64):
+            pytest.fail("unexpected cold capture")

@@ -169,3 +169,15 @@ and any final decode work. Concurrent requests overlap, so their verification
 counts cannot be used to estimate latency this way. Compare identical prompts,
 output hashes and verification counts before attributing a throughput change
 to faster execution.
+
+For an experimental SM120 decode-only limit, add
+`XENGINE_DSV41_DECODE_CLUSTERS=64` to the repeat profile and leave
+`B12X_DYNAMIC_MAX_ACTIVE_CLUSTERS` unset. Zero disables the override.
+Positive limits require `B12X_DYNAMIC_DETERMINISTIC_OUTPUT=1` and are
+clamped to the warmed resident grid. The worker temporarily changes the
+pinned b12x per-device dynamic grid cache during decode, verification and
+draft graph capture. It restores the previous value before serving.
+Prefill and eager fallbacks use the original grid. This depends on b12x
+internals and single-threaded graph capture in a dedicated worker process.
+Revalidate the cache behavior after overlay upgrades. Measure the limit
+on the target GPUs before use.
