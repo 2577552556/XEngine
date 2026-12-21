@@ -650,6 +650,12 @@ class Qwen4AscendOps:
         ]
         lib.xengine_launch_qwen4_mtp_idx_k_tail_copy.restype = None
 
+        if hasattr(lib, "xengine_launch_qwen4_stage_verify_rollback_mtp"):
+            lib.xengine_launch_qwen4_stage_verify_rollback_mtp.argtypes = (
+                [ctypes.c_void_p] * 20 + [ctypes.c_int32] * 10 + [ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_stage_verify_rollback_mtp.restype = None
+
         if hasattr(lib, "xengine_launch_qwen4_mix_w8a8_moe"):
             lib.xengine_launch_qwen4_mix_w8a8_moe.argtypes = (
                 [ctypes.c_void_p] * 27 + [ctypes.c_int32] * 11 + [ctypes.c_void_p]
@@ -1332,6 +1338,76 @@ class Qwen4AscendOps:
             self._stream_ptr(fc_emb.device),
         )
         return out
+
+    @property
+    def has_stage_verify_rollback_mtp(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_qwen4_stage_verify_rollback_mtp")
+
+    def stage_verify_rollback_mtp(
+        self,
+        *,
+        out_tokens: torch.Tensor,
+        token_ids: torch.Tensor,
+        positions: torch.Tensor,
+        req_slots: torch.Tensor,
+        qsl: torch.Tensor,
+        runner_bt: torch.Tensor,
+        rb_dst: torch.Tensor,
+        rb_src: torch.Tensor,
+        mtp_tokens: torch.Tensor,
+        mtp_positions: torch.Tensor,
+        mtp_req_slots: torch.Tensor,
+        mtp_slot_mapping: torch.Tensor,
+        mtp_row_seq_ids: torch.Tensor,
+        mtp_accept_src_rows: torch.Tensor,
+        mtp_qsl: torch.Tensor,
+        mtp_bt: torch.Tensor,
+        mtp_batch_last_rows: torch.Tensor,
+        mtp_tail_req_slots: torch.Tensor,
+        mtp_tail_positions: torch.Tensor,
+        mtp_tail_slot_mapping: torch.Tensor,
+        num_seqs: int,
+        mtp_bucket: int,
+        total_verify_rows: int,
+        k_draft: int,
+        active_pages: int,
+        page_block_tokens: int,
+        dummy_slot: int,
+        dummy_kv_page: int,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_stage_verify_rollback_mtp(
+            out_tokens.data_ptr(),
+            token_ids.data_ptr(),
+            positions.data_ptr(),
+            req_slots.data_ptr(),
+            qsl.data_ptr(),
+            runner_bt.data_ptr(),
+            rb_dst.data_ptr(),
+            rb_src.data_ptr(),
+            mtp_tokens.data_ptr(),
+            mtp_positions.data_ptr(),
+            mtp_req_slots.data_ptr(),
+            mtp_slot_mapping.data_ptr(),
+            mtp_row_seq_ids.data_ptr(),
+            mtp_accept_src_rows.data_ptr(),
+            mtp_qsl.data_ptr(),
+            mtp_bt.data_ptr(),
+            mtp_batch_last_rows.data_ptr(),
+            mtp_tail_req_slots.data_ptr(),
+            mtp_tail_positions.data_ptr(),
+            mtp_tail_slot_mapping.data_ptr(),
+            int(num_seqs),
+            int(mtp_bucket),
+            int(total_verify_rows),
+            int(k_draft),
+            int(runner_bt.shape[1]),
+            int(active_pages),
+            int(page_block_tokens),
+            int(dummy_slot),
+            int(dummy_kv_page),
+            int(mtp_tail_positions.shape[1]),
+            self._stream_ptr(out_tokens.device),
+        )
 
     def mtp_idx_k_tail_copy(
         self,

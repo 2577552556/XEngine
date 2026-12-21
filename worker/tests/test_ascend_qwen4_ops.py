@@ -1512,3 +1512,113 @@ def test_qwen4_ascend_mtp_tail_graph_policy() -> None:
     assert "self.longctx_mtp_tail_graphs" in mtp_src
     assert "classify_qwen4_mtp_tail_regime(" in mtp_src
     assert "select_qwen4_mtp_tail_bucket(" in mtp_src
+
+
+def test_qwen4_ascend_fused_verify_mtp_policy_and_contracts() -> None:
+    """Verify zero-sync device-side verify+rollback+MTP regime policy and kernel contracts."""
+    from xengine_worker.models._qwen4_common import classify_qwen4_fused_verify_mtp_regime
+
+    tiers = (8192, 32768)
+    # Short context (entire acceptance range below indexer_budget + 3 = 2051)
+    assert classify_qwen4_fused_verify_mtp_regime(
+        min_pos=0,
+        min_last_pos=64,
+        max_last_pos_ub=67,
+        num_draft_tokens=3,
+        max_ctx=32768,
+        indexer_budget=2048,
+        longctx_tiers=tiers,
+    ) == (False, 0)
+
+    # Long context within same tier
+    assert classify_qwen4_fused_verify_mtp_regime(
+        min_pos=2800,
+        min_last_pos=2809,
+        max_last_pos_ub=2812,
+        num_draft_tokens=3,
+        max_ctx=32768,
+        indexer_budget=2048,
+        longctx_tiers=tiers,
+    ) == (True, 8192)
+
+    # Straddles sparse-indexer threshold (2048+3=2051): min=2047+3=2050<=2051, max=2050+3=2053>2051
+    assert (
+        classify_qwen4_fused_verify_mtp_regime(
+            min_pos=2047,
+            min_last_pos=2047,
+            max_last_pos_ub=2050,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            indexer_budget=2048,
+            longctx_tiers=tiers,
+        )
+        is None
+    )
+
+    # Straddles longctx tier boundary 8192: min+4=8191<=8192, max+4=8194>8192
+    assert (
+        classify_qwen4_fused_verify_mtp_regime(
+            min_pos=8187,
+            min_last_pos=8187,
+            max_last_pos_ub=8190,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            indexer_budget=2048,
+            longctx_tiers=tiers,
+        )
+        is None
+    )
+
+    # Exceeds max_ctx or negative pos or K <= 0 -> CPU fallback
+    assert (
+        classify_qwen4_fused_verify_mtp_regime(
+            min_pos=32762,
+            min_last_pos=32762,
+            max_last_pos_ub=32765,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            indexer_budget=2048,
+            longctx_tiers=tiers,
+        )
+        is None
+    )
+    assert (
+        classify_qwen4_fused_verify_mtp_regime(
+            min_pos=-1,
+            min_last_pos=10,
+            max_last_pos_ub=13,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            indexer_budget=2048,
+            longctx_tiers=tiers,
+        )
+        is None
+    )
+    assert classify_qwen4_fused_verify_mtp_regime(
+        min_pos=2047,
+        min_last_pos=2047,
+        max_last_pos_ub=2050,
+        num_draft_tokens=3,
+        max_ctx=32768,
+        indexer_budget=2048,
+        disable_sparse_indexer=True,
+        longctx_tiers=tiers,
+    ) == (False, 0)
+
+    root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    kernel_src = (
+        root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    bridge_src = (root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
+        encoding="utf-8"
+    )
+    ops_src = (root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+    runner_src = (root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    assert "qwen4_stage_verify_rollback_mtp" in kernel_src
+    assert "if (dst_slot < 0 || src_slot < 0)" in kernel_src
+    assert "xengine_launch_qwen4_stage_verify_rollback_mtp" in bridge_src
+    assert "def stage_verify_rollback_mtp(" in ops_src
+    assert "classify_qwen4_fused_verify_mtp_regime(" in runner_src
+    assert "self.ops.stage_verify_rollback_mtp(" in runner_src
+    assert "step.fused_verify_mtp_num_seqs > 0" in runner_src

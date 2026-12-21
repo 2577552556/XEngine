@@ -4852,6 +4852,11 @@ extern "C" __global__ __aicore__ void qwen4_batch_rollback_states(
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
             int32_t dst_slot = i32Buf.GetValue(0);
             int32_t src_slot = i32Buf.GetValue(8);
+            if (dst_slot < 0 || src_slot < 0) {
+                AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+                continue;
+            }
 
             // Copy all n_v SSM heads (128x128 FP32 each)
             int64_t dst_ssm_l = (static_cast<int64_t>(lyr) * max_slots_state + dst_slot) * ssm_per_slot;
@@ -4887,6 +4892,11 @@ extern "C" __global__ __aicore__ void qwen4_batch_rollback_states(
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
             int32_t dst_slot = i32Buf.GetValue(0);
             int32_t src_slot = i32Buf.GetValue(8);
+            if (dst_slot < 0 || src_slot < 0) {
+                AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+                continue;
+            }
 
             // Restore all 10 QSA idx_k_tails
             for (int32_t ql = 0; ql < n_qsa_layers; ++ql) {
@@ -5031,5 +5041,267 @@ extern "C" __global__ __aicore__ void qwen4_mtp_idx_k_tail_copy(
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    }
+}
+
+// ============================================================================
+// 20. Device-Side Greedy Verify + Rollback + MTP-K Staging (Zero CPU Sync)
+//     Single AIV core: reads verify_graph outputs (`out_tokens[:, 0]`) and
+//     staged verify metadata, computes greedy acceptance lengths bit-identically
+//     to `spec_decode.verify_greedy`, populates `rb_dst`/`rb_src` (-1 for
+//     no-rollback slots), and stages all 12 MTP full-graph NPU input buffers.
+// ============================================================================
+extern "C" __global__ __aicore__ void qwen4_stage_verify_rollback_mtp(
+    GM_ADDR out_tokens_gm,
+    GM_ADDR token_ids_gm,
+    GM_ADDR positions_gm,
+    GM_ADDR req_slots_gm,
+    GM_ADDR qsl_gm,
+    GM_ADDR runner_bt_gm,
+    GM_ADDR rb_dst_gm,
+    GM_ADDR rb_src_gm,
+    GM_ADDR mtp_tokens_gm,
+    GM_ADDR mtp_positions_gm,
+    GM_ADDR mtp_req_slots_gm,
+    GM_ADDR mtp_slot_mapping_gm,
+    GM_ADDR mtp_row_seq_ids_gm,
+    GM_ADDR mtp_accept_src_rows_gm,
+    GM_ADDR mtp_qsl_gm,
+    GM_ADDR mtp_bt_gm,
+    GM_ADDR mtp_batch_last_rows_gm,
+    GM_ADDR mtp_tail_req_slots_gm,
+    GM_ADDR mtp_tail_positions_gm,
+    GM_ADDR mtp_tail_slot_mapping_gm,
+    int32_t num_seqs,
+    int32_t mtp_bucket,
+    int32_t total_verify_rows,
+    int32_t k_draft,
+    int32_t bt_stride,
+    int32_t active_pages,
+    int32_t page_block_tokens,
+    int32_t dummy_slot,
+    int32_t dummy_kv_page,
+    int32_t tail_stride)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    constexpr int32_t MAX_SEQS = 128;
+    constexpr int32_t MAX_ROWS = 1024;
+    constexpr int32_t MAX_TAIL_STEPS = 7;
+    constexpr int32_t MAX_PAGES = 2048;
+
+    int32_t bid = AscendC::GetBlockIdx();
+    int32_t mtp_max_rows = mtp_bucket * (k_draft + 1);
+    if (bid != 0 || num_seqs <= 0 || mtp_bucket < num_seqs || mtp_bucket > MAX_SEQS ||
+        k_draft <= 0 || k_draft > MAX_TAIL_STEPS || total_verify_rows <= 0 ||
+        total_verify_rows > MAX_ROWS || mtp_max_rows <= 0 || mtp_max_rows > MAX_ROWS ||
+        active_pages <= 0 || active_pages > MAX_PAGES || page_block_tokens <= 0) {
+        return;
+    }
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
+    pipe.InitBuffer(ub, 84 * 1024);
+    uint32_t off = 0;
+    auto qslBuf = Q4UbAlloc<int32_t>(ub, MAX_SEQS + 1, off);
+    auto reqSlotsBuf = Q4UbAlloc<int32_t>(ub, MAX_SEQS, off);
+    auto outTokBuf = Q4UbAlloc<int32_t>(ub, MAX_ROWS * 2, off);
+    auto tokIdsBuf = Q4UbAlloc<int64_t>(ub, MAX_ROWS, off);
+    auto posBuf = Q4UbAlloc<int32_t>(ub, MAX_ROWS, off);
+    auto rbDstBuf = Q4UbAlloc<int32_t>(ub, MAX_SEQS, off);
+    auto rbSrcBuf = Q4UbAlloc<int32_t>(ub, MAX_SEQS, off);
+    auto mtpTokBuf = Q4UbAlloc<int64_t>(ub, MAX_ROWS, off);
+    auto mtpPosBuf = Q4UbAlloc<int32_t>(ub, MAX_ROWS, off);
+    auto mtpReqBuf = Q4UbAlloc<int32_t>(ub, MAX_SEQS, off);
+    auto mtpSmBuf = Q4UbAlloc<int64_t>(ub, MAX_ROWS, off);
+    auto mtpRseqBuf = Q4UbAlloc<int32_t>(ub, MAX_ROWS, off);
+    auto mtpSrcRowBuf = Q4UbAlloc<int64_t>(ub, MAX_ROWS, off);
+    auto mtpQslBuf = Q4UbAlloc<int32_t>(ub, MAX_SEQS + 1, off);
+    auto mtpLastRowBuf = Q4UbAlloc<int64_t>(ub, MAX_SEQS, off);
+    auto tailPosBuf = Q4UbAlloc<int32_t>(ub, MAX_TAIL_STEPS * MAX_SEQS, off);
+    auto tailSmBuf = Q4UbAlloc<int64_t>(ub, MAX_TAIL_STEPS * MAX_SEQS, off);
+    auto btRowBuf = Q4UbAlloc<int32_t>(ub, MAX_PAGES, off);
+
+    AscendC::GlobalTensor<int32_t> outTokG, posG, reqSlotsG, qslG, runnerBtG;
+    AscendC::GlobalTensor<int32_t> rbDstG, rbSrcG, mtpPosG, mtpReqSlotsG, mtpRseqG;
+    AscendC::GlobalTensor<int32_t> mtpQslG, mtpBtG, mtpTailReqSlotsG, mtpTailPosG;
+    AscendC::GlobalTensor<int64_t> tokIdsG, mtpTokG, mtpSmG, mtpSrcRowG, mtpLastRowG, mtpTailSmG;
+
+    outTokG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(out_tokens_gm));
+    tokIdsG.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(token_ids_gm));
+    posG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(positions_gm));
+    reqSlotsG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(req_slots_gm));
+    qslG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(qsl_gm));
+    runnerBtG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(runner_bt_gm));
+    rbDstG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rb_dst_gm));
+    rbSrcG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(rb_src_gm));
+    mtpTokG.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(mtp_tokens_gm));
+    mtpPosG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(mtp_positions_gm));
+    mtpReqSlotsG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(mtp_req_slots_gm));
+    mtpSmG.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(mtp_slot_mapping_gm));
+    mtpRseqG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(mtp_row_seq_ids_gm));
+    mtpSrcRowG.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(mtp_accept_src_rows_gm));
+    mtpQslG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(mtp_qsl_gm));
+    mtpBtG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(mtp_bt_gm));
+    mtpLastRowG.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(mtp_batch_last_rows_gm));
+    mtpTailReqSlotsG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(mtp_tail_req_slots_gm));
+    mtpTailPosG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(mtp_tail_positions_gm));
+    mtpTailSmG.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(mtp_tail_slot_mapping_gm));
+
+    AscendC::DataCopyPadExtParams<int32_t> pad32{false, 0, 0, 0};
+    AscendC::DataCopyPadExtParams<int64_t> pad64{false, 0, 0, 0};
+
+    AscendC::DataCopyExtParams cpInQsl{1, static_cast<uint32_t>((num_seqs + 1) * 4), 0, 0, 0};
+    AscendC::DataCopyExtParams cpInReq{1, static_cast<uint32_t>(num_seqs * 4), 0, 0, 0};
+    AscendC::DataCopyExtParams cpInOutTok{1, static_cast<uint32_t>(total_verify_rows * 2 * 4), 0, 0, 0};
+    AscendC::DataCopyExtParams cpInTokIds{1, static_cast<uint32_t>(total_verify_rows * 8), 0, 0, 0};
+    AscendC::DataCopyExtParams cpInPos{1, static_cast<uint32_t>(total_verify_rows * 4), 0, 0, 0};
+    AscendC::DataCopyExtParams cpBtRow{1, static_cast<uint32_t>(active_pages * 4), 0, 0, 0};
+
+    AscendC::DataCopyPad(qslBuf, qslG[0], cpInQsl, pad32);
+    AscendC::DataCopyPad(reqSlotsBuf, reqSlotsG[0], cpInReq, pad32);
+    AscendC::DataCopyPad(outTokBuf, outTokG[0], cpInOutTok, pad32);
+    AscendC::DataCopyPad(tokIdsBuf, tokIdsG[0], cpInTokIds, pad64);
+    AscendC::DataCopyPad(posBuf, posG[0], cpInPos, pad32);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+
+    int32_t cur = 0;
+    mtpQslBuf.SetValue(0, 0);
+    const int32_t max_col = active_pages - 1;
+
+    for (int32_t s = 0; s < num_seqs; ++s) {
+        int64_t bt_off = static_cast<int64_t>(s) * bt_stride;
+        AscendC::DataCopyPad(btRowBuf, runnerBtG[bt_off], cpBtRow, pad32);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+        AscendC::DataCopyPad(mtpBtG[bt_off], btRowBuf, cpBtRow);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+
+        int32_t beg = qslBuf.GetValue(s);
+        int32_t end = qslBuf.GetValue(s + 1);
+        int32_t q_len = end - beg;
+        int32_t req_slot = reqSlotsBuf.GetValue(s);
+
+        int32_t n_acc = 1;
+        int32_t prev_pred = outTokBuf.GetValue(beg * 2);
+        for (int32_t j = 1; j < q_len; ++j) {
+            int64_t inp_tok = tokIdsBuf.GetValue(beg + j);
+            if (static_cast<int64_t>(prev_pred) != inp_tok) {
+                break;
+            }
+            n_acc += 1;
+            prev_pred = outTokBuf.GetValue((beg + j) * 2);
+        }
+
+        if (q_len > 1 && n_acc >= 1 && n_acc < q_len) {
+            rbDstBuf.SetValue(s, req_slot);
+            rbSrcBuf.SetValue(s, s * 4 + (n_acc - 1));
+        } else {
+            rbDstBuf.SetValue(s, -1);
+            rbSrcBuf.SetValue(s, -1);
+        }
+
+        mtpReqBuf.SetValue(s, req_slot);
+        int32_t last_p = 0;
+        for (int32_t j = 0; j < n_acc; ++j) {
+            int32_t src_row = beg + j;
+            int32_t dst_row = cur + j;
+            int32_t acc_tok = outTokBuf.GetValue(src_row * 2);
+            int32_t pos = posBuf.GetValue(src_row);
+            last_p = pos;
+            int32_t p_col = pos / page_block_tokens;
+            if (p_col < 0) p_col = 0;
+            if (p_col > max_col) p_col = max_col;
+            int64_t phys_p = static_cast<int64_t>(btRowBuf.GetValue(p_col));
+            mtpTokBuf.SetValue(dst_row, static_cast<int64_t>(acc_tok));
+            mtpPosBuf.SetValue(dst_row, pos);
+            mtpSmBuf.SetValue(
+                dst_row,
+                phys_p * static_cast<int64_t>(page_block_tokens) +
+                    static_cast<int64_t>(pos % page_block_tokens));
+            mtpRseqBuf.SetValue(dst_row, s);
+            mtpSrcRowBuf.SetValue(dst_row, static_cast<int64_t>(src_row));
+        }
+        mtpLastRowBuf.SetValue(s, static_cast<int64_t>(cur + n_acc - 1));
+        cur += n_acc;
+        mtpQslBuf.SetValue(s + 1, cur);
+
+        for (int32_t step_i = 1; step_i < k_draft; ++step_i) {
+            int32_t tp = last_p + step_i;
+            int32_t pc = tp / page_block_tokens;
+            if (pc < 0) pc = 0;
+            if (pc > max_col) pc = max_col;
+            int64_t phys_p = static_cast<int64_t>(btRowBuf.GetValue(pc));
+            int32_t ub_idx = (step_i - 1) * MAX_SEQS + s;
+            tailPosBuf.SetValue(ub_idx, tp);
+            tailSmBuf.SetValue(
+                ub_idx,
+                phys_p * static_cast<int64_t>(page_block_tokens) +
+                    static_cast<int64_t>(tp % page_block_tokens));
+        }
+
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+    }
+
+    if (num_seqs < mtp_bucket) {
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        for (int32_t p = 0; p < active_pages; ++p) {
+            btRowBuf.SetValue(p, dummy_kv_page);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        for (int32_t s = num_seqs; s < mtp_bucket; ++s) {
+            AscendC::DataCopyPad(mtpBtG[static_cast<int64_t>(s) * bt_stride], btRowBuf, cpBtRow);
+            mtpReqBuf.SetValue(s, dummy_slot);
+            mtpQslBuf.SetValue(s + 1, cur);
+            mtpLastRowBuf.SetValue(s, 0);
+            for (int32_t step_i = 1; step_i < k_draft; ++step_i) {
+                int32_t ub_idx = (step_i - 1) * MAX_SEQS + s;
+                tailPosBuf.SetValue(ub_idx, 1);
+                tailSmBuf.SetValue(ub_idx, -1);
+            }
+        }
+    }
+
+    for (int32_t r = cur; r < mtp_max_rows; ++r) {
+        mtpTokBuf.SetValue(r, 0);
+        mtpPosBuf.SetValue(r, 1);
+        mtpSmBuf.SetValue(r, -1);
+        mtpRseqBuf.SetValue(r, mtp_bucket - 1);
+        mtpSrcRowBuf.SetValue(r, 0);
+    }
+
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID1);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID1);
+
+    AscendC::DataCopyExtParams cpRb{1, static_cast<uint32_t>(num_seqs * 4), 0, 0, 0};
+    AscendC::DataCopyExtParams cpOutRow64{1, static_cast<uint32_t>(mtp_max_rows * 8), 0, 0, 0};
+    AscendC::DataCopyExtParams cpOutRow32{1, static_cast<uint32_t>(mtp_max_rows * 4), 0, 0, 0};
+    AscendC::DataCopyExtParams cpOutSeq32{1, static_cast<uint32_t>(mtp_bucket * 4), 0, 0, 0};
+    AscendC::DataCopyExtParams cpOutSeq64{1, static_cast<uint32_t>(mtp_bucket * 8), 0, 0, 0};
+    AscendC::DataCopyExtParams cpOutQsl{1, static_cast<uint32_t>((mtp_bucket + 1) * 4), 0, 0, 0};
+
+    AscendC::DataCopyPad(rbDstG[0], rbDstBuf, cpRb);
+    AscendC::DataCopyPad(rbSrcG[0], rbSrcBuf, cpRb);
+    AscendC::DataCopyPad(mtpTokG[0], mtpTokBuf, cpOutRow64);
+    AscendC::DataCopyPad(mtpPosG[0], mtpPosBuf, cpOutRow32);
+    AscendC::DataCopyPad(mtpReqSlotsG[0], mtpReqBuf, cpOutSeq32);
+    AscendC::DataCopyPad(mtpTailReqSlotsG[0], mtpReqBuf, cpOutSeq32);
+    AscendC::DataCopyPad(mtpSmG[0], mtpSmBuf, cpOutRow64);
+    AscendC::DataCopyPad(mtpRseqG[0], mtpRseqBuf, cpOutRow32);
+    AscendC::DataCopyPad(mtpSrcRowG[0], mtpSrcRowBuf, cpOutRow64);
+    AscendC::DataCopyPad(mtpQslG[0], mtpQslBuf, cpOutQsl);
+    AscendC::DataCopyPad(mtpLastRowG[0], mtpLastRowBuf, cpOutSeq64);
+
+    for (int32_t step_i = 1; step_i < k_draft; ++step_i) {
+        int32_t ub_row_off = (step_i - 1) * MAX_SEQS;
+        int64_t gm_row_off = static_cast<int64_t>(step_i - 1) * tail_stride;
+        AscendC::DataCopyPad(mtpTailPosG[gm_row_off], tailPosBuf[ub_row_off], cpOutSeq32);
+        AscendC::DataCopyPad(mtpTailSmG[gm_row_off], tailSmBuf[ub_row_off], cpOutSeq64);
     }
 }

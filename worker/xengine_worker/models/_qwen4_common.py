@@ -126,6 +126,49 @@ def select_qwen4_mtp_tail_bucket(
     return 0
 
 
+def classify_qwen4_fused_verify_mtp_regime(
+    *,
+    min_pos: int,
+    min_last_pos: int,
+    max_last_pos_ub: int,
+    num_draft_tokens: int,
+    max_ctx: int,
+    indexer_budget: int = 2048,
+    disable_sparse_indexer: bool = False,
+    longctx_tiers: Sequence[int] = (),
+) -> tuple[bool, int] | None:
+    """Return `(is_longctx, lc_tier)` when the MTP full-graph regime is invariant
+    across every possible greedy acceptance length `1..q_len`, else `None` (CPU fallback).
+    """
+    if (
+        num_draft_tokens <= 0
+        or min_pos < 0
+        or max_last_pos_ub < min_last_pos
+        or max_last_pos_ub + num_draft_tokens >= max_ctx
+    ):
+        return None
+    if disable_sparse_indexer:
+        return (False, 0)
+    threshold = indexer_budget + 3
+    min_lc = (min_last_pos + num_draft_tokens) > threshold
+    max_lc = (max_last_pos_ub + num_draft_tokens) > threshold
+    if min_lc != max_lc:
+        return None
+    if not max_lc:
+        return (False, 0)
+    tier_min = next(
+        (int(t) for t in longctx_tiers if min_last_pos + num_draft_tokens + 1 <= int(t)),
+        0,
+    )
+    tier_max = next(
+        (int(t) for t in longctx_tiers if max_last_pos_ub + num_draft_tokens + 1 <= int(t)),
+        0,
+    )
+    if tier_min <= 0 or tier_min != tier_max:
+        return None
+    return (True, tier_max)
+
+
 def update_qwen4_mtp_bypass_slots(
     *,
     step_slots: Sequence[int],
