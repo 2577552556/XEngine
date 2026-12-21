@@ -129,6 +129,7 @@ class Qwen35DenseDcuConfig:
 @dataclass
 class _DenseMlpWeights:
     w_gate_up: torch.Tensor
+    w_gate_up_t: torch.Tensor
     w_down: torch.Tensor
 
 
@@ -139,6 +140,7 @@ class _LinearLayerWeights:
     input_norm_w: torch.Tensor
     post_attn_norm_w: torch.Tensor
     w_qkvzba: torch.Tensor
+    w_qkvzba_t: torch.Tensor
     conv_w: torch.Tensor
     a_log: torch.Tensor
     dt_bias: torch.Tensor
@@ -383,8 +385,10 @@ class Qwen35DenseDcuStepRunner:
             w_gate = get_slice(f"{lpfx}.mlp.gate_proj.weight")[r * inter_l : (r + 1) * inter_l]
             w_up = get_slice(f"{lpfx}.mlp.up_proj.weight")[r * inter_l : (r + 1) * inter_l]
             w_down = get_slice(f"{lpfx}.mlp.down_proj.weight")[:, r * inter_l : (r + 1) * inter_l]
+            w_gu = self._to_gpu(torch.cat([w_gate, w_up], dim=0).to(torch.bfloat16))
             mlp = _DenseMlpWeights(
-                w_gate_up=self._to_gpu(torch.cat([w_gate, w_up], dim=0).to(torch.bfloat16)),
+                w_gate_up=w_gu,
+                w_gate_up_t=w_gu.t().contiguous(),
                 w_down=self._to_gpu(w_down.to(torch.bfloat16)),
             )
 
@@ -404,6 +408,7 @@ class Qwen35DenseDcuStepRunner:
                 w_qkvzba = self._to_gpu(
                     torch.cat([wq, wk, wv, wz, wb, wa], dim=0).to(torch.bfloat16)
                 )
+                w_qkvzba_t = w_qkvzba.t().contiguous()
                 cw_s = get_slice(f"{apfx}.conv1d.weight")
                 cw_q = cw_s[r * qd_l : (r + 1) * qd_l]
                 cw_k = cw_s[qd_g + r * qd_l : qd_g + (r + 1) * qd_l]
@@ -418,6 +423,7 @@ class Qwen35DenseDcuStepRunner:
                         input_norm_w=in_norm,
                         post_attn_norm_w=post_norm,
                         w_qkvzba=w_qkvzba,
+                        w_qkvzba_t=w_qkvzba_t,
                         conv_w=conv_w,
                         a_log=self._to_gpu(
                             get_slice(f"{apfx}.A_log")[r * vh_l : (r + 1) * vh_l].to(torch.float32)
@@ -787,11 +793,15 @@ class Qwen35DenseDcuStepRunner:
 
         seq_slots_g = self.prefill_seq_slots_gpu[:num_seqs]
         if all_fresh:
-            s = torch.zeros((bh, 128, 128), dtype=torch.float32, device=self.device)
+            u0 = uw_v[:, 0, :, :128]
+            o_v[:, 0].copy_(torch.bmm(qk_v[:, 0], u0))
+            s = torch.bmm(u0.transpose(1, 2), k_sc_v[:, 0]).to(torch.float32)
+            start_c = 1
         else:
             s = ssm_st.index_select(0, seq_slots_g).reshape(bh, 128, 128).clone()
+            start_c = 0
 
-        for c in range(num_chunks):
+        for c in range(start_c, num_chunks):
             s_bf16_t = s.to(torch.bfloat16).transpose(1, 2)
             u_c = uw_v[:, c, :, :128]
             w_c = uw_v[:, c, :, 128:]
@@ -869,12 +879,16 @@ class Qwen35DenseDcuStepRunner:
 
         for idx, layer in enumerate(self.layers):
             if isinstance(layer, _LinearLayerWeights):
-                qkvzba = dcu_linear_bf16(
-                    normed,
-                    layer.w_qkvzba,
-                    dcu_config=self.dcu_config,
-                    out=self.qkvzba_buf[:rows],
-                )
+                if rows > 8:
+                    qkvzba = self.qkvzba_buf[:rows]
+                    torch.mm(normed, layer.w_qkvzba_t, out=qkvzba)
+                else:
+                    qkvzba = dcu_linear_bf16(
+                        normed,
+                        layer.w_qkvzba,
+                        dcu_config=self.dcu_config,
+                        out=self.qkvzba_buf[:rows],
+                    )
                 stride_qkvzba = int(qkvzba.shape[1])
                 conv_st = self.conv_states[layer.state_idx]
                 ssm_st = self.ssm_states[layer.state_idx]
@@ -1065,11 +1079,7 @@ class Qwen35DenseDcuStepRunner:
                 if err != 0:
                     raise RuntimeError(f"attn_prologue failed: hipError_t={err}")
                 if is_decode:
-                    num_splits = (
-                        16
-                        if num_active_rows <= 4
-                        else (8 if num_active_rows <= 16 else (4 if num_active_rows <= 32 else 1))
-                    )
+                    num_splits = 16 if num_active_rows <= 4 else 8
                     err = int(
                         raw.xengine_dcu_qwen35_paged_gqa_decode_splitk_bf16(
                             ctypes.c_void_p(int(self.q_buf.data_ptr())),
@@ -1173,12 +1183,16 @@ class Qwen35DenseDcuStepRunner:
                 dcu_config=self.dcu_config,
             )
 
-            gate_up = dcu_linear_bf16(
-                normed,
-                layer.mlp.w_gate_up,
-                dcu_config=self.dcu_config,
-                out=self.mlp_gate_up_buf[:rows],
-            )
+            if rows > 8:
+                gate_up = self.mlp_gate_up_buf[:rows]
+                torch.mm(normed, layer.mlp.w_gate_up_t, out=gate_up)
+            else:
+                gate_up = dcu_linear_bf16(
+                    normed,
+                    layer.mlp.w_gate_up,
+                    dcu_config=self.dcu_config,
+                    out=self.mlp_gate_up_buf[:rows],
+                )
             act = dcu_swiglu(gate_up, out=self.mlp_act_buf[:rows], dcu_config=self.dcu_config)
             mlp_out = dcu_linear_bf16(
                 act,
