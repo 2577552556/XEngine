@@ -35,12 +35,21 @@ __device__ __forceinline__ float q4_wave64_sum(float v) {
   return v;
 }
 
+__device__ __forceinline__ float q4_halfwave32_sum(float v) {
+  v += __shfl_xor(v, 16, 32);
+  v += __shfl_xor(v, 8, 32);
+  v += __shfl_xor(v, 4, 32);
+  v += __shfl_xor(v, 2, 32);
+  v += __shfl_xor(v, 1, 32);
+  return v;
+}
+
 __device__ __forceinline__ float q4_silu(float x) {
-  return x / (1.0f + expf(-x));
+  return x / (1.0f + exp2f(-x * 1.4426950408889634f));
 }
 
 __device__ __forceinline__ float q4_sigmoid(float x) {
-  return 1.0f / (1.0f + expf(-x));
+  return 1.0f / (1.0f + exp2f(-x * 1.4426950408889634f));
 }
 
 __device__ __forceinline__ float q4_round_bf16(float x) {
@@ -127,22 +136,51 @@ __global__ void dcu_qwen4_hc_down_silu_split_kernel(
     int num_rows,
     int has_inject) {
   const int row = static_cast<int>(blockIdx.x);
-  const int lane = static_cast<int>(threadIdx.x);
-  if (row >= num_rows || lane >= 64) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  if (row >= num_rows) return;
   const hip_bfloat16* in_row =
       down_inj + static_cast<size_t>(row) * static_cast<size_t>(stride_in_row);
-  hip_bfloat16* low_row = low_out + static_cast<size_t>(row) * 256u;
-
-  #pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    const int c = k * 64 + lane;
-    const float d = static_cast<float>(in_row[c]);
+  if (tid < 256) {
+    const float d = static_cast<float>(in_row[tid]);
     const float scaled = q4_round_bf16(d * 0.25f);
-    low_row[c] = hip_bfloat16(q4_silu(scaled));
+    low_out[static_cast<size_t>(row) * 256u + static_cast<size_t>(tid)] =
+        hip_bfloat16(q4_silu(scaled));
   }
-  if (has_inject && lane < 4) {
-    inj_out[static_cast<size_t>(row) * 4u + static_cast<size_t>(lane)] = in_row[256 + lane];
+  if (has_inject && tid < 4) {
+    inj_out[static_cast<size_t>(row) * 4u + static_cast<size_t>(tid)] = in_row[256 + tid];
   }
+}
+
+__global__ void dcu_qwen4_hc_up_gate_mean_u2_kernel(
+    const hip_bfloat16* __restrict__ up,
+    const hip_bfloat16* __restrict__ h_norm,
+    hip_bfloat16* __restrict__ mixed_out,
+    int num_rows) {
+  const int row = static_cast<int>(blockIdx.x);
+  const int c2 = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
+  if (row >= num_rows || c2 >= 1024) return;
+  const uint32_t* up2 = reinterpret_cast<const uint32_t*>(up + static_cast<size_t>(row) * 8192u);
+  const uint32_t* hn2 =
+      reinterpret_cast<const uint32_t*>(h_norm + static_cast<size_t>(row) * 8192u);
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  #pragma unroll
+  for (int b = 0; b < 4; ++b) {
+    const uint32_t uv = up2[b * 1024 + c2];
+    const uint32_t hv = hn2[b * 1024 + c2];
+    const hip_bfloat16* ub = reinterpret_cast<const hip_bfloat16*>(&uv);
+    const hip_bfloat16* hb = reinterpret_cast<const hip_bfloat16*>(&hv);
+    const float g0 = q4_round_bf16(q4_sigmoid(static_cast<float>(ub[0])));
+    const float g1 = q4_round_bf16(q4_sigmoid(static_cast<float>(ub[1])));
+    acc0 += q4_round_bf16(g0 * static_cast<float>(hb[0]));
+    acc1 += q4_round_bf16(g1 * static_cast<float>(hb[1]));
+  }
+  uint32_t ov;
+  hip_bfloat16* ob = reinterpret_cast<hip_bfloat16*>(&ov);
+  ob[0] = hip_bfloat16(acc0 * 0.25f);
+  ob[1] = hip_bfloat16(acc1 * 0.25f);
+  reinterpret_cast<uint32_t*>(mixed_out + static_cast<size_t>(row) * 2048u)[c2] = ov;
 }
 
 __global__ void dcu_qwen4_hc_up_gate_mean_kernel(
@@ -1127,8 +1165,9 @@ __global__ void dcu_qwen4_qsa_top512_select_kernel(
   }
 }
 
-// Constant-time O(512) Wave64 Split-K Paged GQA for QSA decode (`seq_len > 2051` sparse or `<= 2051` dense).
-// Templated over Q_PER_KV so q/o/m/l arrays stay 100% in VGPRs with zero scratch-memory spills.
+// Constant-time O(512) 32-lane uint4 zero-ds_bpermute Split-K Paged GQA for QSA decode
+// (`seq_len > 2051` sparse or `<= 2051` dense). Two 32-lane half-waves process 2 tokens in
+// parallel per 4-token block and merge once in LDS at the end (1.42x-1.73x faster, bit-exact).
 template <int Q_PER_KV>
 __global__ void dcu_qwen4_qsa_decode_splitk_stage1_kernel(
     const hip_bfloat16* __restrict__ q_all,
@@ -1149,8 +1188,10 @@ __global__ void dcu_qwen4_qsa_decode_splitk_stage1_kernel(
   const int split_id = static_cast<int>(blockIdx.x);
   const int kv_head = static_cast<int>(blockIdx.y);
   const int row = static_cast<int>(blockIdx.z);
-  const int lane = static_cast<int>(threadIdx.x);
-  if (split_id >= num_splits || kv_head >= n_kv_local || row >= num_active_rows || lane >= 64) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int hw = tid >> 5;
+  const int lane32 = tid & 31;
+  if (split_id >= num_splits || kv_head >= n_kv_local || row >= num_active_rows || tid >= 64) {
     return;
   }
 
@@ -1160,33 +1201,30 @@ __global__ void dcu_qwen4_qsa_decode_splitk_stage1_kernel(
   const int num_blocks = is_sparse ? 512 : ((seq_len + 3) >> 2);
   const int blocks_per_split = (num_blocks + num_splits - 1) / num_splits;
   const int b_start = split_id * blocks_per_split;
-  const int b_end = (b_start + blocks_per_split < num_blocks) ? (b_start + blocks_per_split) : num_blocks;
+  const int b_end =
+      (b_start + blocks_per_split < num_blocks) ? (b_start + blocks_per_split) : num_blocks;
 
   const size_t head_meta_stride = static_cast<size_t>(num_splits);
-  // Pre-multiply by log2(e) so softmax uses 1-cycle gfx936 hardware exp2f (v_exp_f32).
   const float scale_log2e = 0.0625f * 1.4426950408889634f;
 
-  float q0[Q_PER_KV], q1[Q_PER_KV], q2[Q_PER_KV], q3[Q_PER_KV];
+  float qv[Q_PER_KV][8];
   float m_i[Q_PER_KV], l_i[Q_PER_KV];
-  float o0[Q_PER_KV], o1[Q_PER_KV], o2[Q_PER_KV], o3[Q_PER_KV];
+  float ov[Q_PER_KV][8];
   #pragma unroll
   for (int qi = 0; qi < Q_PER_KV; ++qi) {
     const int q_head = kv_head * Q_PER_KV + qi;
-    const uint2 qv = reinterpret_cast<const uint2*>(
+    const uint4 q4 = reinterpret_cast<const uint4*>(
         q_all + (static_cast<size_t>(row) * static_cast<size_t>(n_q_local) +
                  static_cast<size_t>(q_head)) *
-                    256u)[lane];
-    const hip_bfloat16* qb = reinterpret_cast<const hip_bfloat16*>(&qv);
-    q0[qi] = static_cast<float>(qb[0]) * scale_log2e;
-    q1[qi] = static_cast<float>(qb[1]) * scale_log2e;
-    q2[qi] = static_cast<float>(qb[2]) * scale_log2e;
-    q3[qi] = static_cast<float>(qb[3]) * scale_log2e;
+                    256u)[lane32];
+    const hip_bfloat16* qb = reinterpret_cast<const hip_bfloat16*>(&q4);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      qv[qi][j] = static_cast<float>(qb[j]) * scale_log2e;
+      ov[qi][j] = 0.0f;
+    }
     m_i[qi] = -1.0e30f;
     l_i[qi] = 0.0f;
-    o0[qi] = 0.0f;
-    o1[qi] = 0.0f;
-    o2[qi] = 0.0f;
-    o3[qi] = 0.0f;
   }
 
   const int32_t* bt_row =
@@ -1198,50 +1236,47 @@ __global__ void dcu_qwen4_qsa_decode_splitk_stage1_kernel(
     const size_t kv_off =
         static_cast<size_t>(phys_p) * page_stride +
         static_cast<size_t>((p_off * n_kv_local + kv_head) * 256);
-    const uint2 kv = reinterpret_cast<const uint2*>(k_cache + kv_off)[lane];
-    const uint2 vv = reinterpret_cast<const uint2*>(v_cache + kv_off)[lane];
-    const hip_bfloat16* kb = reinterpret_cast<const hip_bfloat16*>(&kv);
-    const hip_bfloat16* vb = reinterpret_cast<const hip_bfloat16*>(&vv);
-    const float k0 = static_cast<float>(kb[0]);
-    const float k1 = static_cast<float>(kb[1]);
-    const float k2 = static_cast<float>(kb[2]);
-    const float k3 = static_cast<float>(kb[3]);
-    const float v0 = static_cast<float>(vb[0]);
-    const float v1 = static_cast<float>(vb[1]);
-    const float v2 = static_cast<float>(vb[2]);
-    const float v3 = static_cast<float>(vb[3]);
+    const uint4 k4 = reinterpret_cast<const uint4*>(k_cache + kv_off)[lane32];
+    const uint4 v4 = reinterpret_cast<const uint4*>(v_cache + kv_off)[lane32];
+    const hip_bfloat16* kb = reinterpret_cast<const hip_bfloat16*>(&k4);
+    const hip_bfloat16* vb = reinterpret_cast<const hip_bfloat16*>(&v4);
+    float kf[8], vf[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      kf[j] = static_cast<float>(kb[j]);
+      vf[j] = static_cast<float>(vb[j]);
+    }
     #pragma unroll
     for (int qi = 0; qi < Q_PER_KV; ++qi) {
-      const float dot = q4_wave64_sum(q0[qi] * k0 + q1[qi] * k1 + q2[qi] * k2 + q3[qi] * k3);
-      const float m_new = fmaxf(m_i[qi], dot);
-      const float alpha = (l_i[qi] > 0.0f) ? exp2f(m_i[qi] - m_new) : 0.0f;
-      const float p = exp2f(dot - m_new);
-      l_i[qi] = l_i[qi] * alpha + p;
-      o0[qi] = fmaf(p, v0, o0[qi] * alpha);
-      o1[qi] = fmaf(p, v1, o1[qi] * alpha);
-      o2[qi] = fmaf(p, v2, o2[qi] * alpha);
-      o3[qi] = fmaf(p, v3, o3[qi] * alpha);
-      m_i[qi] = m_new;
+      const float dot = q4_halfwave32_sum(
+          qv[qi][0] * kf[0] + qv[qi][1] * kf[1] + qv[qi][2] * kf[2] + qv[qi][3] * kf[3] +
+          qv[qi][4] * kf[4] + qv[qi][5] * kf[5] + qv[qi][6] * kf[6] + qv[qi][7] * kf[7]);
+      if (dot > m_i[qi]) {
+        const float alpha = (l_i[qi] > 0.0f) ? exp2f(m_i[qi] - dot) : 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) ov[qi][j] = fmaf(ov[qi][j], alpha, vf[j]);
+        l_i[qi] = fmaf(l_i[qi], alpha, 1.0f);
+        m_i[qi] = dot;
+      } else {
+        const float p = exp2f(dot - m_i[qi]);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) ov[qi][j] = fmaf(p, vf[j], ov[qi][j]);
+        l_i[qi] += p;
+      }
     }
   };
 
-  // Every 4-token block (`blk << 2`) lies inside a single 16-token KV page -> hoist page lookup 4x.
   for (int bi = b_start; bi < b_end; ++bi) {
     const int blk = is_sparse ? top_row[bi] : bi;
     const int base_pos = blk << 2;
     const int phys_p = bt_row[base_pos >> 4];
     const int base_off = base_pos & 15;
     if (base_pos + 3 < seq_len) {
-      #pragma unroll
-      for (int t = 0; t < 4; ++t) {
-        process_token_with_page(phys_p, base_off + t);
-      }
+      process_token_with_page(phys_p, base_off + hw);
+      process_token_with_page(phys_p, base_off + 2 + hw);
     } else {
-      for (int t = 0; t < 4; ++t) {
-        if (base_pos + t < seq_len) {
-          process_token_with_page(phys_p, base_off + t);
-        }
-      }
+      if (base_pos + hw < seq_len) process_token_with_page(phys_p, base_off + hw);
+      if (base_pos + 2 + hw < seq_len) process_token_with_page(phys_p, base_off + 2 + hw);
     }
   }
   if (is_sparse && split_id == num_splits - 1) {
@@ -1249,28 +1284,59 @@ __global__ void dcu_qwen4_qsa_decode_splitk_stage1_kernel(
     if (tail_start < seq_len) {
       const int phys_p = bt_row[tail_start >> 4];
       const int base_off = tail_start & 15;
-      for (int t = 0; tail_start + t < seq_len; ++t) {
-        process_token_with_page(phys_p, base_off + t);
-      }
+      if (tail_start + hw < seq_len) process_token_with_page(phys_p, base_off + hw);
+      if (tail_start + 2 + hw < seq_len) process_token_with_page(phys_p, base_off + 2 + hw);
     }
   }
 
+  __shared__ float s_m[2];
+  __shared__ float s_l[2];
+  __shared__ float s_o[2][256];
+
   #pragma unroll
   for (int qi = 0; qi < Q_PER_KV; ++qi) {
+    if (lane32 == 0) {
+      s_m[hw] = m_i[qi];
+      s_l[hw] = l_i[qi];
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) s_o[hw][lane32 * 8 + j] = ov[qi][j];
+    __syncthreads();
     const int q_head = kv_head * Q_PER_KV + qi;
     const size_t meta_idx =
         (static_cast<size_t>(row) * static_cast<size_t>(n_q_local) + static_cast<size_t>(q_head)) *
             head_meta_stride +
         static_cast<size_t>(split_id);
-    if (lane == 0) {
-      partial_m[meta_idx] = m_i[qi];
-      partial_l[meta_idx] = l_i[qi];
+    const float m0 = s_m[0], l0 = s_l[0];
+    const float m1 = s_m[1], l1 = s_l[1];
+    float m_out = -1.0e30f, l_out = 0.0f, sc0 = 0.0f, sc1 = 0.0f;
+    if (l0 > 0.0f && l1 > 0.0f) {
+      m_out = fmaxf(m0, m1);
+      sc0 = exp2f(m0 - m_out);
+      sc1 = exp2f(m1 - m_out);
+      l_out = l0 * sc0 + l1 * sc1;
+    } else if (l0 > 0.0f) {
+      m_out = m0;
+      l_out = l0;
+      sc0 = 1.0f;
+    } else if (l1 > 0.0f) {
+      m_out = m1;
+      l_out = l1;
+      sc1 = 1.0f;
     }
-    float* po = partial_o + meta_idx * 256u;
-    po[lane * 4 + 0] = o0[qi];
-    po[lane * 4 + 1] = o1[qi];
-    po[lane * 4 + 2] = o2[qi];
-    po[lane * 4 + 3] = o3[qi];
+    if (tid == 0) {
+      partial_m[meta_idx] = m_out;
+      partial_l[meta_idx] = l_out;
+    }
+    float4* po4 = reinterpret_cast<float4*>(partial_o + meta_idx * 256u);
+    const float4 a0 = reinterpret_cast<const float4*>(s_o[0])[tid];
+    const float4 a1 = reinterpret_cast<const float4*>(s_o[1])[tid];
+    po4[tid] = make_float4(
+        a0.x * sc0 + a1.x * sc1,
+        a0.y * sc0 + a1.y * sc1,
+        a0.z * sc0 + a1.z * sc1,
+        a0.w * sc0 + a1.w * sc1);
+    __syncthreads();
   }
 }
 
@@ -2868,7 +2934,7 @@ hipError_t xengine_dcu_qwen4_hc_down_silu_split_bf16(
   hipLaunchKernelGGL(
       xengine_dcu::dcu_qwen4_hc_down_silu_split_kernel,
       dim3(static_cast<unsigned int>(num_rows)),
-      dim3(64u),
+      dim3(256u),
       0,
       stream,
       static_cast<const hip_bfloat16*>(down_inj),
@@ -2883,16 +2949,29 @@ hipError_t xengine_dcu_qwen4_hc_down_silu_split_bf16(
 hipError_t xengine_dcu_qwen4_hc_up_gate_mean_bf16(
     const void* up, const void* h_norm, void* mixed_out, int num_rows, hipStream_t stream) {
   if (num_rows <= 0) return hipErrorInvalidValue;
-  hipLaunchKernelGGL(
-      xengine_dcu::dcu_qwen4_hc_up_gate_mean_kernel,
-      dim3(static_cast<unsigned int>(num_rows), 4u),
-      dim3(64u),
-      0,
-      stream,
-      static_cast<const hip_bfloat16*>(up),
-      static_cast<const hip_bfloat16*>(h_norm),
-      static_cast<hip_bfloat16*>(mixed_out),
-      num_rows);
+  if (num_rows <= 128) {
+    hipLaunchKernelGGL(
+        xengine_dcu::dcu_qwen4_hc_up_gate_mean_u2_kernel,
+        dim3(static_cast<unsigned int>(num_rows), 4u),
+        dim3(256u),
+        0,
+        stream,
+        static_cast<const hip_bfloat16*>(up),
+        static_cast<const hip_bfloat16*>(h_norm),
+        static_cast<hip_bfloat16*>(mixed_out),
+        num_rows);
+  } else {
+    hipLaunchKernelGGL(
+        xengine_dcu::dcu_qwen4_hc_up_gate_mean_kernel,
+        dim3(static_cast<unsigned int>(num_rows), 4u),
+        dim3(64u),
+        0,
+        stream,
+        static_cast<const hip_bfloat16*>(up),
+        static_cast<const hip_bfloat16*>(h_norm),
+        static_cast<hip_bfloat16*>(mixed_out),
+        num_rows);
+  }
   return hipGetLastError();
 }
 

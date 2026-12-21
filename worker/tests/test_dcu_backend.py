@@ -448,9 +448,9 @@ def test_dcu_phase4_kernel_invariants() -> None:
     assert "dcu_qwen4_moe_fc2_combine_u4_decode_kernel" in q4_hip
     assert "moe_decode_max_rows = 16 if (self.inter_local & 63) == 0 else 4" in q4_py
 
-    # 3. GDN 2x row-pipelined splitv + M<=64 dispatch (fixes M>=8 CU cliff)
+    # 3. GDN 2x row-pipelined splitv + CU-aware splitv/fused dispatch (fixes M>=8 CU cliff)
     assert "for (int r = 0; r < 8; r += 2)" in q35_hip
-    assert "if num_active_rows <= 64:" in q4_py
+    assert "if num_active_rows * self.n_v_local < 80:" in q4_py
 
     # 4. QSA hardware exp2f, 4-token page-lookup hoisting, exact bisection early-exit, bounded splits
     assert "const float scale_log2e = 0.0625f * 1.4426950408889634f;" in q4_hip
