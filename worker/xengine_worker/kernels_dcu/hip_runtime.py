@@ -476,6 +476,9 @@ class DcuHipKernelLibrary:
         ]
         self._lib.xengine_dcu_qwen4_moe_grouped_scatter_bf16.restype = ci
 
+        self._lib.xengine_dcu_qwen4_moe_grouped_fc2_k64_bf16.argtypes = [vp, vp, i32p, vp, vp]
+        self._lib.xengine_dcu_qwen4_moe_grouped_fc2_k64_bf16.restype = ci
+
         self._lib.xengine_dcu_qwen4_moe_grouped_combine_bf16.argtypes = [
             vp, i32p, vp, vp, f32p, vp, ci, ci, vp
         ]

@@ -183,6 +183,7 @@ class Qwen4DcuModelConfig:
 class _HcWeights:
     hc_norm_w: torch.Tensor  # [8192] bf16
     w_down_inj: torch.Tensor  # [260, 8192] or [256, 8192] bf16
+    w_down_inj_t: torch.Tensor  # [8192, 260/256] bf16 (NN layout for large prefill)
     w_up: torch.Tensor  # [8192, 256] bf16
     w_up_t: torch.Tensor  # [256, 8192] bf16 (NN layout for M > 1)
     has_inject: bool
@@ -516,6 +517,7 @@ class Qwen4DcuStepRunner:
         return _HcWeights(
             hc_norm_w=hc_norm_w,
             w_down_inj=w_down_inj,
+            w_down_inj_t=w_down_inj.t().contiguous(),
             w_up=w_up,
             w_up_t=w_up.t().contiguous(),
             has_inject=has_inject,
@@ -1163,7 +1165,10 @@ class Qwen4DcuStepRunner:
                 raise RuntimeError(f"hc_mix_gemv_m1 failed: hipError_t={err}")
             return
         di_slice = self.hc_down_inj_buf[:rows, :di_cols]
-        dcu_linear_bf16(h_norm, hc.w_down_inj, dcu_config=self.dcu_config, out=di_slice)
+        if rows >= 256:
+            torch.mm(h_norm, hc.w_down_inj_t, out=di_slice)
+        else:
+            dcu_linear_bf16(h_norm, hc.w_down_inj, dcu_config=self.dcu_config, out=di_slice)
         low_slice = self.hc_low_buf[:rows]
         err = int(
             raw.xengine_dcu_qwen4_hc_down_silu_split_bf16(
@@ -1748,9 +1753,23 @@ class Qwen4DcuStepRunner:
             )
             if err != 0:
                 raise RuntimeError(f"qwen4_moe_grouped_swiglu failed: hipError_t={err}")
-            dn_sorted = torch._grouped_mm(
-                inter_sorted, moe.w_experts_down.transpose(1, 2), offs=self.moe_expert_offs_buf
-            )
+            if self.inter_local == 64:
+                dn_sorted = self.pair_out_buf[:num_pairs]
+                err = int(
+                    raw.xengine_dcu_qwen4_moe_grouped_fc2_k64_bf16(
+                        ctypes.c_void_p(int(inter_sorted.data_ptr())),
+                        ctypes.c_void_p(int(moe.w_experts_down.data_ptr())),
+                        ctypes.cast(ctypes.c_void_p(int(self.moe_expert_offs_buf.data_ptr())), i32p),
+                        ctypes.c_void_p(int(dn_sorted.data_ptr())),
+                        stream_ptr,
+                    )
+                )
+                if err != 0:
+                    raise RuntimeError(f"qwen4_moe_grouped_fc2_k64 failed: hipError_t={err}")
+            else:
+                dn_sorted = torch._grouped_mm(
+                    inter_sorted, moe.w_experts_down.transpose(1, 2), offs=self.moe_expert_offs_buf
+                )
             err = int(
                 raw.xengine_dcu_qwen4_moe_grouped_combine_bf16(
                     ctypes.c_void_p(int(dn_sorted.data_ptr())),
