@@ -70,7 +70,7 @@ def get_host_mapped_allreduce_extension():
     if _EXTENSION is None:
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
         _EXTENSION = load_inline(
-            name="xengine_shm_allreduce_sm120_v40_ext",
+            name="xengine_shm_allreduce_sm120_v41_ext",
             cpp_sources=[_CPP_SOURCE],
             cuda_sources=[_CUDA_SOURCE],
             functions=[
@@ -241,6 +241,7 @@ class HostMappedShmAllReduce(_PerRankShmRingBase):
         enable_pxb_p2p: bool = False,
         pxb_max_elements: int = DEFAULT_PXB_MAX_ELEMENTS,
         enable_pxb_bfp: int | bool = 0,
+        stable_bfp_rows: bool = False,
         enable_dual_socket_hier: bool = True,
     ) -> None:
         if world_size < 2 or world_size > MAX_RANKS or not 0 <= rank < world_size:
@@ -279,6 +280,7 @@ class HostMappedShmAllReduce(_PerRankShmRingBase):
         self.pxb_slot_stride_bytes: int = 0
         self.pxb_max_vecs: int = 0
         self._pxb_bfp: int = pxb_bfp_mode
+        self._stable_bfp_rows = stable_bfp_rows
         self._extension = get_host_mapped_allreduce_extension()
 
         try:
@@ -507,6 +509,15 @@ class HostMappedShmAllReduce(_PerRankShmRingBase):
                 return output
             # Keep `gridDim.x == self.blocks` invariant across every payload size so all
             # per-block ring step counters `control[0..blocks)` stay strictly in lockstep.
+            mode = self._pxb_bfp if self._pxb_enabled else 0
+            if 128 * 5120 < input.numel() <= 256 * 5120:
+                mode = 0
+            elif (
+                self._stable_bfp_rows and mode == 1 and self.world_size == 8
+                and self.blocks == 8 and input.ndim == 2 and input.shape[1] == 2048
+                and input.numel() // 8 > max(self.one_shot_max_vecs, 20480)
+            ):
+                mode = 3  # Two-shot BFP with column-based packet ownership.
             self._extension.launch_shm_v5_pxb_allreduce(
                 input,
                 output,
@@ -522,13 +533,7 @@ class HostMappedShmAllReduce(_PerRankShmRingBase):
                 self.threads,
                 self.one_shot_max_vecs,
                 self.pxb_max_vecs if self._pxb_enabled else 0,
-                (
-                    0
-                    if 128 * 5120 < input.numel() <= 256 * 5120
-                    else self._pxb_bfp
-                )
-                if self._pxb_enabled
-                else 0,
+                mode,
                 0,
                 stream_handle,
             )

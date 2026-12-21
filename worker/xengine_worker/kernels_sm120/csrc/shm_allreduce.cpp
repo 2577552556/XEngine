@@ -328,7 +328,13 @@ void launch_shm_v5_pxb_allreduce(
         reinterpret_cast<std::uintptr_t>(output.data_ptr()) % 16 == 0,
         "input/output pointers must be 16-byte aligned");
     TORCH_CHECK(input.numel() * 2 <= slot_stride_bytes / 2, "input exceeds SHM slot capacity");
-    TORCH_CHECK(pxb_bfp >= 0 && pxb_bfp <= 2, "pxb_bfp must be 0, 1, or 2");
+    TORCH_CHECK(pxb_bfp >= 0 && pxb_bfp <= 3, "invalid PXB BFP mode");
+    if (pxb_bfp == 3) {
+        TORCH_CHECK(world_size == 8 && blocks == 8 && !ar_cta_done_ptr &&
+                    input.dim() == 2 && input.size(1) == 2048 &&
+                    input.numel() / 8 > 20480 && input.numel() / 8 > one_shot_max_vecs,
+                    "stable BFP requires TP8, eight blocks and two-shot [M,2048] input");
+    }
 
     launch_shm_v5_allreduce_cuda(
         input.data_ptr(),
