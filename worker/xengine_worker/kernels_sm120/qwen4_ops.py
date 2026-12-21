@@ -151,6 +151,46 @@ def _hc_up_gate_mean_kernel(
     tl.store(mixed_out_ptr + row * stride_out_row + cols, (acc * 0.25).to(tl.bfloat16))
 
 
+@triton.jit
+def _qwen4_projection8_kernel(
+    x, weight, out, K: tl.constexpr, N: tl.constexpr,
+    BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    # Pad only the tensor-core M tile. Both selected shapes have full N and K tiles.
+    m = tl.arange(0, 16)
+    n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc = tl.zeros((16, BLOCK_N), tl.float32)
+    for start in range(0, K, BLOCK_K):
+        k = start + tl.arange(0, BLOCK_K)
+        a = tl.load(x + m[:, None] * K + k[None, :], mask=m[:, None] < 8, other=0.0)
+        b = tl.load(weight + n[:, None] * K + k[None, :])
+        acc = tl.dot(a, tl.trans(b), acc)
+    tl.store(out + m[:, None] * N + n[None, :], acc.to(tl.bfloat16), mask=m[:, None] < 8)
+
+
+def qwen4_projection(x: torch.Tensor, weight: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
+    """Project eight BF16 rows for Qwen4 HC up or TP8 attention output on SM120.
+
+    Inference only. The caller supplies a separate output buffer.
+    """
+    if x.ndim == 2 and x.shape[0] == 8 and weight.ndim == 2:
+        n, k = weight.shape
+        if (
+            (k, n) in ((256, 8192), (512, 2048))
+            and x.shape[1] == k
+            and out.shape == (8, n)
+            and x.is_cuda
+            and x.device == weight.device == out.device
+            and all(t.dtype == torch.bfloat16 and t.is_contiguous() for t in (x, weight, out))
+        ):
+            bn, bk = (64, 64) if k == 256 else (16, 128)
+            _qwen4_projection8_kernel[(n // bn,)](
+                x, weight, out, K=k, N=n, BLOCK_N=bn, BLOCK_K=bk, num_warps=2, num_stages=3,
+            )
+            return out
+    return torch.matmul(x, weight.t(), out=out)
+
+
 def hc_mix_from_normed(
     h_norm: torch.Tensor,
     w_down_inj: torch.Tensor,
@@ -205,7 +245,7 @@ def hc_mix_from_normed(
         BLOCK_LR=block_lr,
         num_warps=4,
     )
-    torch.matmul(low_buf[:rows], w_up.t(), out=up_buf[:rows])
+    qwen4_projection(low_buf[:rows], w_up, out=up_buf[:rows])
     _hc_up_gate_mean_kernel[(rows, hidden // 512)](
         up_buf,
         h_norm,

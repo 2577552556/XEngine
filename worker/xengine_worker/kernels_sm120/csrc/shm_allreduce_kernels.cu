@@ -773,10 +773,24 @@ __global__ __launch_bounds__(512, 1) void shm_v5_allreduce_kernel(
             const int64_t g16 = num_vecs >> sh;
             const int64_t n_toks = num_vecs / 640;
             const bool tok_align = (ar_cta_done != nullptr && (num_vecs % 640) == 0 && n_toks >= gridDim.x);
-            const int64_t fb = tok_align ? (((n_toks * b_local) / gridDim.x) * 640) : (((g16 * b_local) / gridDim.x) << sh);
-            const int64_t fe = tok_align
-                ? (((n_toks * (b_local + 1)) / gridDim.x) * 640)
-                : ((b_local + 1 == gridDim.x) ? num_vecs : (((g16 * (b_local + 1)) / gridDim.x) << sh));
+            // Mode 3 assigns whole 2048-element rows to CTAs. In the transport
+            // buffer, group each row's eight 256-element stripes by owner:
+            // [parity, pair_id, row, packet]. Only external tensor I/O is remapped.
+            const bool stable = pxb_bfp == 3;
+            const int64_t rows = num_vecs / 256;
+            const int64_t fb = stable ? (rows * b_local / gridDim.x) * 256 :
+                (tok_align ? (((n_toks * b_local) / gridDim.x) * 640) : (((g16 * b_local) / gridDim.x) << sh));
+            const int64_t fe = stable ? (rows * (b_local + 1) / gridDim.x) * 256 :
+                (tok_align ? (((n_toks * (b_local + 1)) / gridDim.x) * 640)
+                           : ((b_local + 1 == gridDim.x) ? num_vecs : (((g16 * (b_local + 1)) / gridDim.x) << sh)));
+            auto tensor_vec = [=](int64_t p) -> int64_t {
+                if (!stable) return p << 1;
+                const int64_t stripe_packets = (fe - fb) / 16;
+                const int64_t offset = p - fb / 2;
+                const int64_t owner = offset / stripe_packets;
+                const int64_t within = offset - owner * stripe_packets;
+                return fb + (within / 16) * 256 + owner * 32 + (within % 16) * 2;
+            };
             const int64_t fm = fb + (((fe - fb) >> 2) << 1);
             const int64_t my_hb = (parity == 0) ? fb : fm;
             const int64_t my_he = (parity == 0) ? fm : fe;
@@ -804,7 +818,7 @@ __global__ __launch_bounds__(512, 1) void shm_v5_allreduce_kernel(
             uint4* pt_in = reinterpret_cast<uint4*>(pt_hbm + pxb_base_off);
             if (bfp_mode == 1) {
                 for (int64_t p = (pt_hb >> 1) + tid; p < (pt_he >> 1); p += blockDim.x) {
-                    st_wt_uint4(pt_in + p, pack_bf16_pair(input_vec, p << 1));
+                    st_wt_uint4(pt_in + p, pack_bf16_pair(input_vec, tensor_vec(p)));
                 }
             } else {
                 for (int64_t idx = pt_hb + tid; idx < pt_he; idx += blockDim.x) {
@@ -839,8 +853,8 @@ __global__ __launch_bounds__(512, 1) void shm_v5_allreduce_kernel(
             for (int64_t p = my_pb + tid; p < my_pb + my_pairs; p += blockDim.x) {
                 const int64_t idx0 = p << 1;
                 Pack128Bf16 a0, a1, b0, b1;
-                a0.u4 = input_vec[idx0];
-                a1.u4 = input_vec[idx0 + 1];
+                a0.u4 = input_vec[tensor_vec(p)];
+                a1.u4 = input_vec[tensor_vec(p) + 1];
                 float v[16];
                 if (bfp_mode == 1) {
                     #pragma unroll
@@ -926,7 +940,7 @@ __global__ __launch_bounds__(512, 1) void shm_v5_allreduce_kernel(
                     st_wt_uint4(my_shm_red + p, rq);
                     st_wt_uint4(pt_hbm_red + (my_hb + (p - my_pb)), rq);
                     // Reconstruct owner's output from `rq` for 0-ULP cross-rank bit identity.
-                    unpack_to_bf16_pair(rq, output_vec[idx0], output_vec[idx0 + 1]);
+                    unpack_to_bf16_pair(rq, output_vec[tensor_vec(p)], output_vec[tensor_vec(p) + 1]);
                 } else {
                     Pack128Bf16 out0, out1;
                     #pragma unroll
@@ -935,8 +949,8 @@ __global__ __launch_bounds__(512, 1) void shm_v5_allreduce_kernel(
                         out1.pairs[j] =
                             __floats2bfloat162_rn(acc[8 + 2 * j], acc[8 + 2 * j + 1]);
                     }
-                    output_vec[idx0] = out0.u4;
-                    output_vec[idx0 + 1] = out1.u4;
+                    output_vec[tensor_vec(p)] = out0.u4;
+                    output_vec[tensor_vec(p) + 1] = out1.u4;
                     st_wt_uint4(pt_hbm_red + idx0, out0.u4);
                     st_wt_uint4(pt_hbm_red + idx0 + 1, out1.u4);
                     st_wt_uint4(my_shm_red + idx0, out0.u4);
@@ -990,7 +1004,7 @@ __global__ __launch_bounds__(512, 1) void shm_v5_allreduce_kernel(
                     for (int64_t p = qb + tid; p < qe; p += blockDim.x) {
                         const uint4 rq = ld_cv_uint4(o_red + p);
                         st_wt_uint4(pt_hbm_red + (my_hb + (p - my_pb)), rq);
-                        unpack_to_bf16_pair(rq, output_vec[p << 1], output_vec[(p << 1) + 1]);
+                        unpack_to_bf16_pair(rq, output_vec[tensor_vec(p)], output_vec[tensor_vec(p) + 1]);
                     }
                 } else {
                     const int64_t qb = (my_pb + (my_pairs * q) / num_pairs) << 1;
@@ -1009,8 +1023,8 @@ __global__ __launch_bounds__(512, 1) void shm_v5_allreduce_kernel(
                 for (int64_t p = (pt_own_b >> 1) + tid; p < (pt_own_e >> 1); p += blockDim.x) {
                     unpack_to_bf16_pair(
                         ld_cv_uint4(my_hbm_red + (pt_hb + (p - pt_pb))),
-                        output_vec[p << 1],
-                        output_vec[(p << 1) + 1]);
+                        output_vec[tensor_vec(p)],
+                        output_vec[tensor_vec(p) + 1]);
                 }
             } else {
                 for (int64_t idx = pt_own_b + tid; idx < pt_own_e; idx += blockDim.x) {
@@ -1044,8 +1058,8 @@ __global__ __launch_bounds__(512, 1) void shm_v5_allreduce_kernel(
                     for (int64_t p = (qb >> 1) + tid; p < (qe >> 1); p += blockDim.x) {
                         unpack_to_bf16_pair(
                             ld_cv_uint4(my_hbm_red + (pt_hb + (p - pt_pb))),
-                            output_vec[p << 1],
-                            output_vec[(p << 1) + 1]);
+                            output_vec[tensor_vec(p)],
+                            output_vec[tensor_vec(p) + 1]);
                     }
                 } else {
                     for (int64_t idx = qb + tid; idx < qe; idx += blockDim.x) {

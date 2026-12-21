@@ -55,6 +55,7 @@ from evokernels.sm120.qwen35_ops import (
     sparse_moe_tp8_forward,
 )
 from evokernels.sm120.qwen4_ops import (
+    qwen4_projection,
     gather_gdn_group_outputs,
     grouped_zero_centered_rmsnorm,
     hc_combine,
@@ -2625,7 +2626,7 @@ class Qwen4StepRunner:
                 gated = self._run_gdn_decode(
                     lw, qkvzba, bucket=bucket, eps=eps, sig_gate=sig_gate
                 )
-                torch.matmul(gated, lw.w_out_proj.t(), out=attn_proj_dst)
+                qwen4_projection(gated, lw.w_out_proj, out=attn_proj_dst)
             else:
                 qkv_idx = self.qkv_idx_buf[:bucket]
                 q_out = self.q_attn_buf[:bucket]
@@ -2683,7 +2684,7 @@ class Qwen4StepRunner:
                     qsa_vis_lens_buf=self.qsa_vis_lens_buf[:bucket],
                     fi_topk_ws=self._fi_topk_ws,
                 )
-                torch.matmul(attn_out, lw.w_o_proj.t(), out=attn_proj_dst)
+                qwen4_projection(attn_out, lw.w_o_proj, out=attn_proj_dst)
 
             if self.world_size > 1:
                 self._all_reduce_decode(proj_local, output=reduced)
