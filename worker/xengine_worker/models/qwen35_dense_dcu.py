@@ -1107,7 +1107,7 @@ class Qwen35DenseDcuStepRunner:
                 if err != 0:
                     raise RuntimeError(f"attn_prologue failed: hipError_t={err}")
                 if is_decode:
-                    num_splits = 16 if num_active_rows <= 4 else 8
+                    num_splits = 16 if num_active_rows <= 4 else (8 if num_active_rows <= 32 else 4)
                     err = int(
                         raw.xengine_dcu_qwen35_paged_gqa_decode_splitk_bf16(
                             ctypes.c_void_p(int(self.q_buf.data_ptr())),

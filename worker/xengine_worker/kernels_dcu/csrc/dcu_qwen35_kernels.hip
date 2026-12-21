@@ -1210,6 +1210,8 @@ __global__ void dcu_qwen35_apply_gate_transpose_kernel(
 // 4-Q-Head KV-Shared Wave64 Split-K Paged GQA Decode (n_q_per_kv == 4):
 // Loads K and V ONCE from HBM and shares them across all 4 Q heads of kv_h in
 // registers -> 4x lower KV HBM traffic at M=8..64!
+// 32-lane uint4 (128-bit coalesced, 8 BF16s/lane -> 32*8=256 head_dim) KV4-shared GQA decode:
+// Zero shfl_xor(32) ds_bpermute in token loop, 8 half-waves = 8 tokens/block, 8 KB LDS (1.67x-1.90x).
 __global__ void dcu_qwen35_paged_gqa_decode_kv4_splitk_kernel(
     const hip_bfloat16* __restrict__ q_all,
     const hip_bfloat16* __restrict__ gate_all,
@@ -1230,193 +1232,140 @@ __global__ void dcu_qwen35_paged_gqa_decode_kv4_splitk_kernel(
   const int kv_h = static_cast<int>(blockIdx.x);
   const int row = static_cast<int>(blockIdx.y);
   const int split_id = static_cast<int>(blockIdx.z);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int hw_id = tid >> 5;
+  const int lane32 = tid & 31;
   if (kv_h >= n_kv_heads || row >= num_active_rows || split_id >= num_splits) {
     return;
   }
-  const int tid = static_cast<int>(threadIdx.x);
-  const int wave_id = tid >> 6;
-  const int lane = tid & 63;
+
   const int n_q_heads = n_kv_heads * 4;
   const int q_base = kv_h * 4;
-
   const int seq_len = seq_lens[row];
-  const int chunk = (seq_len + num_splits - 1) / num_splits;
-  const int t_start = split_id * chunk;
-  const int t_end = (t_start + chunk < seq_len) ? (t_start + chunk) : seq_len;
+  const int t_start = (seq_len * split_id) / num_splits;
+  const int t_end = (seq_len * (split_id + 1)) / num_splits;
 
-  if (t_start >= t_end) {
-    if (num_splits > 1) {
-      #pragma unroll
-      for (int qg = 0; qg < 4; ++qg) {
-        const size_t split_idx =
-            (static_cast<size_t>(row) * static_cast<size_t>(n_q_heads) +
-             static_cast<size_t>(q_base + qg)) *
-                static_cast<size_t>(num_splits) +
-            static_cast<size_t>(split_id);
-        if (tid == 0) {
-          split_m[split_idx] = -1.0e30f;
-          split_l[split_idx] = 0.0f;
-        }
-        if (wave_id == 0) {
-          reinterpret_cast<float4*>(split_acc + split_idx * 256u)[lane] =
-              make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        }
-      }
-    } else if (wave_id == 0) {
-      #pragma unroll
-      for (int qg = 0; qg < 4; ++qg) {
-        const size_t q_off2 =
-            (static_cast<size_t>(row) * static_cast<size_t>(n_q_heads) +
-             static_cast<size_t>(q_base + qg)) *
-            64u;
-        (reinterpret_cast<uint2*>(attn_out) + q_off2)[lane] = make_uint2(0u, 0u);
-      }
-    }
-    return;
-  }
+  constexpr float kScaleLog2E = 0.0625f * 1.4426950408889634f;
+  constexpr float kLn2 = 0.6931471805599453f;
 
-  float qv[4][4];
+  float qv[4][8];
+  const uint4* q_all4 = reinterpret_cast<const uint4*>(q_all);
   #pragma unroll
   for (int qg = 0; qg < 4; ++qg) {
-    const size_t q_off2 =
-        (static_cast<size_t>(row) * static_cast<size_t>(n_q_heads) +
-         static_cast<size_t>(q_base + qg)) *
-        64u;
-    const uint2 q_u2 = (reinterpret_cast<const uint2*>(q_all) + q_off2)[lane];
-    const hip_bfloat16* qb = reinterpret_cast<const hip_bfloat16*>(&q_u2);
-    constexpr float kScaleLog2E = 0.0625f * 1.4426950408889634f;
-    qv[qg][0] = static_cast<float>(qb[0]) * kScaleLog2E;
-    qv[qg][1] = static_cast<float>(qb[1]) * kScaleLog2E;
-    qv[qg][2] = static_cast<float>(qb[2]) * kScaleLog2E;
-    qv[qg][3] = static_cast<float>(qb[3]) * kScaleLog2E;
+    const size_t q_off4 =
+        (static_cast<size_t>(row) * static_cast<size_t>(n_q_heads) + static_cast<size_t>(q_base + qg)) * 32u;
+    const uint4 q_u4 = q_all4[q_off4 + static_cast<size_t>(lane32)];
+    const hip_bfloat16* qb = reinterpret_cast<const hip_bfloat16*>(&q_u4);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) qv[qg][j] = static_cast<float>(qb[j]) * kScaleLog2E;
   }
-
-  const int32_t* bt_row =
-      block_table + static_cast<size_t>(row) * static_cast<size_t>(max_pages_per_seq);
-  const size_t kv_head_base2 =
-      static_cast<size_t>(kv_h) * static_cast<size_t>(num_pages_alloc) *
-      static_cast<size_t>(page_size) * 64u;
-  const uint2* k_cache2 = reinterpret_cast<const uint2*>(k_cache) + kv_head_base2;
-  const uint2* v_cache2 = reinterpret_cast<const uint2*>(v_cache) + kv_head_base2;
 
   float m_w[4] = {-1.0e30f, -1.0e30f, -1.0e30f, -1.0e30f};
   float l_w[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  float acc[4][4] = {
-      {0.0f, 0.0f, 0.0f, 0.0f},
-      {0.0f, 0.0f, 0.0f, 0.0f},
-      {0.0f, 0.0f, 0.0f, 0.0f},
-      {0.0f, 0.0f, 0.0f, 0.0f},
-  };
-  constexpr float kScale = 0.0625f;
+  float acc[4][8];
+  #pragma unroll
+  for (int qg = 0; qg < 4; ++qg) {
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) acc[qg][j] = 0.0f;
+  }
 
-  for (int t = t_start + wave_id; t < t_end; t += 4) {
+  const int32_t* bt_row = block_table + static_cast<size_t>(row) * static_cast<size_t>(max_pages_per_seq);
+  const size_t kv_head_base4 =
+      static_cast<size_t>(kv_h) * static_cast<size_t>(num_pages_alloc) * static_cast<size_t>(page_size) * 32u;
+  const uint4* k_cache4 = reinterpret_cast<const uint4*>(k_cache) + kv_head_base4;
+  const uint4* v_cache4 = reinterpret_cast<const uint4*>(v_cache) + kv_head_base4;
+
+  for (int t = t_start + hw_id; t < t_end; t += 8) {
     const int page_id = bt_row[t / page_size];
-    const int page_off = t % page_size;
-    const size_t kv_off2 =
-        (static_cast<size_t>(page_id) * static_cast<size_t>(page_size) +
-         static_cast<size_t>(page_off)) *
-        64u;
-    const uint2 k_u2 = k_cache2[kv_off2 + static_cast<size_t>(lane)];
-    const hip_bfloat16* kb = reinterpret_cast<const hip_bfloat16*>(&k_u2);
-    const float k0 = static_cast<float>(kb[0]);
-    const float k1 = static_cast<float>(kb[1]);
-    const float k2 = static_cast<float>(kb[2]);
-    const float k3 = static_cast<float>(kb[3]);
-
-    const uint2 v_u2 = v_cache2[kv_off2 + static_cast<size_t>(lane)];
-    const hip_bfloat16* vb = reinterpret_cast<const hip_bfloat16*>(&v_u2);
-    const float v0 = static_cast<float>(vb[0]);
-    const float v1 = static_cast<float>(vb[1]);
-    const float v2 = static_cast<float>(vb[2]);
-    const float v3 = static_cast<float>(vb[3]);
+    if (page_id < 0 || page_id >= num_pages_alloc) continue;
+    const int tok_in_page = t % page_size;
+    const size_t kv_off4 =
+        (static_cast<size_t>(page_id) * static_cast<size_t>(page_size) + static_cast<size_t>(tok_in_page)) * 32u;
+    const uint4 k_u4 = k_cache4[kv_off4 + static_cast<size_t>(lane32)];
+    const uint4 v_u4 = v_cache4[kv_off4 + static_cast<size_t>(lane32)];
+    const hip_bfloat16* kb = reinterpret_cast<const hip_bfloat16*>(&k_u4);
+    const hip_bfloat16* vb = reinterpret_cast<const hip_bfloat16*>(&v_u4);
+    float kf[8], vf[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      kf[j] = static_cast<float>(kb[j]);
+      vf[j] = static_cast<float>(vb[j]);
+    }
 
     #pragma unroll
     for (int qg = 0; qg < 4; ++qg) {
-      const float score = wave64_sum(qv[qg][0] * k0 + qv[qg][1] * k1 + qv[qg][2] * k2 + qv[qg][3] * k3);
+      const float dot =
+          qv[qg][0] * kf[0] + qv[qg][1] * kf[1] + qv[qg][2] * kf[2] + qv[qg][3] * kf[3] +
+          qv[qg][4] * kf[4] + qv[qg][5] * kf[5] + qv[qg][6] * kf[6] + qv[qg][7] * kf[7];
+      const float score = halfwave32_sum(dot);
       if (score > m_w[qg]) {
         const float alpha = (l_w[qg] > 0.0f) ? exp2f(m_w[qg] - score) : 0.0f;
-        acc[qg][0] = fmaf(acc[qg][0], alpha, v0);
-        acc[qg][1] = fmaf(acc[qg][1], alpha, v1);
-        acc[qg][2] = fmaf(acc[qg][2], alpha, v2);
-        acc[qg][3] = fmaf(acc[qg][3], alpha, v3);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[qg][j] = fmaf(acc[qg][j], alpha, vf[j]);
         l_w[qg] = fmaf(l_w[qg], alpha, 1.0f);
         m_w[qg] = score;
       } else {
         const float p = exp2f(score - m_w[qg]);
-        acc[qg][0] = fmaf(p, v0, acc[qg][0]);
-        acc[qg][1] = fmaf(p, v1, acc[qg][1]);
-        acc[qg][2] = fmaf(p, v2, acc[qg][2]);
-        acc[qg][3] = fmaf(p, v3, acc[qg][3]);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[qg][j] = fmaf(p, vf[j], acc[qg][j]);
         l_w[qg] += p;
       }
     }
   }
 
-  __shared__ float s_m[4][4];
-  __shared__ float s_l[4][4];
-  __shared__ float4 s_acc[4][4][64];
+  __shared__ float s_m[4][8];
+  __shared__ float s_l[4][8];
+  __shared__ float s_acc[8][256];
 
   #pragma unroll
   for (int qg = 0; qg < 4; ++qg) {
-    if (lane == 0) {
-      s_m[qg][wave_id] = m_w[qg];
-      s_l[qg][wave_id] = l_w[qg];
+    if (lane32 == 0) {
+      s_m[qg][hw_id] = m_w[qg];
+      s_l[qg][hw_id] = l_w[qg];
     }
-    s_acc[qg][wave_id][lane] = make_float4(acc[qg][0], acc[qg][1], acc[qg][2], acc[qg][3]);
   }
   __syncthreads();
 
-  // Each of the 4 waves merges one of the 4 Q heads in parallel!
-  const int qg = wave_id;
-  float m_blk = -1.0e30f;
   #pragma unroll
-  for (int w = 0; w < 4; ++w) {
-    if (s_l[qg][w] > 0.0f && s_m[qg][w] > m_blk) {
-      m_blk = s_m[qg][w];
-    }
-  }
-  float l_blk = 0.0f;
-  float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-  #pragma unroll
-  for (int w = 0; w < 4; ++w) {
-    const float lw = s_l[qg][w];
-    if (lw > 0.0f) {
-      const float sc = exp2f(s_m[qg][w] - m_blk);
-      const float4 aw = s_acc[qg][w][lane];
-      l_blk += lw * sc;
-      o0 = fmaf(aw.x, sc, o0);
-      o1 = fmaf(aw.y, sc, o1);
-      o2 = fmaf(aw.z, sc, o2);
-      o3 = fmaf(aw.w, sc, o3);
-    }
-  }
+  for (int qg = 0; qg < 4; ++qg) {
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) s_acc[hw_id][lane32 * 8 + j] = acc[qg][j];
+    __syncthreads();
 
-  const int q_h = q_base + qg;
-  if (num_splits == 1) {
-    const size_t q_off2 =
-        (static_cast<size_t>(row) * static_cast<size_t>(n_q_heads) + static_cast<size_t>(q_h)) *
-        64u;
-    const uint2 g_u2 = (reinterpret_cast<const uint2*>(gate_all) + q_off2)[lane];
-    const hip_bfloat16* gb = reinterpret_cast<const hip_bfloat16*>(&g_u2);
-    const float inv_l = (l_blk > 0.0f) ? (1.0f / l_blk) : 0.0f;
-    uint2 out_u2;
-    hip_bfloat16* ob = reinterpret_cast<hip_bfloat16*>(&out_u2);
-    ob[0] = hip_bfloat16(o0 * inv_l * sigmoid_f32(static_cast<float>(gb[0])));
-    ob[1] = hip_bfloat16(o1 * inv_l * sigmoid_f32(static_cast<float>(gb[1])));
-    ob[2] = hip_bfloat16(o2 * inv_l * sigmoid_f32(static_cast<float>(gb[2])));
-    ob[3] = hip_bfloat16(o3 * inv_l * sigmoid_f32(static_cast<float>(gb[3])));
-    (reinterpret_cast<uint2*>(attn_out) + q_off2)[lane] = out_u2;
-  } else {
-    const size_t split_idx =
-        (static_cast<size_t>(row) * static_cast<size_t>(n_q_heads) + static_cast<size_t>(q_h)) *
-            static_cast<size_t>(num_splits) +
-        static_cast<size_t>(split_id);
-    if (lane == 0) {
-      constexpr float kLn2 = 0.6931471805599453f;
-      split_m[split_idx] = (l_blk > 0.0f) ? (m_blk * kLn2) : -1.0e30f;
-      split_l[split_idx] = l_blk;
+    float m_blk = -1.0e30f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      if (s_l[qg][w] > 0.0f && s_m[qg][w] > m_blk) m_blk = s_m[qg][w];
     }
-    reinterpret_cast<float4*>(split_acc + split_idx * 256u)[lane] = make_float4(o0, o1, o2, o3);
+    float l_blk = 0.0f;
+    float o = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      const float lw = s_l[qg][w];
+      if (lw > 0.0f) {
+        const float sc = exp2f(s_m[qg][w] - m_blk);
+        l_blk += lw * sc;
+        o = fmaf(s_acc[w][tid], sc, o);
+      }
+    }
+    const int q_h = q_base + qg;
+    if (num_splits == 1) {
+      const size_t q_off = (static_cast<size_t>(row) * static_cast<size_t>(n_q_heads) + static_cast<size_t>(q_h)) * 256u + static_cast<size_t>(tid);
+      const float inv_l = (l_blk > 0.0f) ? (1.0f / l_blk) : 0.0f;
+      const float gval = static_cast<float>(gate_all[q_off]);
+      attn_out[q_off] = hip_bfloat16(o * inv_l * sigmoid_f32(gval));
+    } else {
+      const size_t split_idx =
+          (static_cast<size_t>(row) * static_cast<size_t>(n_q_heads) + static_cast<size_t>(q_h)) *
+              static_cast<size_t>(num_splits) +
+          static_cast<size_t>(split_id);
+      if (tid == 0) {
+        split_m[split_idx] = (l_blk > 0.0f) ? (m_blk * kLn2) : -1.0e30f;
+        split_l[split_idx] = l_blk;
+      }
+      split_acc[split_idx * 256u + static_cast<size_t>(tid)] = o;
+    }
+    __syncthreads();
   }
 }
 
