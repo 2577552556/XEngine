@@ -29,7 +29,9 @@ QWEN4_DECODE_GRAPH_BUCKETS: tuple[int, ...] = (
 QWEN4_VERIFY_GRAPH_BUCKETS: tuple[int, ...] = (
     1,
     2,
+    3,
     4,
+    6,
     8,
     12,
     16,
@@ -273,6 +275,55 @@ def is_qwen4_verify_graph_eligible(q_lens: Sequence[int], width: int) -> bool:
     if width <= 0 or len(q_lens) == 0:
         return False
     return all(1 <= int(ql) <= int(width) for ql in q_lens)
+
+
+def resolve_qwen4_effective_mtp_k(
+    num_seqs: int,
+    num_spec_tokens: int,
+    high_batch_threshold: int = 0,
+    high_batch_tokens: int = 0,
+) -> int:
+    """Match Rust `SpeculativeConfig::effective_num_tokens(active_batch_size)`."""
+    k = int(num_spec_tokens)
+    if k <= 0:
+        return 0
+    thr = int(high_batch_threshold)
+    hi_k = int(high_batch_tokens)
+    if thr > 0 and 0 < hi_k < k and int(num_seqs) >= thr:
+        return hi_k
+    return k
+
+
+def select_qwen4_verify_graph_plan(
+    q_lens: Sequence[int],
+    num_seqs: int,
+    *,
+    low_width: int,
+    low_graphs: Mapping[int, object],
+    high_width: int = 0,
+    high_graphs: Mapping[int, object] | None = None,
+) -> tuple[int, int]:
+    """Select `(verify_width, bucket)` preferring the tighter high-batch width when it fits.
+
+    Returns `(0, 0)` when eager verify must run. Preferring `high_width` whenever
+    `max(q_lens) <= high_width` keeps high-concurrency steps (`B >= threshold`) and
+    batch-dropoff transition steps (surviving sequences carrying `high_width - 1` drafts)
+    on the smaller verify NPUGraph without eager fallback.
+    """
+    if num_seqs <= 0 or len(q_lens) == 0:
+        return (0, 0)
+    if any(int(ql) <= 0 for ql in q_lens):
+        return (0, 0)
+    max_q = max(int(ql) for ql in q_lens)
+    if high_width > 0 and high_graphs and max_q <= int(high_width):
+        hb = select_qwen4_verify_bucket(num_seqs, high_graphs)
+        if hb > 0:
+            return (int(high_width), hb)
+    if low_width > 0 and low_graphs and max_q <= int(low_width):
+        lb = select_qwen4_verify_bucket(num_seqs, low_graphs)
+        if lb > 0:
+            return (int(low_width), lb)
+    return (0, 0)
 
 
 def update_qwen4_mtp_bypass_state(

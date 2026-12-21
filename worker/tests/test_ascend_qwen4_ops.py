@@ -1089,7 +1089,7 @@ def test_qwen4_ascend_hybrid_apc_and_longctx_contract() -> None:
     mtp_src = (models_dir / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
     assert "does not yet support --enable-prefix-caching" not in runner_src
     assert "_build_apc_step_plan" in runner_src
-    assert "for b in (1, 2, 4, 8, 16, 32)" in runner_src
+    assert "if b in (1, 2, 3, 4, 6, 8, 16, 32)" in runner_src
     assert "for b in (1, 2, 4, 8, 16, 32, 64, 128)" in runner_src
     assert "apc_restored_seq_indices" in mtp_src
     assert "if b <= 32:" in mtp_src
@@ -1717,3 +1717,109 @@ def test_qwen4_ascend_gdn_splitv_policy_and_contracts() -> None:
     assert "xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm" in bridge_src
     assert "has_gdn_delta_recurrence_splitv" in ops_src
     assert "choose_qwen4_gdn_v_splits(" in runner_src
+
+
+def test_qwen4_adaptive_mtp_dual_width_and_warm_replay_contract() -> None:
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_VERIFY_GRAPH_BUCKETS,
+        resolve_qwen4_effective_mtp_k,
+        select_qwen4_verify_graph_plan,
+    )
+
+    assert 3 in QWEN4_VERIFY_GRAPH_BUCKETS
+    assert 6 in QWEN4_VERIFY_GRAPH_BUCKETS
+
+    # Adaptive K=4 (B<4) / K=3 (B>=4) matches Rust SpeculativeConfig::effective_num_tokens
+    assert resolve_qwen4_effective_mtp_k(1, 4, 4, 3) == 4
+    assert resolve_qwen4_effective_mtp_k(2, 4, 4, 3) == 4
+    assert resolve_qwen4_effective_mtp_k(3, 4, 4, 3) == 4
+    assert resolve_qwen4_effective_mtp_k(4, 4, 4, 3) == 3
+    assert resolve_qwen4_effective_mtp_k(8, 4, 4, 3) == 3
+    # Disabled or invalid high-batch overrides preserve base K
+    assert resolve_qwen4_effective_mtp_k(8, 4, 0, 0) == 4
+    assert resolve_qwen4_effective_mtp_k(8, 3, 4, 3) == 3
+    assert resolve_qwen4_effective_mtp_k(1, 0, 4, 3) == 0
+
+    low_graphs = {b: object() for b in (1, 2, 3)}
+    high_graphs = {b: object() for b in (1, 2, 3, 4, 6, 8, 12, 16)}
+    # Low-batch K=4 verify uses width=5
+    assert (
+        select_qwen4_verify_graph_plan(
+            [5], 1, low_width=5, low_graphs=low_graphs, high_width=4, high_graphs=high_graphs
+        )
+        == (5, 1)
+    )
+    assert (
+        select_qwen4_verify_graph_plan(
+            [5, 5, 5],
+            3,
+            low_width=5,
+            low_graphs=low_graphs,
+            high_width=4,
+            high_graphs=high_graphs,
+        )
+        == (5, 3)
+    )
+    # High-batch K=3 verify uses tighter width=4 and fine-grained B=6 bucket
+    assert (
+        select_qwen4_verify_graph_plan(
+            [4, 4, 4, 4],
+            4,
+            low_width=5,
+            low_graphs=low_graphs,
+            high_width=4,
+            high_graphs=high_graphs,
+        )
+        == (4, 4)
+    )
+    assert (
+        select_qwen4_verify_graph_plan(
+            [4] * 6,
+            6,
+            low_width=5,
+            low_graphs=low_graphs,
+            high_width=4,
+            high_graphs=high_graphs,
+        )
+        == (4, 6)
+    )
+    # Batch-dropoff transition (B=4 -> B=2 carrying 3 drafts -> q_len=4) stays on width=4 graph
+    assert (
+        select_qwen4_verify_graph_plan(
+            [4, 4],
+            2,
+            low_width=5,
+            low_graphs=low_graphs,
+            high_width=4,
+            high_graphs=high_graphs,
+        )
+        == (4, 2)
+    )
+    # Exceeding low_graphs buckets at width=5 falls back cleanly to eager (0, 0)
+    assert (
+        select_qwen4_verify_graph_plan(
+            [5, 5, 5, 5],
+            4,
+            low_width=5,
+            low_graphs=low_graphs,
+            high_width=4,
+            high_graphs=high_graphs,
+        )
+        == (0, 0)
+    )
+
+    root = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
+    runner_src = (root / "qwen4_ascend.py").read_text(encoding="utf-8")
+    mtp_src = (root / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
+
+    assert "self.verify_graphs_high_batch" in runner_src
+    assert "self.longctx_verify_graphs_high_batch" in runner_src
+    assert "fused_verify_mtp_k" in runner_src
+    assert "select_qwen4_verify_graph_plan(" in runner_src
+    assert "resolve_qwen4_effective_mtp_k(" in runner_src
+    assert "self.mtp_full_graphs_high_batch" in mtp_src
+    assert "self.mtp_tail_graphs_high_batch" in mtp_src
+    assert "resolve_qwen4_effective_mtp_k(" in mtp_src
+    assert "g_pf.replay()" in runner_src
+    assert "g_lcp.replay()" in runner_src
+    assert "g_short.replay()" in mtp_src
