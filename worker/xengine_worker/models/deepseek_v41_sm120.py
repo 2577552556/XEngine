@@ -622,7 +622,6 @@ class DeepSeekV41Sm120StepRunner:
         self.long_verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.verify_graph_main_x: dict[int, torch.Tensor | None] = {}
         self.prefill_ar: HostMappedShmAllReduce | None = None
-        self.prefill_maps: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._capture_decode_graphs()
         self._register_static_audit_routes()
         if self.runtime_config.dsv41_pxb_prefill:
@@ -651,6 +650,16 @@ class DeepSeekV41Sm120StepRunner:
                 self.prefill_ar.close(abort=True)
                 self.prefill_ar = None
                 raise RuntimeError("PXB prefill ring unavailable")
+            from xengine_worker.dsv41_layout import copy_layout
+
+            self._layout_copy = copy_layout
+            # Warm both alignment specializations before accepting requests.
+            for rows in (pxb.MIN_ROWS, pxb.MIN_ROWS + 1):
+                src = torch.zeros((rows, pxb.HIDDEN), device=self.device, dtype=torch.bfloat16)
+                tmp = torch.empty_like(src)
+                copy_layout(src, tmp, pack=True)
+                copy_layout(tmp, src, pack=False)
+            del src, tmp
         self.exec_auditor.set_stage("serving")
 
         dist.barrier(group=self.exchange_group)
@@ -1762,20 +1771,11 @@ class DeepSeekV41Sm120StepRunner:
 
     def _reduce_pxb_prefill(self, src: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         assert self.prefill_ar is not None
-        rows = src.shape[0]
-        if rows not in self.prefill_maps:
-            forward, inverse = pxb.owner_indices(rows)
-            if len(self.prefill_maps) >= 16:
-                del self.prefill_maps[next(iter(self.prefill_maps))]
-            self.prefill_maps[rows] = (
-                torch.as_tensor(forward, device=src.device),
-                torch.as_tensor(inverse, device=src.device),
-            )
-        forward_gpu, inverse_gpu = self.prefill_maps[rows]
-        packed = torch.index_select(src.view(-1, pxb.UNIT), 0, forward_gpu)
-        reduced = torch.empty_like(packed)
+        packed = torch.empty_like(src)
+        reduced = torch.empty_like(src)
+        self._layout_copy(src, packed, pack=True)
         self.prefill_ar.all_reduce(packed, output=reduced)
-        torch.index_select(reduced, 0, inverse_gpu, out=out.view(-1, pxb.UNIT))
+        self._layout_copy(reduced, out, pack=False)
         return out
 
     def _all_reduce_bf16(self, src: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
