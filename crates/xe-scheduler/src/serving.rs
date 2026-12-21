@@ -827,6 +827,41 @@ struct DriveMetricsOut<'a> {
     overlapped_out: &'a mut u64,
 }
 
+// Each decode step overwrites the active rows before copying them to its plan slot.
+struct DecodeScratch {
+    tokens: Box<[i32]>,
+    positions: Box<[i32]>,
+    slots: Box<[i32]>,
+    lookbacks: Box<[i32]>,
+    seq_lens: Box<[i32]>,
+    temps: Box<[f32]>,
+    top_p: Box<[f32]>,
+    top_k: Box<[i32]>,
+    seeds: Box<[u64]>,
+    pres_pen: Box<[f32]>,
+    freq_pen: Box<[f32]>,
+    mask_flags: Box<[u8]>,
+}
+
+impl DecodeScratch {
+    fn new(rows: usize) -> Self {
+        Self {
+            tokens: vec![0; rows].into_boxed_slice(),
+            positions: vec![0; rows].into_boxed_slice(),
+            slots: vec![0; rows].into_boxed_slice(),
+            lookbacks: vec![0; rows * 3].into_boxed_slice(),
+            seq_lens: vec![0; rows].into_boxed_slice(),
+            temps: vec![0.0; rows].into_boxed_slice(),
+            top_p: vec![0.0; rows].into_boxed_slice(),
+            top_k: vec![0; rows].into_boxed_slice(),
+            seeds: vec![0; rows].into_boxed_slice(),
+            pres_pen: vec![0.0; rows].into_boxed_slice(),
+            freq_pen: vec![0.0; rows].into_boxed_slice(),
+            mask_flags: vec![0; rows].into_boxed_slice(),
+        }
+    }
+}
+
 /// Live continuous-batching engine keeping the GPU workers warm across runs.
 pub struct ServingEngine {
     coordinator: WorkerCoordinator,
@@ -854,6 +889,7 @@ pub struct ServingEngine {
     prefix_cache_evictions_pages: u64,
     shadow_page_table: Vec<i32>,
     dirty_pt_slots: [DirtyPtMask; 2],
+    decode_scratch: DecodeScratch,
     decode_mask_scratch: Vec<u32>,
     step_cursor: u64,
     init_wall_us: u64,
@@ -1836,6 +1872,7 @@ impl ServingEngine {
             prefix_cache_evictions_pages: 0,
             shadow_page_table,
             dirty_pt_slots: EMPTY_DIRTY_PT_SLOTS,
+            decode_scratch: DecodeScratch::new(geometry.max_seqs as usize),
             decode_mask_scratch: Vec::new(),
             step_cursor: 0,
             init_wall_us,
@@ -5494,22 +5531,7 @@ impl ServingEngine {
             )?;
         }
 
-        let mut staged_tokens = Vec::with_capacity(if commit_tokens_immediately {
-            num_seqs
-        } else {
-            0
-        });
-        let mut staged_positions = Vec::with_capacity(num_seqs);
-        let mut staged_slots = Vec::with_capacity(num_seqs);
-        let mut staged_lookbacks = Vec::with_capacity(num_seqs * 3);
-        let mut staged_seq_lens = Vec::with_capacity(num_seqs);
-        let mut staged_temps = Vec::with_capacity(if any_sampling { num_seqs } else { 0 });
-        let mut staged_top_p = Vec::with_capacity(if any_sampling { num_seqs } else { 0 });
-        let mut staged_top_k = Vec::with_capacity(if any_sampling { num_seqs } else { 0 });
-        let mut staged_seeds = Vec::with_capacity(if any_sampling { num_seqs } else { 0 });
-        let mut staged_pres_pen = Vec::with_capacity(if any_penalty { num_seqs } else { 0 });
-        let mut staged_freq_pen = Vec::with_capacity(if any_penalty { num_seqs } else { 0 });
-        let mut staged_mask_flags = Vec::with_capacity(if any_constraint { num_seqs } else { 0 });
+        let staged = &mut self.decode_scratch;
         let mut plan = self.coordinator.plan_slot_mut(step_id)?;
         let mut any_logit_mask = false;
         for (row_idx, seq) in active
@@ -5529,22 +5551,22 @@ impl ServingEngine {
             let pos = start_pos as i32;
             let next_len = pos + 1;
             if commit_tokens_immediately {
-                staged_tokens.push(seq.last_token);
+                staged.tokens[row_idx] = seq.last_token;
                 seq.current_seq_len = next_len as usize;
             }
-            staged_positions.push(pos);
-            staged_slots.push(seq.slot_lease.id() as i32);
-            staged_lookbacks.extend_from_slice(&lookback);
-            staged_seq_lens.push(next_len);
+            staged.positions[row_idx] = pos;
+            staged.slots[row_idx] = seq.slot_lease.id() as i32;
+            staged.lookbacks[row_idx * 3..row_idx * 3 + 3].copy_from_slice(&lookback);
+            staged.seq_lens[row_idx] = next_len;
             if any_sampling {
                 let step_idx = start_pos.saturating_sub(seq.prompt_tokens.len()) as u64 + 1;
-                staged_temps.push(seq.sampling.temperature);
-                staged_top_p.push(seq.sampling.top_p);
-                staged_top_k.push(seq.sampling.top_k);
-                staged_seeds.push(seq.sampling.step_seed(step_idx));
+                staged.temps[row_idx] = seq.sampling.temperature;
+                staged.top_p[row_idx] = seq.sampling.top_p;
+                staged.top_k[row_idx] = seq.sampling.top_k;
+                staged.seeds[row_idx] = seq.sampling.step_seed(step_idx);
                 if any_penalty {
-                    staged_pres_pen.push(seq.sampling.presence_penalty);
-                    staged_freq_pen.push(seq.sampling.frequency_penalty);
+                    staged.pres_pen[row_idx] = seq.sampling.presence_penalty;
+                    staged.freq_pen[row_idx] = seq.sampling.frequency_penalty;
                 }
             }
             if any_constraint {
@@ -5560,28 +5582,32 @@ impl ServingEngine {
                     row_masked = 1;
                     any_logit_mask = true;
                 }
-                staged_mask_flags.push(row_masked);
+                staged.mask_flags[row_idx] = row_masked;
             }
         }
         if commit_tokens_immediately {
-            plan.token_ids_mut()?[..num_seqs].copy_from_slice(&staged_tokens);
+            plan.token_ids_mut()?[..num_seqs].copy_from_slice(&staged.tokens[..num_seqs]);
         }
-        plan.positions_mut()?[..num_seqs].copy_from_slice(&staged_positions);
-        plan.req_slot_ids_mut()?[..num_seqs].copy_from_slice(&staged_slots);
-        plan.engram_prev_window_mut()?[..num_seqs * 3].copy_from_slice(&staged_lookbacks);
-        plan.seq_lens_mut()?[..num_seqs].copy_from_slice(&staged_seq_lens);
+        plan.positions_mut()?[..num_seqs].copy_from_slice(&staged.positions[..num_seqs]);
+        plan.req_slot_ids_mut()?[..num_seqs].copy_from_slice(&staged.slots[..num_seqs]);
+        plan.engram_prev_window_mut()?[..num_seqs * 3]
+            .copy_from_slice(&staged.lookbacks[..num_seqs * 3]);
+        plan.seq_lens_mut()?[..num_seqs].copy_from_slice(&staged.seq_lens[..num_seqs]);
         if any_sampling {
-            plan.temperatures_mut()?[..num_seqs].copy_from_slice(&staged_temps);
-            plan.top_p_mut()?[..num_seqs].copy_from_slice(&staged_top_p);
-            plan.top_k_mut()?[..num_seqs].copy_from_slice(&staged_top_k);
-            plan.rng_seeds_mut()?[..num_seqs].copy_from_slice(&staged_seeds);
+            plan.temperatures_mut()?[..num_seqs].copy_from_slice(&staged.temps[..num_seqs]);
+            plan.top_p_mut()?[..num_seqs].copy_from_slice(&staged.top_p[..num_seqs]);
+            plan.top_k_mut()?[..num_seqs].copy_from_slice(&staged.top_k[..num_seqs]);
+            plan.rng_seeds_mut()?[..num_seqs].copy_from_slice(&staged.seeds[..num_seqs]);
             if any_penalty {
-                plan.presence_penalties_mut()?[..num_seqs].copy_from_slice(&staged_pres_pen);
-                plan.frequency_penalties_mut()?[..num_seqs].copy_from_slice(&staged_freq_pen);
+                plan.presence_penalties_mut()?[..num_seqs]
+                    .copy_from_slice(&staged.pres_pen[..num_seqs]);
+                plan.frequency_penalties_mut()?[..num_seqs]
+                    .copy_from_slice(&staged.freq_pen[..num_seqs]);
                 plan.penalty_reset_mask_mut()?[..num_seqs].fill(0);
             }
             if any_logit_mask {
-                plan.logit_mask_row_flags_mut()?[..num_seqs].copy_from_slice(&staged_mask_flags);
+                plan.logit_mask_row_flags_mut()?[..num_seqs]
+                    .copy_from_slice(&staged.mask_flags[..num_seqs]);
             }
         }
         {
