@@ -121,3 +121,42 @@ shared-prefix generation batches. Short retrievals can finish between metric
 samples. Open-ended output hashes support comparisons but do not measure
 answer quality. The verifier expects XEngine metrics. Keep stdout as JSONL
 and save failed runs separately.
+
+### Cross-batch repeat check
+
+Use a build from this checkout with `PROFILE=deepseek-v41-5090-repeat`. The
+published v1.7.3 launcher predates this profile. The check uses the 1214
+checkpoint on eight RTX 5090 GPUs, greedy decoding, DSpark K=5 and automatic
+KV sizing. It disables prefix caching, enables ordered MoE accumulation,
+and keeps attention and MoE reductions on host shared memory across packed
+prefill and decode. This can increase memory use and latency. Existing serving
+profiles keep their original settings.
+
+For a direct v1.7.3 engine run, use the same 128K settings with
+`--max-step-tokens 2048 --max-prefill-chunk 2048 --no-enable-prefix-caching`
+and set these variables before starting the worker.
+
+```sh
+export B12X_DYNAMIC_DETERMINISTIC_OUTPUT=1
+export XENGINE_SHM_ENABLE_PXB_P2P=0 XENGINE_SHM_ENABLE_PXB_BFP=0
+export XENGINE_DSV41_PXB_PREFILL=0
+export XENGINE_SHM_MAX_AR_NUMEL=$((2048 * 5120))
+```
+
+Run the following inside the offline container against the idle engine. Set
+`--model` to the served ID and `--tokenizer` to the mounted tokenizer file.
+
+```sh
+python3 scripts/dsv41_regression.py --repeat --model ds41 --tokenizer /weights/tokenizer.json > repeat.jsonl
+python3 scripts/dsv41_regression.py --repeat --verify repeat.jsonl
+```
+
+The probe sends one identical approximately 1K prompt at concurrency
+1, 1, 2, 4, 8, 8, 4, 2 and 1. Each of the 31 responses must contain 96
+completion tokens. Verification checks observed concurrency, zero cache hits,
+preemptions and speculative counters. It compares output hashes as multisets
+within each concurrency before checking equality with the single-request
+response. Use `--no-dspark` during verification for a target-only server.
+The hash covers concatenated streamed reasoning and content. A pass only
+establishes text equality for this workload and hardware. Token IDs, answer
+quality and other prompt lengths require separate checks.

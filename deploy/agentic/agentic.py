@@ -88,8 +88,9 @@ def commands(token, model):
                 "--no-enable-prefix-caching",
             ]
         )
-    elif profile in ("deepseek-v41-5090-warm", "deepseek-v41-5090-128k"):
-        long_context = profile == "deepseek-v41-5090-128k"
+    elif profile in ("deepseek-v41-5090-warm", "deepseek-v41-5090-128k", "deepseek-v41-5090-repeat"):
+        repeat = profile == "deepseek-v41-5090-repeat"
+        long_context = profile != "deepseek-v41-5090-warm"
         limit = "131072" if long_context else "65536"
         if world != "8" or os.environ.get("MAX_MODEL_LEN", limit) != limit:
             raise SystemExit(f"{profile} requires 8 GPUs and MAX_MODEL_LEN={limit}")
@@ -104,14 +105,25 @@ def commands(token, model):
             PYTORCH_ALLOC_CONF="expandable_segments:True",
             OMP_NUM_THREADS="2",
         )
+        step_tokens = 2048
+        if repeat:
+            # Keep TP reductions on SHM even when several prompts share a prefill step.
+            hidden_size = 5120
+            engine_env.update(
+                B12X_DYNAMIC_DETERMINISTIC_OUTPUT="1",
+                XENGINE_SHM_ENABLE_PXB_P2P="0",
+                XENGINE_SHM_ENABLE_PXB_BFP="0",
+                XENGINE_DSV41_PXB_PREFILL="0",
+                XENGINE_SHM_MAX_AR_NUMEL=str(step_tokens * hidden_size),
+            )
         engine.extend([
             "--max-model-len", limit,
             "--max-seqs", "8",
-            "--max-step-tokens", "2048",
-            "--max-prefill-chunk", "2048",
+            "--max-step-tokens", str(step_tokens),
+            "--max-prefill-chunk", str(step_tokens),
             "--max-mixed-step-tokens", "0",
             "--ep-placement-scope", "node",
-            "--enable-prefix-caching",
+            "--no-enable-prefix-caching" if repeat else "--enable-prefix-caching",
             "--speculative-method", "dspark",
             "--num-speculative-tokens", "5",
             "--max-spec-batch-size", "8",
@@ -123,7 +135,7 @@ def commands(token, model):
             ["--max-model-len", os.environ.get("MAX_MODEL_LEN", "32768"), "--enable-prefix-caching"]
         )
     else:
-        raise SystemExit("PROFILE must be default, deepseek-v41-5090, deepseek-v41-5090-warm or deepseek-v41-5090-128k")
+        raise SystemExit("PROFILE must be default, deepseek-v41-5090, deepseek-v41-5090-warm, deepseek-v41-5090-128k or deepseek-v41-5090-repeat")
     gateway = [
         "nebula",
         "up",

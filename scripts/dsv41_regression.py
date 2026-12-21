@@ -6,6 +6,7 @@ import hashlib
 import json
 import statistics
 import time
+from collections import Counter
 from pathlib import Path
 
 COLD = {1: (1, 4, 8), 4: (1, 8), 8: (1, 8), 16: (1, 4), 32: (1, 2), 60: (1,), 120: (1,)}
@@ -34,17 +35,62 @@ def check_lookup(results):
             raise ValueError(f"incorrect or truncated lookup {row['index']}")
 
 
-def verify(batches, *, lookup_only, dspark):
-    expected = [("warmup", 0, 1)]
-    if not lookup_only:
+REPEATS = (1, 1, 2, 4, 8, 8, 4, 2, 1)
+REPEAT_LENGTH = 96
+
+
+def check_repeats(batches):
+    """Compare streamed text across batch widths, independent of HTTP response order."""
+    reference = None
+    seen = {}
+    for b in batches:
+        c = b["c"]
+        if len(b["rows"]) != c or b["peak"] != c:
+            raise ValueError(f"missing responses or concurrency at c={c}")
+        outputs = Counter()
+        for row in b["rows"]:
+            usage = row["usage"]
+            if usage["prompt_tokens_details"]["cached_tokens"] != 0:
+                raise ValueError("disable prefix caching for repeat runs")
+            if (
+                usage["completion_tokens"] != REPEAT_LENGTH
+                or abs(usage["prompt_tokens"] - 1024) > 128
+            ):
+                raise ValueError("unexpected repeat lengths")
+            if not row["prompt_sha"] or not row["output_sha"] or row["output_sha"] == digest(""):
+                raise ValueError("missing repeat prompt or output")
+            key = (row["prompt_sha"], usage["prompt_tokens"])
+            if reference is None:
+                reference = key
+            if key != reference:
+                raise ValueError("different repeat prompts")
+            outputs[row["output_sha"]] += 1
+        if seen.setdefault(c, outputs) != outputs:
+            raise ValueError(f"unstable output multiset at c={c}")
+    reference_output = next(iter(seen[1]))
+    for c, outputs in seen.items():
+        if outputs != Counter({reference_output: c}):
+            raise ValueError(f"cross-batch divergence at c={c}, distinct={len(outputs)}")
+    return dict(matched=sum(REPEATS), output_sha=reference_output)
+
+
+def verify(batches, *, lookup_only, dspark, repeat=False):
+    if repeat:
+        expected = [("repeat", 1, c) for c in REPEATS]
+    else:
+        expected = [("warmup", 0, 1)]
+
+    if not repeat and not lookup_only:
         for k, cases in COLD.items():
             for c in cases:
                 expected.append(("cold", k, c))
                 if c == 1:
                     expected.extend(("shared", k, n) for n in SHARED.get(k, ()))
-    expected.extend(("lookup", 120, n) for n in (1, 2, 4, 8, 2))
+    if not repeat:
+        expected.extend(("lookup", 120, n) for n in (1, 2, 4, 8, 2))
     if [(b["kind"], b["k"], b["c"]) for b in batches] != expected:
         raise ValueError("missing or reordered batches")
+    summary = check_repeats(batches) if repeat else {}
     lookup_rows = []
     drafts = accepted = 0
     for b in batches:
@@ -70,7 +116,10 @@ def verify(batches, *, lookup_only, dspark):
             raise ValueError("invalid DSpark counters")
         drafts += draft
         accepted += accept
-        if b["kind"] == "lookup":
+        if repeat:
+            if dspark and not draft:
+                raise ValueError("missing DSpark activity during repeat")
+        elif b["kind"] == "lookup":
             if dspark and not accept:
                 raise ValueError("no accepted DSpark tokens during lookup")
             lookup_rows.extend(b["rows"])
@@ -85,10 +134,11 @@ def verify(batches, *, lookup_only, dspark):
                 usage = row["usage"]
                 if usage["prompt_tokens_details"]["cached_tokens"] < 120000:
                     raise ValueError("120K prefix lost")
-    check_lookup(lookup_rows)
+    if not repeat:
+        check_lookup(lookup_rows)
     if dspark and not accepted:
         raise ValueError("unexpected speculative decoding activity")
-    return dict(lookups=len(lookup_rows), drafts=drafts, accepted=accepted)
+    return dict(lookups=len(lookup_rows), drafts=drafts, accepted=accepted, **summary)
 
 
 async def metrics(session):
@@ -206,23 +256,27 @@ async def batch(session, args, kind, k, prompts, indices=None, length=512):
     return rows
 
 
+def make_prompt(tokenizer, pool, size, c, i):
+    prefix = f"[{size}-{c}-{i}] Explain the core architectural tradeoffs in detail.\n"
+    count = size * 1024 - len(tokenizer.encode(prefix, add_special_tokens=False).ids) - 16
+    return prefix + tokenizer.decode(pool[:count])
+
+
 async def matrix(session, args, tokenizer):
     pool = tokenizer.encode(TEXT * 3000, add_special_tokens=False).ids
     for k, concurrencies in COLD.items():
-
-        def prompt(c, i, size=k):
-            prefix = f"[{size}-{c}-{i}] Explain the core architectural tradeoffs in detail.\n"
-            count = size * 1024 - len(tokenizer.encode(prefix, add_special_tokens=False).ids) - 16
-            return prefix + tokenizer.decode(pool[:count])
-
         for c in concurrencies:
-            rows = await batch(session, args, "cold", k, [prompt(c, i) for i in range(c)])
+            rows = await batch(
+                session, args, "cold", k, [make_prompt(tokenizer, pool, k, c, i) for i in range(c)]
+            )
             if any(abs(r["usage"]["prompt_tokens"] - k * 1024) > 128 for r in rows):
                 raise ValueError("prompt outside length tolerance")
             if c == 1:
                 for j, warm in enumerate(SHARED.get(k, ())):
                     prompts = [
-                        prompt(1, 0) + f"\nQuestion {j}-{i}: Analyze item {i}." for i in range(warm)
+                        make_prompt(tokenizer, pool, k, 1, 0)
+                        + f"\nQuestion {j}-{i}: Analyze item {i}."
+                        for i in range(warm)
                     ]
                     await batch(session, args, "shared", k, prompts)
 
@@ -266,6 +320,12 @@ async def run(args):
     async with aiohttp.ClientSession(
         args.url, timeout=aiohttp.ClientTimeout(total=1200)
     ) as session:
+        if args.repeat:
+            pool = tokenizer.encode(TEXT * 32, add_special_tokens=False).ids
+            prompt = make_prompt(tokenizer, pool, 1, 1, 0)
+            for c in REPEATS:
+                await batch(session, args, "repeat", 1, [prompt] * c, length=REPEAT_LENGTH)
+            return
         await batch(session, args, "warmup", 0, ["Explain the purpose of a KV cache."], length=32)
         if not args.lookup_only:
             await matrix(session, args, tokenizer)
@@ -277,7 +337,9 @@ if __name__ == "__main__":
     parser.add_argument("--url", default="http://127.0.0.1:8000")
     parser.add_argument("--model", default="deepseek-v41-flash")
     parser.add_argument("--tokenizer", type=Path, default=Path("/model/tokenizer.json"))
-    parser.add_argument("--lookup-only", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--repeat", action="store_true", help="Check identical prompts with APC off")
+    modes.add_argument("--lookup-only", action="store_true")
     parser.add_argument("--verify", type=Path, help="Verify a recorded XEngine JSONL run")
     parser.add_argument(
         "--no-dspark", action="store_true", help="Expect speculative counters to be absent"
@@ -285,7 +347,16 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.verify:
         batches = [json.loads(line) for line in args.verify.read_text().splitlines()]
-        print(json.dumps(verify(batches, lookup_only=args.lookup_only, dspark=not args.no_dspark)))
+        print(
+            json.dumps(
+                verify(
+                    batches,
+                    lookup_only=args.lookup_only,
+                    dspark=not args.no_dspark,
+                    repeat=args.repeat,
+                )
+            )
+        )
     elif args.no_dspark:
         parser.error("--no-dspark verifies a recorded run and requires --verify")
     else:
