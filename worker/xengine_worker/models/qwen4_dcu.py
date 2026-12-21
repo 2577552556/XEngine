@@ -184,6 +184,7 @@ class _HcWeights:
     hc_norm_w: torch.Tensor  # [8192] bf16
     w_down_inj: torch.Tensor  # [260, 8192] or [256, 8192] bf16
     w_up: torch.Tensor  # [8192, 256] bf16
+    w_up_t: torch.Tensor  # [256, 8192] bf16 (NN layout for M > 1)
     has_inject: bool
 
 
@@ -206,6 +207,7 @@ class _PleWeights:
 @dataclass
 class _MoeWeights:
     w_router_shared_gu: torch.Tensor  # [264 + 2*inter_local, 2048] bf16
+    w_router_shared_gu_t: torch.Tensor  # [2048, 264 + 2*inter_local] bf16 (NN layout for M >= 64)
     w_shared_down: torch.Tensor  # [2048, inter_local] bf16
     w_experts_gate_up: torch.Tensor  # [256, 2*inter_local, 2048] bf16 (gate first)
     w_experts_down: torch.Tensor  # [256, 2048, inter_local] bf16
@@ -515,6 +517,7 @@ class Qwen4DcuStepRunner:
             hc_norm_w=hc_norm_w,
             w_down_inj=w_down_inj,
             w_up=w_up,
+            w_up_t=w_up.t().contiguous(),
             has_inject=has_inject,
         )
 
@@ -584,6 +587,7 @@ class Qwen4DcuStepRunner:
 
         return _MoeWeights(
             w_router_shared_gu=w_router_shared_gu,
+            w_router_shared_gu_t=w_router_shared_gu.t().contiguous(),
             w_shared_down=w_shared_down,
             w_experts_gate_up=w_experts_gate_up,
             w_experts_down=w_experts_down,
@@ -1175,7 +1179,7 @@ class Qwen4DcuStepRunner:
         if err != 0:
             raise RuntimeError(f"hc_down_silu_split failed: hipError_t={err}")
         up_slice = self.hc_up_buf[:rows]
-        dcu_linear_bf16(low_slice, hc.w_up, dcu_config=self.dcu_config, out=up_slice)
+        torch.mm(low_slice, hc.w_up_t, out=up_slice)
         err = int(
             raw.xengine_dcu_qwen4_hc_up_gate_mean_bf16(
                 ctypes.c_void_p(int(up_slice.data_ptr())),
@@ -1540,22 +1544,61 @@ class Qwen4DcuStepRunner:
         q_sc_v = q_sc.view(nh, num_chunks, 64, 128)
         k_sc_v = k_sc.view(nh, num_chunks, 64, 128)
         qk_v = qk_c.view(nh, num_chunks, 64, 64)
-        g_dec_v = gdec_c.view(nh, num_chunks, 1, 1)
         o_v = o_c.view(nh, num_chunks, 64, 128)
 
         seq_slots_g = self.prefill_seq_slots_gpu[:num_seqs]
-        if all_fresh:
-            s = torch.zeros((nh, 128, 128), dtype=torch.float32, device=self.device)
-        else:
-            s = ssm_st.index_select(0, seq_slots_g).view(nh, 128, 128).clone()
+        s = torch.empty((nh, 128, 128), dtype=torch.float32, device=self.device)
+        s_bf16 = torch.empty((nh, 128, 128), dtype=torch.bfloat16, device=self.device)
+        ds_bf16 = torch.empty((nh, 128, 128), dtype=torch.bfloat16, device=self.device)
+        u_buf = torch.empty((nh, 64, 128), dtype=torch.bfloat16, device=self.device)
+        o_buf = torch.empty((nh, 64, 128), dtype=torch.bfloat16, device=self.device)
+        g_dec_2d = gdec_c.view(nh, num_chunks)
 
-        for c in range(num_chunks):
-            s_t_bf16 = s.transpose(1, 2).to(torch.bfloat16)
-            u_tilde = uw_v[:, c, :, :128] - torch.bmm(uw_v[:, c, :, 128:], s_t_bf16)
-            o_chunk = torch.bmm(q_sc_v[:, c], s_t_bf16)
-            o_chunk.baddbmm_(qk_v[:, c], u_tilde)
-            o_v[:, c].copy_(o_chunk)
-            s.mul_(g_dec_v[:, c]).add_(torch.bmm(u_tilde.transpose(1, 2), k_sc_v[:, c]))
+        if all_fresh:
+            u0 = uw_v[:, 0, :, :128]
+            torch.bmm(qk_v[:, 0], u0, out=o_buf)
+            o_v[:, 0].copy_(o_buf)
+            torch.bmm(u0.transpose(1, 2), k_sc_v[:, 0], out=ds_bf16)
+            raw.xengine_dcu_qwen35_wy_state_update_f32_bf16(
+                ctypes.cast(ctypes.c_void_p(int(s.data_ptr())), f32p),
+                ctypes.c_void_p(int(ds_bf16.data_ptr())),
+                ctypes.cast(ctypes.c_void_p(int(g_dec_2d.data_ptr())), f32p),
+                ctypes.c_void_p(int(s_bf16.data_ptr()) if num_chunks > 1 else 0),
+                nh,
+                num_chunks,
+                1,
+                stream_ptr,
+            )
+            if wy_chunk_saves and 0 in wy_chunk_saves and self.cached_ssm_states is not None:
+                s_view = s.view(num_seqs, n_v, 128, 128)
+                cached_layer = self.cached_ssm_states[layer.state_idx]
+                for seq_idx, ckpt_slot in wy_chunk_saves[0]:
+                    cached_layer[ckpt_slot].copy_(s_view[seq_idx])
+            start_c = 1
+        else:
+            s.copy_(ssm_st.index_select(0, seq_slots_g).reshape(nh, 128, 128))
+            s_bf16.copy_(s)
+            start_c = 0
+
+        for c in range(start_c, num_chunks):
+            s_t_bf16 = s_bf16.transpose(1, 2)
+            u_buf.copy_(uw_v[:, c, :, :128])
+            torch.baddbmm(u_buf, uw_v[:, c, :, 128:], s_t_bf16, beta=1.0, alpha=-1.0, out=u_buf)
+            torch.bmm(q_sc_v[:, c], s_t_bf16, out=o_buf)
+            o_buf.baddbmm_(qk_v[:, c], u_buf)
+            o_v[:, c].copy_(o_buf)
+            torch.bmm(u_buf.transpose(1, 2), k_sc_v[:, c], out=ds_bf16)
+            g_ptr_c = ctypes.cast(ctypes.c_void_p(int(g_dec_2d.data_ptr()) + c * 4), f32p)
+            raw.xengine_dcu_qwen35_wy_state_update_f32_bf16(
+                ctypes.cast(ctypes.c_void_p(int(s.data_ptr())), f32p),
+                ctypes.c_void_p(int(ds_bf16.data_ptr())),
+                g_ptr_c,
+                ctypes.c_void_p(int(s_bf16.data_ptr()) if c + 1 < num_chunks else 0),
+                nh,
+                num_chunks,
+                0,
+                stream_ptr,
+            )
             if wy_chunk_saves and c in wy_chunk_saves and self.cached_ssm_states is not None:
                 s_view = s.view(num_seqs, n_v, 128, 128)
                 cached_layer = self.cached_ssm_states[layer.state_idx]
@@ -1598,7 +1641,10 @@ class Qwen4DcuStepRunner:
         f32p = ctypes.POINTER(ctypes.c_float)
 
         rs = self.router_shared_buf[:rows]
-        dcu_linear_bf16(mixed, moe.w_router_shared_gu, dcu_config=self.dcu_config, out=rs)
+        if rows >= 64:
+            torch.mm(mixed, moe.w_router_shared_gu_t, out=rs)
+        else:
+            dcu_linear_bf16(mixed, moe.w_router_shared_gu, dcu_config=self.dcu_config, out=rs)
         err = int(
             raw.xengine_dcu_qwen4_router_topk8_shared_act_bf16(
                 ctypes.c_void_p(int(rs.data_ptr())),
@@ -1920,7 +1966,7 @@ class Qwen4DcuStepRunner:
                     )
                     if err != 0:
                         raise RuntimeError(f"conv1d_decode failed: hipError_t={err}")
-                    if num_active_rows <= 64:
+                    if num_active_rows * self.n_v_local < 80:
                         err = int(
                             raw.xengine_dcu_qwen35_gdn_decode_splitv_bf16(
                                 ctypes.c_void_p(int(self.qkv_conv_buf.data_ptr())),
