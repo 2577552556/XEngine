@@ -4,11 +4,14 @@ FROM ${NEBULA_IMAGE} AS gateway
 FROM ${XENGINE_IMAGE}
 ARG XENGINE_GIT_REV
 ARG NEBULA_IMAGE
-LABEL org.opencontainers.image.revision="${XENGINE_GIT_REV}" \
+LABEL org.opencontainers.image.title="XEngine" \
+      org.opencontainers.image.version="1.7.2" \
+      org.opencontainers.image.revision="${XENGINE_GIT_REV}" \
       xengine.nebula_image="${NEBULA_IMAGE}"
 COPY --from=gateway /usr/local/bin/nebula /usr/local/bin/nebula
 COPY deploy/agentic/agentic.py /opt/xengine/agentic.py
-RUN nebula up --help >/dev/null && xe-server serve --help >/dev/null
+RUN python3 -c "from importlib.metadata import version; assert version('xengine-worker') == '1.7.2'; assert version('evokernels') == '0.2.3'" && \
+    nebula up --help >/dev/null && xe-server serve --help >/dev/null
 EXPOSE 8081
 STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=15s --timeout=6s --start-period=30m --retries=3 \
