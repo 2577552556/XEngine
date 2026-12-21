@@ -649,7 +649,7 @@ class Qwen4AscendStepRunner:
         self.end_events = [torch.npu.Event(enable_timing=True) for _ in range(2)]
         self._mm_start_event = torch.npu.Event(enable_timing=True)
         self._mm_end_event = torch.npu.Event(enable_timing=True)
-        self.mtp_done_event = torch.npu.Event(enable_timing=False)
+        self.mtp_done_event = torch.npu.Event(enable_timing=True)
         self._penalty_state: SlotPenaltyState | None = None
         self._mtp_verify_steps = 0
         self._mtp_verify_seq_steps = 0
@@ -3872,11 +3872,15 @@ class Qwen4AscendStepRunner:
                     target_multi_hidden=self.target_multi_hidden_buf,
                     apc_restored_seq_indices=step.restored_seq_indices,
                 )
-            self.end_events[p].record()
-            self.end_events[p].synchronize()
+            if drafts:
+                done_event = self.mtp_done_event
+            else:
+                self.end_events[p].record()
+                self.end_events[p].synchronize()
+                done_event = self.end_events[p]
             outputs = seq_results(verified, drafts) if self.is_result_rank else []
             npu_exec_us = max(
-                1, int(self.start_events[p].elapsed_time(self.end_events[p]) * 1000.0)
+                1, int(self.start_events[p].elapsed_time(done_event) * 1000.0)
             )
             if self.is_result_rank and verified:
                 verify_seqs = [s for s in verified if len(s.rows) > 1]

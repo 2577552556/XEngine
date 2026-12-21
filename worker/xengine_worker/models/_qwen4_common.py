@@ -84,6 +84,48 @@ def select_qwen4_mtp_full_bucket(
     return 0
 
 
+def classify_qwen4_mtp_tail_regime(
+    *,
+    max_last_pos: int,
+    num_draft_tokens: int,
+    max_ctx: int,
+    indexer_budget: int = 2048,
+    disable_sparse_indexer: bool = False,
+) -> bool | None:
+    """Classify post-prefill MTP tail steps `1..K-1` as short-ctx (`False`), long-ctx (`True`),
+    or eager-only (`None`) when context bounds or the sparse-indexer threshold would change mid-tail.
+    """
+    if num_draft_tokens <= 1 or max_last_pos + num_draft_tokens >= max_ctx:
+        return None
+    if disable_sparse_indexer:
+        return False
+    threshold = indexer_budget + 3
+    first_lc = (max_last_pos + 2) > threshold
+    last_lc = (max_last_pos + num_draft_tokens) > threshold
+    if first_lc != last_lc:
+        return None
+    return last_lc
+
+
+def select_qwen4_mtp_tail_bucket(
+    *,
+    num_active: int,
+    max_last_pos: int,
+    num_draft_tokens: int,
+    max_ctx: int,
+    captured_buckets: Mapping[int, object],
+) -> int:
+    """Return smallest captured post-prefill MTP tail-graph bucket, or 0 for eager."""
+    if num_active <= 0 or num_draft_tokens <= 1 or not captured_buckets:
+        return 0
+    if max_last_pos + num_draft_tokens >= max_ctx:
+        return 0
+    for b in QWEN4_VERIFY_GRAPH_BUCKETS:
+        if num_active <= b and b in captured_buckets:
+            return b
+    return 0
+
+
 def update_qwen4_mtp_bypass_slots(
     *,
     step_slots: Sequence[int],

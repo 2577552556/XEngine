@@ -1408,3 +1408,107 @@ def test_qwen4_ascend_modelslim_w8a8_dynamic_loader_cpu(tmp_path: Path) -> None:
     assert float(qsa_bb.w_o_t.float().abs().max()) < 1.0
     assert float(qsa_mtp.w_qkv_idx_t.float().abs().max()) < 1.0
     rd.close()
+
+
+def test_qwen4_ascend_mtp_tail_graph_policy() -> None:
+    """Verify post-prefill MTP tail-graph regime classification and bucket selection."""
+    from xengine_worker.models._qwen4_common import (
+        classify_qwen4_mtp_tail_regime,
+        select_qwen4_mtp_tail_bucket,
+    )
+
+    assert (
+        classify_qwen4_mtp_tail_regime(
+            max_last_pos=64, num_draft_tokens=3, max_ctx=32768, indexer_budget=2048
+        )
+        is False
+    )
+    assert (
+        classify_qwen4_mtp_tail_regime(
+            max_last_pos=2809, num_draft_tokens=3, max_ctx=32768, indexer_budget=2048
+        )
+        is True
+    )
+    # Crosses indexer_budget + 3 = 2051 mid-tail (pos+2=2051 <= 2051, pos+3=2052 > 2051) -> eager
+    assert (
+        classify_qwen4_mtp_tail_regime(
+            max_last_pos=2049, num_draft_tokens=3, max_ctx=32768, indexer_budget=2048
+        )
+        is None
+    )
+    # Exceeds max_ctx or K <= 1 -> eager
+    assert (
+        classify_qwen4_mtp_tail_regime(
+            max_last_pos=32765, num_draft_tokens=3, max_ctx=32768, indexer_budget=2048
+        )
+        is None
+    )
+    assert (
+        classify_qwen4_mtp_tail_regime(
+            max_last_pos=64, num_draft_tokens=1, max_ctx=32768, indexer_budget=2048
+        )
+        is None
+    )
+    assert (
+        classify_qwen4_mtp_tail_regime(
+            max_last_pos=2049,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            indexer_budget=2048,
+            disable_sparse_indexer=True,
+        )
+        is False
+    )
+
+    captured = {1: object(), 2: object(), 4: object(), 8: object()}
+    assert (
+        select_qwen4_mtp_tail_bucket(
+            num_active=1,
+            max_last_pos=64,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            captured_buckets=captured,
+        )
+        == 1
+    )
+    assert (
+        select_qwen4_mtp_tail_bucket(
+            num_active=3,
+            max_last_pos=64,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            captured_buckets=captured,
+        )
+        == 4
+    )
+    assert (
+        select_qwen4_mtp_tail_bucket(
+            num_active=8,
+            max_last_pos=2809,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            captured_buckets=captured,
+        )
+        == 8
+    )
+    assert (
+        select_qwen4_mtp_tail_bucket(
+            num_active=9,
+            max_last_pos=64,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            captured_buckets=captured,
+        )
+        == 0
+    )
+
+    mtp_src = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "models"
+        / "qwen4_mtp_ascend.py"
+    ).read_text(encoding="utf-8")
+    assert "self.mtp_tail_graphs" in mtp_src
+    assert "self.longctx_mtp_tail_graphs" in mtp_src
+    assert "classify_qwen4_mtp_tail_regime(" in mtp_src
+    assert "select_qwen4_mtp_tail_bucket(" in mtp_src
