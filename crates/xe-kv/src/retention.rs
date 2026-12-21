@@ -42,8 +42,10 @@ pub fn parse_external_hash_hex(raw: &str) -> Option<u64> {
     match hex.len() {
         16 => u64::from_str_radix(hex, 16).ok(),
         64 => {
-            // Verify all 64 chars are valid hex, then parse trailing 16 chars (bytes 24..32).
-            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            // Reject an invalid first byte cheaply, then let LLVM vectorize the full block.
+            let valid = hex.as_bytes()[0].is_ascii_hexdigit()
+                && hex.bytes().fold(true, |acc, b| acc & b.is_ascii_hexdigit());
+            if !valid {
                 return None;
             }
             u64::from_str_radix(&hex[48..64], 16).ok()
@@ -453,6 +455,23 @@ mod tests {
         assert_eq!(parse_external_hash_hex(&hex64), Some(key));
         assert_eq!(parse_external_hash_hex("not-hex"), None);
         assert_eq!(parse_external_hash_hex("abcd"), None);
+    }
+
+    #[test]
+    fn full_external_hash_validates_every_byte_before_slicing() {
+        let hex = format!("{}0123456789aBcDeF", "A".repeat(48));
+        assert_eq!(
+            parse_external_hash_hex(&format!(" 0X{hex} ")),
+            Some(0x0123_4567_89ab_cdef)
+        );
+        for i in 0..64 {
+            let mut invalid = hex.clone();
+            invalid.replace_range(i..=i, "g");
+            assert_eq!(parse_external_hash_hex(&invalid), None, "byte {i}");
+        }
+        let mut split = hex;
+        split.replace_range(47..49, "é");
+        assert_eq!(parse_external_hash_hex(&split), None);
     }
 
     #[test]
