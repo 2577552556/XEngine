@@ -511,8 +511,8 @@ class WorkerRuntimeConfig:
                 f"XENGINE_QWEN4_MTP_MAX_BATCH_SIZE must be >= 0 (got {qwen4_mtp_max_batch_size})"
             )
         graph_limit = env.get("XENGINE_DSV41_SM120_GRAPH_MAX_LEN", "32768").strip()
-        if graph_limit not in ("32768", "65536"):
-            raise ValueError("XENGINE_DSV41_SM120_GRAPH_MAX_LEN must be 32768 or 65536")
+        if graph_limit not in ("32768", "65536", "131072"):
+            raise ValueError("XENGINE_DSV41_SM120_GRAPH_MAX_LEN must be 32768, 65536 or 131072")
         host_embedding = env.get("XENGINE_DSV41_HOST_EMBEDDING", "0").strip()
         if host_embedding not in ("0", "1"):
             raise ValueError("XENGINE_DSV41_HOST_EMBEDDING must be 0 or 1")

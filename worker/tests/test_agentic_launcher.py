@@ -66,3 +66,34 @@ def test_5090_warm_profile(monkeypatch):
     monkeypatch.setenv("MAX_MODEL_LEN", "131072")
     with pytest.raises(SystemExit, match="65536"):
         LAUNCHER["commands"]("a" * 64, "ds41")
+
+
+def test_5090_128k_profile(monkeypatch):
+    from xengine_worker.env_config import WorkerRuntimeConfig
+
+    monkeypatch.setenv("PROFILE", "deepseek-v41-5090-128k")
+    monkeypatch.delenv("MAX_MODEL_LEN", raising=False)
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    with pytest.raises(SystemExit, match="8 GPUs"):
+        LAUNCHER["commands"]("a" * 64, "ds41")
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    monkeypatch.setenv("MAX_MODEL_LEN", "65536")
+    with pytest.raises(SystemExit, match="131072"):
+        LAUNCHER["commands"]("a" * 64, "ds41")
+    monkeypatch.setenv("MAX_MODEL_LEN", "131072")
+    monkeypatch.setenv("XENGINE_SWA_KV_PAGES", "48")
+    (args, env), _ = LAUNCHER["commands"]("a" * 64, "ds41")
+    cfg = WorkerRuntimeConfig.from_env(env)
+    assert cfg.dsv41_sm120_graph_max_len == int(args[args.index("--max-model-len") + 1]) == 131072
+    assert cfg.dsv41_host_expert_layers == 15 and cfg.dsv41_host_embedding
+    assert "--enable-prefix-caching" in args
+    assert args[args.index("--speculative-method") + 1] == "dspark"
+    assert args[args.index("--num-speculative-tokens") + 1] == "5"
+    assert args[args.index("--num-kv-pages") + 1] == "1200"
+    seqs = int(args[args.index("--max-seqs") + 1])
+    assert seqs == int(args[args.index("--max-spec-batch-size") + 1]) == 8
+    # The safe LRU excludes three active pages per slot. The shared-prefix
+    # probe has 131 uncached prompt tokens and 512 output tokens per branch.
+    safe_pages = cfg.swa_kv_pages - 3 * seqs
+    branch_pages = (131 + 512 + 127) // 128
+    assert safe_pages >= 1 + seqs * branch_pages

@@ -1,6 +1,6 @@
 # One-container SM120 inference
 
-This Linux amd64 image includes XEngine 1.7.1, EvoKernels 0.2.1 and Nebula. Mount the checkpoint directory read-only at `/weights`. Only the authenticated Nebula API listens on a non-loopback interface inside the container. Keep the host port on loopback.
+This Linux amd64 image includes XEngine 1.7.2, EvoKernels 0.2.1 and Nebula. Mount the checkpoint directory read-only at `/weights`. Only the authenticated Nebula API listens on a non-loopback interface inside the container. Keep the host port on loopback.
 
 ## DeepSeek V4.1 Flash 1214 on eight RTX 5090 GPUs
 
@@ -13,7 +13,7 @@ docker run -d --name xengine --gpus all --shm-size=32g --ulimit memlock=-1 \
   --stop-timeout 45 -p 127.0.0.1:8081:8081 -e NEBULA_TOKEN \
   -e PROFILE=deepseek-v41-5090 -e MODEL_UID=ds41 \
   --mount "type=bind,source=$MODEL_DIR,target=/weights,readonly" \
-  crpi-gypmpeezce9cnlw4.cn-hangzhou.personal.cr.aliyuncs.com/xengine/xengine:v1.7.1-agentic-sm120
+  crpi-gypmpeezce9cnlw4.cn-hangzhou.personal.cr.aliyuncs.com/xengine/xengine:v1.7.2-agentic-sm120
 ```
 
 Check startup with `docker logs -f xengine`. Initial weight loading and JIT compilation can take several minutes. Wait for the container to become healthy before sending requests.
@@ -25,6 +25,25 @@ curl -fsS http://127.0.0.1:8081/v1/chat/completions \
 ```
 
 The original 5090 preset uses node EP, 12 host expert layers, host embeddings, 160 KV pages, 16,384 total tokens, one sequence and 2,048-token prefill chunks. Prefix caching and speculative decoding are disabled in this conservative configuration. See [earlier eight-card measurements](https://github.com/EeroEternal/XEngine/pull/75). The combined image passed the eight-card checks below. A single 5090 cannot hold this checkpoint.
+
+## Optional 128K profile
+
+Set `PROFILE=deepseek-v41-5090-128k` with the image above.
+Expose exactly eight GPUs
+and leave `MAX_MODEL_LEN` unset or set it to 131072.
+
+This preset enables prefix caching and DSpark K=5, maps 15 expert layers
+and embeddings to host memory, and sets the SM120 long graph limit to
+131072. The worker default remains 32768. The 1200 KV pages hold 153600
+tokens **across all requests**. Eight slots can share a long cached prefix.
+Eight independent 128K prompts exceed this budget.
+
+With 96 sliding-window attention (SWA) pages, reserving three pages per
+active slot leaves 72 pages in the safe prefix LRU. A 48-page pool leaves
+only 24. Eight divergent 512-token outputs can touch at least 32 distinct
+pages and displace the shared prefix from that smaller LRU. Longer branches
+or other traffic can still displace it. Budget host RAM and GPU headroom
+for the checkpoint and verify the target workload before deployment.
 
 ## Other supported configurations
 
@@ -64,5 +83,5 @@ REV=$(git rev-parse HEAD)
 docker build -f deploy/docker/Dockerfile.sm120 --build-arg XENGINE_GIT_REV="$REV" \
   --build-arg BASE_IMAGE=vllm/vllm-openai:v0.35.0 -t xengine:runtime-"$REV" .
 docker build -f deploy/agentic/Dockerfile --build-arg XENGINE_GIT_REV="$REV" \
-  --build-arg XENGINE_IMAGE=xengine:runtime-"$REV" -t xengine:v1.7.1-agentic-sm120 .
+  --build-arg XENGINE_IMAGE=xengine:runtime-"$REV" -t xengine:v1.7.2-agentic-sm120 .
 ```

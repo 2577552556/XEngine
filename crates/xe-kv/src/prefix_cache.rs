@@ -1774,6 +1774,34 @@ mod swa_safe_lru_tests {
     use super::*;
 
     #[test]
+    fn shared_prefix_reuse_after_eight_divergent_decode_tails() {
+        let prompt: Vec<i32> = (0..384).collect();
+        for (swa_pages, expected) in [(48, 0), (96, 3)] {
+            let tree = PrefixTree::new(128).expect("tree");
+            tree.set_swa_safe_capacity(Some(swa_pages - 3 * 8));
+            let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 64);
+            let blocks = (0..3).map(|_| pool.allocate(1).expect("block")).collect();
+            let shared = tree
+                .extend_prefix(tree.match_prefix(&prompt), &prompt, blocks)
+                .expect("shared prefix");
+            tree.touch_swa_pages(shared.block_ids());
+            drop(shared);
+            assert_eq!(tree.match_prefix(&prompt).matched_nodes(), 3);
+
+            // Four 128-token decode pages per branch after leaving the shared window.
+            let tails: Vec<_> = (0..8 * 4)
+                .map(|_| pool.allocate(1).expect("tail"))
+                .collect();
+            for page in &tails {
+                tree.touch_swa_pages(page.ids());
+            }
+            assert_eq!(tree.peek_prefix_bounded(&prompt, 3), (expected, expected));
+            assert_eq!(tree.match_prefix(&prompt).matched_nodes(), expected);
+            assert_eq!(tree.evictable_blocks(), 3);
+        }
+    }
+
+    #[test]
     fn swa_safe_lru_trims_evicted_terminal_pages_and_restores_pins() {
         let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
         let tree = PrefixTree::new(4).expect("tree");

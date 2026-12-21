@@ -701,8 +701,8 @@ def test_dsv41_host_embedding_is_opt_in() -> None:
 def test_dsv41_sm120_long_graph_limit() -> None:
     key = "XENGINE_DSV41_SM120_GRAPH_MAX_LEN"
     assert WorkerRuntimeConfig.from_env({}).dsv41_sm120_graph_max_len == 32768
-    for limit in (32768, 65536):
+    for limit in (32768, 65536, 131072):
         assert WorkerRuntimeConfig.from_env({key: str(limit)}).dsv41_sm120_graph_max_len == limit
-    for invalid in ("", "-1", "65537", "auto"):
+    for invalid in ("", "-1", "65537", "131071", "131073", "524288", "auto"):
         with pytest.raises(ValueError, match=key):
             WorkerRuntimeConfig.from_env({key: invalid})
