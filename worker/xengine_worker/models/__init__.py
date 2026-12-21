@@ -43,6 +43,7 @@ __all__ = [
     "Hy4FlashStepRunner",
     "Qwen35DenseDcuStepRunner",
     "Qwen35DenseSailStepRunner",
+    "Qwen35MoeDcuStepRunner",
     "Qwen35MoeStepRunner",
     "Qwen4AscendStepRunner",
     "Qwen4DcuStepRunner",
@@ -123,6 +124,10 @@ def __getattr__(name: str):
         from xengine_worker.models.qwen35_dense_dcu import Qwen35DenseDcuStepRunner
 
         return Qwen35DenseDcuStepRunner
+    if name == "Qwen35MoeDcuStepRunner":
+        from xengine_worker.models.qwen35_moe_dcu import Qwen35MoeDcuStepRunner
+
+        return Qwen35MoeDcuStepRunner
     if name == "DeepSeekV41Sm120StepRunner":
         from xengine_worker.models.deepseek_v41_sm120 import DeepSeekV41Sm120StepRunner
 

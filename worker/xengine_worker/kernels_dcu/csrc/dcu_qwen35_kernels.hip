@@ -1210,9 +1210,11 @@ __global__ void dcu_qwen35_apply_gate_transpose_kernel(
 // 4-Q-Head KV-Shared Wave64 Split-K Paged GQA Decode (n_q_per_kv == 4):
 // Loads K and V ONCE from HBM and shares them across all 4 Q heads of kv_h in
 // registers -> 4x lower KV HBM traffic at M=8..64!
-// 32-lane uint4 (128-bit coalesced, 8 BF16s/lane -> 32*8=256 head_dim) KV4-shared GQA decode:
-// Zero shfl_xor(32) ds_bpermute in token loop, 8 half-waves = 8 tokens/block, 8 KB LDS (1.67x-1.90x).
-__global__ void dcu_qwen35_paged_gqa_decode_kv4_splitk_kernel(
+// 32-lane uint4 (128-bit coalesced, 8 BF16s/lane -> 32*8=256 head_dim) KV-shared GQA decode:
+// Templated over Q_PER_KV (2 or 4): zero shfl_xor(32) ds_bpermute in token loop, 8 half-waves =
+// 8 tokens/block, 8 KB LDS (1.67x-1.90x faster than 64-lane uint2).
+template <int Q_PER_KV>
+__global__ void dcu_qwen35_paged_gqa_decode_kv_shared_splitk_kernel(
     const hip_bfloat16* __restrict__ q_all,
     const hip_bfloat16* __restrict__ gate_all,
     const hip_bfloat16* __restrict__ k_cache,
@@ -1239,8 +1241,8 @@ __global__ void dcu_qwen35_paged_gqa_decode_kv4_splitk_kernel(
     return;
   }
 
-  const int n_q_heads = n_kv_heads * 4;
-  const int q_base = kv_h * 4;
+  const int n_q_heads = n_kv_heads * Q_PER_KV;
+  const int q_base = kv_h * Q_PER_KV;
   const int seq_len = seq_lens[row];
   const int t_start = (seq_len * split_id) / num_splits;
   const int t_end = (seq_len * (split_id + 1)) / num_splits;
@@ -1248,10 +1250,10 @@ __global__ void dcu_qwen35_paged_gqa_decode_kv4_splitk_kernel(
   constexpr float kScaleLog2E = 0.0625f * 1.4426950408889634f;
   constexpr float kLn2 = 0.6931471805599453f;
 
-  float qv[4][8];
+  float qv[Q_PER_KV][8];
   const uint4* q_all4 = reinterpret_cast<const uint4*>(q_all);
   #pragma unroll
-  for (int qg = 0; qg < 4; ++qg) {
+  for (int qg = 0; qg < Q_PER_KV; ++qg) {
     const size_t q_off4 =
         (static_cast<size_t>(row) * static_cast<size_t>(n_q_heads) + static_cast<size_t>(q_base + qg)) * 32u;
     const uint4 q_u4 = q_all4[q_off4 + static_cast<size_t>(lane32)];
@@ -1260,11 +1262,13 @@ __global__ void dcu_qwen35_paged_gqa_decode_kv4_splitk_kernel(
     for (int j = 0; j < 8; ++j) qv[qg][j] = static_cast<float>(qb[j]) * kScaleLog2E;
   }
 
-  float m_w[4] = {-1.0e30f, -1.0e30f, -1.0e30f, -1.0e30f};
-  float l_w[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  float acc[4][8];
+  float m_w[Q_PER_KV];
+  float l_w[Q_PER_KV];
+  float acc[Q_PER_KV][8];
   #pragma unroll
-  for (int qg = 0; qg < 4; ++qg) {
+  for (int qg = 0; qg < Q_PER_KV; ++qg) {
+    m_w[qg] = -1.0e30f;
+    l_w[qg] = 0.0f;
     #pragma unroll
     for (int j = 0; j < 8; ++j) acc[qg][j] = 0.0f;
   }
@@ -1293,7 +1297,7 @@ __global__ void dcu_qwen35_paged_gqa_decode_kv4_splitk_kernel(
     }
 
     #pragma unroll
-    for (int qg = 0; qg < 4; ++qg) {
+    for (int qg = 0; qg < Q_PER_KV; ++qg) {
       const float dot =
           qv[qg][0] * kf[0] + qv[qg][1] * kf[1] + qv[qg][2] * kf[2] + qv[qg][3] * kf[3] +
           qv[qg][4] * kf[4] + qv[qg][5] * kf[5] + qv[qg][6] * kf[6] + qv[qg][7] * kf[7];
@@ -1313,12 +1317,12 @@ __global__ void dcu_qwen35_paged_gqa_decode_kv4_splitk_kernel(
     }
   }
 
-  __shared__ float s_m[4][8];
-  __shared__ float s_l[4][8];
+  __shared__ float s_m[Q_PER_KV][8];
+  __shared__ float s_l[Q_PER_KV][8];
   __shared__ float s_acc[8][256];
 
   #pragma unroll
-  for (int qg = 0; qg < 4; ++qg) {
+  for (int qg = 0; qg < Q_PER_KV; ++qg) {
     if (lane32 == 0) {
       s_m[qg][hw_id] = m_w[qg];
       s_l[qg][hw_id] = l_w[qg];
@@ -1327,7 +1331,7 @@ __global__ void dcu_qwen35_paged_gqa_decode_kv4_splitk_kernel(
   __syncthreads();
 
   #pragma unroll
-  for (int qg = 0; qg < 4; ++qg) {
+  for (int qg = 0; qg < Q_PER_KV; ++qg) {
     #pragma unroll
     for (int j = 0; j < 8; ++j) s_acc[hw_id][lane32 * 8 + j] = acc[qg][j];
     __syncthreads();
@@ -2410,7 +2414,22 @@ hipError_t xengine_dcu_qwen35_paged_gqa_decode_splitk_bf16(
                      static_cast<unsigned int>(num_active_rows),
                      static_cast<unsigned int>(num_splits));
     hipLaunchKernelGGL(
-        xengine_dcu::dcu_qwen35_paged_gqa_decode_kv4_splitk_kernel, grid1, dim3(256u), 0, stream,
+        (xengine_dcu::dcu_qwen35_paged_gqa_decode_kv_shared_splitk_kernel<4>), grid1, dim3(256u), 0, stream,
+        static_cast<const hip_bfloat16*>(q_all),
+        static_cast<const hip_bfloat16*>(gate_all),
+        static_cast<const hip_bfloat16*>(k_cache),
+        static_cast<const hip_bfloat16*>(v_cache),
+        block_table, seq_lens, split_m, split_l, split_acc,
+        static_cast<hip_bfloat16*>(attn_out),
+        n_kv_heads, max_pages_per_seq, num_pages_alloc, page_size,
+        num_active_rows, num_splits);
+  } else if (n_q_per_kv == 2 && (n_q_heads & 1) == 0) {
+    const int n_kv_heads = n_q_heads >> 1;
+    const dim3 grid1(static_cast<unsigned int>(n_kv_heads),
+                     static_cast<unsigned int>(num_active_rows),
+                     static_cast<unsigned int>(num_splits));
+    hipLaunchKernelGGL(
+        (xengine_dcu::dcu_qwen35_paged_gqa_decode_kv_shared_splitk_kernel<2>), grid1, dim3(256u), 0, stream,
         static_cast<const hip_bfloat16*>(q_all),
         static_cast<const hip_bfloat16*>(gate_all),
         static_cast<const hip_bfloat16*>(k_cache),
