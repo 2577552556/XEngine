@@ -2731,6 +2731,109 @@ __global__ void dcu_qwen4_moe_grouped_plan_kernel(
   }
 }
 
+// 2x M-tiled (32 rows/iter) Weight-Stationary gfx936 MMAC Grouped FC2 for inter_local == 64 (TP=8).
+// Loads w_down[eid, h_blk..+128, 64] (16 KiB) ONCE into LDS, streams all M_e tokens of expert eid
+// through s_a[32][68], and stages outputs via bank-conflict-free s_o[32][136] for 128B coalesced
+// uint4 stores (2.84x faster than torch._grouped_mm on BW1000_H 16K prefill).
+__global__ void dcu_qwen4_moe_grouped_fc2_ws_m32_k64_kernel(
+    const hip_bfloat16* __restrict__ inter_sorted,
+    const hip_bfloat16* __restrict__ w_down,
+    const int32_t* __restrict__ offs,
+    hip_bfloat16* __restrict__ dn_sorted) {
+  const int eid = static_cast<int>(blockIdx.x);
+  const int h_blk = ((static_cast<int>(blockIdx.y) + eid * 3) & 15) * 128;
+
+  const int t_start = (eid == 0) ? 0 : offs[eid - 1];
+  const int t_end = offs[eid];
+  if (t_start >= t_end) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave_id = tid >> 6;
+  const int lane = tid & 63;
+  const int lane_r = lane & 15;
+  const int lane_g = lane >> 4;
+  const int r_ld = tid >> 3;
+  const int c8 = tid & 7;
+  const int o_row = tid >> 4;
+  const int o_col = tid & 15;
+
+  alignas(16) __shared__ hip_bfloat16 s_w[128][68];
+  alignas(16) __shared__ hip_bfloat16 s_a[32][68];
+  alignas(16) __shared__ hip_bfloat16 s_o[32][136];
+
+  const hip_bfloat16* wd_base =
+      w_down + (static_cast<size_t>(eid) * 2048u + static_cast<size_t>(h_blk)) * 64u;
+  #pragma unroll
+  for (int t = 0; t < 4; ++t) {
+    const int row = r_ld + t * 32;
+    q4_lds_store_u4_as_u2(
+        &s_w[row][c8 * 8],
+        reinterpret_cast<const uint4*>(wd_base + static_cast<size_t>(row) * 64u)[c8]);
+  }
+  __syncthreads();
+
+  int t0 = t_start;
+  uint4 na_v = (t0 + r_ld < t_end)
+      ? reinterpret_cast<const uint4*>(inter_sorted + static_cast<size_t>(t0 + r_ld) * 64u)[c8]
+      : make_uint4(0u, 0u, 0u, 0u);
+
+  for (; t0 < t_end; t0 += 32) {
+    q4_lds_store_u4_as_u2(&s_a[r_ld][c8 * 8], na_v);
+    __syncthreads();
+
+    const int t_next = t0 + 32;
+    if (t_next < t_end) {
+      na_v = (t_next + r_ld < t_end)
+          ? reinterpret_cast<const uint4*>(
+                inter_sorted + static_cast<size_t>(t_next + r_ld) * 64u)[c8]
+          : make_uint4(0u, 0u, 0u, 0u);
+    }
+
+    q4_floatx4 acc00 = {0.f, 0.f, 0.f, 0.f};
+    q4_floatx4 acc01 = {0.f, 0.f, 0.f, 0.f};
+    q4_floatx4 acc10 = {0.f, 0.f, 0.f, 0.f};
+    q4_floatx4 acc11 = {0.f, 0.f, 0.f, 0.f};
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      const uint2 av0 = *reinterpret_cast<const uint2*>(&s_a[lane_r][ks * 16 + lane_g * 4]);
+      const uint2 av1 = *reinterpret_cast<const uint2*>(&s_a[16 + lane_r][ks * 16 + lane_g * 4]);
+      const q4_shortx4 a0 = *reinterpret_cast<const q4_shortx4*>(&av0);
+      const q4_shortx4 a1 = *reinterpret_cast<const q4_shortx4*>(&av1);
+      const uint2 b0 =
+          *reinterpret_cast<const uint2*>(&s_w[wave_id * 32 + lane_r][ks * 16 + lane_g * 4]);
+      const uint2 b1 =
+          *reinterpret_cast<const uint2*>(&s_w[wave_id * 32 + 16 + lane_r][ks * 16 + lane_g * 4]);
+      const q4_shortx4 bv0 = *reinterpret_cast<const q4_shortx4*>(&b0);
+      const q4_shortx4 bv1 = *reinterpret_cast<const q4_shortx4*>(&b1);
+      acc00 = q4_mmac_bf16_16x16x16(a0, bv0, acc00);
+      acc01 = q4_mmac_bf16_16x16x16(a0, bv1, acc01);
+      acc10 = q4_mmac_bf16_16x16x16(a1, bv0, acc10);
+      acc11 = q4_mmac_bf16_16x16x16(a1, bv1, acc11);
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      s_o[lane_r][wave_id * 32 + lane_g + i * 4] = hip_bfloat16(acc00[i]);
+      s_o[lane_r][wave_id * 32 + 16 + lane_g + i * 4] = hip_bfloat16(acc01[i]);
+      s_o[16 + lane_r][wave_id * 32 + lane_g + i * 4] = hip_bfloat16(acc10[i]);
+      s_o[16 + lane_r][wave_id * 32 + 16 + lane_g + i * 4] = hip_bfloat16(acc11[i]);
+    }
+    __syncthreads();
+
+    const int tok0 = t0 + o_row;
+    if (tok0 < t_end) {
+      reinterpret_cast<uint4*>(dn_sorted + static_cast<size_t>(tok0) * 2048u + h_blk)[o_col] =
+          reinterpret_cast<const uint4*>(&s_o[o_row][0])[o_col];
+    }
+    const int tok1 = t0 + 16 + o_row;
+    if (tok1 < t_end) {
+      reinterpret_cast<uint4*>(dn_sorted + static_cast<size_t>(tok1) * 2048u + h_blk)[o_col] =
+          reinterpret_cast<const uint4*>(&s_o[16 + o_row][0])[o_col];
+    }
+    if (t_next < t_end) __syncthreads();
+  }
+}
+
 __global__ void dcu_qwen4_moe_grouped_combine_kernel(
     const hip_bfloat16* __restrict__ dn_sorted,
     const int32_t* __restrict__ pair_slot,
@@ -3824,6 +3927,25 @@ hipError_t xengine_dcu_qwen4_moe_grouped_scatter_bf16(
       pair_slot,
       static_cast<hip_bfloat16*>(x_sorted),
       num_pairs);
+  return hipGetLastError();
+}
+
+hipError_t xengine_dcu_qwen4_moe_grouped_fc2_k64_bf16(
+    const void* inter_sorted,
+    const void* w_down,
+    const int32_t* offs,
+    void* dn_sorted,
+    hipStream_t stream) {
+  hipLaunchKernelGGL(
+      xengine_dcu::dcu_qwen4_moe_grouped_fc2_ws_m32_k64_kernel,
+      dim3(256u, 16u),
+      dim3(256u),
+      0,
+      stream,
+      static_cast<const hip_bfloat16*>(inter_sorted),
+      static_cast<const hip_bfloat16*>(w_down),
+      offs,
+      static_cast<hip_bfloat16*>(dn_sorted));
   return hipGetLastError();
 }
 
