@@ -447,6 +447,7 @@ impl Tokenizer {
             || self.eos_ids.contains(&token_id)
             || self
                 .inner
+                .get_added_vocabulary()
                 .get_added_tokens_decoder()
                 .get(&token_id)
                 .is_some_and(|tok| tok.special)
