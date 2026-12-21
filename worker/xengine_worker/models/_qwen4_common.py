@@ -289,6 +289,36 @@ def update_qwen4_mtp_bypass_state(
     return currently_bypassed
 
 
+def choose_qwen4_gdn_v_splits(
+    num_seqs: int,
+    n_v: int,
+    aiv_cores: int = 40,
+    *,
+    rows: int = 0,
+) -> int:
+    """Choose Dv=128 split factor in `{1, 2, 4, 8}` for Ascend GDN delta recurrence.
+
+    Always selects the largest single-wave split (`num_seqs * n_v * vs <= aiv_cores`),
+    which strictly cuts per-core Dv rows with zero extra wave loop overhead.
+    For multi-wave prefill (`rows >= num_seqs * 16` and `num_seqs * n_v > aiv_cores`),
+    also allows `v_splits=2` when it trims bottleneck row-waves by at least 20%
+    (e.g., B=8 n_v=6 on 40 cores: 3x64=192 vs 2x128=256 rows/core).
+    """
+    if num_seqs <= 0 or n_v <= 0 or n_v > 32 or aiv_cores <= 1:
+        return 1
+    base_heads = int(num_seqs) * int(n_v)
+    best_vs = 1
+    for vs in (2, 4, 8):
+        if base_heads * vs <= aiv_cores:
+            best_vs = vs
+    if best_vs == 1 and rows >= int(num_seqs) * 16 and base_heads > aiv_cores:
+        base_cost = ((base_heads + aiv_cores - 1) // aiv_cores) * 128
+        split2_cost = ((base_heads * 2 + aiv_cores - 1) // aiv_cores) * 64
+        if split2_cost * 100 <= base_cost * 80:
+            return 2
+    return best_vs
+
+
 def has_nvfp4_experts(weight_map: Mapping[str, str], mlp_prefix: str) -> bool:
     """ModelOpt mixed-precision exports may omit config_groups entirely."""
     return f"{mlp_prefix}experts.0.gate_proj.weight_scale_2" in weight_map

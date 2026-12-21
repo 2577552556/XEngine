@@ -1672,3 +1672,48 @@ def test_qwen4_ascend_prefill_graph_policy_and_contracts() -> None:
     assert "select_qwen4_longctx_prefill_bucket(" in runner_src
     assert "self.prefill_graphs.clear()" in runner_src
     assert "self.longctx_prefill_graphs.clear()" in runner_src
+
+
+def test_qwen4_ascend_gdn_splitv_policy_and_contracts() -> None:
+    """Verify Dv-split GDN selection policy and Ascend C/Python wiring contracts."""
+    from xengine_worker.models._qwen4_common import choose_qwen4_gdn_v_splits
+
+    # TP8 Qwen3.8-Flash-Next (n_v=6, aiv_cores=40): single-wave split only
+    assert choose_qwen4_gdn_v_splits(1, 6, 40) == 4
+    assert choose_qwen4_gdn_v_splits(2, 6, 40) == 2
+    assert choose_qwen4_gdn_v_splits(3, 6, 40) == 2
+    assert choose_qwen4_gdn_v_splits(4, 6, 40) == 1
+    assert choose_qwen4_gdn_v_splits(6, 6, 40) == 1
+    assert choose_qwen4_gdn_v_splits(8, 6, 40) == 1
+    assert choose_qwen4_gdn_v_splits(8, 6, 40, rows=32) == 1
+    assert choose_qwen4_gdn_v_splits(8, 6, 40, rows=512) == 2
+    assert choose_qwen4_gdn_v_splits(4, 6, 40, rows=256) == 1
+    assert choose_qwen4_gdn_v_splits(16, 6, 40) == 1
+    assert choose_qwen4_gdn_v_splits(32, 6, 40) == 1
+    # Small n_v=4, B=1 -> 4 * 8 = 32 <= 40 -> vs=8
+    assert choose_qwen4_gdn_v_splits(1, 4, 40) == 8
+    # Guardrails: invalid args or n_v > 32 fall back to 1
+    assert choose_qwen4_gdn_v_splits(0, 6, 40) == 1
+    assert choose_qwen4_gdn_v_splits(1, 0, 40) == 1
+    assert choose_qwen4_gdn_v_splits(1, 48, 40) == 1
+    assert choose_qwen4_gdn_v_splits(1, 6, 1) == 1
+
+    root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    mix_kernel_src = (
+        root / "kernels_ascend" / "csrc" / "qwen4_mix_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    aiv_kernel_src = (
+        root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    bridge_src = (
+        root / "kernels_ascend" / "csrc" / "torch_bridge.cpp"
+    ).read_text(encoding="utf-8")
+    ops_src = (root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+    runner_src = (root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    # Ratchet: splitv kernel uses SyncAll<true>() so it must stay in the MIX TU, not AIV-only TU
+    assert "qwen4_gdn_delta_recurrence_splitv_gated_norm" in mix_kernel_src
+    assert "qwen4_gdn_delta_recurrence_splitv_gated_norm" not in aiv_kernel_src
+    assert "xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm" in bridge_src
+    assert "has_gdn_delta_recurrence_splitv" in ops_src
+    assert "choose_qwen4_gdn_v_splits(" in runner_src

@@ -67,6 +67,7 @@ from xengine_worker.models._qwen4_common import (
     QWEN4_LONGCTX_PREFILL_GRAPH_BUCKETS,
     QWEN4_PREFILL_GRAPH_BUCKETS,
     QWEN4_VERIFY_GRAPH_BUCKETS,
+    choose_qwen4_gdn_v_splits,
     classify_qwen4_fused_verify_mtp_regime,
     compute_qwen4_active_pages,
     compute_qwen4_sample_capacity,
@@ -2690,6 +2691,10 @@ class Qwen4AscendStepRunner:
                         gate_is_sigmoid=self.gate_is_sigmoid,
                         is_decode=is_decode,
                         save_ssm_states=self.save_gdn_ssm_states[gl] if is_verify else None,
+                        y_raw=self.gdn_y_chunk_buf[:rows],
+                        v_splits=choose_qwen4_gdn_v_splits(
+                            num_seqs, self.n_v_local, ops._aiv_cores, rows=rows
+                        ),
                     )
                     gdn_out_2d = gdn_out.view(rows, self.n_v_local * self.cfg.linear_value_head_dim)
                 attn_partial = dense_bf16_gemm(gdn_out_2d, gdn.w_out_t)
