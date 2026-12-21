@@ -393,7 +393,16 @@ __global__ void dcu_qwen35_gdn_decode_splitv_kernel(
   }
 }
 
-// 1-block-per-head float2 fused GDN decode + gated RMSNorm (M > 4: >= 128 blocks)
+__device__ __forceinline__ float halfwave32_sum(float v) {
+  v += __shfl_xor(v, 16);
+  v += __shfl_xor(v, 8);
+  v += __shfl_xor(v, 4);
+  v += __shfl_xor(v, 2);
+  v += __shfl_xor(v, 1);
+  return v;
+}
+
+// 1-block-per-head 32-lane float4 (128-bit coalesced) fused GDN decode + gated RMSNorm
 __global__ void dcu_qwen35_gdn_decode_fused_kernel(
     const hip_bfloat16* __restrict__ qkv_conv,
     const hip_bfloat16* __restrict__ qkvzba,
@@ -434,14 +443,12 @@ __global__ void dcu_qwen35_gdn_decode_fused_kernel(
       s_q, s_k, s_wave, s_scalar);
 
   const int tid = static_cast<int>(threadIdx.x);
-  const int wave_id = tid >> 6;
-  const int lane_id = tid & 63;
+  const int hw_id = tid >> 5;
+  const int lane32 = tid & 31;
   const float beta = s_scalar[0];
   const float decay = s_scalar[1];
-  const float k0 = s_k[lane_id * 2];
-  const float k1 = s_k[lane_id * 2 + 1];
-  const float q0 = s_q[lane_id * 2];
-  const float q1 = s_q[lane_id * 2 + 1];
+  const float4 k4 = reinterpret_cast<const float4*>(s_k)[lane32];
+  const float4 q4 = reinterpret_cast<const float4*>(s_q)[lane32];
 
   const int q_dim = n_k_heads * 128;
   const int v_dim = n_v_heads * 128;
@@ -450,47 +457,45 @@ __global__ void dcu_qwen35_gdn_decode_fused_kernel(
       qkv_conv + static_cast<size_t>(row) * static_cast<size_t>(conv_dim) +
       static_cast<size_t>(q_dim * 2 + v_head * 128);
 
-  // 2x row-pipelined float2 SSM loads to hide HBM latency at M=16..64.
-  for (int vi0 = wave_id; vi0 < 128; vi0 += 8) {
-    const int vi1 = vi0 + 4;
-    float2* st_row0 = reinterpret_cast<float2*>(state_head + static_cast<size_t>(vi0) * 128u);
-    float2* st_row1 = reinterpret_cast<float2*>(state_head + static_cast<size_t>(vi1) * 128u);
-    float2 st0 = reset_state ? make_float2(0.0f, 0.0f) : st_row0[lane_id];
-    float2 st1 = reset_state ? make_float2(0.0f, 0.0f) : st_row1[lane_id];
+  // 32-lane float4 (128-bit coalesced) + 2x row-pipelined, zero shfl_xor(32) ds_bpermute.
+  for (int vi0 = hw_id; vi0 < 128; vi0 += 16) {
+    const int vi1 = vi0 + 8;
+    float4* st_row0 = reinterpret_cast<float4*>(state_head + static_cast<size_t>(vi0) * 128u);
+    float4* st_row1 = reinterpret_cast<float4*>(state_head + static_cast<size_t>(vi1) * 128u);
+    float4 st0 = reset_state ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : st_row0[lane32];
+    float4 st1 = reset_state ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : st_row1[lane32];
     const float v_val0 = static_cast<float>(v_ptr[vi0]);
     const float v_val1 = static_cast<float>(v_ptr[vi1]);
 
-    st0.x *= decay;
-    st0.y *= decay;
-    const float kv_mem0 = wave64_sum(st0.x * k0 + st0.y * k1);
-    const float delta0 = (v_val0 - kv_mem0) * beta;
-    st0.x = fmaf(delta0, k0, st0.x);
-    st0.y = fmaf(delta0, k1, st0.y);
-    st_row0[lane_id] = st0;
-    const float ov0 = wave64_sum(st0.x * q0 + st0.y * q1);
-    if (lane_id == 0) s_out[vi0] = ov0;
+    st0.x *= decay; st0.y *= decay; st0.z *= decay; st0.w *= decay;
+    const float kv0 = halfwave32_sum(st0.x * k4.x + st0.y * k4.y + st0.z * k4.z + st0.w * k4.w);
+    const float d0 = (v_val0 - kv0) * beta;
+    st0.x = fmaf(d0, k4.x, st0.x); st0.y = fmaf(d0, k4.y, st0.y);
+    st0.z = fmaf(d0, k4.z, st0.z); st0.w = fmaf(d0, k4.w, st0.w);
+    st_row0[lane32] = st0;
+    const float ov0 = halfwave32_sum(st0.x * q4.x + st0.y * q4.y + st0.z * q4.z + st0.w * q4.w);
+    if (lane32 == 0) s_out[vi0] = ov0;
 
-    st1.x *= decay;
-    st1.y *= decay;
-    const float kv_mem1 = wave64_sum(st1.x * k0 + st1.y * k1);
-    const float delta1 = (v_val1 - kv_mem1) * beta;
-    st1.x = fmaf(delta1, k0, st1.x);
-    st1.y = fmaf(delta1, k1, st1.y);
-    st_row1[lane_id] = st1;
-    const float ov1 = wave64_sum(st1.x * q0 + st1.y * q1);
-    if (lane_id == 0) s_out[vi1] = ov1;
+    st1.x *= decay; st1.y *= decay; st1.z *= decay; st1.w *= decay;
+    const float kv1 = halfwave32_sum(st1.x * k4.x + st1.y * k4.y + st1.z * k4.z + st1.w * k4.w);
+    const float d1 = (v_val1 - kv1) * beta;
+    st1.x = fmaf(d1, k4.x, st1.x); st1.y = fmaf(d1, k4.y, st1.y);
+    st1.z = fmaf(d1, k4.z, st1.z); st1.w = fmaf(d1, k4.w, st1.w);
+    st_row1[lane32] = st1;
+    const float ov1 = halfwave32_sum(st1.x * q4.x + st1.y * q4.y + st1.z * q4.z + st1.w * q4.w);
+    if (lane32 == 0) s_out[vi1] = ov1;
   }
   __syncthreads();
 
   if (tid < 128) {
     const float x = s_out[tid];
-    const float xsq = wave64_sum(x * x);
-    if (lane_id == 0) s_wave[wave_id] = xsq;
+    const float xsq = halfwave32_sum(x * x);
+    if ((tid & 31) == 0) s_wave[tid >> 5] = xsq;
   }
   __syncthreads();
 
   if (tid < 128) {
-    const float inv_rms = rsqrtf((s_wave[0] + s_wave[1]) * (1.0f / 128.0f) + eps);
+    const float inv_rms = rsqrtf((s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3]) * (1.0f / 128.0f) + eps);
     const float x = s_out[tid];
     const float w = static_cast<float>(gated_norm_w[tid]);
     const hip_bfloat16* qkv_row =
@@ -893,52 +898,97 @@ __global__ void dcu_qwen35_wy_inv64_and_mask_kernel(
     hip_bfloat16* __restrict__ t_out,
     int total_chunks) {
   const int chunk_global = static_cast<int>(blockIdx.x);
-  const int c = static_cast<int>(threadIdx.x);
-  if (chunk_global >= total_chunks || c >= 64) {
+  if (chunk_global >= total_chunks) {
     return;
   }
-  // Hardware invariant (gfx936 Wave64 lockstep): 512 B LDS (vs 33.3 KB) and 0 barriers in r=1..63.
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 6;
+  const int lane = tid & 63;
+
+  // 2x32 Schur-complement inversion: T00 & T11 inverted in parallel by 2 half-waves (4x fewer FMAs),
+  // then M = A10 * T00 and T10 = -T11 * M across all 256 threads.
+  __shared__ float s_A[64][64];
+  __shared__ float s_M[32][32];
   __shared__ float s_g[64];
   __shared__ float s_b[64];
-  const float gc = gcum_in[static_cast<size_t>(chunk_global) * 64u + static_cast<size_t>(c)];
-  s_g[c] = gc;
-  s_b[c] = beta_in[static_cast<size_t>(chunk_global) * 64u + static_cast<size_t>(c)];
 
-  const size_t mat_base = static_cast<size_t>(chunk_global) * (64u * 64u);
+  if (tid < 64) {
+    s_g[tid] = gcum_in[static_cast<size_t>(chunk_global) * 64u + static_cast<size_t>(tid)];
+    s_b[tid] = beta_in[static_cast<size_t>(chunk_global) * 64u + static_cast<size_t>(tid)];
+  }
+  __syncthreads();
+
+  const size_t mat_base = static_cast<size_t>(chunk_global) * 4096u;
   const hip_bfloat16* kk_ptr = kk_in + mat_base;
   hip_bfloat16* qk_ptr = qk_inout + mat_base;
   hip_bfloat16* t_ptr = t_out + mat_base;
 
-  float t_col[64];
-  {
-    const float qk0 = static_cast<float>(qk_ptr[c]);
-    qk_ptr[c] = (c == 0) ? hip_bfloat16(qk0) : hip_bfloat16(0.0f);
-    t_col[0] = (c == 0) ? 1.0f : 0.0f;
-    t_ptr[c] = hip_bfloat16(t_col[0]);
-  }
-
-  for (int r = 1; r < 64; ++r) {
-    const int idx = r * 64 + c;
-    float a_rc = 0.0f;
-    if (c <= r) {
+  const float gc = s_g[lane];
+  const int r_start = wave * 16;
+  #pragma unroll
+  for (int dr = 0; dr < 16; ++dr) {
+    const int r = r_start + dr;
+    const int idx = r * 64 + lane;
+    if (lane <= r) {
       const float decay = expf(fminf(s_g[r] - gc, 0.0f));
-      const float qk_val = static_cast<float>(qk_ptr[idx]) * decay;
-      qk_ptr[idx] = hip_bfloat16(qk_val);
-      if (c < r) {
-        a_rc = static_cast<float>(kk_ptr[idx]) * decay * s_b[r];
-      }
+      qk_ptr[idx] = hip_bfloat16(static_cast<float>(qk_ptr[idx]) * decay);
+      s_A[r][lane] = (lane < r) ? (static_cast<float>(kk_ptr[idx]) * decay * s_b[r]) : 0.0f;
     } else {
       qk_ptr[idx] = hip_bfloat16(0.0f);
+      s_A[r][lane] = 0.0f;
     }
+  }
+  __syncthreads();
 
-    float sum = 0.0f;
-    for (int j = 0; j < r; ++j) {
-      const float a_rj = __shfl(a_rc, j);
-      sum = fmaf(a_rj, t_col[j], sum);
+  if (wave < 2 && lane < 32) {
+    const int off = wave * 32;
+    s_A[off + 0][off + lane] = (lane == 0) ? 1.0f : 0.0f;
+    for (int r = 1; r < 32; ++r) {
+      const float a_rc = s_A[off + r][off + lane];
+      float sum = 0.0f;
+      for (int j = 0; j < r; ++j) {
+        const float a_rj = __shfl(a_rc, j);
+        sum = fmaf(a_rj, s_A[off + j][off + lane], sum);
+      }
+      s_A[off + r][off + lane] = (lane < r) ? -sum : ((lane == r) ? 1.0f : 0.0f);
     }
-    const float trc = (c < r) ? -sum : ((c == r) ? 1.0f : 0.0f);
-    t_col[r] = trc;
-    t_ptr[idx] = hip_bfloat16(trc);
+  }
+  __syncthreads();
+
+  {
+    const int col = tid & 31;
+    const int row_grp = tid >> 5;
+    #pragma unroll
+    for (int dr = 0; dr < 4; ++dr) {
+      const int i = row_grp * 4 + dr;
+      float sum = 0.0f;
+      for (int k = col; k < 32; ++k) {
+        sum = fmaf(s_A[32 + i][k], s_A[k][col], sum);
+      }
+      s_M[i][col] = sum;
+    }
+  }
+  __syncthreads();
+
+  {
+    const int col = tid & 31;
+    const int row_grp = tid >> 5;
+    #pragma unroll
+    for (int dr = 0; dr < 4; ++dr) {
+      const int i = row_grp * 4 + dr;
+      float sum = 0.0f;
+      for (int k = 0; k <= i; ++k) {
+        sum = fmaf(s_A[32 + i][32 + k], s_M[k][col], sum);
+      }
+      s_A[32 + i][col] = -sum;
+    }
+  }
+  __syncthreads();
+
+  #pragma unroll
+  for (int dr = 0; dr < 16; ++dr) {
+    const int r = r_start + dr;
+    t_ptr[r * 64 + lane] = hip_bfloat16(s_A[r][lane]);
   }
 }
 
@@ -2284,7 +2334,7 @@ hipError_t xengine_dcu_qwen35_wy_inv64_and_mask_bf16(
   hipLaunchKernelGGL(
       xengine_dcu::dcu_qwen35_wy_inv64_and_mask_kernel,
       dim3(static_cast<unsigned int>(total_chunks)),
-      dim3(64u),
+      dim3(256u),
       0,
       stream,
       static_cast<const hip_bfloat16*>(kk_in),

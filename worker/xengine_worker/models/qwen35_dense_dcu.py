@@ -937,7 +937,7 @@ class Qwen35DenseDcuStepRunner:
                     )
                     if err != 0:
                         raise RuntimeError(f"conv1d_decode failed: hipError_t={err}")
-                    if num_active_rows <= 8:
+                    if num_active_rows <= 4:
                         err = int(
                             raw.xengine_dcu_qwen35_gdn_decode_splitv_bf16(
                                 ctypes.c_void_p(int(self.qkv_conv_buf.data_ptr())),
