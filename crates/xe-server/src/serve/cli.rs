@@ -1307,6 +1307,16 @@ impl ServeArgs {
                 num_recurrent_checkpoints,
                 dram_kv_blocks: self.dram_tier.num_dram_blocks,
                 swa_kv_pages: self.resolved_swa_kv_pages(),
+                kv_calibration: (self.num_kv_pages.is_none()
+                    && is_deepseek_v41_dir(&self.model_dir)
+                    && matches!(
+                        self.backend_env.as_deref(),
+                        None | Some("auto" | "cuda" | "sm120")
+                    ))
+                .then_some(xe_scheduler::KvCalibration {
+                    utilization: self.gpu_memory_utilization,
+                    auto_swa: self.swa_kv_pages_env.is_none(),
+                }),
                 max_model_len: Some(self.max_model_len),
                 disable_vision: self.disable_vision,
                 ep_placement_scope: self.ep_placement_scope.clone(),

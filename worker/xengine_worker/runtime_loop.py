@@ -454,6 +454,7 @@ class RuntimeLoop:
             enabled_rank=self._is_result_rank,
         )
         self.runner: object | None = None
+        self._kv_report = (0, 0)
         self._watchdog_stop = threading.Event()
         self.bridge.touch_heartbeat(args.rank)
         self._watchdog_thread = threading.Thread(
@@ -583,6 +584,11 @@ class RuntimeLoop:
                     npu_available=npu_available,
                     hip_available=hip_available,
                 )
+                if self.runtime_config.kv_budget_fraction:
+                    if is_sail or use_dcu or use_ascend:
+                        self._kv_report = (args.num_kv_pages, self.runtime_config.swa_kv_pages)
+                    else:
+                        self._kv_report = (self.runner.calibrated_kv_pages, self.runner.calibrated_swa_pages)
                 auditor = getattr(self.runner, "exec_auditor", None)
                 if auditor is not None and self.runtime_env is not None:
                     auditor.set_environment(self.runtime_env)
@@ -650,6 +656,8 @@ class RuntimeLoop:
             numa_node=self.numa_topology.numa_node,
             triton_recompilations=triton_recompilations,
             watched_kernels=watched_kernels,
+            kv_pages=self._kv_report[0],
+            swa_pages=self._kv_report[1],
         )
 
     def _wait_for_plan_signal(self, poller: select.poll) -> None:

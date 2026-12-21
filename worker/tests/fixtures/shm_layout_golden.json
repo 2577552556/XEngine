@@ -1,5 +1,5 @@
 {
-  "protocol_version": 7,
+  "protocol_version": 8,
   "pod_offsets": {
     "ShmSuperblock": {
       "magic": 0,
@@ -35,6 +35,8 @@
       "numa_node": 40,
       "triton_recompilations": 44,
       "watched_kernels": 48,
+      "kv_pages": 52,
+      "swa_pages": 56,
       "_sizeof": 64
     },
     "StepHeader": {
@@ -103,7 +105,7 @@
         "logit_mask_bits_offset": 274432,
         "total_slot_bytes": 4472832,
         "result_slot_stride": 16384,
-        "layout_hash_hex": "0x266bb5336dbe49b9",
+        "layout_hash_hex": "0xd908348fd655b57e",
         "mm_manifest_path_offset": 4468736
       }
     },
@@ -143,7 +145,7 @@
         "logit_mask_bits_offset": 2375680,
         "total_slot_bytes": 6574080,
         "result_slot_stride": 16384,
-        "layout_hash_hex": "0xce79432460b1ae1e",
+        "layout_hash_hex": "0xa02d939fd91ab909",
         "mm_manifest_path_offset": 6569984
       }
     },
@@ -183,7 +185,7 @@
         "logit_mask_bits_offset": 5376,
         "total_slot_bytes": 106496,
         "result_slot_stride": 4096,
-        "layout_hash_hex": "0x3a8df5a0467e53f5",
+        "layout_hash_hex": "0xccd5ab23b6082216",
         "mm_manifest_path_offset": 103680
       }
     }

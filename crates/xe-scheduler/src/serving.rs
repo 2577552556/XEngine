@@ -1822,12 +1822,12 @@ impl ServingEngine {
     pub fn launch(config: EngineConfig) -> Result<Self> {
         let geometry = config.geometry;
         validate_serving_max_seqs(geometry.max_seqs)?;
-        let num_kv_pages = config.launch.num_kv_pages as usize;
-        let dummy_page = config.launch.num_kv_pages as i32;
         let speculative = config.speculative.clone();
         let attention_dp_width = config.launch.attention_dp_width.clamp(1, 4);
         let mut coordinator = WorkerCoordinator::launch(config)?;
         let (init_wall_us, worker_numa_nodes) = coordinator.wait_workers_ready()?;
+        let num_kv_pages = coordinator.config().launch.num_kv_pages as usize;
+        let dummy_page = num_kv_pages as i32;
 
         let pt_len = geometry.max_seqs as usize * geometry.max_pages_per_seq as usize;
         let shadow_page_table = vec![dummy_page; pt_len];
@@ -2081,6 +2081,13 @@ impl ServingEngine {
         if let Some(tree) = self.prefix_tree.as_ref() {
             tree.set_swa_safe_capacity(capacity);
         }
+    }
+
+    pub fn kv_page_counts(&self) -> (usize, usize) {
+        (
+            self.kv_pool.capacity(),
+            self.coordinator.config().launch.swa_kv_pages,
+        )
     }
 
     pub fn has_prefix_cache(&self) -> bool {

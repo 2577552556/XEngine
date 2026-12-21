@@ -157,6 +157,38 @@ impl SpeculativeConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct KvCalibration {
+    pub utilization: f64,
+    pub auto_swa: bool,
+}
+
+impl KvCalibration {
+    fn validate(
+        self,
+        reports: &[(u32, usize)],
+        min_pages: u32,
+        max_pages: u32,
+        min_active: usize,
+        swa_cap: usize,
+    ) -> Result<(u32, usize)> {
+        let Some(&(pages, swa)) = reports.first() else {
+            return Err(EngineError::Protocol("no KV capacity reports".into()));
+        };
+        if reports.iter().any(|&pair| pair != (pages, swa))
+            || !(min_pages..=max_pages).contains(&pages)
+            || swa > swa_cap
+            || (!self.auto_swa && swa != swa_cap)
+            || (swa_cap != 0 && (swa <= min_active || swa >= pages as usize))
+        {
+            return Err(EngineError::Protocol(format!(
+                "invalid or inconsistent KV/SWA capacity reports {reports:?} (KV {min_pages}..={max_pages}, SWA cap {swa_cap})"
+            )));
+        }
+        Ok((pages, swa))
+    }
+}
+
 /// Explicit Python worker and micro-step / real-model launch parameters.
 #[derive(Debug, Clone)]
 pub struct WorkerLaunchConfig {
@@ -172,6 +204,7 @@ pub struct WorkerLaunchConfig {
     pub allreduce_threads_explicit: bool,
     pub model_dir: Option<PathBuf>,
     pub num_kv_pages: u32,
+    pub kv_calibration: Option<KvCalibration>,
     pub num_recurrent_checkpoints: u32,
     /// Host DRAM KV cache blocks per GPU (`0` disables DRAM offload and `sm_h2d` channel isolation).
     pub dram_kv_blocks: usize,
@@ -537,6 +570,25 @@ impl WorkerCoordinator {
             let state = self.arena.worker_state(rank)?;
             worker_numa_nodes.push(state.numa_node.load(Ordering::Acquire));
         }
+        if let Some(calibration) = self.config.launch.kv_calibration {
+            let reports = (0..self.config.geometry.world_size as usize)
+                .map(|rank| {
+                    let state = self.arena.worker_state(rank)?;
+                    Ok((
+                        state.kv_pages.load(Ordering::Acquire),
+                        state.swa_pages.load(Ordering::Acquire) as usize,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let launch = &mut self.config.launch;
+            (launch.num_kv_pages, launch.swa_kv_pages) = calibration.validate(
+                &reports,
+                self.config.geometry.max_pages_per_seq,
+                launch.num_kv_pages,
+                3 * self.config.geometry.max_seqs as usize,
+                launch.swa_kv_pages,
+            )?;
+        }
         Ok((init_wall_us, worker_numa_nodes))
     }
 
@@ -889,6 +941,19 @@ fn spawn_workers(
                 config.launch.dram_kv_blocks.to_string(),
             );
         }
+        command
+            .env_remove("XENGINE_INTERNAL_KV_BUDGET")
+            .env_remove("XENGINE_INTERNAL_AUTO_SWA");
+        if let Some(calibration) = config.launch.kv_calibration {
+            command.env(
+                "XENGINE_INTERNAL_KV_BUDGET",
+                calibration.utilization.to_string(),
+            );
+            command.env(
+                "XENGINE_INTERNAL_AUTO_SWA",
+                if calibration.auto_swa { "1" } else { "0" },
+            );
+        }
         if config.launch.swa_kv_pages > 0 {
             command.env(
                 "XENGINE_SWA_KV_PAGES",
@@ -1173,6 +1238,28 @@ fn duration_us(duration: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calibration_requires_consensus_and_safe_capacity() {
+        let calibration = KvCalibration {
+            utilization: 0.95,
+            auto_swa: true,
+        };
+        let check = |reports: &[(u32, usize)]| calibration.validate(reports, 1024, 2048, 24, 128);
+        assert_eq!(check(&[(1100, 96); 8]).expect("matching ranks"), (1100, 96));
+        for invalid in [(0, 0), (1023, 96), (2049, 96), (1100, 24), (1100, 129)] {
+            assert!(check(&[invalid; 8]).is_err());
+        }
+        assert!(check(&[]).is_err());
+        assert!(check(&[(1100, 96), (1100, 97)]).is_err());
+        assert!(check(&[(1100, 96), (1101, 96)]).is_err());
+        let fixed = KvCalibration {
+            auto_swa: false,
+            ..calibration
+        };
+        assert!(fixed.validate(&[(1100, 96)], 1024, 2048, 24, 128).is_err());
+        assert!(fixed.validate(&[(1100, 0)], 1024, 2048, 24, 0).is_ok());
+    }
 
     #[test]
     fn percentiles_are_deterministic() {

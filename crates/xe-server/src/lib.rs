@@ -832,6 +832,7 @@ fn run_engine(args: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             num_recurrent_checkpoints: 0,
             dram_kv_blocks: 0,
             swa_kv_pages: 0,
+            kv_calibration: None,
             max_model_len: None,
             disable_vision: false,
             ep_placement_scope: "group".to_owned(),

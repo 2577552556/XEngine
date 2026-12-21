@@ -41,7 +41,7 @@ Offset        Size        Alignment   Region Name & Ownership
 ### 1. 全局超级块 `ShmSuperblock`
 启动握手阶段校验，防止 Rust 主控与 Python Worker 版本不一致导致内存错位：
 * `magic: u64` = `0x5845_4E47_494E_4531` (`"XENGINE1"`)
-* `protocol_version: u32` = `3`
+* `protocol_version: u32` = `8`
 * `world_size: u32` = `8`（对应 `8 × RTX 6000D`）
 * `max_seqs: u32`（例如 `64`）
 * `max_step_tokens: u32`（例如 `16384`，单步最大 Chunked Prefill + Decode/Verify 行数）
@@ -140,6 +140,7 @@ pub struct SeqStepOutput {
 2. **零孤儿进程（`PR_SET_PDEATHSIG`）、即时 `shm_unlink` 与广播中止（`SUPERBLOCK_ABORT_OFFSET`）**：
    * 8 个 Worker 子进程启动时设置 `prctl(PR_SET_PDEATHSIG, SIGTERM)` 并安装 `SIGTERM`/`SIGINT` 信号处理器；Rust 主控在全部 8 个 Worker 完成 `mmap` 挂载握手后**立即执行 `SharedMemoryArena::unlink_now()`**（数据面 `shm_v5` AllReduce/AllGather 与 `HostMappedShmArgmax` 同样在 `dist.barrier` 后立即 `os.unlink`），因此即使遭遇 `SIGKILL` 极端断电/强杀，`/dev/shm` 也保持 **0 文件残留**。
    * `ShmSuperblock` 显式携带 `result_slot_stride`（offset `96`）、`layout_hash`（offset `104`，64-bit FNV-1a 摘要，同时覆盖 `XENGINE_PROTOCOL_VERSION`、全部 POD 关键字段偏移、`STEP_FLAG_DECODE_ONLY` / `STEP_FLAG_DEVICE_TOKENS` / `STEP_FLAG_NEXT_PREPUBLISHED` 与 `StepPlanLayout` 切片偏移）与 `max_decode_graph_seqs = 128`（offset `112`，紧邻 `_pad_u32` offset `116`），Python `ShmBridge` 在挂载时逐项强校验；`SUPERBLOCK_ABORT_OFFSET = 128` 提供无锁全局中止位，Worker 通过 `poll(plan_efd, 250ms)` 与后台心跳线程感知异常并立即中断 GPU 集体通信自旋。
+   * 协议 v8 的 `WorkerSlotState` 在偏移 52 和 56 分别存储 `kv_pages` 和 `swa_pages`，均为 u32。自动定容时各 Rank 先写页数再发布 Ready。主控核对所有结果后创建页池。SWA 为零表示共用页池。显式指定 KV 页数时不读取这两个字段。
    * `WorkerSlotState` 独立字段 `triton_recompilations`（offset `44`）与 `watched_kernels`（offset `48`）按 Rank 汇报 Triton JIT 编译增量，不再复用 `StepResultHeader` 状态位。
 
 ---

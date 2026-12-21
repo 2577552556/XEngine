@@ -105,7 +105,7 @@ impl RestoreSlot {
 /// ASCII `"XENGINE1"` in little-endian (`0x5845_4E47_494E_4531`).
 pub const XENGINE_SHM_MAGIC: u64 = 0x5845_4E47_494E_4531;
 /// Wire ABI version. Must match exactly between master and GPU workers.
-pub const XENGINE_PROTOCOL_VERSION: u32 = 7;
+pub const XENGINE_PROTOCOL_VERSION: u32 = 8;
 /// Maximum GPU workers supported per single-node shared-memory segment.
 pub const MAX_WORKERS: usize = 16;
 /// Token ID sentinel indicating the GPU worker should self-bootstrap the token
@@ -237,8 +237,10 @@ pub struct WorkerSlotState {
     pub triton_recompilations: AtomicU32,
     /// Number of Triton kernels monitored by the runtime compilation spy.
     pub watched_kernels: AtomicU32,
+    /// Negotiated physical page counts, published before READY. Zero SWA denotes unified KV.
+    pub kv_pages: AtomicU32,
+    pub swa_pages: AtomicU32,
     pub _pad_u32: u32,
-    pub _pad: [u64; 1],
 }
 
 /// Header at the start of each double-buffered `StepPlanSlot` (`slot = step_id & 1`).
@@ -526,6 +528,8 @@ impl StepPlanLayout {
             std::mem::offset_of!(WorkerSlotState, numa_node) as u64,
             std::mem::offset_of!(WorkerSlotState, triton_recompilations) as u64,
             std::mem::offset_of!(WorkerSlotState, watched_kernels) as u64,
+            std::mem::offset_of!(WorkerSlotState, kv_pages) as u64,
+            std::mem::offset_of!(WorkerSlotState, swa_pages) as u64,
             std::mem::offset_of!(StepHeader, flags) as u64,
             std::mem::offset_of!(SeqStepOutput, accepted_logprobs_bits) as u64,
             self.total_slot_bytes as u64,
@@ -761,6 +765,8 @@ mod tests {
             44
         );
         assert_eq!(std::mem::offset_of!(WorkerSlotState, watched_kernels), 48);
+        assert_eq!(std::mem::offset_of!(WorkerSlotState, kv_pages), 52);
+        assert_eq!(std::mem::offset_of!(WorkerSlotState, swa_pages), 56);
 
         assert_eq!(std::mem::offset_of!(StepHeader, step_id), 0);
         assert_eq!(std::mem::offset_of!(StepHeader, opcode), 8);
@@ -972,7 +978,7 @@ mod tests {
             page_block_tokens: 128,
             spec_verify_width: 1,
         });
-        assert_eq!(dsv.layout_hash(16384), 0x266b_b533_6dbe_49b9);
+        assert_eq!(dsv.layout_hash(16384), 0xd908_348f_d655_b57e);
 
         let qwen_geom = ShmGeometry::from_vram_budget(VramGeometrySpec {
             world_size: 8,
@@ -987,7 +993,7 @@ mod tests {
         })
         .expect("qwen35 32g vram geometry");
         let qwen = StepPlanLayout::compute(qwen_geom);
-        assert_eq!(qwen.layout_hash(16384), 0xce79_4324_60b1_ae1e);
+        assert_eq!(qwen.layout_hash(16384), 0xa02d_939f_d91a_b909);
 
         let odd = StepPlanLayout::compute(ShmGeometry {
             world_size: 1,
@@ -998,7 +1004,7 @@ mod tests {
             page_block_tokens: 64,
             spec_verify_width: 1,
         });
-        assert_eq!(odd.layout_hash(4096), 0x3a8d_f5a0_467e_53f5);
+        assert_eq!(odd.layout_hash(4096), 0xccd5_ab23_b608_2216);
     }
 
     #[test]

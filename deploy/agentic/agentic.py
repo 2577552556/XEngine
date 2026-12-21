@@ -110,13 +110,14 @@ def commands(token, model):
             "--max-step-tokens", "2048",
             "--max-prefill-chunk", "2048",
             "--max-mixed-step-tokens", "0",
-            "--num-kv-pages", "1200" if long_context else "540",
             "--ep-placement-scope", "node",
             "--enable-prefix-caching",
             "--speculative-method", "dspark",
             "--num-speculative-tokens", "5",
             "--max-spec-batch-size", "8",
         ])
+        if not long_context:
+            engine.extend(["--num-kv-pages", "540"])
     elif profile == "default":
         engine.extend(
             ["--max-model-len", os.environ.get("MAX_MODEL_LEN", "32768"), "--enable-prefix-caching"]

@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import select
 from pathlib import Path
 import struct
 import tempfile
@@ -71,6 +72,8 @@ from xengine_worker.shm_bridge import (
     WORKER_TOTAL_VRAM_OFFSET,
     WORKER_TRITON_RECOMP_OFFSET,
     WORKER_WATCHED_KERNELS_OFFSET,
+    WORKER_KV_PAGES_OFFSET,
+    WORKER_SWA_PAGES_OFFSET,
     XENGINE_PROTOCOL_VERSION,
     XENGINE_SHM_MAGIC,
     ShmBridge,
@@ -194,6 +197,8 @@ def test_cross_language_golden_layout_and_hash_parity() -> None:
     assert ws["numa_node"] == WORKER_NUMA_OFFSET
     assert ws["triton_recompilations"] == WORKER_TRITON_RECOMP_OFFSET
     assert ws["watched_kernels"] == WORKER_WATCHED_KERNELS_OFFSET
+    assert ws["kv_pages"] == WORKER_KV_PAGES_OFFSET
+    assert ws["swa_pages"] == WORKER_SWA_PAGES_OFFSET
     assert ws["_sizeof"] == WORKER_STATE_BYTES
 
     sh = pod["StepHeader"]
@@ -431,6 +436,7 @@ def _make_runtime_loop_fixture(runner: object) -> tuple[object, ShmBridge, int, 
     done_fd = os.eventfd(0)
 
     loop = RuntimeLoop.__new__(RuntimeLoop)
+    loop._kv_report = (1200, 96)
     loop.args = argparse.Namespace(
         rank=0,
         plan_fd=plan_fd,
@@ -534,7 +540,9 @@ def test_runtime_loop_pipelined_prepublished_burst_and_tail_step() -> None:
     thread.start()
     try:
         # Drain initial ready signal (`step 0`).
-        assert os.eventfd_read(done_fd) == 1
+        assert _read_done(done_fd, worker_exc) == 1
+        assert master.load_u32(WORKER_STATES_OFFSET + WORKER_KV_PAGES_OFFSET) == 1200
+        assert master.load_u32(WORKER_STATES_OFFSET + WORKER_SWA_PAGES_OFFSET) == 96
         # Publish step 1 (seed pre-published) + step 2 (device tokens + pre-published) together.
         _publish_test_step(
             master,
@@ -550,7 +558,7 @@ def test_runtime_loop_pipelined_prepublished_burst_and_tail_step() -> None:
         )
         os.eventfd_write(plan_fd, 2)
         # Step 1 finishes only after step 2 is launched behind it.
-        assert os.eventfd_read(done_fd) == 1
+        assert _read_done(done_fd, worker_exc) == 1
         assert events[:3] == [
             f"launch:1:{STEP_FLAG_DECODE_ONLY | STEP_FLAG_NEXT_PREPUBLISHED}",
             f"launch:2:{STEP_FLAG_DECODE_ONLY | STEP_FLAG_DEVICE_TOKENS | STEP_FLAG_NEXT_PREPUBLISHED}",
@@ -566,13 +574,13 @@ def test_runtime_loop_pipelined_prepublished_burst_and_tail_step() -> None:
         os.eventfd_write(plan_fd, 1)
         drained = 0
         while drained < 2:
-            drained += os.eventfd_read(done_fd)
+            drained += _read_done(done_fd, worker_exc)
         assert drained == 2
         assert master.load_u64(WORKER_STATES_OFFSET) == 3
 
         _publish_test_step(master, step_id=4, opcode=OPCODE_SHUTDOWN, flags=0, num_seqs=0)
         os.eventfd_write(plan_fd, 1)
-        assert os.eventfd_read(done_fd) == 1
+        assert _read_done(done_fd, worker_exc) == 1
         thread.join(timeout=5.0)
         assert not worker_exc
         assert worker_rc == [0]
@@ -722,7 +730,7 @@ def test_runtime_loop_encode_multimodal_opcode_dispatch() -> None:
     thread.start()
     try:
         # Drain initial READY signal (step 0).
-        assert os.eventfd_read(done_fd) == 1
+        assert _read_done(done_fd, worker_exc) == 1
 
         sample_path = b"/dev/shm/xengine_mm_test_1.bin"
         plan1 = master.plan(1)
@@ -738,7 +746,7 @@ def test_runtime_loop_encode_multimodal_opcode_dispatch() -> None:
             num_decoder_rows=64,
         )
         os.eventfd_write(plan_fd, 1)
-        assert os.eventfd_read(done_fd) == 1
+        assert _read_done(done_fd, worker_exc) == 1
 
         # Clear-slot dispatch (`num_encoder_tokens = 0`)
         _publish_test_step(
@@ -751,11 +759,11 @@ def test_runtime_loop_encode_multimodal_opcode_dispatch() -> None:
             num_decoder_rows=0,
         )
         os.eventfd_write(plan_fd, 1)
-        assert os.eventfd_read(done_fd) == 1
+        assert _read_done(done_fd, worker_exc) == 1
 
         _publish_test_step(master, step_id=3, opcode=99, flags=0, num_seqs=0)
         os.eventfd_write(plan_fd, 1)
-        assert os.eventfd_read(done_fd) == 1
+        assert _read_done(done_fd, worker_exc) == 1
         thread.join(timeout=5.0)
         assert not thread.is_alive()
         assert not worker_exc
@@ -834,3 +842,9 @@ if __name__ == "__main__":
     test_superblock_binary_roundtrip_and_pad_isolation()
     test_select_decode_bucket_never_clamps_overflow()
     print("Python <-> Rust StepPlanLayout invariants, golden hash, and superblock bounds OK")
+
+
+def _read_done(fd, worker_exc):
+    ready, _, _ = select.select([fd], [], [], 5)
+    assert ready, f"worker completion timed out: {worker_exc}"
+    return os.eventfd_read(fd)
