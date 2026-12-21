@@ -745,6 +745,11 @@ type DirtyPtMask = [u128; DIRTY_PT_WORDS];
 const EMPTY_DIRTY_PT_SLOTS: [DirtyPtMask; 2] = [[0; DIRTY_PT_WORDS]; 2];
 
 #[inline]
+fn dirty_pt_mask_is_empty(words: &DirtyPtMask) -> bool {
+    words.iter().fold(0u128, |acc, word| acc | word) == 0
+}
+
+#[inline]
 fn mark_dirty_pt_slot(dirty_pt_slots: &mut [DirtyPtMask; 2], slot_id: usize) {
     let word = slot_id >> 7;
     let bit = 1u128 << (slot_id & 127);
@@ -1741,7 +1746,7 @@ fn sync_dirty_page_table_rows(
 ) -> Result<()> {
     let slot_idx = (step_id & 1) as usize;
     let words = dirty_pt_slots[slot_idx];
-    if words.iter().all(|&w| w == 0) {
+    if dirty_pt_mask_is_empty(&words) {
         return Ok(());
     }
     let dst_table = plan.global_kv_page_table_mut()?;

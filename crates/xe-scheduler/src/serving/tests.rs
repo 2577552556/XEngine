@@ -4,6 +4,17 @@
 use super::*;
 
 #[test]
+fn dirty_pt_mask_detects_every_row() {
+    assert!(dirty_pt_mask_is_empty(&EMPTY_DIRTY_PT_SLOTS[0]));
+    for row in 0..MAX_DECODE_GRAPH_SEQS as usize {
+        let mut slots = EMPTY_DIRTY_PT_SLOTS;
+        mark_dirty_pt_slot(&mut slots, row);
+        assert!(!dirty_pt_mask_is_empty(&slots[0]), "row {row}");
+    }
+    assert!(!dirty_pt_mask_is_empty(&[u128::MAX; DIRTY_PT_WORDS]));
+}
+
+#[test]
 fn slot_pool_raii_returns_slots_on_drop_and_unwind() {
     let pool = SlotPool::new(4);
     assert_eq!(pool.available(), 4);
