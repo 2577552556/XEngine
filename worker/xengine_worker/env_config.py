@@ -283,6 +283,7 @@ class WorkerRuntimeConfig:
     dsv41_host_expert_layers: int = 0
     dsv41_stage_min_rows: int = 0
     dsv41_pxb_prefill: bool = False
+    dsv41_stable_prefill: bool = False
     dsv41_decode_clusters: int = 0
     dsv41_tail_graphs: int = 0
     dsv41_host_embedding: bool = False
@@ -526,6 +527,11 @@ class WorkerRuntimeConfig:
         decode_clusters = env_int("XENGINE_DSV41_DECODE_CLUSTERS", 0, environ=env)
         if decode_clusters < 0:
             raise ValueError("XENGINE_DSV41_DECODE_CLUSTERS must be nonnegative")
+        stable_prefill = env_int("XENGINE_DSV41_STABLE_PREFILL", 0, environ=env)
+        if stable_prefill not in (0, 1):
+            raise ValueError("XENGINE_DSV41_STABLE_PREFILL must be 0 or 1")
+        if stable_prefill and env.get("B12X_DYNAMIC_DETERMINISTIC_OUTPUT") != "1":
+            raise ValueError("XENGINE_DSV41_STABLE_PREFILL requires B12X_DYNAMIC_DETERMINISTIC_OUTPUT=1")
         if decode_clusters and env.get("B12X_DYNAMIC_DETERMINISTIC_OUTPUT") != "1":
             raise ValueError("XENGINE_DSV41_DECODE_CLUSTERS requires B12X_DYNAMIC_DETERMINISTIC_OUTPUT=1")
         tail_graphs = env_int("XENGINE_DSV41_TAIL_GRAPHS", 0, environ=env)
@@ -647,6 +653,7 @@ class WorkerRuntimeConfig:
             dsv41_host_expert_layers=host_layers,
             dsv41_stage_min_rows=stage_rows,
             dsv41_pxb_prefill=bool(pxb_prefill),
+            dsv41_stable_prefill=bool(stable_prefill),
             dsv41_decode_clusters=decode_clusters,
             dsv41_tail_graphs=tail_graphs,
             dsv41_host_embedding=host_embedding == "1",

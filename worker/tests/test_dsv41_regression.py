@@ -128,3 +128,21 @@ def test_speculation_stats_distinguish_parallel_steps_and_idle_runs():
     assert "wall_ms_per_verify" not in stats(before, after, rows * 2)
     with pytest.raises(ValueError, match="verification counter reset"):
         stats(after, before, rows)
+
+
+def test_short_detects_drift_in_a_single_packed_prompt():
+    batches = []
+    for prompts in BENCH["short_batches"]():
+        rows = [
+            dict(
+                prompt_sha=BENCH["digest"](p),
+                output_sha=BENCH["digest"]("answer " + p),
+                usage=dict(completion_tokens=192, prompt_tokens_details=dict(cached_tokens=0)),
+            )
+            for p in prompts
+        ]
+        batches.append(dict(rows=rows, c=len(rows), peak=len(rows)))
+    assert BENCH["check_short"](batches)["matched"] == 32
+    batches[-1]["rows"][3]["output_sha"] = "changed"
+    with pytest.raises(ValueError, match="short prompt divergence at c=8"):
+        BENCH["check_short"](batches)

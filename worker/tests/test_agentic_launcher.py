@@ -122,6 +122,7 @@ def test_5090_repeat_profile_isolates_deterministic_settings(monkeypatch):
     assert env["B12X_DYNAMIC_DETERMINISTIC_OUTPUT"] == "1"
     assert not cfg.shm_enable_pxb_p2p and not cfg.shm_pxb_bfp_mode
     assert not cfg.dsv41_pxb_prefill
+    assert cfg.dsv41_stable_prefill
     assert cfg.shm_max_ar_numel == int(args[args.index("--max-step-tokens") + 1]) * 5120
     assert "--no-enable-prefix-caching" in args and "--enable-prefix-caching" not in args
     assert args[args.index("--speculative-method") + 1] == "dspark"

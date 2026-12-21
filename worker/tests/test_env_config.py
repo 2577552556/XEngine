@@ -733,3 +733,11 @@ def test_decode_grid_restored_after_capture_failure():
     with pytest.raises(RuntimeError, match="warmed"):
         with decode_cluster_limit(cache, 2, 64):
             pytest.fail("unexpected cold capture")
+
+
+def test_stable_prefill_requires_ordered_moe():
+    key = "XENGINE_DSV41_STABLE_PREFILL"
+    assert not WorkerRuntimeConfig.from_env({}).dsv41_stable_prefill
+    for value in ("1", "2"):
+        with pytest.raises(ValueError, match=key):
+            WorkerRuntimeConfig.from_env({key: value})

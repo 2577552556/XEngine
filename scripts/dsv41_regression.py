@@ -74,23 +74,66 @@ def check_repeats(batches):
     return dict(matched=sum(REPEATS), output_sha=reference_output)
 
 
-def verify(batches, *, lookup_only, dspark, repeat=False):
-    if repeat:
+SHORT_PROMPTS = [
+    "请用中文为数据库新手解释事务隔离级别，给出两个并发转账例子和注意事项。",
+    "Write a Python implementation of a streaming moving average using a deque, followed by tests and a complexity analysis.",
+    "Return a JSON array of 30 inventory records with fields sku, name, quantity, warehouse and reorder_threshold. Give each product a different name.",
+    "Translate the following engineering note into Mandarin, then explain the tradeoffs. A bounded queue can protect the database from bursts but increases wait time for clients during recovery.",
+    "给出一个三天的成都旅行计划，考虑公共交通、步行时间和下雨的备选方案。",
+    "Generate a SQL query to find the three most frequently purchased items per city and month. Explain ties, missing rows, and indexing.",
+    "用 Rust 实现按时间戳合并两个有序事件流，包含测试和边界条件。",
+    "Draft a design review comparing server sent events and WebSockets for monitoring long running batch jobs.",
+]
+
+
+def short_batches():
+    for c in (1, 2, 4, 8):
+        for i in range(0, len(SHORT_PROMPTS), c):
+            yield SHORT_PROMPTS[i : i + c]
+
+
+def check_short(batches):
+    outputs = {}
+    matched = 0
+    for b, prompts in zip(batches, short_batches(), strict=True):
+        if b["peak"] != len(prompts):
+            raise ValueError("short prompt concurrency not observed")
+        for r, prompt in zip(b["rows"], prompts, strict=True):
+            key = digest(prompt)
+            usage = r["usage"]
+            if key != r["prompt_sha"] or usage["prompt_tokens_details"]["cached_tokens"] != 0:
+                raise ValueError("unexpected short prompt or cache hit")
+            if (
+                usage["completion_tokens"] != 192
+                or not r["output_sha"]
+                or r["output_sha"] == digest("")
+            ):
+                raise ValueError("incomplete short response")
+            if outputs.setdefault(key, r["output_sha"]) != r["output_sha"]:
+                raise ValueError(f"short prompt divergence at c={b['c']} for {key[:10]}")
+            matched += 1
+    return dict(matched=matched)
+
+
+def verify(batches, *, lookup_only, dspark, repeat=False, short=False):
+    if short:
+        expected = [("warmup", 0, 1)] + [("holdout", 0, len(ps)) for ps in short_batches()]
+    elif repeat:
         expected = [("repeat", 1, c) for c in REPEATS]
     else:
         expected = [("warmup", 0, 1)]
 
-    if not repeat and not lookup_only:
+    if not (repeat or short or lookup_only):
         for k, cases in COLD.items():
             for c in cases:
                 expected.append(("cold", k, c))
                 if c == 1:
                     expected.extend(("shared", k, n) for n in SHARED.get(k, ()))
-    if not repeat:
+    if not (repeat or short):
         expected.extend(("lookup", 120, n) for n in (1, 2, 4, 8, 2))
     if [(b["kind"], b["k"], b["c"]) for b in batches] != expected:
         raise ValueError("missing or reordered batches")
-    summary = check_repeats(batches) if repeat else {}
+    summary = check_short(batches[1:]) if short else check_repeats(batches) if repeat else {}
     lookup_rows = []
     drafts = accepted = 0
     for b in batches:
@@ -116,7 +159,7 @@ def verify(batches, *, lookup_only, dspark, repeat=False):
             raise ValueError("invalid DSpark counters")
         drafts += draft
         accepted += accept
-        if repeat:
+        if repeat or short:
             if dspark and not draft:
                 raise ValueError("missing DSpark activity during repeat")
         elif b["kind"] == "lookup":
@@ -134,7 +177,7 @@ def verify(batches, *, lookup_only, dspark, repeat=False):
                 usage = row["usage"]
                 if usage["prompt_tokens_details"]["cached_tokens"] < 120000:
                     raise ValueError("120K prefix lost")
-    if not repeat:
+    if not (repeat or short):
         check_lookup(lookup_rows)
     if dspark and not accepted:
         raise ValueError("unexpected speculative decoding activity")
@@ -343,6 +386,11 @@ async def run(args):
     async with aiohttp.ClientSession(
         args.url, timeout=aiohttp.ClientTimeout(total=1200)
     ) as session:
+        if args.short:
+            await batch(session, args, "warmup", 0, ["Describe a cloud."], length=32)
+            for prompts in short_batches():
+                await batch(session, args, "holdout", 0, prompts, length=192)
+            return
         if args.repeat:
             pool = tokenizer.encode(TEXT * 32, add_special_tokens=False).ids
             prompt = make_prompt(tokenizer, pool, 1, 1, 0)
@@ -361,6 +409,11 @@ if __name__ == "__main__":
     parser.add_argument("--model", default="deepseek-v41-flash")
     parser.add_argument("--tokenizer", type=Path, default=Path("/model/tokenizer.json"))
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--short",
+        action="store_true",
+        help="Compare mixed short prompts across concurrency levels with APC off",
+    )
     modes.add_argument("--repeat", action="store_true", help="Check identical prompts with APC off")
     modes.add_argument("--lookup-only", action="store_true")
     parser.add_argument("--verify", type=Path, help="Verify a recorded XEngine JSONL run")
@@ -377,6 +430,7 @@ if __name__ == "__main__":
                     lookup_only=args.lookup_only,
                     dspark=not args.no_dspark,
                     repeat=args.repeat,
+                    short=args.short,
                 )
             )
         )

@@ -111,6 +111,7 @@ def commands(token, model):
             hidden_size = 5120
             engine_env.update(
                 B12X_DYNAMIC_DETERMINISTIC_OUTPUT="1",
+                XENGINE_DSV41_STABLE_PREFILL="1",
                 XENGINE_SHM_ENABLE_PXB_P2P="0",
                 XENGINE_SHM_ENABLE_PXB_BFP="0",
                 XENGINE_DSV41_PXB_PREFILL="0",

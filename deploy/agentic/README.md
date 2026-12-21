@@ -181,3 +181,19 @@ Prefill and eager fallbacks use the original grid. This depends on b12x
 internals and single-threaded graph capture in a dedicated worker process.
 Revalidate the cache behavior after overlay upgrades. Measure the limit
 on the target GPUs before use.
+
+The repeat profile also sets `XENGINE_DSV41_STABLE_PREFILL=1`. Set this
+explicitly for direct launches with the updated worker. When all compressed
+keys fit, short prefills use logical key order and run the node EP routed
+experts separately for each packed prompt. This may cost extra launches.
+Use the mixed prompt check to catch batch-dependent changes missed by the
+identical prompt check.
+
+```sh
+python3 scripts/dsv41_regression.py --short --model ds41 --tokenizer /weights/tokenizer.json > short.jsonl
+python3 scripts/dsv41_regression.py --short --verify short.jsonl
+```
+
+Each of eight Chinese and English prompts runs at concurrency 1, 2, 4 and 8.
+The check compares the same prompt across runs, with 192 output tokens.
+Mixed batches spanning the full-key cutoff remain outside this coverage.
