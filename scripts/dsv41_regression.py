@@ -153,6 +153,7 @@ async def metrics(session):
                 "num_requests_running",
                 "num_requests_waiting",
                 "num_preemptions_total",
+                "spec_decode_num_drafts_total",
                 "spec_decode_num_draft_tokens_total",
                 "spec_decode_num_accepted_tokens_total",
             ):
@@ -214,6 +215,27 @@ async def request(session, model, text, start, lookup=None, length=512):
     return result
 
 
+def speculation_stats(before, after, rows):
+    """Separate draft acceptance from elapsed time per verification at concurrency one."""
+    key = "spec_decode_num_drafts_total"
+    if key not in before and key not in after:
+        return {}
+    steps = after[key] - before[key]
+    if steps < 0:
+        raise ValueError("verification counter reset")
+    if not steps:
+        return {}
+    accepted = "spec_decode_num_accepted_tokens_total"
+    count = after[accepted] - before[accepted]
+    if count < 0:
+        raise ValueError("acceptance counter reset")
+    stats = dict(verify_steps=steps, accepted_per_verify=count / steps)
+    if len(rows) == 1:
+        row = rows[0]
+        stats["wall_ms_per_verify"] = 1000 * (row["end"] - row["first"]) / steps
+    return stats
+
+
 async def batch(session, args, kind, k, prompts, indices=None, length=512):
     before = await metrics(session)
     start = clock()
@@ -246,6 +268,7 @@ async def batch(session, args, kind, k, prompts, indices=None, length=512):
                 if indices is None
                 else None,
                 peak=peak,
+                **speculation_stats(before, after, rows),
                 before=before,
                 after=after,
                 rows=rows,

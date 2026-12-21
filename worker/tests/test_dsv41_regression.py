@@ -114,3 +114,17 @@ def test_repeat_verifies_concurrency_cache_and_output_stability():
     batches[5]["rows"][-1]["output_sha"] = "another"
     with pytest.raises(ValueError, match="cross-batch divergence at c=8"):
         verify()
+
+
+def test_speculation_stats_distinguish_parallel_steps_and_idle_runs():
+    stats = BENCH["speculation_stats"]
+    before = dict(spec_decode_num_drafts_total=2, spec_decode_num_accepted_tokens_total=3)
+    after = dict(spec_decode_num_drafts_total=6, spec_decode_num_accepted_tokens_total=10)
+    rows = [dict(first=1, end=1.25)]
+    assert stats({}, {}, rows) == stats(before, before, rows) == {}
+    assert stats(before, after, rows) == dict(
+        verify_steps=4, accepted_per_verify=1.75, wall_ms_per_verify=62.5
+    )
+    assert "wall_ms_per_verify" not in stats(before, after, rows * 2)
+    with pytest.raises(ValueError, match="verification counter reset"):
+        stats(after, before, rows)

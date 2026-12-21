@@ -160,3 +160,12 @@ response. Use `--no-dspark` during verification for a target-only server.
 The hash covers concatenated streamed reasoning and content. A pass only
 establishes text equality for this workload and hardware. Token IDs, answer
 quality and other prompt lengths require separate checks.
+
+When the server exports DSpark verification counters, each active batch
+also records `verify_steps` and `accepted_per_verify`. For a single request,
+`wall_ms_per_verify` divides elapsed time from first streamed text through
+stream completion by the reported verification count. It includes transport
+and any final decode work. Concurrent requests overlap, so their verification
+counts cannot be used to estimate latency this way. Compare identical prompts,
+output hashes and verification counts before attributing a throughput change
+to faster execution.
