@@ -883,48 +883,48 @@ __global__ void dcu_qwen35_wy_inv64_and_mask_kernel(
   if (chunk_global >= total_chunks || c >= 64) {
     return;
   }
-  __shared__ float s_A[64][65];
-  __shared__ float s_T[64][65];
+  // Hardware invariant (gfx936 Wave64 lockstep): 512 B LDS (vs 33.3 KB) and 0 barriers in r=1..63.
   __shared__ float s_g[64];
   __shared__ float s_b[64];
-
-  s_g[c] = gcum_in[static_cast<size_t>(chunk_global) * 64u + static_cast<size_t>(c)];
+  const float gc = gcum_in[static_cast<size_t>(chunk_global) * 64u + static_cast<size_t>(c)];
+  s_g[c] = gc;
   s_b[c] = beta_in[static_cast<size_t>(chunk_global) * 64u + static_cast<size_t>(c)];
-  __syncthreads();
 
   const size_t mat_base = static_cast<size_t>(chunk_global) * (64u * 64u);
   const hip_bfloat16* kk_ptr = kk_in + mat_base;
   hip_bfloat16* qk_ptr = qk_inout + mat_base;
   hip_bfloat16* t_ptr = t_out + mat_base;
 
-  const float gc = s_g[c];
-  for (int r = 0; r < 64; ++r) {
-    if (c <= r) {
-      const float decay = expf(fminf(s_g[r] - gc, 0.0f));
-      const float qk_val = static_cast<float>(qk_ptr[r * 64 + c]) * decay;
-      qk_ptr[r * 64 + c] = hip_bfloat16(qk_val);
-      s_A[r][c] = (c < r) ? (static_cast<float>(kk_ptr[r * 64 + c]) * decay * s_b[r]) : 0.0f;
-    } else {
-      qk_ptr[r * 64 + c] = hip_bfloat16(0.0f);
-      s_A[r][c] = 0.0f;
-    }
-    s_T[r][c] = (r == c) ? 1.0f : 0.0f;
+  float t_col[64];
+  {
+    const float qk0 = static_cast<float>(qk_ptr[c]);
+    qk_ptr[c] = (c == 0) ? hip_bfloat16(qk0) : hip_bfloat16(0.0f);
+    t_col[0] = (c == 0) ? 1.0f : 0.0f;
+    t_ptr[c] = hip_bfloat16(t_col[0]);
   }
-  __syncthreads();
 
   for (int r = 1; r < 64; ++r) {
-    if (c < r) {
-      float sum = 0.0f;
-      for (int j = c; j < r; ++j) {
-        sum = fmaf(s_A[r][j], s_T[j][c], sum);
+    const int idx = r * 64 + c;
+    float a_rc = 0.0f;
+    if (c <= r) {
+      const float decay = expf(fminf(s_g[r] - gc, 0.0f));
+      const float qk_val = static_cast<float>(qk_ptr[idx]) * decay;
+      qk_ptr[idx] = hip_bfloat16(qk_val);
+      if (c < r) {
+        a_rc = static_cast<float>(kk_ptr[idx]) * decay * s_b[r];
       }
-      s_T[r][c] = -sum;
+    } else {
+      qk_ptr[idx] = hip_bfloat16(0.0f);
     }
-    __syncthreads();
-  }
 
-  for (int r = 0; r < 64; ++r) {
-    t_ptr[r * 64 + c] = hip_bfloat16(s_T[r][c]);
+    float sum = 0.0f;
+    for (int j = 0; j < r; ++j) {
+      const float a_rj = __shfl(a_rc, j);
+      sum = fmaf(a_rj, t_col[j], sum);
+    }
+    const float trc = (c < r) ? -sum : ((c == r) ? 1.0f : 0.0f);
+    t_col[r] = trc;
+    t_ptr[idx] = hip_bfloat16(trc);
   }
 }
 
