@@ -1622,3 +1622,53 @@ def test_qwen4_ascend_fused_verify_mtp_policy_and_contracts() -> None:
     assert "classify_qwen4_fused_verify_mtp_regime(" in runner_src
     assert "self.ops.stage_verify_rollback_mtp(" in runner_src
     assert "step.fused_verify_mtp_num_seqs > 0" in runner_src
+
+
+def test_qwen4_ascend_prefill_graph_policy_and_contracts() -> None:
+    """Verify Qwen4 Ascend short/long-context prefill NPUGraph bucket selection and contracts."""
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_LONGCTX_PREFILL_GRAPH_BUCKETS,
+        QWEN4_PREFILL_GRAPH_BUCKETS,
+        select_qwen4_longctx_prefill_bucket,
+        select_qwen4_prefill_bucket,
+    )
+
+    short_caps = {k: object() for k in QWEN4_PREFILL_GRAPH_BUCKETS}
+    assert select_qwen4_prefill_bucket(46, 1, short_caps) == (64, 1)
+    assert select_qwen4_prefill_bucket(64, 1, short_caps) == (64, 1)
+    assert select_qwen4_prefill_bucket(100, 1, short_caps) == (128, 2)
+    assert select_qwen4_prefill_bucket(127, 1, short_caps) == (128, 2)
+    # 128 tokens across 1 seq cannot fit (128, 2) because padded seq needs +1 row -> promotes to (256, 4)
+    assert select_qwen4_prefill_bucket(128, 1, short_caps) == (256, 4)
+    assert select_qwen4_prefill_bucket(216, 4, short_caps) == (256, 4)
+    assert select_qwen4_prefill_bucket(256, 4, short_caps) == (256, 4)
+    assert select_qwen4_prefill_bucket(432, 8, short_caps) == (512, 8)
+    assert select_qwen4_prefill_bucket(512, 8, short_caps) == (512, 8)
+    assert select_qwen4_prefill_bucket(513, 8, short_caps) is None
+    assert select_qwen4_prefill_bucket(100, 9, short_caps) is None
+    assert select_qwen4_prefill_bucket(0, 1, short_caps) is None
+    assert select_qwen4_prefill_bucket(46, 0, short_caps) is None
+
+    lc_caps = {
+        (tier, rows_b, seq_b): object()
+        for tier in (8192, 32768)
+        for rows_b, seq_b in QWEN4_LONGCTX_PREFILL_GRAPH_BUCKETS
+    }
+    assert select_qwen4_longctx_prefill_bucket(122, 1, 8192, lc_caps) == (8192, 128, 1)
+    assert select_qwen4_longctx_prefill_bucket(128, 1, 8192, lc_caps) == (8192, 128, 1)
+    assert select_qwen4_longctx_prefill_bucket(150, 1, 8192, lc_caps) == (8192, 256, 1)
+    assert select_qwen4_longctx_prefill_bucket(257, 1, 8192, lc_caps) is None
+    assert select_qwen4_longctx_prefill_bucket(64, 2, 8192, lc_caps) is None
+    assert select_qwen4_longctx_prefill_bucket(64, 1, 0, lc_caps) is None
+
+    runner_src = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "models"
+        / "qwen4_ascend.py"
+    ).read_text(encoding="utf-8")
+    assert "def _capture_prefill_graphs(" in runner_src
+    assert "select_qwen4_prefill_bucket(" in runner_src
+    assert "select_qwen4_longctx_prefill_bucket(" in runner_src
+    assert "self.prefill_graphs.clear()" in runner_src
+    assert "self.longctx_prefill_graphs.clear()" in runner_src

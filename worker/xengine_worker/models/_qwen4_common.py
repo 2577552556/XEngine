@@ -40,6 +40,16 @@ QWEN4_VERIFY_GRAPH_BUCKETS: tuple[int, ...] = (
     96,
     128,
 )
+QWEN4_PREFILL_GRAPH_BUCKETS: tuple[tuple[int, int], ...] = (
+    (64, 1),
+    (128, 2),
+    (256, 4),
+    (512, 8),
+)
+QWEN4_LONGCTX_PREFILL_GRAPH_BUCKETS: tuple[tuple[int, int], ...] = (
+    (128, 1),
+    (256, 1),
+)
 
 
 def select_qwen4_decode_bucket(num_seqs: int, max_seqs: int) -> int:
@@ -60,6 +70,46 @@ def select_qwen4_verify_bucket(num_seqs: int, captured_buckets: Mapping[int, obj
         if num_seqs <= b and b in captured_buckets:
             return b
     return 0
+
+
+def select_qwen4_prefill_bucket(
+    total_tokens: int,
+    num_seqs: int,
+    captured_buckets: Mapping[tuple[int, int], object],
+) -> tuple[int, int] | None:
+    """Return smallest captured `(rows_bucket, seq_bucket)` prefill graph that can safely
+    pad `total_tokens` across `num_seqs` (reserving 1 token per padded FIA TND sequence),
+    or `None` when eager prefill must run.
+    """
+    if total_tokens <= 0 or num_seqs <= 0 or not captured_buckets:
+        return None
+    for key in QWEN4_PREFILL_GRAPH_BUCKETS:
+        rows_b, seq_b = key
+        if (
+            key in captured_buckets
+            and num_seqs <= seq_b
+            and total_tokens + (seq_b - num_seqs) <= rows_b
+        ):
+            return key
+    return None
+
+
+def select_qwen4_longctx_prefill_bucket(
+    total_tokens: int,
+    num_seqs: int,
+    lc_tier: int,
+    captured_buckets: Mapping[tuple[int, int, int], object],
+) -> tuple[int, int, int] | None:
+    """Return smallest captured `(tier, rows_bucket, seq_bucket)` long-context prefill graph
+    for single-sequence warm suffix prefills (`rows_bucket % num_seqs == 0`), or `None`.
+    """
+    if total_tokens <= 0 or num_seqs != 1 or lc_tier <= 0 or not captured_buckets:
+        return None
+    for rows_b, seq_b in QWEN4_LONGCTX_PREFILL_GRAPH_BUCKETS:
+        key = (lc_tier, rows_b, seq_b)
+        if key in captured_buckets and num_seqs == seq_b and total_tokens <= rows_b:
+            return key
+    return None
 
 
 def select_qwen4_mtp_full_bucket(
