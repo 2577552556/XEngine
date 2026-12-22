@@ -1954,7 +1954,10 @@ async fn chat_completions(
         parallel_tool_calls: allow_parallel,
         ..ChatTemplateOptions::default()
     };
-    let encoded = match state.tokenizer.encode_chat(&request.messages, &options) {
+    let encoded = match state
+        .tokenizer
+        .encode_chat_for_serving(&request.messages, &options)
+    {
         Ok(encoded) => encoded,
         Err(error) => {
             return with_request_id(
@@ -2892,6 +2895,7 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let app = router_with_ops(Arc::clone(&state), args.admin_port.is_none())
             .into_make_service_with_connect_info::<SocketAddr>();
         let serve_res = axum::serve(listener, app)
+            .tcp_nodelay(true)
             .with_graceful_shutdown(async move {
                 wait_for_shutdown_signal().await;
                 println!(
@@ -3089,8 +3093,8 @@ fn launch_engine(
             }
             let mut idle_burst_gap_us = 0u64;
             if is_qwen4 && is_ascend && args.attention_dp_width == 1 {
-                let first_gap = Duration::from_micros(2_500);
-                let inter_gap = Duration::from_micros(3_000);
+                let first_gap = Duration::from_micros(2_000);
+                let inter_gap = Duration::from_micros(2_000);
                 engine.set_idle_burst_gaps(first_gap, inter_gap);
                 idle_burst_gap_us = inter_gap.as_micros() as u64;
             }

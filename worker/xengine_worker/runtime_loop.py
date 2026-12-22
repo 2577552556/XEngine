@@ -913,18 +913,31 @@ class RuntimeLoop:
                         # Only decode (or PP=2 1F1B verify) steps double-buffer host staging.
                         self._finish_pending(pending, watched_count)
                         pending = None
-                    if not is_decode and not pp_1f1b_step:
+                    will_defer = (header.flags & STEP_FLAG_NEXT_PREPUBLISHED) != 0 and (
+                        pp_size == 1 or is_first_pp
+                    )
+                    # Synchronous non-decode steps (e.g. MTP verify / prefill with pending=None
+                    # and NEXT_PREPUBLISHED=0) drain immediately inside `_finish_pending`, so
+                    # recording/querying a second runahead device event is pure host/stream waste.
+                    need_runahead_guard = (
+                        not is_decode
+                        and not pp_1f1b_step
+                        and (pending is not None or will_defer)
+                    )
+                    if need_runahead_guard or (
+                        not is_decode
+                        and not pp_1f1b_step
+                        and self._prefill_runahead.in_flight_depth > 0
+                    ):
                         self._prefill_runahead.before_launch()
                     launched = self.runner.launch(plan, header)
-                    if not is_decode and not pp_1f1b_step:
+                    if need_runahead_guard:
                         self._prefill_runahead.after_launch()
                     if pending is not None:
                         # The GPU already has this step queued behind the pending one.
                         self._finish_pending(pending, watched_count)
                         pending = None
-                    if (header.flags & STEP_FLAG_NEXT_PREPUBLISHED) != 0 and (
-                        pp_size == 1 or is_first_pp
-                    ):
+                    if will_defer:
                         pending = (header.step_id, launched)
                         continue
                     self._finish_pending((header.step_id, launched), watched_count)

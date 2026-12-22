@@ -2110,12 +2110,11 @@ def test_qwen4_ascend_prefill_hc_and_apc_gdn_graph_contract() -> None:
     for t_pf in (64, 128, 208, 256, 352, 416, 512, 2810):
         assert select_qwen4_hc_prefill_fastpath(t_pf) is True
 
-    # 2810-tok cold APC prompt: 21x128 checkpoint segments + 122-tok tail -> 8 + 8 + 4 + 1 + eager
+    # 2810-tok cold APC prompt: 21x128 checkpoint segments + 122-tok tail -> 16 + 4 + 1 + eager
     seg_lens = [QWEN4_APC_GDN_NODE_TOKENS] * 21 + [122]
     seg_cids = list(range(21)) + [-1]
     assert plan_qwen4_apc_gdn_segment_chunks(seg_lens, seg_cids) == [
-        ("graph", 0, 8),
-        ("graph", 8, 8),
+        ("graph", 0, 16),
         ("graph", 16, 4),
         ("graph", 20, 1),
         ("eager", 21, 1),
@@ -2146,7 +2145,7 @@ def test_qwen4_ascend_prefill_hc_and_apc_gdn_graph_contract() -> None:
     with pytest.raises(ValueError):
         plan_qwen4_apc_gdn_segment_chunks([128], [0, 1])
 
-    assert QWEN4_APC_GDN_GRAPH_SEG_COUNTS == (8, 4, 1)
+    assert QWEN4_APC_GDN_GRAPH_SEG_COUNTS == (32, 24, 16, 8, 4, 2, 1)
 
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
     bridge_src = (worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
@@ -2159,7 +2158,464 @@ def test_qwen4_ascend_prefill_hc_and_apc_gdn_graph_contract() -> None:
     assert "qwen4_hc_up_mix_mean_prefill" in bridge_src
     assert "qwen4_hc_combine_and_rmsnorm_prefill" in bridge_src
     assert "if (num_rows >= 64" in bridge_src
+    assert "xengine_launch_qwen4_gdn_wy_pack" in bridge_src
+    assert "xengine_launch_qwen4_gdn_wy128_prep_schur" in bridge_src
+    assert "xengine_launch_qwen4_gdn_wy_pack_2x2_tril" in bridge_src
+    assert "xengine_launch_qwen4_gdn_wy_unpack_add" in bridge_src
     assert "class Qwen4ApcGdnGraphCache:" in ops_src
+    assert "gdn_wy128_prep_schur" in ops_src
+    assert "gdn_wy_unpack_add" in ops_src
     assert "self._apc_gdn_graph_cache" in runner_src
     assert "self._apc_gdn_graph_cache.clear()" in runner_src
     assert "self._apc_gdn_graph_cache.capture(graph_pool=self.graph_pool)" in runner_src
+
+    # Verify Block-16 Schur complement inversion stability on adversarial 128-identical-token A
+    import numpy as np
+
+    k_const = np.full((128, 128), 1.0 / np.sqrt(128.0), dtype=np.float32)
+    kk = k_const @ k_const.T
+    g_cum = np.arange(1, 129, dtype=np.float32) * (-0.001)
+    g_diff = np.minimum(g_cum[:, None] - g_cum[None, :], 0.0)
+    a_mat = np.tril(kk * np.exp(g_diff) * 0.8, k=-1)
+    eye128 = np.eye(128, dtype=np.float32)
+
+    def _inv16(sub: np.ndarray) -> np.ndarray:
+        t = np.eye(16, dtype=np.float32)
+        for m in range(15):
+            for r in range(m + 1, 16):
+                t[r] -= sub[r, m] * t[m]
+        return t
+
+    t16 = [_inv16(a_mat[b * 16 : (b + 1) * 16, b * 16 : (b + 1) * 16]) for b in range(8)]
+    t32 = []
+    for i in range(4):
+        l0, l1 = t16[2 * i], t16[2 * i + 1]
+        b_off = a_mat[(2 * i + 1) * 16 : (2 * i + 2) * 16, 2 * i * 16 : (2 * i + 1) * 16]
+        m32 = np.zeros((32, 32), dtype=np.float32)
+        m32[:16, :16] = l0
+        m32[16:, 16:] = l1
+        m32[16:, :16] = -l1 @ (b_off @ l0)
+        t32.append(m32)
+    t64 = []
+    for i in range(2):
+        l0, l1 = t32[2 * i], t32[2 * i + 1]
+        b_off = a_mat[(2 * i + 1) * 32 : (2 * i + 2) * 32, 2 * i * 32 : (2 * i + 1) * 32]
+        m64 = np.zeros((64, 64), dtype=np.float32)
+        m64[:32, :32] = l0
+        m64[32:, 32:] = l1
+        m64[32:, :32] = -l1 @ (b_off @ l0)
+        t64.append(m64)
+    b64 = a_mat[64:128, 0:64]
+    t128 = np.zeros((128, 128), dtype=np.float32)
+    t128[:64, :64] = t64[0]
+    t128[64:, 64:] = t64[1]
+    t128[64:, :64] = -t64[1] @ (b64 @ t64[0])
+    residual = float(np.max(np.abs((eye128 + a_mat) @ t128 - eye128)))
+    assert residual < 1.0e-5, f"Schur complement residual too high: {residual}"
+
+
+def test_qwen4_ascend_short_kv_gqa_and_fused_spec_results_contract() -> None:
+    """Ratchet: B=1 short-KV zero-FIA split-K guard, MTP W8A8 lm_head, and fused finish parity."""
+    from pathlib import Path
+    import numpy as np
+
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_SHORT_KV_GQA_MAX_LEN,
+        build_qwen4_fused_spec_results,
+        select_qwen4_verify_short_kv_gqa_splits,
+    )
+    from xengine_worker.shm_bridge import SeqResult
+    from xengine_worker.spec_decode import seq_results, verify_batch
+
+    assert QWEN4_SHORT_KV_GQA_MAX_LEN == 512
+    assert select_qwen4_verify_short_kv_gqa_splits(4, 128, 40) == 8
+    assert select_qwen4_verify_short_kv_gqa_splits(5, 512, 40) == 8
+    assert select_qwen4_verify_short_kv_gqa_splits(4, 513, 40) == 0
+    assert select_qwen4_verify_short_kv_gqa_splits(8, 128, 40) == 0
+    assert select_qwen4_verify_short_kv_gqa_splits(4, 128, 16) == 0
+
+    # Parity check against verify_batch + seq_results for multi-seq ragged verify
+    tok_np = np.array([10, 11, 12, 13, 20, 21, 22, 23], dtype=np.int32)
+    preds_np = np.array([11, 12, 99, 100, 21, 22, 23, 24], dtype=np.int32)
+    lps_np = np.array([101, 102, 103, 104, 201, 202, 203, 204], dtype=np.int32)
+    q_start_np = np.array([0, 4, 8], dtype=np.int32)
+    slot_np = np.array([3, 3, 3, 3, 7, 7, 7, 7], dtype=np.int32)
+    seq_slots_np = np.array([3, 7], dtype=np.int32)
+    sample_rows_np = np.arange(8, dtype=np.int32)
+    drafts_2d = np.array([[50, 60], [51, 61], [52, 62]], dtype=np.int32)
+
+    verified = verify_batch(
+        predictions=preds_np,
+        logprob_bits=lps_np,
+        token_ids=tok_np,
+        sample_rows=sample_rows_np,
+        query_start_loc=q_start_np,
+        req_slot_ids=slot_np,
+    )
+    expected = seq_results(
+        verified,
+        {3: [50, 51, 52], 7: [60, 61, 62]},
+    )
+    records, ver_seqs, ver_acc = build_qwen4_fused_spec_results(
+        preds_list=preds_np.tolist(),
+        lps_list=lps_np.tolist(),
+        toks_list=tok_np.tolist(),
+        q_start_list=q_start_np.tolist(),
+        seq_slots_list=seq_slots_np.tolist(),
+        drafts_flat=drafts_2d.reshape(-1).tolist(),
+        num_seqs=2,
+        k_draft=3,
+        is_prefill_last_only=False,
+    )
+    got = [
+        SeqResult(
+            req_slot=rs,
+            accepted_token=acc[0],
+            accepted_logprob_bits=lps[0],
+            accepted_tokens=acc,
+            accepted_logprobs_bits=lps,
+            next_draft_tokens=dr,
+        )
+        for rs, acc, lps, dr in records
+    ]
+    assert got == expected
+    assert ver_seqs == 2
+    assert ver_acc == 3 + 4
+
+    # Parity check for fused prefill (1 sampled row per seq)
+    pf_preds = np.array([301, 401], dtype=np.int32)
+    pf_lps = np.array([11, 22], dtype=np.int32)
+    pf_records, pf_ver_seqs, pf_ver_acc = build_qwen4_fused_spec_results(
+        preds_list=pf_preds.tolist(),
+        lps_list=pf_lps.tolist(),
+        toks_list=tok_np.tolist(),
+        q_start_list=q_start_np.tolist(),
+        seq_slots_list=seq_slots_np.tolist(),
+        drafts_flat=drafts_2d.reshape(-1).tolist(),
+        num_seqs=2,
+        k_draft=3,
+        is_prefill_last_only=True,
+    )
+    assert pf_ver_seqs == 0
+    assert pf_ver_acc == 0
+    assert pf_records == [(3, [301], [11], [50, 51, 52]), (7, [401], [22], [60, 61, 62])]
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
+    assert "self.verify_graphs_short_kv" in runner_src
+    assert "self._fia_has_prev = False" in runner_src
+    assert "def _init_w8a8_lm_head" in mtp_src
+    assert "def _project_mtp_logits" in mtp_src
+
+
+def test_qwen4_ascend_mtp_step0_pruning_and_fast_splitk_contract() -> None:
+    """Ratchet: MTP Step-0 post-prologue last-row pruning and double-buffered/batched split-K QSA."""
+    from pathlib import Path
+
+    from xengine_worker.models._qwen4_common import should_prune_qwen4_mtp_step0_rows
+
+    assert should_prune_qwen4_mtp_step0_rows(4, 1) is True
+    assert should_prune_qwen4_mtp_step0_rows(16, 4) is True
+    assert should_prune_qwen4_mtp_step0_rows(416, 8) is True
+    assert should_prune_qwen4_mtp_step0_rows(1, 1) is False
+    assert should_prune_qwen4_mtp_step0_rows(4, 4) is False
+    assert should_prune_qwen4_mtp_step0_rows(4, 0) is False
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
+    k_src = (worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp").read_text(
+        encoding="utf-8"
+    )
+    assert "output_row_indices: torch.Tensor | None = None" in mtp_src
+    assert "should_prune_qwen4_mtp_step0_rows" in mtp_src
+    assert "self.step0_q_buf" in mtp_src
+    assert "out_hyper_buf=self.step_multi_h_buf[:_b]" in mtp_src
+    assert "AscendC::BinaryRepeatParams repRowBcast{1, 1, 1, 32, 32, 0};" in k_src
+    assert "auto kBf16_1 = Q4UbAlloc<bfloat16_t>" in k_src
+    assert "auto pmAll = Q4UbAlloc<float>(ub, ML_CAP, off);" in k_src
+
+
+def test_qwen4_ascend_longctx_prefill_tiled_sparse_contract() -> None:
+    """Ratchet: Tiled-128 BSND sparse QSA in long-context prefill NPUGraphs."""
+    from pathlib import Path
+
+    import pytest
+
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_LONGCTX_PREFILL_TILE_M,
+        plan_qwen4_longctx_prefill_tiles,
+    )
+
+    assert QWEN4_LONGCTX_PREFILL_TILE_M == 128
+
+    # Single tile: 122 warm suffix tokens at positions 2688..2809 (vis_max=2810 -> 2048 + 2)
+    q_lens, kv_lens = plan_qwen4_longctx_prefill_tiles(122, 128, list(range(2688, 2810)))
+    assert q_lens == [122]
+    assert kv_lens == [2050]
+
+    # Single tile: exact 128 tokens at positions 2688..2815 (vis_max=2816 -> 2048 + 0)
+    q_lens, kv_lens = plan_qwen4_longctx_prefill_tiles(128, 128, list(range(2688, 2816)))
+    assert q_lens == [128]
+    assert kv_lens == [2048]
+
+    # Two tiles: 137 tokens at positions 2688..2824 -> tile 0 = 128 (2048), tile 1 = 9 (2049)
+    q_lens, kv_lens = plan_qwen4_longctx_prefill_tiles(137, 256, list(range(2688, 2825)))
+    assert q_lens == [128, 9]
+    assert kv_lens == [2048, 2049]
+
+    # Defensive check when total_tokens <= 128 in a 256-row bucket
+    q_lens, kv_lens = plan_qwen4_longctx_prefill_tiles(64, 256, list(range(2688, 2752)))
+    assert q_lens == [64, 1]
+    assert kv_lens == [2048, 2048]
+
+    with pytest.raises(ValueError, match="multiple of tile_m"):
+        plan_qwen4_longctx_prefill_tiles(64, 100, list(range(2688, 2752)))
+    with pytest.raises(ValueError, match="out of range"):
+        plan_qwen4_longctx_prefill_tiles(129, 128, list(range(2688, 2817)))
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    assert "self.longctx_prefill_fia_ws" in runner_src
+    assert "def _update_tiled_sparse_fia_tasks" in runner_src
+    assert "plan_qwen4_longctx_prefill_tiles" in runner_src
+    assert "fia_sparse_tiled_ws" in runner_src
+
+
+def test_qwen4_ascend_hybrid_dense_sparse_qsa_prefill_and_sync_runahead_contract() -> None:
+    """Ratchet: dense-prefix + fused Ascend C sparse-tail QSA prefill & sync runahead bypass."""
+    from pathlib import Path
+
+    import pytest
+
+    from xengine_worker.models._qwen4_common import plan_qwen4_qsa_prefill_sparse_split
+
+    # 1. Cold T=2810 prefill from pos=0: prefix [0..2047] dense, tail [2048..2809] = 6 sparse tiles
+    dense_spans, sparse_tiles = plan_qwen4_qsa_prefill_sparse_split([2810], [0])
+    assert dense_spans == [(0, 0, 2048, 2048)]
+    assert len(sparse_tiles) == 6
+    assert sparse_tiles[0] == (0, 2048, 128, 2048, 2175, 2048)
+    assert sparse_tiles[-1] == (0, 2688, 122, 2688, 2809, 2050)
+
+    # 2. Warm APC suffix starting past budget (spos=2688, ql=137): zero dense, 2 sparse tiles
+    dense_w, sparse_w = plan_qwen4_qsa_prefill_sparse_split([137], [2688])
+    assert dense_w == []
+    assert sparse_w == [
+        (0, 0, 128, 2688, 2815, 2048),
+        (0, 128, 9, 2816, 2824, 2049),
+    ]
+
+    # 3. Cached prefix crossing budget (spos=1024, ql=1786): 1024 dense + 6 sparse tiles
+    dense_c, sparse_c = plan_qwen4_qsa_prefill_sparse_split([1786], [1024])
+    assert dense_c == [(0, 0, 1024, 2048)]
+    assert len(sparse_c) == 6
+    assert sparse_c[0] == (0, 1024, 128, 2048, 2175, 2048)
+    assert sparse_c[-1] == (0, 1664, 122, 2688, 2809, 2050)
+
+    # 4. Multi-sequence mixed batch (seq 0 long, seq 1 short dense-only)
+    dense_m, sparse_m = plan_qwen4_qsa_prefill_sparse_split([2200, 300], [0, 0])
+    assert dense_m == [(0, 0, 2048, 2048), (1, 2200, 300, 300)]
+    assert sparse_m == [
+        (0, 2048, 128, 2048, 2175, 2048),
+        (0, 2176, 24, 2176, 2199, 2048),
+    ]
+
+    with pytest.raises(ValueError, match="same length"):
+        plan_qwen4_qsa_prefill_sparse_split([2810], [0, 0])
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    k_src = (worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp").read_text(
+        encoding="utf-8"
+    )
+    ops_src = (worker_root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    loop_src = (worker_root / "runtime_loop.py").read_text(encoding="utf-8")
+
+    assert "qwen4_qsa_tile_mean_idx_q" in k_src
+    assert "qwen4_qsa_sort_int32_rows" in k_src
+    assert "int32_t has_min_pos" in k_src
+    assert "class QsaSparsePrefillPlan" in ops_src
+    assert "def build_qwen4_qsa_sparse_prefill_plan" in ops_src
+    assert "build_qwen4_qsa_sparse_prefill_plan" in runner_src
+    assert "ops.qsa_sort_int32_rows(sparse_blks, sparse_blks)" in runner_src
+    assert "need_runahead_guard" in loop_src
+
+
+def test_qwen4_ascend_fused_parallel_scan_wy_apc_gdn_contract() -> None:
+    """Ratchet: single-pass padded Parallel-Scan WY-128 APC GDN planner and fused kernels."""
+    from pathlib import Path
+
+    import numpy as np
+
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_APC_GDN_GRAPH_SEG_COUNTS,
+        QWEN4_APC_GDN_NODE_TOKENS,
+        plan_qwen4_apc_gdn_wy_padded_chunks,
+    )
+
+    # 1. Cold T=2810 prompt (21x128 ckpts + 122-tok tail) -> single K=24 WY replay
+    seg_lens = [QWEN4_APC_GDN_NODE_TOKENS] * 21 + [122]
+    seg_cids = list(range(21)) + [-1]
+    assert plan_qwen4_apc_gdn_wy_padded_chunks(seg_lens, seg_cids) == [("wy", 0, 22, 24)]
+
+    # 2. Warm-suffix crossing 1 APC boundary (128 + 9) -> single K=2 WY replay
+    assert plan_qwen4_apc_gdn_wy_padded_chunks([128, 9], [42, -1]) == [("wy", 0, 2, 2)]
+
+    # 3. Exact 256-tok multiple -> single K=2 WY replay
+    assert plan_qwen4_apc_gdn_wy_padded_chunks([128, 128], [0, 1]) == [("wy", 0, 2, 2)]
+
+    # 4. Full 4096-tok chunk (31x128 + 32 tail = 32 chunks) -> single K=32 WY replay;
+    #    >4096 tokens (36 chunks) -> 32 + 4
+    assert plan_qwen4_apc_gdn_wy_padded_chunks([128] * 31 + [32], list(range(31)) + [-1]) == [
+        ("wy", 0, 32, 32),
+    ]
+    assert plan_qwen4_apc_gdn_wy_padded_chunks([128] * 35 + [32], list(range(35)) + [-1]) == [
+        ("wy", 0, 32, 32),
+        ("wy", 32, 4, 4),
+    ]
+
+    # 5. Short non-checkpoint segment in mixed batch -> single K=1 WY replay
+    assert plan_qwen4_apc_gdn_wy_padded_chunks([64], [-1]) == [("wy", 0, 1, 1)]
+
+    # 6. Non-128-aligned checkpoint falls back to eager; trailing run still uses WY
+    assert plan_qwen4_apc_gdn_wy_padded_chunks([64, 128, 128, 17], [0, 1, 2, -1]) == [
+        ("eager", 0, 1, 0),
+        ("wy", 1, 3, 4),
+    ]
+
+    # 7. Empty graph_ks falls back cleanly to eager
+    assert plan_qwen4_apc_gdn_wy_padded_chunks([128, 9], [0, -1], graph_ks=()) == [
+        ("eager", 0, 1, 0),
+        ("eager", 1, 1, 0),
+    ]
+    assert plan_qwen4_apc_gdn_wy_padded_chunks([], []) == []
+    with pytest.raises(ValueError, match="same length"):
+        plan_qwen4_apc_gdn_wy_padded_chunks([128], [0, 1])
+
+    # 8. Mathematical invariance: Hillis-Steele parallel prefix scan with trailing zero-padded
+    # identity chunks matches sequential affine state recurrence bit-closely (non-zero S0).
+    rng = np.random.default_rng(28)
+    d = 16
+    n_valid = 5
+    n_pad = 3
+    nc = n_valid + n_pad
+    s0 = rng.standard_normal((d, d), dtype=np.float32) * 0.2
+    m_list = []
+    b_list = []
+    for c in range(nc):
+        if c < n_valid:
+            a = rng.standard_normal((d, d), dtype=np.float32) * 0.1
+            m_list.append(0.9 * np.eye(d, dtype=np.float32) - a @ a.T)
+            b_list.append(rng.standard_normal((d, d), dtype=np.float32) * 0.1)
+        else:
+            m_list.append(np.eye(d, dtype=np.float32))
+            b_list.append(np.zeros((d, d), dtype=np.float32))
+    # Sequential recurrence
+    seq_states = []
+    s_cur = s0.copy()
+    for c in range(nc):
+        s_cur = s_cur @ m_list[c] + b_list[c]
+        seq_states.append(s_cur.copy())
+    # Absorbed-S0 + Pruned-M Hillis-Steele parallel prefix scan
+    cur_m = np.stack(m_list, axis=0)
+    cur_b = np.stack(b_list, axis=0)
+    cur_b[0] = s0 @ cur_m[0] + cur_b[0]
+    step = 1
+    while step < nc:
+        is_last = step * 2 >= nc
+        nxt_b = cur_b.copy()
+        nxt_b[step:] = np.matmul(cur_b[:-step], cur_m[step:]) + cur_b[step:]
+        if not is_last:
+            m_start = step * 2
+            nxt_m = cur_m.copy()
+            nxt_m[m_start:] = np.matmul(cur_m[step:-step], cur_m[m_start:])
+            cur_m = nxt_m
+        cur_b = nxt_b
+        step *= 2
+    par_states = cur_b
+    assert np.max(np.abs(par_states - np.stack(seq_states, axis=0))) < 1.0e-5
+    # Trailing zero-padded identity chunks preserve final state exactly
+    assert np.max(np.abs(par_states[nc - 1] - par_states[n_valid - 1])) < 1.0e-6
+
+    assert QWEN4_APC_GDN_GRAPH_SEG_COUNTS == (32, 24, 16, 8, 4, 2, 1)
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    k_src = (worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp").read_text(
+        encoding="utf-8"
+    )
+    bridge_src = (worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
+        encoding="utf-8"
+    )
+    ops_src = (worker_root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    assert "qwen4_gdn_wy_pack_from_conv" in k_src
+    assert "qwen4_gdn_wy_neg_add_diag" in k_src
+    assert "qwen4_gdn_wy_unpack_add_rmsnorm_gated" in k_src
+    assert "xengine_launch_qwen4_gdn_wy_pack_from_conv" in bridge_src
+    assert "xengine_launch_qwen4_gdn_wy_neg_add_diag" in bridge_src
+    assert "xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated" in bridge_src
+    assert "has_gdn_wy_fused_kernels" in ops_src
+    assert "gdn_wy_pack_from_conv" in ops_src
+    assert "gdn_wy_unpack_add_rmsnorm_gated" in ops_src
+    assert "plan_qwen4_apc_gdn_wy_padded_chunks" in runner_src
+    assert "apc_gdn_all_wy" in runner_src
+
+
+def test_qwen4_async_taskq_dispatch_policy_and_contracts() -> None:
+    import re
+
+    from xengine_worker.models._qwen4_common import should_use_ascend_async_taskq
+
+    assert should_use_ascend_async_taskq(has_symbol=True, native_ready=True, no_aclnn=False) is True
+    assert should_use_ascend_async_taskq(has_symbol=False, native_ready=True, no_aclnn=False) is False
+    assert should_use_ascend_async_taskq(has_symbol=True, native_ready=False, no_aclnn=False) is False
+    assert should_use_ascend_async_taskq(has_symbol=True, native_ready=True, no_aclnn=True) is False
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    bridge_src = (worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
+        encoding="utf-8"
+    )
+    q4_ops_src = (worker_root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(
+        encoding="utf-8"
+    )
+    dsv_ops_src = (worker_root / "kernels_ascend" / "dsv41_ascend_ops.py").read_text(
+        encoding="utf-8"
+    )
+
+    assert "xengine_has_torch_npu_async_taskq" in bridge_src
+    assert "XENGINE_DISPATCH_STREAM" in bridge_src
+    assert "xengine_has_torch_npu_async_taskq" in q4_ops_src
+    assert "should_use_ascend_async_taskq(" in q4_ops_src
+    assert "def async_taskq_context(" in q4_ops_src
+    assert "xengine_has_torch_npu_async_taskq" in dsv_ops_src
+    assert "def _async_stream_ptr(" in dsv_ops_src
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    assert "with self.ops.async_taskq_context(self.comm._p2p_ext):" in runner_src
+
+    # Ratchet: every Qwen4 and HCCS P2P/top-k C-ABI launcher that can receive stream=0 must
+    # route through XENGINE_DISPATCH_STREAM with strict by-value lambda capture ([=]).
+    required_fns = [
+        "xengine_launch_hccs_p2p_allgather",
+        "xengine_launch_hccs_p2p_reducescatter_bf16",
+        "xengine_launch_hccs_p2p_allreduce_bf16",
+        "xengine_launch_hccs_p2p_allgather_mc",
+        "xengine_launch_hccs_p2p_reducescatter_bf16_mc",
+        "xengine_launch_hccs_p2p_allgather_qx_sx",
+        "xengine_launch_bf16_top2_pack",
+        "xengine_launch_bf16_add_top1_pack",
+        "xengine_launch_tp_top1_reduce",
+        "xengine_launch_tp_top2_reduce",
+    ]
+    q4_fns = re.findall(r"^void (xengine_launch_qwen4_[a-zA-Z0-9_]+)\(", bridge_src, re.M)
+    assert len(q4_fns) >= 35
+    all_fn_matches = list(re.finditer(r"^void (xengine_launch_[a-zA-Z0-9_]+)\(", bridge_src, re.M))
+    fn_bodies: dict[str, str] = {}
+    for idx, m in enumerate(all_fn_matches):
+        end = all_fn_matches[idx + 1].start() if idx + 1 < len(all_fn_matches) else len(bridge_src)
+        fn_bodies[m.group(1)] = bridge_src[m.start() : end]
+
+    for fn_name in required_fns + q4_fns:
+        body = fn_bodies[fn_name]
+        assert "XENGINE_DISPATCH_STREAM(" in body, f"{fn_name} missing XENGINE_DISPATCH_STREAM"
+        assert "[=](aclrtStream" in body, f"{fn_name} must capture by value ([=]) for async TaskQueue"
+        assert "[&](" not in body, f"{fn_name} must not capture stack arguments by reference"

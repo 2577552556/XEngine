@@ -516,7 +516,130 @@ def compute_qwen4_d2h_pack_len(
 
 QWEN4_HC_PREFILL_MIN_ROWS: int = 64
 QWEN4_APC_GDN_NODE_TOKENS: int = 128
-QWEN4_APC_GDN_GRAPH_SEG_COUNTS: tuple[int, ...] = (8, 4, 1)
+QWEN4_APC_GDN_GRAPH_SEG_COUNTS: tuple[int, ...] = (32, 24, 16, 8, 4, 2, 1)
+QWEN4_SHORT_KV_GQA_MAX_LEN: int = 512
+QWEN4_LONGCTX_PREFILL_TILE_M: int = 128
+
+
+def plan_qwen4_longctx_prefill_tiles(
+    total_tokens: int,
+    rows_bucket: int,
+    positions: Sequence[int],
+    *,
+    tile_m: int = QWEN4_LONGCTX_PREFILL_TILE_M,
+    indexer_budget: int = 2048,
+    compress_ratio: int = 4,
+) -> tuple[list[int], list[int]]:
+    """Compute per-tile `(q_lens, kv_lens)` for tiled-BSND long-context prefill NPUGraphs.
+
+    Each `tile_m`-token tile shares one gathered `[budget + open_tail]` KV window sorted
+    ascending with local blocks forced to the tail, matching eager `qwen4_qsa_prefill_sparse_fia`
+    bit-for-bit while cutting sparse KV gather HBM traffic by `tile_m`x.
+    """
+    if tile_m <= 0 or rows_bucket <= 0 or rows_bucket % tile_m != 0:
+        raise ValueError(f"rows_bucket={rows_bucket} must be a positive multiple of tile_m={tile_m}")
+    if total_tokens <= 0 or total_tokens > rows_bucket:
+        raise ValueError(f"total_tokens={total_tokens} out of range for rows_bucket={rows_bucket}")
+    if len(positions) < total_tokens:
+        raise ValueError(f"positions length {len(positions)} < total_tokens={total_tokens}")
+    n_tiles = rows_bucket // tile_m
+    rem_mask = compress_ratio - 1
+    q_lens: list[int] = []
+    kv_lens: list[int] = []
+    for t in range(n_tiles):
+        t_beg = t * tile_m
+        if t_beg < total_tokens:
+            q_len = min(tile_m, total_tokens - t_beg)
+            last_idx = t_beg + q_len - 1
+        else:
+            q_len = 1
+            last_idx = total_tokens - 1
+        vis_max = int(positions[last_idx]) + 1
+        kv_len = (
+            indexer_budget + (vis_max & rem_mask)
+            if vis_max >= indexer_budget + compress_ratio
+            else max(1, vis_max)
+        )
+        q_lens.append(q_len)
+        kv_lens.append(kv_len)
+    return q_lens, kv_lens
+
+
+def select_qwen4_verify_short_kv_gqa_splits(
+    rows: int,
+    max_kv_len: int,
+    aiv_cores: int = 40,
+) -> int:
+    """Return split-K factor for zero-FIA `qsa_paged_gqa_gated` verify graphs, or 0 for FIA.
+
+    On `B=1` short-context verify steps (`rows <= 5`, `max_kv_len <= 512`), 8-way Split-K
+    `qsa_paged_gqa_gated` runs in a single wave across 32/40 AIV cores (`0.23-0.35ms` for 12L)
+    and eliminates all 12 FIA `ExternalEvent` waits and `fia_update_stream` host launches.
+    """
+    if rows <= 0 or rows > 5 or max_kv_len <= 0 or max_kv_len > QWEN4_SHORT_KV_GQA_MAX_LEN:
+        return 0
+    if aiv_cores < 32:
+        return 0
+    return 8
+
+
+def should_prune_qwen4_mtp_step0_rows(rows: int, num_seqs: int) -> bool:
+    """Return True when MTP Step 0 can prune post-`qsa_prologue` rows from `rows` down to `num_seqs`.
+
+    MTP has a single QSA+MoE layer with no GDN/PLE recurrence: once `qsa_prologue` scatters
+    `K`, `V`, and `idx_k` for all `rows` tokens into MTP caches, attention/w_o/AR/HC/MoE/final_hc
+    are strictly row-independent and only the `num_seqs` last rows per sequence feed `lm_head`
+    and tail steps `1..K-1`.
+    """
+    return int(num_seqs) > 0 and int(rows) > int(num_seqs)
+
+
+def build_qwen4_fused_spec_results(
+    *,
+    preds_list: Sequence[int],
+    lps_list: Sequence[int],
+    toks_list: Sequence[int],
+    q_start_list: Sequence[int],
+    seq_slots_list: Sequence[int],
+    drafts_flat: Sequence[int],
+    num_seqs: int,
+    k_draft: int,
+    is_prefill_last_only: bool,
+) -> tuple[list[tuple[int, list[int], list[int], list[int]]], int, int]:
+    """Fast-path greedy verification + draft pairing for fused verify/prefill MTP steps.
+
+    Returns `(records, verify_seq_steps, verify_accepted_tokens)` where each record is
+    `(req_slot, accepted_tokens, accepted_logprobs_bits, next_draft_tokens)`.
+    """
+    records: list[tuple[int, list[int], list[int], list[int]]] = []
+    verify_seq_steps = 0
+    verify_accepted = 0
+    if is_prefill_last_only:
+        for s in range(num_seqs):
+            tok0 = int(preds_list[s])
+            lp0 = int(lps_list[s]) & 0xFFFF_FFFF
+            drafts = [int(drafts_flat[step_i * num_seqs + s]) for step_i in range(k_draft)]
+            records.append((int(seq_slots_list[s]), [tok0], [lp0], drafts))
+        return records, 0, 0
+
+    for s in range(num_seqs):
+        beg = int(q_start_list[s])
+        end = int(q_start_list[s + 1])
+        if end <= beg:
+            continue
+        acc = [int(preds_list[beg])]
+        lps = [int(lps_list[beg]) & 0xFFFF_FFFF]
+        for row in range(beg + 1, end):
+            if int(preds_list[row - 1]) != int(toks_list[row]):
+                break
+            acc.append(int(preds_list[row]))
+            lps.append(int(lps_list[row]) & 0xFFFF_FFFF)
+        drafts = [int(drafts_flat[step_i * num_seqs + s]) for step_i in range(k_draft)]
+        records.append((int(seq_slots_list[s]), acc, lps, drafts))
+        if end - beg > 1:
+            verify_seq_steps += 1
+            verify_accepted += len(acc)
+    return records, verify_seq_steps, verify_accepted
 
 
 def select_qwen4_hc_prefill_fastpath(rows: int) -> bool:
@@ -572,3 +695,130 @@ def plan_qwen4_apc_gdn_segment_chunks(
             plan.append(("eager", i, 1))
             i += 1
     return plan
+
+
+def plan_qwen4_apc_gdn_wy_padded_chunks(
+    seg_lens: Sequence[int],
+    seg_ckpt_ids: Sequence[int],
+    *,
+    node_tokens: int = QWEN4_APC_GDN_NODE_TOKENS,
+    graph_ks: Sequence[int] = QWEN4_APC_GDN_GRAPH_SEG_COUNTS,
+) -> list[tuple[str, int, int, int]]:
+    """Partition APC GDN segments into Parallel-Scan WY-128 NPUGraph replays with tail padding.
+
+    Returns a list of `(mode, start_seg_idx, seg_count, graph_k)` tuples where:
+      - `mode == "wy"`: replay `graphs[graph_k]` across `seg_count <= graph_k` consecutive
+        segments (full `node_tokens` checkpoint segments plus an optional trailing partial
+        non-checkpoint segment `1 <= tail_len <= node_tokens`, zero-padded in-kernel to an
+        exact state identity).
+      - `mode == "eager"`: run a single eager `npu_chunk_gated_delta_rule` segment (`graph_k == 0`).
+    """
+    n = len(seg_lens)
+    if n != len(seg_ckpt_ids):
+        raise ValueError("seg_lens and seg_ckpt_ids must have the same length")
+    ks_desc = sorted((int(k) for k in graph_ks if int(k) > 0), reverse=True)
+    if not ks_desc:
+        return [("eager", i, 1, 0) for i in range(n)]
+    ks_asc = list(reversed(ks_desc))
+    max_k = ks_desc[0]
+    plan: list[tuple[str, int, int, int]] = []
+    i = 0
+    while i < n:
+        run_end = i
+        while (
+            run_end < n
+            and int(seg_lens[run_end]) == int(node_tokens)
+            and int(seg_ckpt_ids[run_end]) >= 0
+        ):
+            run_end += 1
+        if (
+            run_end < n
+            and 0 < int(seg_lens[run_end]) <= int(node_tokens)
+            and int(seg_ckpt_ids[run_end]) < 0
+        ):
+            run_end += 1
+        if run_end > i:
+            rem = run_end - i
+            while rem > max_k:
+                plan.append(("wy", i, max_k, max_k))
+                i += max_k
+                rem -= max_k
+            chosen_k = next(k for k in ks_asc if k >= rem)
+            plan.append(("wy", i, rem, chosen_k))
+            i = run_end
+        else:
+            plan.append(("eager", i, 1, 0))
+            i += 1
+    return plan
+
+
+def plan_qwen4_qsa_prefill_sparse_split(
+    q_lens: Sequence[int],
+    start_pos: Sequence[int],
+    *,
+    topk_blocks: int = 512,
+    tile_m: int = QWEN4_LONGCTX_PREFILL_TILE_M,
+) -> tuple[
+    list[tuple[int, int, int, int]],
+    list[tuple[int, int, int, int, int, int]],
+]:
+    """Partition eager long-context QSA prefill tokens into dense prefix spans and sparse tiles.
+
+    Tokens with `pos < topk_blocks * 4` (`budget_toks = 2048`) see at most `budget_toks`
+    causal KV positions, so sparse attention equals exact dense causal attention and runs
+    directly via paged TND FIA without indexer scoring, sorting, or KV gathering.
+    Only tokens with `pos >= budget_toks` are grouped into `tile_m`-token sparse tiles.
+
+    Returns `(dense_spans, sparse_tiles)` where:
+      - `dense_spans`: list of `(seq_idx, tok_beg, dense_cnt, dense_kv_len)`
+      - `sparse_tiles`: list of `(seq_idx, tok_beg, cnt, min_pos, max_pos, kv_len)`
+    """
+    if len(q_lens) != len(start_pos):
+        raise ValueError("q_lens and start_pos must have the same length")
+    if topk_blocks <= 0 or tile_m <= 0:
+        raise ValueError("topk_blocks and tile_m must be positive")
+
+    budget_toks = int(topk_blocks) * 4
+    dense_spans: list[tuple[int, int, int, int]] = []
+    sparse_tiles: list[tuple[int, int, int, int, int, int]] = []
+    tok_off = 0
+    for seq_i, (ql_raw, spos_raw) in enumerate(zip(q_lens, start_pos, strict=True)):
+        ql = int(ql_raw)
+        spos = int(spos_raw)
+        if ql <= 0:
+            continue
+        dense_cnt = max(0, min(ql, budget_toks - spos))
+        if dense_cnt > 0:
+            dense_spans.append((seq_i, tok_off, dense_cnt, spos + dense_cnt))
+        sparse_rel = dense_cnt
+        while sparse_rel < ql:
+            cnt = min(int(tile_m), ql - sparse_rel)
+            t_beg = tok_off + sparse_rel
+            min_p = spos + sparse_rel
+            max_p = min_p + cnt - 1
+            vis_max = max_p + 1
+            kv_len = (
+                budget_toks + (vis_max & 3)
+                if vis_max >= budget_toks + 4
+                else max(1, vis_max)
+            )
+            sparse_tiles.append((seq_i, t_beg, cnt, min_p, max_p, kv_len))
+            sparse_rel += cnt
+        tok_off += ql
+    return dense_spans, sparse_tiles
+
+
+def should_use_ascend_async_taskq(
+    *,
+    has_symbol: bool,
+    native_ready: bool,
+    no_aclnn: bool = False,
+) -> bool:
+    """Return True when C-ABI Ascend C kernels should dispatch via torch_npu's async TaskQueue.
+
+    Passing `stream=0` to wrapped C-ABI launchers lets `torch_bridge.cpp` enqueue directly into
+    `at_npu::native::OpCommand::RunOpApiV2` using `NPUStream::stream(false)`, preserving strict
+    FIFO ordering with `torch.matmul`/HCCL and NPUGraph capture while eliminating per-op
+    `torch.npu.current_stream().npu_stream` TaskQueue drains.
+    """
+    return bool(has_symbol) and bool(native_ready) and not bool(no_aclnn)

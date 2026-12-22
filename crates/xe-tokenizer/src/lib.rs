@@ -10,8 +10,10 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -201,6 +203,374 @@ fn collect_eos_from_json_value(dst: &mut Vec<u32>, value: &serde_json::Value) {
     }
 }
 
+const PLAIN_CACHE_MIN_BYTES: usize = 16;
+const PLAIN_CACHE_MAX_ENTRY_BYTES: usize = 256 * 1024;
+const PLAIN_CACHE_MAX_ENTRIES: usize = 256;
+const PLAIN_CACHE_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+const PARALLEL_PLAIN_MIN_BYTES: usize = 4 * 1024;
+const PARALLEL_PLAIN_TARGET_CHUNK_BYTES: usize = 2 * 1024;
+const PARALLEL_PLAIN_MAX_CHUNKS: usize = 32;
+// Cap helper threads to 16 so multi-socket / 8-NUMA hosts (e.g. 192-core Kunpeng 920)
+// stay within one NUMA domain and avoid cross-socket contention on tokenizers' BPE cache RwLock.
+const PARALLEL_PLAIN_MAX_WORKERS: usize = 16;
+
+const QWEN4_PARALLEL_SAFE_REGEXES: &[&str] = &[
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+];
+
+fn supports_parallel_plain_split_json(plain_json: &serde_json::Value) -> bool {
+    let model_is_bpe = plain_json
+        .get("model")
+        .and_then(|m| m.get("type"))
+        .and_then(serde_json::Value::as_str)
+        == Some("BPE");
+    if !model_is_bpe {
+        return false;
+    }
+
+    let normalizer_ok = match plain_json.get("normalizer") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(norm) => norm.get("type").and_then(serde_json::Value::as_str) == Some("NFC"),
+    };
+    if !normalizer_ok {
+        return false;
+    }
+
+    let post_proc_ok = match plain_json.get("post_processor") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(pp) => {
+            pp.get("type").and_then(serde_json::Value::as_str) == Some("ByteLevel")
+                && pp
+                    .get("add_prefix_space")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(true)
+        }
+    };
+    if !post_proc_ok {
+        return false;
+    }
+
+    let Some(pre) = plain_json.get("pre_tokenizer") else {
+        return false;
+    };
+    if pre.get("type").and_then(serde_json::Value::as_str) != Some("Sequence") {
+        return false;
+    }
+    let Some(parts) = pre
+        .get("pretokenizers")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    if parts.len() != 2 {
+        return false;
+    }
+    let split = &parts[0];
+    let split_ok = split.get("type").and_then(serde_json::Value::as_str) == Some("Split")
+        && split.get("behavior").and_then(serde_json::Value::as_str) == Some("Isolated")
+        && split.get("invert").and_then(serde_json::Value::as_bool) == Some(false)
+        && split
+            .get("pattern")
+            .and_then(|p| p.get("Regex"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|re| QWEN4_PARALLEL_SAFE_REGEXES.contains(&re));
+    let byte_level = &parts[1];
+    let byte_level_ok = byte_level.get("type").and_then(serde_json::Value::as_str)
+        == Some("ByteLevel")
+        && byte_level
+            .get("add_prefix_space")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+        && byte_level
+            .get("use_regex")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false);
+    split_ok && byte_level_ok
+}
+
+fn is_safe_qwen4_plain_split_boundary(bytes: &[u8], i: usize) -> bool {
+    if i == 0 || i >= bytes.len() {
+        return false;
+    }
+    let prev = bytes[i - 1];
+    let cur = bytes[i];
+    // ASCII newline -> ASCII alphanumeric: NFC is independent across ASCII starters, and
+    // Qwen4's leftmost-first Split branches ending in `[\r\n]+` or `[\r\n]*` always stop
+    // strictly before `[A-Za-z0-9]`.
+    if prev == b'\n' && cur.is_ascii_alphanumeric() {
+        return true;
+    }
+    // ASCII word/closing-punct -> ASCII space -> ASCII letter: NFC is independent across 3
+    // consecutive ASCII bytes, no regex branch joins `prev` with `' '`, and `' ' + [A-Za-z]`
+    // always opens a fresh `[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+` match.
+    if cur == b' ' && i + 1 < bytes.len() {
+        let next = bytes[i + 1];
+        let prev_ok = prev.is_ascii_alphanumeric()
+            || matches!(
+                prev,
+                b'.' | b',' | b'!' | b'?' | b';' | b':' | b')' | b']' | b'}'
+            );
+        if prev_ok && next.is_ascii_alphabetic() {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_parallel_plain_ranges(
+    text: &str,
+    max_chunks: usize,
+    min_chunk_bytes: usize,
+) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let min_bytes = min_chunk_bytes.max(1);
+    if bytes.len() < PARALLEL_PLAIN_MIN_BYTES || max_chunks <= 1 {
+        return vec![(0, bytes.len())];
+    }
+    let desired_chunks = (bytes.len() / min_bytes).clamp(1, max_chunks);
+    if desired_chunks <= 1 {
+        return vec![(0, bytes.len())];
+    }
+    let step = (bytes.len() / desired_chunks).max(min_bytes);
+    let mut ranges = Vec::with_capacity(desired_chunks);
+    let mut pos = 0usize;
+    while pos.saturating_add(step) < bytes.len().saturating_sub(1) && ranges.len() + 1 < max_chunks
+    {
+        let mut cut = pos + step;
+        while cut < bytes.len() && !is_safe_qwen4_plain_split_boundary(bytes, cut) {
+            cut += 1;
+        }
+        if cut >= bytes.len() {
+            break;
+        }
+        ranges.push((pos, cut));
+        pos = cut;
+    }
+    ranges.push((pos, bytes.len()));
+    ranges
+}
+
+struct ParallelChunkJob {
+    tokenizer: Arc<tokenizers::Tokenizer>,
+    text: Arc<str>,
+    ranges: Vec<(usize, usize)>,
+    next_idx: AtomicUsize,
+    remaining: AtomicUsize,
+    results: Vec<OnceLock<Result<Vec<u32>>>>,
+    done_mu: Mutex<()>,
+    done_cv: Condvar,
+}
+
+impl ParallelChunkJob {
+    fn run_worker_loop(&self) {
+        let total = self.ranges.len();
+        loop {
+            let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
+            if idx >= total {
+                break;
+            }
+            let (start, end) = self.ranges[idx];
+            let chunk = &self.text[start..end];
+            let res = self
+                .tokenizer
+                .encode_fast(chunk, false)
+                .map(|enc| enc.get_ids().to_vec())
+                .map_err(|error| TokenizerError::Encode(error.to_string()));
+            let _ = self.results[idx].set(res);
+            if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let _guard = self
+                    .done_mu
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                self.done_cv.notify_one();
+            }
+        }
+    }
+}
+
+type ParallelJobQueue = (Mutex<VecDeque<(Arc<ParallelChunkJob>, usize)>>, Condvar);
+
+struct ParallelPlainPool {
+    queue: Arc<ParallelJobQueue>,
+    num_helpers: usize,
+}
+
+impl ParallelPlainPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<ParallelPlainPool> = OnceLock::new();
+        POOL.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        let disabled = std::env::var("TOKENIZERS_PARALLELISM")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("false") || v == "0");
+        let avail = if disabled {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .clamp(1, PARALLEL_PLAIN_MAX_WORKERS)
+        };
+        let num_helpers = avail.saturating_sub(1);
+        let queue: Arc<ParallelJobQueue> = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+        let mut spawned = 0usize;
+        for worker_idx in 0..num_helpers {
+            let q = Arc::clone(&queue);
+            if std::thread::Builder::new()
+                .name(format!("xe-tok-{worker_idx}"))
+                .spawn(move || {
+                    let (mu, cv) = &*q;
+                    loop {
+                        let job = {
+                            let mut guard =
+                                mu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                            loop {
+                                if let Some((front_job, rem_helpers)) = guard.front_mut() {
+                                    let cloned = Arc::clone(front_job);
+                                    if *rem_helpers <= 1 {
+                                        guard.pop_front();
+                                    } else {
+                                        *rem_helpers -= 1;
+                                    }
+                                    break cloned;
+                                }
+                                guard = cv
+                                    .wait(guard)
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            }
+                        };
+                        job.run_worker_loop();
+                    }
+                })
+                .is_ok()
+            {
+                spawned += 1;
+            }
+        }
+        Self {
+            queue,
+            num_helpers: spawned,
+        }
+    }
+
+    fn encode_ranges(
+        &self,
+        tokenizer: &Arc<tokenizers::Tokenizer>,
+        text: &str,
+        ranges: Vec<(usize, usize)>,
+        out: &mut Vec<u32>,
+    ) -> Result<()> {
+        let num_chunks = ranges.len();
+        if num_chunks <= 1 || self.num_helpers == 0 {
+            let encoding = tokenizer
+                .encode_fast(text, false)
+                .map_err(|error| TokenizerError::Encode(error.to_string()))?;
+            out.extend_from_slice(encoding.get_ids());
+            return Ok(());
+        }
+        let mut results = Vec::with_capacity(num_chunks);
+        results.resize_with(num_chunks, OnceLock::new);
+        let job = Arc::new(ParallelChunkJob {
+            tokenizer: Arc::clone(tokenizer),
+            text: Arc::from(text),
+            ranges,
+            next_idx: AtomicUsize::new(0),
+            remaining: AtomicUsize::new(num_chunks),
+            results,
+            done_mu: Mutex::new(()),
+            done_cv: Condvar::new(),
+        });
+        let helpers_needed = (num_chunks - 1).min(self.num_helpers);
+        {
+            let (mu, cv) = &*self.queue;
+            let mut guard = mu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.push_back((Arc::clone(&job), helpers_needed));
+            if helpers_needed == 1 {
+                cv.notify_one();
+            } else {
+                cv.notify_all();
+            }
+        }
+        // Calling thread participates in work-stealing until all chunks are claimed.
+        job.run_worker_loop();
+        if job.remaining.load(Ordering::Acquire) > 0 {
+            let mut guard = job
+                .done_mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while job.remaining.load(Ordering::Acquire) > 0 {
+                guard = job
+                    .done_cv
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+        let mut total_ids = 0usize;
+        for slot in &job.results {
+            let Some(res) = slot.get() else {
+                return Err(TokenizerError::Encode(
+                    "parallel tokenizer chunk missing result".to_owned(),
+                ));
+            };
+            match res {
+                Ok(ids) => total_ids = total_ids.saturating_add(ids.len()),
+                Err(err) => return Err(TokenizerError::Encode(err.to_string())),
+            }
+        }
+        out.reserve(total_ids);
+        for slot in &job.results {
+            if let Some(Ok(ids)) = slot.get() {
+                out.extend_from_slice(ids);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct PlainSegmentCache {
+    entries: HashMap<Arc<str>, Arc<[u32]>>,
+    order: VecDeque<Arc<str>>,
+    total_bytes: usize,
+}
+
+impl PlainSegmentCache {
+    fn get(&self, text: &str) -> Option<Arc<[u32]>> {
+        self.entries.get(text).cloned()
+    }
+
+    fn insert(&mut self, text: &str, ids: &[u32]) {
+        if self.entries.contains_key(text) {
+            return;
+        }
+        let entry_bytes = text.len().saturating_add(std::mem::size_of_val(ids));
+        if entry_bytes > PLAIN_CACHE_MAX_TOTAL_BYTES {
+            return;
+        }
+        while self.entries.len() >= PLAIN_CACHE_MAX_ENTRIES
+            || self.total_bytes.saturating_add(entry_bytes) > PLAIN_CACHE_MAX_TOTAL_BYTES
+        {
+            let Some(evicted_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted_val) = self.entries.remove(&evicted_key) {
+                let evicted_bytes = evicted_key
+                    .len()
+                    .saturating_add(std::mem::size_of_val(evicted_val.as_ref()));
+                self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+            }
+        }
+        let key: Arc<str> = Arc::from(text);
+        let val: Arc<[u32]> = Arc::from(ids);
+        self.order.push_back(Arc::clone(&key));
+        self.entries.insert(key, val);
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+    }
+}
+
 /// Loaded HuggingFace tokenizer plus model metadata and EOS token IDs.
 #[derive(Clone)]
 pub struct Tokenizer {
@@ -210,10 +580,12 @@ pub struct Tokenizer {
     eos_ids: Vec<u32>,
     model_type: Option<String>,
     is_qwen4: bool,
+    supports_parallel_plain_split: bool,
     generation_defaults: GenerationDefaults,
     multimodal_config: Option<MultimodalConfig>,
     pub model_dir: PathBuf,
     constraint_index: Arc<OnceLock<Arc<VocabConstraintIndex>>>,
+    plain_segment_cache: Arc<RwLock<PlainSegmentCache>>,
 }
 
 impl std::fmt::Debug for Tokenizer {
@@ -320,13 +692,14 @@ impl Tokenizer {
                 && inner.token_to_id(USER_TOKEN).is_some());
 
         let inner = Arc::new(inner);
-        let (plain_inner, decode_inner) = if is_qwen4 {
+        let (plain_inner, decode_inner, supports_parallel_plain_split) = if is_qwen4 {
             let mut plain_json: serde_json::Value = serde_json::from_slice(&raw_tok_bytes)
                 .map_err(|err| TokenizerError::Load(err.to_string()))?;
             let mut decode_json = plain_json.clone();
             plain_json["added_tokens"] = serde_json::json!([]);
             plain_json["padding"] = serde_json::Value::Null;
             plain_json["truncation"] = serde_json::Value::Null;
+            let parallel_ok = supports_parallel_plain_split_json(&plain_json);
             if let Some(arr) = decode_json
                 .get_mut("added_tokens")
                 .and_then(serde_json::Value::as_array_mut)
@@ -352,20 +725,27 @@ impl Tokenizer {
                 .map_err(|err| TokenizerError::Load(err.to_string()))?;
             d_tok.with_padding(None);
             let _ = d_tok.with_truncation(None);
-            (Some(Arc::new(p_tok)), Arc::new(d_tok))
+            if parallel_ok {
+                let _ = ParallelPlainPool::global();
+            }
+            (Some(Arc::new(p_tok)), Arc::new(d_tok), parallel_ok)
         } else if is_deepseek_v41 {
             let mut plain_json: serde_json::Value = serde_json::from_slice(&raw_tok_bytes)
                 .map_err(|err| TokenizerError::Load(err.to_string()))?;
             plain_json["added_tokens"] = serde_json::json!([]);
             plain_json["padding"] = serde_json::Value::Null;
             plain_json["truncation"] = serde_json::Value::Null;
+            let parallel_ok = supports_parallel_plain_split_json(&plain_json);
             let plain_bytes = serde_json::to_vec(&plain_json)
                 .map_err(|err| TokenizerError::Load(err.to_string()))?;
             let p_tok = tokenizers::Tokenizer::from_bytes(&plain_bytes)
                 .map_err(|err| TokenizerError::Load(err.to_string()))?;
-            (Some(Arc::new(p_tok)), Arc::clone(&inner))
+            if parallel_ok {
+                let _ = ParallelPlainPool::global();
+            }
+            (Some(Arc::new(p_tok)), Arc::clone(&inner), parallel_ok)
         } else {
-            (None, Arc::clone(&inner))
+            (None, Arc::clone(&inner), false)
         };
 
         let multimodal_config =
@@ -378,10 +758,12 @@ impl Tokenizer {
             eos_ids,
             model_type,
             is_qwen4,
+            supports_parallel_plain_split,
             generation_defaults,
             multimodal_config,
             model_dir,
             constraint_index: Arc::new(OnceLock::new()),
+            plain_segment_cache: Arc::new(RwLock::new(PlainSegmentCache::default())),
         })
     }
 
@@ -465,19 +847,62 @@ impl Tokenizer {
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         let encoding = self
             .inner
-            .encode(text, false)
+            .encode_fast(text, false)
             .map_err(|error| TokenizerError::Encode(error.to_string()))?;
         Ok(encoding.get_ids().to_vec())
+    }
+
+    fn encode_plain_into(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
+        let cacheable =
+            text.len() >= PLAIN_CACHE_MIN_BYTES && text.len() <= PLAIN_CACHE_MAX_ENTRY_BYTES;
+        if cacheable {
+            let guard = self
+                .plain_segment_cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = guard.get(text) {
+                out.extend_from_slice(&cached);
+                return Ok(());
+            }
+        }
+        let target = self.plain_inner.as_ref().unwrap_or(&self.inner);
+        let start_len = out.len();
+        if self.supports_parallel_plain_split && text.len() >= PARALLEL_PLAIN_MIN_BYTES {
+            let ranges = split_parallel_plain_ranges(
+                text,
+                PARALLEL_PLAIN_MAX_CHUNKS,
+                PARALLEL_PLAIN_TARGET_CHUNK_BYTES,
+            );
+            if ranges.len() > 1 {
+                ParallelPlainPool::global().encode_ranges(target, text, ranges, out)?;
+            } else {
+                let encoding = target
+                    .encode_fast(text, false)
+                    .map_err(|error| TokenizerError::Encode(error.to_string()))?;
+                out.extend_from_slice(encoding.get_ids());
+            }
+        } else {
+            let encoding = target
+                .encode_fast(text, false)
+                .map_err(|error| TokenizerError::Encode(error.to_string()))?;
+            out.extend_from_slice(encoding.get_ids());
+        }
+        if cacheable {
+            let mut guard = self
+                .plain_segment_cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(text, &out[start_len..]);
+        }
+        Ok(())
     }
 
     /// Encode plain data text without matching any `added_tokens` (prevents control-token
     /// injection on Qwen4, matching `tiktoken` `disallowed_special=()`).
     pub fn encode_plain(&self, text: &str) -> Result<Vec<u32>> {
-        let target = self.plain_inner.as_ref().unwrap_or(&self.inner);
-        let encoding = target
-            .encode(text, false)
-            .map_err(|error| TokenizerError::Encode(error.to_string()))?;
-        Ok(encoding.get_ids().to_vec())
+        let mut out = Vec::new();
+        self.encode_plain_into(text, &mut out)?;
+        Ok(out)
     }
 
     /// Decode a token sequence with EOS/control tokens filtered out (preserving `<think>`,
@@ -532,22 +957,49 @@ impl Tokenizer {
         messages: &[ChatMessage],
         options: &ChatTemplateOptions,
     ) -> Result<EncodedChat> {
+        self.encode_chat_inner(messages, options, true)
+    }
+
+    /// Render + encode a chat request for online serving without allocating an unused rendered
+    /// prompt string or redundant text-only cache-key copy.
+    pub fn encode_chat_for_serving(
+        &self,
+        messages: &[ChatMessage],
+        options: &ChatTemplateOptions,
+    ) -> Result<EncodedChat> {
+        self.encode_chat_inner(messages, options, false)
+    }
+
+    fn encode_chat_inner(
+        &self,
+        messages: &[ChatMessage],
+        options: &ChatTemplateOptions,
+        include_prompt: bool,
+    ) -> Result<EncodedChat> {
         let mm_cfg = self.multimodal_config.as_ref();
         match options.format {
             ChatTemplateFormat::Qwen4 => {
                 let segs = chat::render_qwen4_segments_with_mm(messages, options, mm_cfg)?;
-                self.encode_segments_with_mm(segs, mm_cfg)
+                self.encode_segments_with_mm(segs, mm_cfg, include_prompt)
             }
             ChatTemplateFormat::DeepSeekV41 => {
                 let segs = chat::render_deepseek_segments_with_mm(messages, options, mm_cfg)?;
-                self.encode_segments_with_mm(segs, mm_cfg)
+                self.encode_segments_with_mm(segs, mm_cfg, include_prompt)
             }
             ChatTemplateFormat::ChatMl | ChatTemplateFormat::HyV4Flash => {
                 let prompt = chat::render_chat(messages, options)?;
                 let token_ids = self.encode(&prompt)?;
-                let cache_key_tokens = token_ids.iter().map(|&id| id as i32).collect();
+                let cache_key_tokens = if include_prompt {
+                    token_ids.iter().map(|&id| id as i32).collect()
+                } else {
+                    Vec::new()
+                };
                 Ok(EncodedChat {
-                    prompt,
+                    prompt: if include_prompt {
+                        prompt
+                    } else {
+                        String::new()
+                    },
                     token_ids,
                     cache_key_tokens,
                     multimodal: MultimodalPromptData::default(),
@@ -560,6 +1012,7 @@ impl Tokenizer {
         &self,
         segs: Vec<EncodeSegment>,
         mm_cfg: Option<&MultimodalConfig>,
+        include_prompt: bool,
     ) -> Result<EncodedChat> {
         let mut prompt = String::new();
         let mut token_ids: Vec<u32> = Vec::new();
@@ -576,11 +1029,13 @@ impl Tokenizer {
                     if text.is_empty() {
                         continue;
                     }
-                    prompt.push_str(&text);
+                    if include_prompt {
+                        prompt.push_str(&text);
+                    }
                     if allow_special {
                         if !pending_plain.is_empty() {
-                            token_ids
-                                .extend(self.encode_plain(&std::mem::take(&mut pending_plain))?);
+                            self.encode_plain_into(&pending_plain, &mut token_ids)?;
+                            pending_plain.clear();
                         }
                         if let Some(exact_id) = self.inner.token_to_id(&text) {
                             token_ids.push(exact_id);
@@ -593,7 +1048,8 @@ impl Tokenizer {
                 }
                 EncodeSegmentKind::Image { url } => {
                     if !pending_plain.is_empty() {
-                        token_ids.extend(self.encode_plain(&std::mem::take(&mut pending_plain))?);
+                        self.encode_plain_into(&pending_plain, &mut token_ids)?;
+                        pending_plain.clear();
                     }
                     let Some(cfg) = mm_cfg.filter(|c| c.supports_images()) else {
                         return Err(TokenizerError::Unsupported(
@@ -630,9 +1086,11 @@ impl Tokenizer {
                                     "model config is missing `vision_end_token_id`".to_owned(),
                                 )
                             })?;
-                            prompt.push_str(QWEN_VISION_START_TOKEN);
-                            prompt.push_str(QWEN_IMAGE_PAD_TOKEN);
-                            prompt.push_str(QWEN_VISION_END_TOKEN);
+                            if include_prompt {
+                                prompt.push_str(QWEN_VISION_START_TOKEN);
+                                prompt.push_str(QWEN_IMAGE_PAD_TOKEN);
+                                prompt.push_str(QWEN_VISION_END_TOKEN);
+                            }
                             token_ids.push(vs);
                             let off = token_ids.len();
                             token_ids.extend(std::iter::repeat_n(image_token_id, num_tokens));
@@ -642,7 +1100,9 @@ impl Tokenizer {
                             off
                         }
                         VisionArchitecture::DeepSeekV41 => {
-                            prompt.push_str(DEEPSEEK_IMAGE_TOKEN);
+                            if include_prompt {
+                                prompt.push_str(DEEPSEEK_IMAGE_TOKEN);
+                            }
                             let off = token_ids.len();
                             token_ids.extend(std::iter::repeat_n(image_token_id, num_tokens));
                             off
@@ -667,7 +1127,8 @@ impl Tokenizer {
                 }
                 EncodeSegmentKind::Video { frame_urls, fps } => {
                     if !pending_plain.is_empty() {
-                        token_ids.extend(self.encode_plain(&std::mem::take(&mut pending_plain))?);
+                        self.encode_plain_into(&pending_plain, &mut token_ids)?;
+                        pending_plain.clear();
                     }
                     let Some(cfg) = mm_cfg.filter(|c| c.supports_videos()) else {
                         return Err(TokenizerError::Unsupported(
@@ -720,11 +1181,15 @@ impl Tokenizer {
                     let mut frame_token_offsets = Vec::with_capacity(timestamps.len());
                     for &ts in &timestamps {
                         let ts_text = format!("<{ts:.1} seconds>");
-                        prompt.push_str(&ts_text);
-                        token_ids.extend(self.encode_plain(&ts_text)?);
-                        prompt.push_str(QWEN_VISION_START_TOKEN);
-                        prompt.push_str(QWEN_VIDEO_PAD_TOKEN);
-                        prompt.push_str(QWEN_VISION_END_TOKEN);
+                        if include_prompt {
+                            prompt.push_str(&ts_text);
+                        }
+                        self.encode_plain_into(&ts_text, &mut token_ids)?;
+                        if include_prompt {
+                            prompt.push_str(QWEN_VISION_START_TOKEN);
+                            prompt.push_str(QWEN_VIDEO_PAD_TOKEN);
+                            prompt.push_str(QWEN_VISION_END_TOKEN);
+                        }
                         token_ids.push(vs);
                         frame_token_offsets.push(token_ids.len());
                         token_ids.extend(std::iter::repeat_n(video_token_id, tokens_per_frame));
@@ -751,7 +1216,7 @@ impl Tokenizer {
             }
         }
         if !pending_plain.is_empty() {
-            token_ids.extend(self.encode_plain(&pending_plain)?);
+            self.encode_plain_into(&pending_plain, &mut token_ids)?;
         }
 
         let multimodal = MultimodalPromptData {
@@ -759,7 +1224,11 @@ impl Tokenizer {
             mrope_position_delta: mrope_delta,
         };
         let cache_key_tokens = if multimodal.is_empty() {
-            token_ids.iter().map(|&id| id as i32).collect()
+            if include_prompt {
+                token_ids.iter().map(|&id| id as i32).collect()
+            } else {
+                Vec::new()
+            }
         } else {
             build_cache_key_tokens(&token_ids, &multimodal)
         };
@@ -1551,6 +2020,251 @@ mod tests {
                 .decode(&real_gr.token_ids, false)
                 .expect("decode roundtrip");
             assert_eq!(roundtrip, real_gr.prompt);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn plain_segment_cache_preserves_exact_ids_and_evicts_bounded() {
+        let mut cache = PlainSegmentCache::default();
+        assert!(cache.get("hello world repeated segment").is_none());
+        cache.insert("hello world repeated segment", &[1, 2, 3, 4]);
+        assert_eq!(
+            cache.get("hello world repeated segment").as_deref(),
+            Some(&[1u32, 2, 3, 4][..])
+        );
+        // Duplicate insert must not duplicate FIFO entries or inflate byte accounting.
+        let bytes_after_first = cache.total_bytes;
+        cache.insert("hello world repeated segment", &[1, 2, 3, 4]);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.order.len(), 1);
+        assert_eq!(cache.total_bytes, bytes_after_first);
+
+        for i in 0..(PLAIN_CACHE_MAX_ENTRIES + 16) {
+            let key = format!("shared-system-segment-{i:04}");
+            cache.insert(&key, &[i as u32, (i + 1) as u32]);
+        }
+        assert!(cache.entries.len() <= PLAIN_CACHE_MAX_ENTRIES);
+        assert!(cache.total_bytes <= PLAIN_CACHE_MAX_TOTAL_BYTES);
+        assert!(cache.get("hello world repeated segment").is_none());
+        let newest = format!("shared-system-segment-{:04}", PLAIN_CACHE_MAX_ENTRIES + 15);
+        assert_eq!(
+            cache.get(&newest).as_deref(),
+            Some(
+                &[
+                    (PLAIN_CACHE_MAX_ENTRIES + 15) as u32,
+                    (PLAIN_CACHE_MAX_ENTRIES + 16) as u32
+                ][..]
+            )
+        );
+    }
+
+    #[test]
+    fn parallel_plain_split_gate_and_boundary_parity_match_sequential_exact() {
+        // Populate full GPT-2/Qwen4 ByteLevel 256 single-byte alphabet + sample BPE merges.
+        let mut vocab_tokens: Vec<String> = Vec::with_capacity(280);
+        let mut bs: Vec<u8> = Vec::with_capacity(256);
+        let mut cs: Vec<u32> = Vec::with_capacity(256);
+        for b in 33u8..=126 {
+            bs.push(b);
+            cs.push(u32::from(b));
+        }
+        for b in 161u8..=172 {
+            bs.push(b);
+            cs.push(u32::from(b));
+        }
+        for b in 174u8..=255 {
+            bs.push(b);
+            cs.push(u32::from(b));
+        }
+        let mut n = 0u32;
+        for b in 0u8..=255 {
+            if !bs.contains(&b) {
+                bs.push(b);
+                cs.push(256 + n);
+                n += 1;
+            }
+        }
+        for cp in cs {
+            vocab_tokens.push(
+                char::from_u32(cp)
+                    .expect("valid byte-level char")
+                    .to_string(),
+            );
+        }
+        for extra in [
+            "Ġo", "Ġoa", "Ġoak", "th", "the", "Ġth", "Ġthe", "in", "ing", "er", "re", "on", "an",
+            "'s", "'t", "'re", "is", "Ġis", "ĠK", "ĠKE", "ĠKEY", "Ġc", "Ġco", "Ġcod", "Ġcode",
+            "ĊĊ",
+        ] {
+            vocab_tokens.push(extra.to_owned());
+        }
+        let vocab: serde_json::Map<String, serde_json::Value> = vocab_tokens
+            .iter()
+            .enumerate()
+            .map(|(id, tok)| (tok.clone(), serde_json::json!(id)))
+            .collect();
+        let merges: Vec<serde_json::Value> = [
+            ("Ġ", "o"),
+            ("Ġo", "a"),
+            ("Ġoa", "k"),
+            ("t", "h"),
+            ("th", "e"),
+            ("Ġ", "th"),
+            ("Ġth", "e"),
+            ("i", "n"),
+            ("in", "g"),
+            ("e", "r"),
+            ("r", "e"),
+            ("o", "n"),
+            ("a", "n"),
+            ("'", "s"),
+            ("'", "t"),
+            ("'", "re"),
+            ("i", "s"),
+            ("Ġ", "is"),
+            ("Ġ", "K"),
+            ("ĠK", "E"),
+            ("ĠKE", "Y"),
+            ("Ġ", "c"),
+            ("Ġc", "o"),
+            ("Ġco", "d"),
+            ("Ġcod", "e"),
+            ("Ċ", "Ċ"),
+        ]
+        .into_iter()
+        .map(|(a, b)| serde_json::json!([a, b]))
+        .collect();
+        let qwen4_tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 248044, "content": "<|endoftext|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": {"type": "NFC"},
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {
+                        "type": "Split",
+                        "pattern": {"Regex": QWEN4_PARALLEL_SAFE_REGEXES[0]},
+                        "behavior": "Isolated",
+                        "invert": false
+                    },
+                    {
+                        "type": "ByteLevel",
+                        "add_prefix_space": false,
+                        "trim_offsets": false,
+                        "use_regex": false
+                    }
+                ]
+            },
+            "post_processor": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": false,
+                "use_regex": false
+            },
+            "decoder": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": false,
+                "use_regex": false
+            },
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": null,
+                "continuing_subword_prefix": "",
+                "end_of_word_suffix": "",
+                "fuse_unk": false,
+                "byte_fallback": false,
+                "ignore_merges": false,
+                "vocab": vocab,
+                "merges": merges
+            }
+        });
+        assert!(supports_parallel_plain_split_json(&qwen4_tok_json));
+
+        let mut bad_prefix = qwen4_tok_json.clone();
+        bad_prefix["pre_tokenizer"]["pretokenizers"][1]["add_prefix_space"] =
+            serde_json::json!(true);
+        assert!(!supports_parallel_plain_split_json(&bad_prefix));
+
+        let mut bad_norm = qwen4_tok_json.clone();
+        bad_norm["normalizer"] = serde_json::json!({"type": "NFKC"});
+        assert!(!supports_parallel_plain_split_json(&bad_norm));
+
+        let mut bad_regex = qwen4_tok_json.clone();
+        bad_regex["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] =
+            serde_json::json!(r"\s+");
+        assert!(!supports_parallel_plain_split_json(&bad_regex));
+
+        let base =
+            std::env::temp_dir().join(format!("xe_tok_parallel_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir");
+        std::fs::write(
+            base.join("config.json"),
+            r#"{"model_type": "qwen4_exp", "eos_token_id": 248044}"#,
+        )
+        .expect("write config");
+        std::fs::write(
+            base.join("tokenizer.json"),
+            serde_json::to_vec(&qwen4_tok_json).expect("serialize tok"),
+        )
+        .expect("write tok");
+
+        let tok = Tokenizer::from_model_dir(&base).expect("load tok");
+        assert!(tok.supports_parallel_plain_split);
+        let plain_ref = tok.plain_inner.as_ref().expect("plain_inner");
+
+        // Build diverse >4 KiB corpora: repeated words, contractions, punctuation, newlines,
+        // double newlines, CRLF, multi-space indentation, JSON, and non-ASCII NFC/NFD accents.
+        let cases = [
+            format!(
+                "Reference archive. The secret verification code is KEY-A1B2C3D4. {}",
+                " oak".repeat(2500)
+            ),
+            format!(
+                "Line 1: don't, it's, we're, can't!   \n\nNext line (foo): [1, 2, 3]; cafe\u{0301}!\r\n{}",
+                "Spec clause 42: preserve determinism, KV alignment, and top-10 routing.\n\n"
+                    .repeat(180)
+            ),
+            format!(
+                "{{\"key\": \"val\", \"items\": [1, 2, 3]}}   \n{}",
+                "   indented   code   line\nfoo. bar! baz? qux: (ok) [yes] {no} don't stop.\n"
+                    .repeat(160)
+            ),
+            // No safe split boundaries at all (single contiguous identifier) must stay exact.
+            "a".repeat(9000),
+        ];
+
+        for (idx, text) in cases.iter().enumerate() {
+            let expected = plain_ref
+                .encode(text.as_str(), false)
+                .expect("seq encode")
+                .get_ids()
+                .to_vec();
+            let got = tok.encode_plain(text).expect("parallel encode_plain");
+            assert_eq!(got, expected, "parity mismatch on case {idx}");
+            // Second call exercises PlainSegmentCache hit path.
+            let got_cached = tok.encode_plain(text).expect("cached encode_plain");
+            assert_eq!(got_cached, expected, "cache parity mismatch on case {idx}");
+            if idx < 3 {
+                let ranges = split_parallel_plain_ranges(
+                    text,
+                    PARALLEL_PLAIN_MAX_CHUNKS,
+                    PARALLEL_PLAIN_TARGET_CHUNK_BYTES,
+                );
+                assert!(
+                    ranges.len() >= 2,
+                    "case {idx} should split into multiple chunks, got {}",
+                    ranges.len()
+                );
+            }
         }
 
         let _ = std::fs::remove_dir_all(&base);
