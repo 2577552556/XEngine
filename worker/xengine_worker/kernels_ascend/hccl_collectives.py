@@ -49,6 +49,8 @@ class AscendHcclCollectives:
         max_top2_rows: int = 512,
         enable_mc_p2p: bool = False,
         p2p_bootstrap: Any | None = None,
+        max_mc_ag_chunk_bytes: int | None = None,
+        max_mc_rs_chunk_bytes: int | None = None,
     ) -> None:
         self.rank = int(rank)
         self.world_size = int(world_size)
@@ -57,6 +59,12 @@ class AscendHcclCollectives:
         self.hccl_op_expansion_mode = hccl_op_expansion_mode
         self._enable_mc_p2p = bool(enable_mc_p2p)
         self._p2p_bootstrap = p2p_bootstrap
+        self._max_mc_ag_chunk_bytes = (
+            int(max_mc_ag_chunk_bytes) if max_mc_ag_chunk_bytes is not None else None
+        )
+        self._max_mc_rs_chunk_bytes = (
+            int(max_mc_rs_chunk_bytes) if max_mc_rs_chunk_bytes is not None else None
+        )
         if self.world_size > 1:
             apply_hccl_op_expansion_mode_env(hccl_op_expansion_mode)
             os.environ.setdefault("HCCL_BUFFSIZE", "128")
@@ -379,6 +387,11 @@ class AscendHcclCollectives:
             and chunk_bytes > _P2P_SMALL_AG_CHUNK_BYTES
             and (chunk_bytes & 31) == 0
             and self.world_size * chunk_bytes <= _P2P_MC_SYM_SLOT_BYTES
+            and (
+                self.hccl_group is None
+                or self._max_mc_ag_chunk_bytes is None
+                or chunk_bytes <= self._max_mc_ag_chunk_bytes
+            )
             and local_tensor.is_contiguous()
             and output.is_contiguous()
         ):
@@ -548,6 +561,11 @@ class AscendHcclCollectives:
             and slice_elems > _P2P_SMALL_RS_SLICE_ELEMS
             and (slice_elems & 63) == 0
             and self.world_size * slice_elems * 2 <= _P2P_MC_SYM_SLOT_BYTES
+            and (
+                self.hccl_group is None
+                or self._max_mc_rs_chunk_bytes is None
+                or slice_elems * 2 <= self._max_mc_rs_chunk_bytes
+            )
             and input_tensor.is_contiguous()
             and output.is_contiguous()
         ):

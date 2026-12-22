@@ -2692,3 +2692,44 @@ def test_qwen4_sort32_prefill_router_and_cube_idx_score_contracts() -> None:
     assert "plan.cube_bt_flat" in ops_src
     assert "lc_tile_n >= 2" not in runner_src
     assert "num_tiles >= 2" not in ops_src
+
+
+def test_qwen4_atlas_a2_sp_hc_collective_contracts() -> None:
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES,
+        select_qwen4_p2p_ag_mode,
+    )
+
+    assert QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES == 1536 * 1024
+    # TP8, H=2560 BF16: T=2048 (1280 KiB/r) uses MC-P2P AG; T=2816 (1760 KiB/r) and T=4096
+    # (2560 KiB/r) use pre-warmed 0-ULP HCCL AG. ReduceScatter stays on FP32 MC-P2P.
+    assert (
+        select_qwen4_p2p_ag_mode(1280 * 1024, 8, p2p_mc_enabled=True, is_atlas_a2=True) == "p2p_mc"
+    )
+    assert select_qwen4_p2p_ag_mode(1760 * 1024, 8, p2p_mc_enabled=True, is_atlas_a2=True) == "hccl"
+    assert select_qwen4_p2p_ag_mode(2560 * 1024, 8, p2p_mc_enabled=True, is_atlas_a2=True) == "hccl"
+    # Atlas A3 (910C) preserves MC-P2P up to 32 MiB total; file-P2P-only mode never drops to HCCL.
+    assert (
+        select_qwen4_p2p_ag_mode(2560 * 1024, 8, p2p_mc_enabled=True, is_atlas_a2=False) == "p2p_mc"
+    )
+    assert (
+        select_qwen4_p2p_ag_mode(
+            2560 * 1024, 8, p2p_mc_enabled=True, is_atlas_a2=True, has_hccl_group=False
+        )
+        == "p2p_mc"
+    )
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    dsv_src = (worker_root / "kernels_ascend" / "csrc" / "dsv41_ascend_kernels.cpp").read_text(
+        encoding="utf-8"
+    )
+    comm_src = (worker_root / "kernels_ascend" / "hccl_collectives.py").read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    # Ratchet: ReduceScatter stays on FP32-accumulated MC-P2P (never capped to BF16 ring HCCL)
+    # and uses 2-slot ping-pong MTE2/V/MTE3 double-buffering in 136 KB UB.
+    assert "max_mc_ag_chunk_bytes" in comm_src
+    assert "QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES" in runner_src
+    assert "max_mc_rs_chunk_bytes=" not in runner_src
+    assert "pipe.InitBuffer(ub, 136 * 1024);" in dsv_src
+    assert "auto inAll1 = ub.Get<bfloat16_t>()[20480];" in dsv_src

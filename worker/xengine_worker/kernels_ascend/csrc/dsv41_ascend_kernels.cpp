@@ -4972,8 +4972,8 @@ extern "C" __global__ __aicore__ void dsv41_hccs_p2p_reducescatter_bf16_mc(
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
-    pipe.InitBuffer(ub, 104 * 1024);
-    auto flagUb = ub.Get<int64_t>()[12288];  // dedicated 4 KB at [96 KB .. 100 KB)
+    pipe.InitBuffer(ub, 136 * 1024);
+    auto flagUb = ub.Get<int64_t>()[16384];  // dedicated 4 KB at [128 KB .. 132 KB)
 
     __gm__ int64_t* my_ep_ptr =
         reinterpret_cast<__gm__ int64_t*>(epoch_gm) + static_cast<int64_t>(bid) * 16;
@@ -5050,11 +5050,15 @@ extern "C" __global__ __aicore__ void dsv41_hccs_p2p_reducescatter_bf16_mc(
     if (e_end > sub_beg + sub_elems) e_end = sub_beg + sub_elems;
 
     if (e_beg < e_end) {
-        int32_t tile = (world_size <= 8) ? 2560 : 1280;
-        auto inAllBf16 = ub.Get<bfloat16_t>()[0];
-        auto accF = ub.Get<float>()[10240];
-        auto tmpF = ub.Get<float>()[13312];
-        auto outBf16 = ub.Get<bfloat16_t>()[32768];
+        const int32_t tile = (world_size <= 8) ? 2560 : 1280;
+        const int32_t n_tiles = (e_end - e_beg + tile - 1) / tile;
+        auto inAll0 = ub.Get<bfloat16_t>()[0];       // [0 .. 40 KB)
+        auto inAll1 = ub.Get<bfloat16_t>()[20480];   // [40 KB .. 80 KB)
+        auto accF = ub.Get<float>()[20480];          // [80 KB .. 90 KB)
+        auto tmpF0 = ub.Get<float>()[23040];         // [90 KB .. 100 KB)
+        auto tmpF1 = ub.Get<float>()[25600];         // [100 KB .. 110 KB)
+        auto out0 = ub.Get<bfloat16_t>()[56320];     // [110 KB .. 115 KB)
+        auto out1 = ub.Get<bfloat16_t>()[58880];     // [115 KB .. 120 KB)
 
         AscendC::GlobalTensor<bfloat16_t> selfDataG, selfInG, outG;
         selfDataG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(self_base + data_base));
@@ -5063,38 +5067,83 @@ extern "C" __global__ __aicore__ void dsv41_hccs_p2p_reducescatter_bf16_mc(
             + static_cast<int64_t>(rank) * slice_elems);
         outG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(out_gm));
 
-        for (int32_t off = e_beg; off < e_end; off += tile) {
+        {
+            int32_t n0 = e_end - e_beg;
+            if (n0 > tile) n0 = tile;
+            for (int32_t q = 0; q < world_size; ++q) {
+                if (q == rank) {
+                    AscendC::DataCopy(inAll0[q * tile], selfInG[e_beg], n0);
+                } else {
+                    AscendC::DataCopy(
+                        inAll0[q * tile],
+                        selfDataG[static_cast<int64_t>(q) * slice_elems + e_beg],
+                        n0);
+                }
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        }
+
+        for (int32_t ti = 0; ti < n_tiles; ++ti) {
+            const bool is0 = ((ti & 1) == 0);
+            auto ev_c = is0 ? EVENT_ID0 : EVENT_ID1;
+            auto ev_n = is0 ? EVENT_ID1 : EVENT_ID0;
+            auto& in_c = is0 ? inAll0 : inAll1;
+            auto& in_n = is0 ? inAll1 : inAll0;
+            auto& out_c = is0 ? out0 : out1;
+
+            int32_t off = e_beg + ti * tile;
             int32_t n = e_end - off;
             if (n > tile) n = tile;
 
-            for (int32_t q = 0; q < world_size; ++q) {
-                if (q == rank) {
-                    AscendC::DataCopy(inAllBf16[q * tile], selfInG[off], n);
-                } else {
-                    AscendC::DataCopy(
-                        inAllBf16[q * tile],
-                        selfDataG[static_cast<int64_t>(q) * slice_elems + off],
-                        n);
+            if (ti + 1 < n_tiles) {
+                int32_t off_n = e_beg + (ti + 1) * tile;
+                int32_t nn = e_end - off_n;
+                if (nn > tile) nn = tile;
+                if (ti >= 1) {
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ev_n);
+                }
+                for (int32_t q = 0; q < world_size; ++q) {
+                    if (q == rank) {
+                        AscendC::DataCopy(in_n[q * tile], selfInG[off_n], nn);
+                    } else {
+                        AscendC::DataCopy(
+                            in_n[q * tile],
+                            selfDataG[static_cast<int64_t>(q) * slice_elems + off_n],
+                            nn);
+                    }
+                }
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ev_n);
+            }
+
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ev_c);
+            AscendC::Cast(accF, in_c[0], AscendC::RoundMode::CAST_NONE, n);
+            if (world_size > 1) {
+                AscendC::Cast(tmpF0, in_c[tile], AscendC::RoundMode::CAST_NONE, n);
+                for (int32_t q = 1; q < world_size; ++q) {
+                    AscendC::PipeBarrier<PIPE_V>();
+                    auto& t_cur = ((q & 1) == 1) ? tmpF0 : tmpF1;
+                    auto& t_nxt = ((q & 1) == 1) ? tmpF1 : tmpF0;
+                    AscendC::Add(accF, accF, t_cur, n);
+                    if (q + 1 < world_size) {
+                        AscendC::Cast(
+                            t_nxt, in_c[(q + 1) * tile], AscendC::RoundMode::CAST_NONE, n);
+                    }
                 }
             }
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
-
-            AscendC::Cast(accF, inAllBf16[0], AscendC::RoundMode::CAST_NONE, n);
-            for (int32_t q = 1; q < world_size; ++q) {
-                AscendC::Cast(tmpF, inAllBf16[q * tile], AscendC::RoundMode::CAST_NONE, n);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Add(accF, accF, tmpF, n);
-                AscendC::PipeBarrier<PIPE_V>();
+            if (ti + 2 < n_tiles) {
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ev_c);
             }
-            AscendC::Cast(outBf16, accF, AscendC::RoundMode::CAST_RINT, n);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
-            AscendC::DataCopy(outG[off], outBf16, n);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID2);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+            AscendC::PipeBarrier<PIPE_V>();
+            if (ti >= 2) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev_c);
+            }
+            AscendC::Cast(out_c, accF, AscendC::RoundMode::CAST_RINT, n);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ev_c);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ev_c);
+            AscendC::DataCopy(outG[off], out_c, n);
+            if (ti + 2 < n_tiles) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev_c);
+            }
         }
     }
 

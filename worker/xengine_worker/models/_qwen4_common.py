@@ -437,6 +437,33 @@ def select_qwen4_p2p_ar_mode(
     return "p2p" if total_bytes <= cap else "hccl"
 
 
+QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES: int = 1536 * 1024  # 1.5 MiB/rank (12 MiB @ TP8)
+
+
+def select_qwen4_p2p_ag_mode(
+    chunk_bytes: int,
+    world_size: int,
+    *,
+    p2p_mc_enabled: bool,
+    is_atlas_a2: bool = False,
+    has_hccl_group: bool = True,
+) -> str:
+    """Select SP-HC AllGather transport: `"p2p_mc"` or `"hccl"` (0-ULP bit-exact copy).
+
+    Measured on 8x Ascend 910B4-1 (Atlas A2): 32-core MC-P2P beats HCCL up through
+    1.5 MiB/rank (T<=2048 at TP8/H=2560), while pre-warmed HCCL AllGather (0-ULP exact)
+    beats MC-P2P for T>=2816 (-3.35 ms @ T=2816, -2.52 ms @ T=4096). ReduceScatter stays
+    on FP32-accumulated MC-P2P to avoid CANN HCCL BF16 ring-hop rounding (0.125 max_diff).
+    """
+    if chunk_bytes <= 0 or world_size <= 1 or not p2p_mc_enabled:
+        return "hccl"
+    if not has_hccl_group:
+        return "p2p_mc"
+    if is_atlas_a2:
+        return "p2p_mc" if int(chunk_bytes) <= QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES else "hccl"
+    return "p2p_mc" if int(world_size) * int(chunk_bytes) <= 32 * 1024 * 1024 else "hccl"
+
+
 def has_nvfp4_experts(weight_map: Mapping[str, str], mlp_prefix: str) -> bool:
     """ModelOpt mixed-precision exports may omit config_groups entirely."""
     return f"{mlp_prefix}experts.0.gate_proj.weight_scale_2" in weight_map

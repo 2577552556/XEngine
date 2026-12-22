@@ -68,6 +68,7 @@ from xengine_worker.models._qwen4_common import (
     DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE,
     QWEN4_APC_GDN_GRAPH_SEG_COUNTS,
     QWEN4_APC_GDN_NODE_TOKENS,
+    QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES,
     QWEN4_DECODE_GRAPH_BUCKETS,
     QWEN4_FUSED_VERIFY_MAX_MTP_K,
     QWEN4_LONGCTX_PREFILL_GRAPH_BUCKETS,
@@ -652,6 +653,9 @@ class Qwen4AscendStepRunner:
             max_top2_rows=self.sample_capacity,
             enable_mc_p2p=True,
             p2p_bootstrap=p2p_boot,
+            max_mc_ag_chunk_bytes=(
+                QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES if self._is_atlas_a2 else None
+            ),
         )
 
         t0 = time.perf_counter()
@@ -852,6 +856,27 @@ class Qwen4AscendStepRunner:
             if self.mtp_drafter is not None:
                 self._capture_verify_graphs()
                 self.mtp_drafter.capture_graphs()
+
+        if (
+            self._is_atlas_a2
+            and self.world_size > 1
+            and self.hccl_group is not None
+            and self.sp_ag_buf.shape[0] >= 4096
+            and self.sp_rs_buf.shape[0] >= (4096 // self.world_size)
+        ):
+            # Pre-warm CANN HCCL AIV AllGather at 2.8K and 4K SP-HC chunk shapes so cold
+            # long-context prefills avoid one-time ~15-20ms HCCL communicator/tiling setup.
+            # ReduceScatter stays on FP32-accumulated MC-P2P (0-ULP exact, no BF16 ring-hop drift).
+            self.sp_ag_buf[:4096].zero_()
+            self.sp_rs_buf[: 4096 // self.world_size].zero_()
+            for warm_rows in (2816, 4096):
+                if warm_rows % self.world_size != 0:
+                    continue
+                warm_loc = warm_rows // self.world_size
+                self.comm.all_gather_bf16(
+                    self.sp_rs_buf[:warm_loc], output=self.sp_ag_buf[:warm_rows]
+                )
+            torch.npu.synchronize()
 
         if dist.is_initialized():
             dist.barrier()
