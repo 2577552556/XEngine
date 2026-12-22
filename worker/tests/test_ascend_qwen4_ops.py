@@ -2163,3 +2163,98 @@ def test_qwen4_ascend_prefill_hc_and_apc_gdn_graph_contract() -> None:
     assert "self._apc_gdn_graph_cache" in runner_src
     assert "self._apc_gdn_graph_cache.clear()" in runner_src
     assert "self._apc_gdn_graph_cache.capture(graph_pool=self.graph_pool)" in runner_src
+
+
+def test_qwen4_ascend_short_kv_gqa_and_fused_spec_results_contract() -> None:
+    """Ratchet: B=1 short-KV zero-FIA split-K guard, MTP W8A8 lm_head, and fused finish parity."""
+    from pathlib import Path
+    import numpy as np
+
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_SHORT_KV_GQA_MAX_LEN,
+        build_qwen4_fused_spec_results,
+        select_qwen4_verify_short_kv_gqa_splits,
+    )
+    from xengine_worker.shm_bridge import SeqResult
+    from xengine_worker.spec_decode import seq_results, verify_batch
+
+    assert QWEN4_SHORT_KV_GQA_MAX_LEN == 512
+    assert select_qwen4_verify_short_kv_gqa_splits(4, 128, 40) == 8
+    assert select_qwen4_verify_short_kv_gqa_splits(5, 512, 40) == 8
+    assert select_qwen4_verify_short_kv_gqa_splits(4, 513, 40) == 0
+    assert select_qwen4_verify_short_kv_gqa_splits(8, 128, 40) == 0
+    assert select_qwen4_verify_short_kv_gqa_splits(4, 128, 16) == 0
+
+    # Parity check against verify_batch + seq_results for multi-seq ragged verify
+    tok_np = np.array([10, 11, 12, 13, 20, 21, 22, 23], dtype=np.int32)
+    preds_np = np.array([11, 12, 99, 100, 21, 22, 23, 24], dtype=np.int32)
+    lps_np = np.array([101, 102, 103, 104, 201, 202, 203, 204], dtype=np.int32)
+    q_start_np = np.array([0, 4, 8], dtype=np.int32)
+    slot_np = np.array([3, 3, 3, 3, 7, 7, 7, 7], dtype=np.int32)
+    seq_slots_np = np.array([3, 7], dtype=np.int32)
+    sample_rows_np = np.arange(8, dtype=np.int32)
+    drafts_2d = np.array([[50, 60], [51, 61], [52, 62]], dtype=np.int32)
+
+    verified = verify_batch(
+        predictions=preds_np,
+        logprob_bits=lps_np,
+        token_ids=tok_np,
+        sample_rows=sample_rows_np,
+        query_start_loc=q_start_np,
+        req_slot_ids=slot_np,
+    )
+    expected = seq_results(
+        verified,
+        {3: [50, 51, 52], 7: [60, 61, 62]},
+    )
+    records, ver_seqs, ver_acc = build_qwen4_fused_spec_results(
+        preds_list=preds_np.tolist(),
+        lps_list=lps_np.tolist(),
+        toks_list=tok_np.tolist(),
+        q_start_list=q_start_np.tolist(),
+        seq_slots_list=seq_slots_np.tolist(),
+        drafts_flat=drafts_2d.reshape(-1).tolist(),
+        num_seqs=2,
+        k_draft=3,
+        is_prefill_last_only=False,
+    )
+    got = [
+        SeqResult(
+            req_slot=rs,
+            accepted_token=acc[0],
+            accepted_logprob_bits=lps[0],
+            accepted_tokens=acc,
+            accepted_logprobs_bits=lps,
+            next_draft_tokens=dr,
+        )
+        for rs, acc, lps, dr in records
+    ]
+    assert got == expected
+    assert ver_seqs == 2
+    assert ver_acc == 3 + 4
+
+    # Parity check for fused prefill (1 sampled row per seq)
+    pf_preds = np.array([301, 401], dtype=np.int32)
+    pf_lps = np.array([11, 22], dtype=np.int32)
+    pf_records, pf_ver_seqs, pf_ver_acc = build_qwen4_fused_spec_results(
+        preds_list=pf_preds.tolist(),
+        lps_list=pf_lps.tolist(),
+        toks_list=tok_np.tolist(),
+        q_start_list=q_start_np.tolist(),
+        seq_slots_list=seq_slots_np.tolist(),
+        drafts_flat=drafts_2d.reshape(-1).tolist(),
+        num_seqs=2,
+        k_draft=3,
+        is_prefill_last_only=True,
+    )
+    assert pf_ver_seqs == 0
+    assert pf_ver_acc == 0
+    assert pf_records == [(3, [301], [11], [50, 51, 52]), (7, [401], [22], [60, 61, 62])]
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
+    assert "self.verify_graphs_short_kv" in runner_src
+    assert "self._fia_has_prev = False" in runner_src
+    assert "def _init_w8a8_lm_head" in mtp_src
+    assert "def _project_mtp_logits" in mtp_src

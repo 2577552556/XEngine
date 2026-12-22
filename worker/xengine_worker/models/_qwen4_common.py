@@ -517,6 +517,73 @@ def compute_qwen4_d2h_pack_len(
 QWEN4_HC_PREFILL_MIN_ROWS: int = 64
 QWEN4_APC_GDN_NODE_TOKENS: int = 128
 QWEN4_APC_GDN_GRAPH_SEG_COUNTS: tuple[int, ...] = (8, 4, 1)
+QWEN4_SHORT_KV_GQA_MAX_LEN: int = 512
+
+
+def select_qwen4_verify_short_kv_gqa_splits(
+    rows: int,
+    max_kv_len: int,
+    aiv_cores: int = 40,
+) -> int:
+    """Return split-K factor for zero-FIA `qsa_paged_gqa_gated` verify graphs, or 0 for FIA.
+
+    On `B=1` short-context verify steps (`rows <= 5`, `max_kv_len <= 512`), 8-way Split-K
+    `qsa_paged_gqa_gated` runs in a single wave across 32/40 AIV cores (`0.23-0.35ms` for 12L)
+    and eliminates all 12 FIA `ExternalEvent` waits and `fia_update_stream` host launches.
+    """
+    if rows <= 0 or rows > 5 or max_kv_len <= 0 or max_kv_len > QWEN4_SHORT_KV_GQA_MAX_LEN:
+        return 0
+    if aiv_cores < 32:
+        return 0
+    return 8
+
+
+def build_qwen4_fused_spec_results(
+    *,
+    preds_list: Sequence[int],
+    lps_list: Sequence[int],
+    toks_list: Sequence[int],
+    q_start_list: Sequence[int],
+    seq_slots_list: Sequence[int],
+    drafts_flat: Sequence[int],
+    num_seqs: int,
+    k_draft: int,
+    is_prefill_last_only: bool,
+) -> tuple[list[tuple[int, list[int], list[int], list[int]]], int, int]:
+    """Fast-path greedy verification + draft pairing for fused verify/prefill MTP steps.
+
+    Returns `(records, verify_seq_steps, verify_accepted_tokens)` where each record is
+    `(req_slot, accepted_tokens, accepted_logprobs_bits, next_draft_tokens)`.
+    """
+    records: list[tuple[int, list[int], list[int], list[int]]] = []
+    verify_seq_steps = 0
+    verify_accepted = 0
+    if is_prefill_last_only:
+        for s in range(num_seqs):
+            tok0 = int(preds_list[s])
+            lp0 = int(lps_list[s]) & 0xFFFF_FFFF
+            drafts = [int(drafts_flat[step_i * num_seqs + s]) for step_i in range(k_draft)]
+            records.append((int(seq_slots_list[s]), [tok0], [lp0], drafts))
+        return records, 0, 0
+
+    for s in range(num_seqs):
+        beg = int(q_start_list[s])
+        end = int(q_start_list[s + 1])
+        if end <= beg:
+            continue
+        acc = [int(preds_list[beg])]
+        lps = [int(lps_list[beg]) & 0xFFFF_FFFF]
+        for row in range(beg + 1, end):
+            if int(preds_list[row - 1]) != int(toks_list[row]):
+                break
+            acc.append(int(preds_list[row]))
+            lps.append(int(lps_list[row]) & 0xFFFF_FFFF)
+        drafts = [int(drafts_flat[step_i * num_seqs + s]) for step_i in range(k_draft)]
+        records.append((int(seq_slots_list[s]), acc, lps, drafts))
+        if end - beg > 1:
+            verify_seq_steps += 1
+            verify_accepted += len(acc)
+    return records, verify_seq_steps, verify_accepted
 
 
 def select_qwen4_hc_prefill_fastpath(rows: int) -> bool:

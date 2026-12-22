@@ -74,7 +74,9 @@ from xengine_worker.models._qwen4_common import (
     QWEN4_PACKED_H2D_MAX_ROWS,
     QWEN4_PACKED_H2D_MAX_SEQS,
     QWEN4_PREFILL_GRAPH_BUCKETS,
+    QWEN4_SHORT_KV_GQA_MAX_LEN,
     QWEN4_VERIFY_GRAPH_BUCKETS,
+    build_qwen4_fused_spec_results,
     choose_qwen4_gdn_v_splits,
     classify_qwen4_fused_prefill_mtp_regime,
     classify_qwen4_fused_verify_mtp_regime,
@@ -91,6 +93,7 @@ from xengine_worker.models._qwen4_common import (
     select_qwen4_p2p_ar_mode,
     select_qwen4_prefill_bucket,
     select_qwen4_verify_graph_plan,
+    select_qwen4_verify_short_kv_gqa_splits,
 )
 from xengine_worker.models.qwen4_mtp_ascend import Qwen4MtpAscendDrafter
 from xengine_worker.multimodal import (
@@ -382,6 +385,7 @@ class _Qwen4AscendLaunchedStep:
     restored_seq_indices: frozenset[int] = frozenset()
     fused_verify_mtp_num_seqs: int = 0
     fused_verify_mtp_k: int = 0
+    fused_verify_is_prefill: bool = False
     fused_seq_slots_np: np.ndarray | None = None
     launch_ns: int = 0
     packed_d2h_len: int = 0
@@ -682,6 +686,7 @@ class Qwen4AscendStepRunner:
         ):
             self.mtp_drafter = Qwen4MtpAscendDrafter(self)
 
+        self._lm_head_w_raw = None
         self._reader.close()
         gc.collect()
         torch.npu.empty_cache()
@@ -771,6 +776,8 @@ class Qwen4AscendStepRunner:
         self.decode_graphs: dict[int, torch.npu.NPUGraph] = {}
         self.verify_graphs: dict[int, torch.npu.NPUGraph] = {}
         self.verify_graphs_high_batch: dict[int, torch.npu.NPUGraph] = {}
+        self.verify_graphs_short_kv: dict[int, torch.npu.NPUGraph] = {}
+        self.verify_graphs_short_kv_high_batch: dict[int, torch.npu.NPUGraph] = {}
         self.longctx_tiers: tuple[int, ...] = (
             tuple(
                 sorted(
@@ -1320,6 +1327,7 @@ class Qwen4AscendStepRunner:
         v_lo = self.rank * self.vocab_per_rank
         v_hi = v_lo + self.vocab_per_rank
         lm_slice = rd.get_slice(lm_key)[v_lo:v_hi].to(torch.bfloat16).to(dev).contiguous()
+        self._lm_head_w_raw: torch.Tensor | None = lm_slice
         self.lm_head_w_t = cast_weight_nz(lm_slice.transpose(0, 1).contiguous(), enable=nz)
         self.final_hc = self._load_hc_weights(f"{pfx}hyper_connection_mixer.", has_inject=False)
 
@@ -2104,6 +2112,7 @@ class Qwen4AscendStepRunner:
         fia_verify_kv_len: int = 0,
         fia_sparse_ws: torch.Tensor | None = None,
         fia_sparse_tasks: list[Any] | None = None,
+        qsa_num_splits_override: int = 0,
         apc_save_ids_np: np.ndarray | None = None,
         q_start_np: np.ndarray | None = None,
         slot_np: np.ndarray | None = None,
@@ -2729,7 +2738,11 @@ class Qwen4AscendStepRunner:
                                 attn_heads[:, kh * g_q : (kh + 1) * g_q].copy_(out_kh)
                         ops.qsa_sigmoid_gate_mul(attn_heads, g_b, attn_heads)
                     else:
-                        num_splits = choose_qsa_splitk(rows, max_kv_len, ops._aiv_cores)
+                        num_splits = (
+                            qsa_num_splits_override
+                            if qsa_num_splits_override > 0
+                            else choose_qsa_splitk(rows, max_kv_len, ops._aiv_cores)
+                        )
                         ops.qsa_paged_gqa_gated(
                             q_b,
                             g_b,
@@ -3355,6 +3368,56 @@ class Qwen4AscendStepRunner:
                 graphs_out[b] = g
                 if tasks_b:
                     tasks_out[b] = tasks_b
+
+                short_kv_splits = select_qwen4_verify_short_kv_gqa_splits(
+                    rows, QWEN4_SHORT_KV_GQA_MAX_LEN, self.ops._aiv_cores
+                )
+                if b == 1 and short_kv_splits > 0 and ws_v is not None:
+                    short_kv_out = (
+                        self.verify_graphs_short_kv_high_batch
+                        if graphs_out is self.verify_graphs_high_batch
+                        else self.verify_graphs_short_kv
+                    )
+
+                    def _run_short_kv(
+                        _b: int = b,
+                        _rows: int = rows,
+                        _splits: int = short_kv_splits,
+                    ) -> None:
+                        h_out = self._forward_backbone(
+                            tokens_npu=self.token_ids_npu[:_rows],
+                            positions_npu=self.positions_npu[:_rows],
+                            req_slots_npu=self.req_slots_npu[:_b],
+                            slot_mapping_npu=self.slot_mapping_npu[:_rows],
+                            block_table_npu=self.block_table_npu[:_b],
+                            qsl_npu=self.qsl_npu[: _b + 1],
+                            tok_to_seq_npu=self.tok_to_seq_npu[:_rows],
+                            rows=_rows,
+                            num_seqs=_b,
+                            is_decode=False,
+                            is_verify=True,
+                            is_longctx=False,
+                            max_kv_len=QWEN4_SHORT_KV_GQA_MAX_LEN,
+                            capture_multi_hidden=True,
+                            qsa_num_splits_override=_splits,
+                        )
+                        dense_bf16_gemm(h_out, self.lm_head_w_t, out=self.local_logits_buf[:_rows])
+                        self.comm.top2_argmax(
+                            self.local_logits_buf[:_rows],
+                            vocab_per_rank=self.vocab_per_rank,
+                            out_tokens=self.out_tokens_npu[:_rows],
+                            out_logprobs=self.out_logprobs_npu[:_rows],
+                        )
+
+                    for _ in range(2):
+                        _run_short_kv()
+                    torch.npu.synchronize()
+                    g_skv = torch.npu.NPUGraph()
+                    with torch.npu.graph(g_skv, pool=self.graph_pool):
+                        _run_short_kv()
+                    g_skv.replay()
+                    torch.npu.synchronize()
+                    short_kv_out[b] = g_skv
 
             # Capture tiered long-context verify NPUGraphs (Block-4 sparse indexer + Gather + Cube FIA)
             lc_vbuckets = [
@@ -4045,6 +4108,7 @@ class Qwen4AscendStepRunner:
         use_decode_graph = decode_graph is not None
         fused_verify_mtp_num_seqs = 0
         fused_verify_mtp_k = 0
+        fused_verify_is_prefill = False
         fused_seq_slots_np: np.ndarray | None = None
         packed_d2h_len = 0
 
@@ -4763,9 +4827,23 @@ class Qwen4AscendStepRunner:
 
             if use_verify_graph:
                 assert verify_graph is not None
+                short_kv_map = (
+                    self.verify_graphs_short_kv_high_batch
+                    if use_hb_verify
+                    else self.verify_graphs_short_kv
+                )
+                use_short_kv_gqa = (
+                    not is_longctx
+                    and v_bucket == 1
+                    and 1 in short_kv_map
+                    and select_qwen4_verify_short_kv_gqa_splits(
+                        copy_rows, max_kv_len, self.ops._aiv_cores
+                    )
+                    > 0
+                )
                 vfia_tasks = (
                     None
-                    if is_longctx
+                    if (is_longctx or use_short_kv_gqa)
                     else (
                         self.verify_fia_tasks_high_batch.get(v_bucket)
                         if use_hb_verify
@@ -4781,7 +4859,10 @@ class Qwen4AscendStepRunner:
                     if is_longctx
                     else None
                 )
-                verify_graph.replay()
+                if use_short_kv_gqa:
+                    short_kv_map[1].replay()
+                else:
+                    verify_graph.replay()
                 if vfia_tasks and self.verify_fia_ws is not None:
                     cu_fia = [int(q_start_np[i + 1]) for i in range(num_seqs)] + [
                         total_tokens + (j + 1) for j in range(v_bucket - num_seqs)
@@ -5158,6 +5239,7 @@ class Qwen4AscendStepRunner:
                         fused_seq_slots_np = seq_slots_np.copy()
                     fused_verify_mtp_num_seqs = num_seqs
                     fused_verify_mtp_k = mtp_pf_k
+                    fused_verify_is_prefill = True
                 else:
                     self.slots_i64_cpu[:num_out].numpy()[:] = sample_slots_arr.astype(np.int64)
                     self.slots_i64_npu[:num_out].copy_(
@@ -5296,6 +5378,7 @@ class Qwen4AscendStepRunner:
             restored_seq_indices=restored_seq_indices,
             fused_verify_mtp_num_seqs=fused_verify_mtp_num_seqs,
             fused_verify_mtp_k=fused_verify_mtp_k,
+            fused_verify_is_prefill=fused_verify_is_prefill,
             fused_seq_slots_np=fused_seq_slots_np,
             launch_ns=launch_ns,
             packed_d2h_len=packed_d2h_len,
@@ -5342,6 +5425,7 @@ class Qwen4AscendStepRunner:
         p = step.parity
         self.end_events[p].synchronize()
         self._queue_drained = True
+        self._fia_has_prev = False
 
         if step.is_speculative:
             if step.fused_verify_mtp_num_seqs > 0:
@@ -5355,9 +5439,7 @@ class Qwen4AscendStepRunner:
                     assert (
                         self.mtp_drafter is not None
                         and step.tok_np is not None
-                        and step.sample_rows_np is not None
                         and step.q_start_np is not None
-                        and step.slot_np is not None
                         and step.fused_seq_slots_np is not None
                     )
                     k = (
@@ -5367,40 +5449,51 @@ class Qwen4AscendStepRunner:
                     )
                     n_seqs = step.fused_verify_mtp_num_seqs
                     if step.packed_d2h_len > 0:
-                        pack_np = self._d2h_pack_np[p]
-                        preds_np = pack_np[: step.num_out]
-                        lps_np = pack_np[step.num_out : 2 * step.num_out]
-                        out_np = pack_np[
+                        pack_mv = memoryview(self._d2h_pack_np[p])
+                        preds_seq = pack_mv[: step.num_out]
+                        lps_seq = pack_mv[step.num_out : 2 * step.num_out]
+                        drafts_flat = pack_mv[
                             2 * step.num_out : 2 * step.num_out + k * n_seqs
-                        ].reshape(k, n_seqs)
-                    else:
-                        preds_np = self._out_tokens_np[p][: step.num_out, 0]
-                        lps_np = self._out_logprobs_np[p][: step.num_out, 0]
-                        out_np = self.mtp_drafter.draft_out_tokens_cpu[:k, :n_seqs].numpy()
-                    verified = verify_batch(
-                        predictions=preds_np,
-                        logprob_bits=lps_np,
-                        token_ids=step.tok_np,
-                        sample_rows=step.sample_rows_np,
-                        query_start_loc=step.q_start_np,
-                        req_slot_ids=step.slot_np,
-                    )
-                    drafts_fused: dict[int, list[int]] = {
-                        int(step.fused_seq_slots_np[idx_s]): [
-                            int(out_np[step_i, idx_s]) for step_i in range(k)
                         ]
-                        for idx_s in range(n_seqs)
-                    }
-                    outputs_fused = seq_results(verified, drafts_fused)
-                    if verified:
-                        verify_seqs = [s for s in verified if len(s.rows) > 1]
-                        if verify_seqs:
-                            self._mtp_verify_steps += 1
-                            self._mtp_verify_seq_steps += len(verify_seqs)
-                            self._mtp_accepted_tokens += sum(
-                                len(s.accepted_tokens) for s in verify_seqs
-                            )
-                            self._mtp_total_us += npu_exec_us
+                    else:
+                        preds_seq = memoryview(
+                            np.ascontiguousarray(self._out_tokens_np[p][: step.num_out, 0])
+                        )
+                        lps_seq = memoryview(
+                            np.ascontiguousarray(self._out_logprobs_np[p][: step.num_out, 0])
+                        )
+                        drafts_flat = memoryview(
+                            np.ascontiguousarray(
+                                self.mtp_drafter.draft_out_tokens_cpu[:k, :n_seqs].numpy()
+                            ).reshape(-1)
+                        )
+                    records, ver_seq_steps, ver_acc = build_qwen4_fused_spec_results(
+                        preds_list=preds_seq,
+                        lps_list=lps_seq,
+                        toks_list=memoryview(step.tok_np),
+                        q_start_list=memoryview(step.q_start_np),
+                        seq_slots_list=memoryview(step.fused_seq_slots_np),
+                        drafts_flat=drafts_flat,
+                        num_seqs=n_seqs,
+                        k_draft=k,
+                        is_prefill_last_only=step.fused_verify_is_prefill,
+                    )
+                    outputs_fused = [
+                        SeqResult(
+                            req_slot=req_slot,
+                            accepted_token=acc[0],
+                            accepted_logprob_bits=lps[0],
+                            accepted_tokens=acc,
+                            accepted_logprobs_bits=lps,
+                            next_draft_tokens=drafts,
+                        )
+                        for req_slot, acc, lps, drafts in records
+                    ]
+                    if ver_seq_steps > 0:
+                        self._mtp_verify_steps += 1
+                        self._mtp_verify_seq_steps += ver_seq_steps
+                        self._mtp_accepted_tokens += ver_acc
+                        self._mtp_total_us += npu_exec_us
                 return outputs_fused, npu_exec_us
 
             assert (
@@ -5492,6 +5585,8 @@ class Qwen4AscendStepRunner:
         self.decode_graphs.clear()
         self.verify_graphs.clear()
         self.verify_graphs_high_batch.clear()
+        self.verify_graphs_short_kv.clear()
+        self.verify_graphs_short_kv_high_batch.clear()
         self.prefill_graphs.clear()
         self.longctx_decode_graphs.clear()
         self.longctx_verify_graphs.clear()

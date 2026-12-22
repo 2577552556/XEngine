@@ -101,6 +101,13 @@ DECODE_GRAPH_BUCKETS: tuple[int, ...] = (
 MAX_DECODE_GRAPH_SEQS: int = 512
 
 
+_WORKER_STATE_TAIL_STRUCT = struct.Struct("<IIIiII")
+_WORKER_STATE_MID_STRUCT = struct.Struct("<QII")
+_STEP_RESULT_HEADER_STRUCT = struct.Struct("<QIII11I")
+_SEQ_STEP_OUTPUT_STRUCT = struct.Struct("<II8i8i8I")
+_STEP_RESULT_HEADER_ZEROS = (0,) * 11
+
+
 def _align_up(offset: int, align: int) -> int:
     return (offset + align - 1) & ~(align - 1)
 
@@ -507,6 +514,10 @@ class ShmBridge:
             )
         finally:
             os.close(fd)
+        _base_probe = ctypes.c_char.from_buffer(self._mapping, 0)
+        self._base_addr: int = ctypes.addressof(_base_probe)
+        del _base_probe
+        self._pid: int = os.getpid()
         self.layout = StepPlanLayout.compute(self.superblock.geometry)
         if self.layout.total_slot_bytes != self.superblock.plan_slot_stride:
             raise RuntimeError(
@@ -581,7 +592,7 @@ class ShmBridge:
         )
 
     def _address(self, offset: int) -> int:
-        return ctypes.addressof(ctypes.c_char.from_buffer(self._mapping, offset))
+        return self._base_addr + offset
 
     def load_u64(self, offset: int) -> int:
         return int(self._atomic_load_8(self._address(offset), ATOMIC_ACQUIRE))
@@ -638,18 +649,26 @@ class ShmBridge:
         swa_pages: int = 0,
     ) -> None:
         base = WORKER_STATES_OFFSET + rank * WORKER_STATE_BYTES
-        self.store_u64(base, ready_step_id)
-        self.store_u64(base + WORKER_HEARTBEAT_OFFSET, time.monotonic_ns())
-        self.store_u32(base + WORKER_PID_OFFSET, os.getpid())
-        self.store_u32(base + WORKER_SM_ARCH_OFFSET, device_sm_arch)
-        self.store_u32(base + WORKER_ERROR_OFFSET, error_code)
-        self.store_u32(base + WORKER_FREE_VRAM_OFFSET, free_vram_mb)
-        self.store_u32(base + WORKER_TOTAL_VRAM_OFFSET, total_vram_mb)
-        self.store_i32(base + WORKER_NUMA_OFFSET, numa_node)
-        self.store_u32(base + WORKER_TRITON_RECOMP_OFFSET, triton_recompilations)
-        self.store_u32(base + WORKER_WATCHED_KERNELS_OFFSET, watched_kernels)
+        _WORKER_STATE_MID_STRUCT.pack_into(
+            self._mapping,
+            base + WORKER_HEARTBEAT_OFFSET,
+            time.monotonic_ns(),
+            self._pid,
+            device_sm_arch,
+        )
+        _WORKER_STATE_TAIL_STRUCT.pack_into(
+            self._mapping,
+            base + WORKER_ERROR_OFFSET,
+            error_code,
+            free_vram_mb,
+            total_vram_mb,
+            numa_node,
+            triton_recompilations,
+            watched_kernels,
+        )
         self.store_u32(base + WORKER_KV_PAGES_OFFSET, kv_pages)
         self.store_u32(base + WORKER_SWA_PAGES_OFFSET, swa_pages)
+        self.store_u64(base, ready_step_id)
         self.store_u32(base + WORKER_STATUS_OFFSET, status_code)
 
     def array(self, *, offset: int, count: int, dtype: np.dtype) -> np.ndarray:
@@ -873,44 +892,98 @@ class StepResultView:
     ) -> None:
         if len(outputs) > self.max_seqs:
             raise ValueError("too many sequence outputs for result slot")
-        header = struct.pack(
-            "<QIII11I",
+        mapping = self.bridge._mapping
+        _STEP_RESULT_HEADER_STRUCT.pack_into(
+            mapping,
+            self.base,
             0,
             gpu_exec_us,
             status_code,
             len(outputs),
-            *([0] * 11),
+            *_STEP_RESULT_HEADER_ZEROS,
         )
-        self.bridge._mapping[self.base : self.base + STEP_RESULT_HEADER_BYTES] = header
-        for index, output in enumerate(outputs):
-            if output.accepted_tokens is None:
-                accepted = [output.accepted_token, output.runner_up_token] + [-1] * 6
-                logprobs = [
-                    _u32_ieee_bits(output.accepted_logprob_bits),
-                    _u32_ieee_bits(output.runner_up_logprob_bits),
-                ] + [0] * 6
+        offset = self.base + STEP_RESULT_HEADER_BYTES
+        for output in outputs:
+            acc_src = output.accepted_tokens
+            if acc_src is None:
+                a0 = output.accepted_token
+                a1 = output.runner_up_token
+                a2 = a3 = a4 = a5 = a6 = a7 = -1
+                l0 = _u32_ieee_bits(output.accepted_logprob_bits)
+                l1 = _u32_ieee_bits(output.runner_up_logprob_bits)
+                l2 = l3 = l4 = l5 = l6 = l7 = 0
                 num_accepted = 1
             else:
-                if not 1 <= len(output.accepted_tokens) <= 8:
+                num_accepted = len(acc_src)
+                if not 1 <= num_accepted <= 8:
                     raise ValueError("accepted_tokens must contain 1..=8 token IDs")
-                accepted = output.accepted_tokens + [-1] * (8 - len(output.accepted_tokens))
-                supplied_logprobs = [_u32_ieee_bits(b) for b in (output.accepted_logprobs_bits or [])]
-                if len(supplied_logprobs) > len(output.accepted_tokens):
-                    raise ValueError("more accepted logprobs than accepted tokens")
-                logprobs = supplied_logprobs + [0] * (8 - len(supplied_logprobs))
-                num_accepted = len(output.accepted_tokens)
-            drafts_source = output.next_draft_tokens or []
-            if len(drafts_source) > 8:
-                raise ValueError("next_draft_tokens cannot exceed 8 entries")
-            drafts = drafts_source + [-1] * (8 - len(drafts_source))
-            packed = struct.pack(
-                "<II8i8i8I",
+                a0 = acc_src[0]
+                a1 = acc_src[1] if num_accepted > 1 else -1
+                a2 = acc_src[2] if num_accepted > 2 else -1
+                a3 = acc_src[3] if num_accepted > 3 else -1
+                a4 = acc_src[4] if num_accepted > 4 else -1
+                a5 = acc_src[5] if num_accepted > 5 else -1
+                a6 = acc_src[6] if num_accepted > 6 else -1
+                a7 = acc_src[7] if num_accepted > 7 else -1
+                lp_src = output.accepted_logprobs_bits
+                if lp_src is None:
+                    l0 = l1 = l2 = l3 = l4 = l5 = l6 = l7 = 0
+                else:
+                    n_lp = len(lp_src)
+                    if n_lp > num_accepted:
+                        raise ValueError("more accepted logprobs than accepted tokens")
+                    l0 = _u32_ieee_bits(lp_src[0]) if n_lp > 0 else 0
+                    l1 = _u32_ieee_bits(lp_src[1]) if n_lp > 1 else 0
+                    l2 = _u32_ieee_bits(lp_src[2]) if n_lp > 2 else 0
+                    l3 = _u32_ieee_bits(lp_src[3]) if n_lp > 3 else 0
+                    l4 = _u32_ieee_bits(lp_src[4]) if n_lp > 4 else 0
+                    l5 = _u32_ieee_bits(lp_src[5]) if n_lp > 5 else 0
+                    l6 = _u32_ieee_bits(lp_src[6]) if n_lp > 6 else 0
+                    l7 = _u32_ieee_bits(lp_src[7]) if n_lp > 7 else 0
+            drafts_source = output.next_draft_tokens
+            if not drafts_source:
+                d0 = d1 = d2 = d3 = d4 = d5 = d6 = d7 = -1
+            else:
+                n_dr = len(drafts_source)
+                if n_dr > 8:
+                    raise ValueError("next_draft_tokens cannot exceed 8 entries")
+                d0 = drafts_source[0]
+                d1 = drafts_source[1] if n_dr > 1 else -1
+                d2 = drafts_source[2] if n_dr > 2 else -1
+                d3 = drafts_source[3] if n_dr > 3 else -1
+                d4 = drafts_source[4] if n_dr > 4 else -1
+                d5 = drafts_source[5] if n_dr > 5 else -1
+                d6 = drafts_source[6] if n_dr > 6 else -1
+                d7 = drafts_source[7] if n_dr > 7 else -1
+            _SEQ_STEP_OUTPUT_STRUCT.pack_into(
+                mapping,
+                offset,
                 output.req_slot,
                 num_accepted,
-                *accepted,
-                *drafts,
-                *logprobs,
+                a0,
+                a1,
+                a2,
+                a3,
+                a4,
+                a5,
+                a6,
+                a7,
+                d0,
+                d1,
+                d2,
+                d3,
+                d4,
+                d5,
+                d6,
+                d7,
+                l0,
+                l1,
+                l2,
+                l3,
+                l4,
+                l5,
+                l6,
+                l7,
             )
-            offset = self.base + STEP_RESULT_HEADER_BYTES + index * SEQ_STEP_OUTPUT_BYTES
-            self.bridge._mapping[offset : offset + SEQ_STEP_OUTPUT_BYTES] = packed
+            offset += SEQ_STEP_OUTPUT_BYTES
         self.bridge.store_u64(self.base, step_id)
