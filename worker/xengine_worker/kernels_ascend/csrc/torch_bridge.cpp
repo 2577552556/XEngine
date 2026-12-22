@@ -109,6 +109,7 @@
 #include "aclrtlaunch_qwen4_qsa_paged_gqa_splitk_reduce.h"
 #include "aclrtlaunch_qwen4_qsa_sigmoid_gate_mul.h"
 #include "aclrtlaunch_qwen4_router_softmax_topk8_shared.h"
+#include "aclrtlaunch_qwen4_router_softmax_topk8_shared_prefill.h"
 #include "aclrtlaunch_qwen4_batch_rollback_states.h"
 #include "aclrtlaunch_qwen4_mtp_fuse_streams.h"
 #include "aclrtlaunch_qwen4_mtp_idx_k_tail_copy.h"
@@ -2782,6 +2783,18 @@ void xengine_launch_qwen4_router_softmax_topk8_shared(
     void* stream)
 {
     if (num_rows <= 0) return;
+    if (num_rows > 512 && num_experts == 512 && top_k > 0 && top_k <= 16 && sh_inter > 0
+        && sh_inter <= 640 && row_stride >= num_experts + 1 + 2 * sh_inter && row_stride <= 1024) {
+        int32_t max_blocks = (num_rows + 1) / 2;
+        uint32_t block_dim = xengine_clamp_block_dim(max_blocks);
+        XENGINE_DISPATCH_STREAM(stream, "xe_q4_rtr_pf", [=](aclrtStream _xe_s) {
+            ACLRT_LAUNCH_KERNEL(qwen4_router_softmax_topk8_shared_prefill)(
+                block_dim, _xe_s,
+                router_shared, topk_w, topk_ids, shared_gate, shared_act,
+                num_rows, top_k, sh_inter, row_stride);
+        });
+        return;
+    }
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
     XENGINE_DISPATCH_STREAM(stream, "xe_q4_rtr", [=](aclrtStream _xe_s) {
         ACLRT_LAUNCH_KERNEL(qwen4_router_softmax_topk8_shared)(

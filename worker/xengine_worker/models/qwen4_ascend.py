@@ -2366,6 +2366,7 @@ class Qwen4AscendStepRunner:
                 device=self.device,
                 topk_blocks=self.topk_blocks,
                 tile_m=QWEN4_LONGCTX_PREFILL_TILE_M,
+                block_table=block_table_npu,
             )
 
         # Initial GroupedGemmaRMSNorm for Layer 0 attn_hc
@@ -2758,7 +2759,7 @@ class Qwen4AscendStepRunner:
                         sc_buf, k=self.topk_blocks, dim=-1, largest=True, sorted=False
                     )
                     sparse_blks = topk_b.to(torch.int32)
-                    if ops.has_qsa_tile_mean_and_sort and lc_tile_n >= 2 and self.topk_blocks <= 1024:
+                    if ops.has_qsa_tile_mean_and_sort and self.topk_blocks <= 1024:
                         ops.qsa_sort_int32_rows(sparse_blks, sparse_blks)
                     else:
                         sparse_blks, _ = torch.sort(sparse_blks, dim=-1)

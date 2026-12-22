@@ -2619,3 +2619,76 @@ def test_qwen4_async_taskq_dispatch_policy_and_contracts() -> None:
         assert "XENGINE_DISPATCH_STREAM(" in body, f"{fn_name} missing XENGINE_DISPATCH_STREAM"
         assert "[=](aclrtStream" in body, f"{fn_name} must capture by value ([=]) for async TaskQueue"
         assert "[&](" not in body, f"{fn_name} must not capture stack arguments by reference"
+
+
+def test_qwen4_sort32_prefill_router_and_cube_idx_score_contracts() -> None:
+    import struct
+
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_QSA_CUBE_IDX_SCORE_MIN_BLKS,
+        should_use_qwen4_qsa_cube_idx_score,
+    )
+
+    assert QWEN4_QSA_CUBE_IDX_SCORE_MIN_BLKS == 4096
+    assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=1, sparse_max_blks=2048) is False
+    assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=1, sparse_max_blks=4095) is False
+    assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=1, sparse_max_blks=4096) is True
+    assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=1, sparse_max_blks=7168) is True
+    assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=2, sparse_max_blks=7168) is False
+    assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=0, sparse_max_blks=7168) is False
+
+    # Mathematical verification of the tie-free monotonic 31-bit FP32 key encoding used in
+    # qwen4_router_softmax_topk8_shared_prefill across all finite BF16 regimes + +-0.0 + +-inf.
+    def encode_tie_free_key(bf16_u16: int, idx: int) -> float:
+        f32 = struct.unpack("<f", struct.pack("<I", bf16_u16 << 16))[0]
+        mag16 = bf16_u16 & 0x7FFF
+        base = 0x41000000 + (511 - idx)
+        key_u32 = (base - mag16 * 512) if (f32 < 0.0) else (base + mag16 * 512)
+        key_f32 = struct.unpack("<f", struct.pack("<I", key_u32))[0]
+        assert key_f32 > 0.0 and key_f32 < 32.0
+        return key_f32
+
+    # +0.0 and -0.0 must encode identically and break ties strictly by smallest expert index.
+    assert encode_tie_free_key(0x0000, 7) == encode_tie_free_key(0x8000, 7)
+    assert encode_tie_free_key(0x8000, 3) > encode_tie_free_key(0x0000, 4)
+
+    # Strict monotonicity across boundary BF16 encodings from -inf through +inf even at worst indices.
+    ordered_bf16 = [
+        0xFF80,  # -inf
+        0xFF7F,  # -max_finite
+        0xC000,  # -2.0
+        0xBF80,  # -1.0
+        0x8002,  # -2 * min_subnormal
+        0x8001,  # -min_subnormal
+        0x0000,  # +0.0 (equivalent to 0x8000)
+        0x0001,  # +min_subnormal
+        0x0002,  # +2 * min_subnormal
+        0x3F80,  # +1.0
+        0x4000,  # +2.0
+        0x7F7F,  # +max_finite
+        0x7F80,  # +inf
+    ]
+    for lo, hi in zip(ordered_bf16, ordered_bf16[1:], strict=False):
+        assert encode_tie_free_key(hi, 511) > encode_tie_free_key(lo, 0)
+        assert encode_tie_free_key(hi, 0) > encode_tie_free_key(hi, 511)
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    k_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    bridge_src = (worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
+        encoding="utf-8"
+    )
+    ops_src = (worker_root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    assert "qwen4_router_softmax_topk8_shared_prefill" in k_src
+    assert "AscendC::Sort32(" in k_src
+    assert "AscendC::MrgSort<float>(" in k_src
+    assert "AscendC::Extract(" in k_src
+    assert "aclrtlaunch_qwen4_router_softmax_topk8_shared_prefill.h" in bridge_src
+    assert "num_rows > 512 && num_experts == 512" in bridge_src
+    assert "should_use_qwen4_qsa_cube_idx_score(" in ops_src
+    assert "plan.cube_bt_flat" in ops_src
+    assert "lc_tile_n >= 2" not in runner_src
+    assert "num_tiles >= 2" not in ops_src
