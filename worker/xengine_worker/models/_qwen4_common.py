@@ -538,6 +538,17 @@ def select_qwen4_verify_short_kv_gqa_splits(
     return 8
 
 
+def should_prune_qwen4_mtp_step0_rows(rows: int, num_seqs: int) -> bool:
+    """Return True when MTP Step 0 can prune post-`qsa_prologue` rows from `rows` down to `num_seqs`.
+
+    MTP has a single QSA+MoE layer with no GDN/PLE recurrence: once `qsa_prologue` scatters
+    `K`, `V`, and `idx_k` for all `rows` tokens into MTP caches, attention/w_o/AR/HC/MoE/final_hc
+    are strictly row-independent and only the `num_seqs` last rows per sequence feed `lm_head`
+    and tail steps `1..K-1`.
+    """
+    return int(num_seqs) > 0 and int(rows) > int(num_seqs)
+
+
 def build_qwen4_fused_spec_results(
     *,
     preds_list: Sequence[int],

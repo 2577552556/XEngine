@@ -2258,3 +2258,30 @@ def test_qwen4_ascend_short_kv_gqa_and_fused_spec_results_contract() -> None:
     assert "self._fia_has_prev = False" in runner_src
     assert "def _init_w8a8_lm_head" in mtp_src
     assert "def _project_mtp_logits" in mtp_src
+
+
+def test_qwen4_ascend_mtp_step0_pruning_and_fast_splitk_contract() -> None:
+    """Ratchet: MTP Step-0 post-prologue last-row pruning and double-buffered/batched split-K QSA."""
+    from pathlib import Path
+
+    from xengine_worker.models._qwen4_common import should_prune_qwen4_mtp_step0_rows
+
+    assert should_prune_qwen4_mtp_step0_rows(4, 1) is True
+    assert should_prune_qwen4_mtp_step0_rows(16, 4) is True
+    assert should_prune_qwen4_mtp_step0_rows(416, 8) is True
+    assert should_prune_qwen4_mtp_step0_rows(1, 1) is False
+    assert should_prune_qwen4_mtp_step0_rows(4, 4) is False
+    assert should_prune_qwen4_mtp_step0_rows(4, 0) is False
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
+    k_src = (worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp").read_text(
+        encoding="utf-8"
+    )
+    assert "output_row_indices: torch.Tensor | None = None" in mtp_src
+    assert "should_prune_qwen4_mtp_step0_rows" in mtp_src
+    assert "self.step0_q_buf" in mtp_src
+    assert "out_hyper_buf=self.step_multi_h_buf[:_b]" in mtp_src
+    assert "AscendC::BinaryRepeatParams repRowBcast{1, 1, 1, 32, 32, 0};" in k_src
+    assert "auto kBf16_1 = Q4UbAlloc<bfloat16_t>" in k_src
+    assert "auto pmAll = Q4UbAlloc<float>(ub, ML_CAP, off);" in k_src
