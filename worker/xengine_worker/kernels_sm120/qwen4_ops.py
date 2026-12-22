@@ -191,6 +191,37 @@ def qwen4_projection(x: torch.Tensor, weight: torch.Tensor, *, out: torch.Tensor
     return torch.matmul(x, weight.t(), out=out)
 
 
+@triton.jit
+def _hc_fused8(x, weight, h, out, D: tl.constexpr, BK: tl.constexpr):
+    m = tl.arange(0, 16)
+    i = tl.arange(0, 4 * D)
+    # Each CTA projects D adjacent columns from each of the four streams.
+    n = (i // D) * 2048 + tl.program_id(0) * D + i % D
+    acc = tl.zeros((16, 4 * D), tl.float32)
+    for start in range(0, 256, BK):
+        k = start + tl.arange(0, BK)
+        a = tl.load(x + m[:, None] * 256 + k[None, :], mask=m[:, None] < 8, other=0.0)
+        b = tl.load(weight + n[:, None] * 256 + k[None, :])
+        acc = tl.dot(a, tl.trans(b), acc)
+    # Preserve rounding at the original projection, gate and product boundaries.
+    u = acc.to(tl.bfloat16).to(tl.float32)
+    gate = tl.sigmoid(u).to(tl.bfloat16).to(tl.float32)
+    v = tl.load(h + m[:, None] * 8192 + n[None, :], mask=m[:, None] < 8, other=0.0).to(
+        tl.float32
+    )
+    prod = (gate * v).to(tl.bfloat16).to(tl.float32)
+    # Split the low stream bit first and accumulate in stream order.
+    left, right = tl.split(tl.permute(tl.reshape(prod, (16, 2, 2, D)), (0, 3, 1, 2)))
+    p0, p2 = tl.split(left)
+    p1, p3 = tl.split(right)
+    col = tl.program_id(0) * D + tl.arange(0, D)
+    tl.store(
+        out + m[:, None] * 2048 + col[None, :],
+        (((p0 + p1) + p2 + p3) * 0.25).to(tl.bfloat16),
+        mask=m[:, None] < 8,
+    )
+
+
 def hc_mix_from_normed(
     h_norm: torch.Tensor,
     w_down_inj: torch.Tensor,
@@ -202,7 +233,10 @@ def hc_mix_from_normed(
     mixed_out: torch.Tensor,
     inj_out: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Compute `GatedResidual.mix` given pre-normalized `h_norm [rows, 4 * hidden]`."""
+    """Compute `GatedResidual.mix` given pre-normalized `h_norm [rows, 4 * hidden]`.
+
+    Supply separate buffers. The up_buf scratch space may remain untouched.
+    """
     rows = h_norm.shape[0]
     if rows == 0:
         return mixed_out
@@ -245,6 +279,21 @@ def hc_mix_from_normed(
         BLOCK_LR=block_lr,
         num_warps=4,
     )
+    if (
+        h_norm.shape == (8, 8192)
+        and hc_lowrank == 256
+        and w_up.shape == (8192, 256)
+        and mixed_out.shape == (8, 2048)
+        and h_norm.is_cuda
+        and all(
+            t.device == h_norm.device and t.dtype == torch.bfloat16 and t.is_contiguous()
+            for t in (h_norm, low_buf, w_up, mixed_out)
+        )
+    ):
+        _hc_fused8[(256,)](
+            low_buf, w_up, h_norm, mixed_out, D=8, BK=64, num_warps=4, num_stages=2,
+        )
+        return mixed_out
     qwen4_projection(low_buf[:rows], w_up, out=up_buf[:rows])
     _hc_up_gate_mean_kernel[(rows, hidden // 512)](
         up_buf,
