@@ -2832,3 +2832,60 @@ def test_qwen4_p2p_rs_hc_mc_fusion_policy_and_contracts() -> None:
     assert "def p2p_rs_hc_combine_rmsnorm_mc(" in ops_src
     assert "ops.p2p_rs_hc_combine_rmsnorm_mc(" in runner_src
     assert "can_fuse_moe_hc = not has_deepstack_add" in runner_src
+
+
+def test_qwen4_mix_moe_prefill_policy_and_contracts() -> None:
+    """Ratchet prefill-only MIX W8A8 MoE isolation, dispatch gate, and C-ABI contracts."""
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_MIX_MOE_PREFILL_MIN_TOKENS,
+        should_use_qwen4_mix_moe_prefill,
+    )
+
+    assert QWEN4_MIX_MOE_PREFILL_MIN_TOKENS == 513
+    # Decode/verify and captured short/warm prefill graphs (T <= 512) must NEVER hit prefill kernel
+    for rows in (1, 4, 16, 32, 64, 128, 256, 512):
+        assert not should_use_qwen4_mix_moe_prefill(
+            rows=rows, hidden_size=2560, inter_size=640, do_p2p_ar=False, has_prefill_kernel=True
+        )
+    # Long prefill chunks without in-kernel P2P AR hit prefill kernel
+    for rows in (513, 1024, 2810, 4096):
+        assert should_use_qwen4_mix_moe_prefill(
+            rows=rows, hidden_size=2560, inter_size=640, do_p2p_ar=False, has_prefill_kernel=True
+        )
+        assert should_use_qwen4_mix_moe_prefill(
+            rows=rows, hidden_size=2048, inter_size=512, do_p2p_ar=False, has_prefill_kernel=True
+        )
+    # P2P AR path or missing symbol falls back cleanly
+    assert not should_use_qwen4_mix_moe_prefill(
+        rows=4096, hidden_size=2560, inter_size=640, do_p2p_ar=True, has_prefill_kernel=True
+    )
+    assert not should_use_qwen4_mix_moe_prefill(
+        rows=4096, hidden_size=2560, inter_size=640, do_p2p_ar=False, has_prefill_kernel=False
+    )
+
+    csrc_dir = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "kernels_ascend"
+        / "csrc"
+    )
+    pf_src = (csrc_dir / "qwen4_mix_prefill_kernels.cpp").read_text(encoding="utf-8")
+    cmake_src = (csrc_dir / "CMakeLists.txt").read_text(encoding="utf-8")
+    bridge_src = (csrc_dir / "torch_bridge.cpp").read_text(encoding="utf-8")
+    ops_src = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "kernels_ascend"
+        / "qwen4_ascend_ops.py"
+    ).read_text(encoding="utf-8")
+
+    assert "qwen4_mix_prefill_kernels.cpp" in cmake_src
+    assert "void qwen4_mix_w8a8_moe_prefill(" in pf_src
+    assert "constexpr int32_t Q4_PF_MAX_SUB     = 8;" in pf_src
+    assert "constexpr int32_t NT = 128;" in pf_src
+    assert "pipe.InitBuffer(outQCO1, 2, Q4_PF_MAX_SUB * C_TILE * sizeof(int32_t));" in pf_src
+    assert "aclrtlaunch_qwen4_mix_w8a8_moe_prefill.h" in bridge_src
+    assert "xengine_launch_qwen4_mix_w8a8_moe_prefill" in bridge_src
+    assert 'XENGINE_DISPATCH_STREAM(stream, "xe_q4_moe_pf", [=](aclrtStream _xe_s)' in bridge_src
+    assert "should_use_qwen4_mix_moe_prefill(" in ops_src
+    assert "xengine_launch_qwen4_mix_w8a8_moe_prefill" in ops_src

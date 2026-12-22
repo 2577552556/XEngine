@@ -923,3 +923,31 @@ def align_qwen4_hc_down_rows(rows: int, *, has_inject: bool, capacity: int) -> i
         if aligned <= int(capacity):
             return aligned
     return r
+
+
+QWEN4_MIX_MOE_PREFILL_MIN_TOKENS: int = 513
+
+
+def should_use_qwen4_mix_moe_prefill(
+    *,
+    rows: int,
+    hidden_size: int,
+    inter_size: int,
+    do_p2p_ar: bool,
+    has_prefill_kernel: bool,
+) -> bool:
+    """Return True when MoE should dispatch to the dedicated prefill-only MIX W8A8 kernel.
+
+    Strictly gates on `rows >= 513` and `not do_p2p_ar` so decode/verify (`T <= 32`) and
+    captured short/warm prefill graphs (`T <= 512`) continue running the untouched
+    `qwen4_mix_w8a8_moe` binary with zero perturbation, while long prefills (`T=2810`, `T=4096`)
+    benefit from wide-group NT=128 MAX_SUB=8 2-deep L0C Cube GMMs and 40-core slot-parallel
+    routing/gather/SwiGLU stages.
+    """
+    return (
+        bool(has_prefill_kernel)
+        and not bool(do_p2p_ar)
+        and int(rows) >= QWEN4_MIX_MOE_PREFILL_MIN_TOKENS
+        and int(hidden_size) % 256 == 0
+        and int(inter_size) % 128 == 0
+    )

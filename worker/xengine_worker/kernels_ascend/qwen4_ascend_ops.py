@@ -848,6 +848,15 @@ class Qwen4AscendOps:
             )
             lib.xengine_launch_qwen4_mix_w8a8_moe.restype = None
 
+        self.has_mix_w8a8_moe_prefill = hasattr(
+            lib, "xengine_launch_qwen4_mix_w8a8_moe_prefill"
+        )
+        if self.has_mix_w8a8_moe_prefill:
+            lib.xengine_launch_qwen4_mix_w8a8_moe_prefill.argtypes = (
+                [ctypes.c_void_p] * 23 + [ctypes.c_int32] * 8 + [ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_mix_w8a8_moe_prefill.restype = None
+
         self.has_p2p_ar_hc_combine_rmsnorm = hasattr(
             lib, "xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm"
         )
@@ -2236,6 +2245,53 @@ class Qwen4AscendOps:
             else 0
         )
         fuse_hc = do_p2p and hyper is not None and inj is not None
+        rows_t = int(x.shape[0])
+        hidden_h = int(x.shape[1])
+        inter_i = int(w2_nz.shape[2]) * int(w2_nz.shape[5]) * 32
+        from xengine_worker.models._qwen4_common import should_use_qwen4_mix_moe_prefill
+
+        if should_use_qwen4_mix_moe_prefill(
+            rows=rows_t,
+            hidden_size=hidden_h,
+            inter_size=inter_i,
+            do_p2p_ar=bool(do_p2p),
+            has_prefill_kernel=self.has_mix_w8a8_moe_prefill,
+        ):
+            self._lib.xengine_launch_qwen4_mix_w8a8_moe_prefill(
+                x.data_ptr(),
+                topk_ids.data_ptr(),
+                topk_w.data_ptr(),
+                shared_partial.data_ptr() if has_shared and shared_partial is not None else 0,
+                shared_gate.data_ptr() if has_shared and shared_gate is not None else 0,
+                w13_nz.data_ptr(),
+                w13_sc.data_ptr(),
+                w2_nz.data_ptr(),
+                w2_sc.data_ptr(),
+                ws.x_i8.data_ptr(),
+                ws.x_sc.data_ptr(),
+                ws.slot_eid.data_ptr(),
+                ws.slot_cnt.data_ptr(),
+                ws.slot_xsc.data_ptr(),
+                ws.tok_map.data_ptr(),
+                ws.num_act.data_ptr(),
+                ws.route_ws.data_ptr(),
+                ws.a13_zz.data_ptr(),
+                ws.c13_i32.data_ptr(),
+                ws.a2_zz.data_ptr(),
+                ws.a2_sc.data_ptr(),
+                ws.c2_i32.data_ptr(),
+                out.data_ptr(),
+                rows_t,
+                hidden_h,
+                inter_i,
+                int(e_lo),
+                int(e_loc),
+                int(top_k),
+                int(ws.max_slots),
+                has_shared,
+                self._stream_ptr(x.device),
+            )
+            return out
         self._lib.xengine_launch_qwen4_mix_w8a8_moe(
             x.data_ptr(),
             topk_ids.data_ptr(),

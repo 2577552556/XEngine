@@ -118,6 +118,7 @@
 #include "aclrtlaunch_qwen4_stage_prefill_mtp.h"
 #include "aclrtlaunch_qwen4_pack_step_outputs.h"
 #include "aclrtlaunch_qwen4_mix_w8a8_moe.h"
+#include "aclrtlaunch_qwen4_mix_w8a8_moe_prefill.h"
 #include "aclrtlaunch_qwen4_p2p_ar_hc_combine_rmsnorm.h"
 #include "aclrtlaunch_qwen4_p2p_rs_hc_combine_rmsnorm_mc.h"
 #include "aclrtlaunch_dsv41_rmsnorm_bf16.h"
@@ -3210,6 +3211,81 @@ void xengine_launch_qwen4_mix_w8a8_moe(
             do_p2p_ar,
             use_mc_p2p,
             eps);
+    });
+}
+
+void xengine_launch_qwen4_mix_w8a8_moe_prefill(
+    void* x,
+    void* topk_ids,
+    void* topk_w,
+    void* shared_partial,
+    void* shared_gate,
+    void* w13_nz,
+    void* w13_sc,
+    void* w2_nz,
+    void* w2_sc,
+    void* x_i8,
+    void* x_sc,
+    void* slot_eid,
+    void* slot_cnt,
+    void* slot_xsc,
+    void* tok_map,
+    void* num_act,
+    void* route_ws,
+    void* a13_zz,
+    void* c13_i32,
+    void* a2_zz,
+    void* a2_sc,
+    void* c2_i32,
+    void* moe_out,
+    int32_t T,
+    int32_t H,
+    int32_t I,
+    int32_t e_lo,
+    int32_t E_loc,
+    int32_t top_k,
+    int32_t max_slots,
+    int32_t has_shared,
+    void* stream)
+{
+    if (T <= 0 || H <= 0 || I <= 0) return;
+    uint32_t cube_blocks = static_cast<uint32_t>(g_max_aiv_cores / 2);
+    if (cube_blocks == 0) cube_blocks = 20;
+    XENGINE_DISPATCH_STREAM(stream, "xe_q4_moe_pf", [=](aclrtStream _xe_s) {
+        ACLRT_LAUNCH_KERNEL(qwen4_mix_w8a8_moe_prefill)(
+            cube_blocks,
+            _xe_s,
+            x,
+            topk_ids,
+            topk_w,
+            shared_partial,
+            shared_gate,
+            w13_nz,
+            w13_sc,
+            w2_nz,
+            w2_sc,
+            x_i8,
+            x_sc,
+            slot_eid,
+            slot_cnt,
+            slot_xsc,
+            tok_map,
+            num_act,
+            route_ws,
+            a13_zz,
+            c13_i32,
+            a2_zz,
+            a2_sc,
+            c2_i32,
+            moe_out,
+            T,
+            H,
+            I,
+            e_lo,
+            E_loc,
+            top_k,
+            max_slots,
+            has_shared);
     });
 }
 
