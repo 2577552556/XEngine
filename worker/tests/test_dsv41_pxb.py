@@ -173,3 +173,25 @@ def test_preserve_bfp_owners_and_invert():
         forward, inverse = owner_indices(rows)
         assert np.array_equal(forward[inverse], np.arange(rows * 40)), rows
         assert np.array_equal(owners(rows, 8)[forward], owners(rows, 56)), rows
+
+
+def test_ar_mhc_channel_routing_and_guards():
+    torch = pytest.importorskip("torch")
+    from evokernels.sm120.shm_allreduce import HostMappedShmArMhc
+
+    ch = HostMappedShmArMhc.__new__(HostMappedShmArMhc)
+    ch._closed = False
+    ch._pxb_enabled = True
+    assert ch.route_name(1) == "shm_pxb_ar_mhc_cluster8"
+    assert ch.route_name(2) == "shm_pxb_ar_mhc_cluster8"
+    assert ch.route_name(3) == "shm_pxb_ar_mhc_decode"
+    assert ch.route_name(16) == "shm_pxb_ar_mhc_decode"
+    assert ch.route_name(128) == "shm_pxb_ar_mhc_decode"
+
+    for rows in (1, 2, 3, 16, 128):
+        assert ch.can_fuse(torch.empty((rows, HIDDEN), dtype=torch.bfloat16))
+    assert not ch.can_fuse(torch.empty((129, HIDDEN), dtype=torch.bfloat16))
+    assert not ch.can_fuse(torch.empty((8, 6144), dtype=torch.bfloat16))
+    assert not ch.can_fuse(torch.empty((8, HIDDEN), dtype=torch.float32))
+    ch._closed = True
+    assert not ch.can_fuse(torch.empty((8, HIDDEN), dtype=torch.bfloat16))

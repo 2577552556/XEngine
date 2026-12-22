@@ -88,6 +88,7 @@ from evokernels.sm120.shm_allreduce import (
     HostMappedShmAllGather,
     HostMappedShmAllReduce,
     HostMappedShmArgmax,
+    HostMappedShmArMhc,
 )
 from xengine_worker.p2p_probe import P2pTopologyReport, configure_adaptive_p2p_env
 from xengine_worker.kv_dram_tier import HostDramKvTier
@@ -528,6 +529,24 @@ class DeepSeekV41Sm120StepRunner:
             if not self.prefill_ar.pxb_enabled:
                 self.prefill_ar.close(abort=True)
                 self.prefill_ar = None
+        self.ar_mhc: HostMappedShmArMhc | None = None
+        if (
+            not self.runtime_config.dsv41_stable_prefill
+            and self.world_size == pxb.OWNERS
+            and self.hidden_size == pxb.HIDDEN
+            and self.shm_ar.pxb_enabled
+            and self.runtime_config.shm_pxb_bfp_mode == 1
+        ):
+            cand_ar_mhc = HostMappedShmArMhc(
+                name=f"{allreduce_name}_armhc",
+                rank=self.rank,
+                world_size=self.world_size,
+                exchange_group=self.exchange_group,
+            )
+            if cand_ar_mhc.pxb_enabled:
+                self.ar_mhc = cand_ar_mhc
+            else:
+                cand_ar_mhc.close(abort=False)
         self.shm_ag = HostMappedShmAllGather(
             name=f"{allreduce_name}_ag",
             rank=self.rank,
@@ -764,6 +783,7 @@ class DeepSeekV41Sm120StepRunner:
                 f"kv_pages={self.num_kv_pages} swa_pages={self.num_swa_pages} "
                 f"dram_blocks={self.runtime_config.dram_kv_blocks} "
                 f"ep_scope={ep_desc} prefill_ar={prefill_ar_desc} "
+                f"ar_mhc={'on' if self.ar_mhc is not None else 'off'} "
                 f"shm_max_ar_numel={self.shm_max_ar_numel} dspark={self.dspark_enabled} "
                 f"buckets={list(self.decode_graphs.keys())} "
                 f"long_tiers={long_tiers_desc} "
@@ -1951,6 +1971,57 @@ class DeepSeekV41Sm120StepRunner:
         dist.all_reduce(out, group=self.nccl_group)
         return out
 
+    def _all_reduce_mhc_bf16(
+        self,
+        src: torch.Tensor,
+        h_cur: torch.Tensor,
+        post_mix: torch.Tensor,
+        comb_mix: torch.Tensor,
+        pre_mix: torch.Tensor,
+        norm_weight: torch.Tensor,
+        *,
+        out: torch.Tensor,
+        wait_aux: bool = False,
+        main_stream: torch.cuda.Stream | None = None,
+    ) -> torch.Tensor:
+        if self.ar_mhc is not None and self.ar_mhc.can_fuse(src):
+            if wait_aux and main_stream is not None:
+                main_stream.wait_stream(self.aux_stream)
+            rows = int(src.shape[0])
+            algo = self.ar_mhc.route_name(rows)
+            nbytes = int(src.numel()) * int(src.element_size())
+            self.exec_auditor.record_collective(
+                "all_reduce",
+                algo_configured=algo,
+                algo_executed=algo,
+                payload_bytes=nbytes,
+            )
+            return self.ar_mhc.all_reduce_mhc(
+                src,
+                h_cur,
+                post_mix,
+                comb_mix,
+                pre_mix,
+                norm_weight,
+                out=out,
+                norm_eps=self.norm_eps,
+            )
+        red = self.sub_red_buf[: int(src.shape[0])]
+        self._all_reduce_bf16(src, red)
+        if wait_aux and main_stream is not None:
+            main_stream.wait_stream(self.aux_stream)
+        mhc_post_collapse_rmsnorm_sm120(
+            red,
+            h_cur,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            out=out,
+            norm_eps=self.norm_eps,
+        )
+        return out
+
     def _run_engram_layer(
         self,
         h_stream: torch.Tensor,
@@ -2442,19 +2513,16 @@ class DeepSeekV41Sm120StepRunner:
 
             attn_local = self.sub_local_buf[:rows]
             mxfp8_linear(o_lora, lw.wo_b, out=attn_local)
-            attn_red = self.sub_red_buf[:rows]
-            self._all_reduce_bf16(attn_local, attn_red)
-            if use_aux_overlap:
-                main_stream.wait_stream(self.aux_stream)
-            mhc_post_collapse_rmsnorm_sm120(
-                attn_red,
+            self._all_reduce_mhc_bf16(
+                attn_local,
                 h_cur,
                 attn_post,
                 attn_comb,
                 attn_pre,
                 lw.ffn_norm_weight,
                 out=x_norm,
-                norm_eps=self.norm_eps,
+                wait_aux=use_aux_overlap,
+                main_stream=main_stream,
             )
 
             # --- FFN / MoE Sub-Block ---
@@ -2536,23 +2604,22 @@ class DeepSeekV41Sm120StepRunner:
             if use_aux_overlap:
                 main_stream.wait_stream(self.aux_stream)
             torch.add(shared_out, routed_out, out=moe_local)
-            moe_red = self.sub_red_buf[:rows]
-            self._all_reduce_bf16(moe_local, moe_red)
             if lid + 1 < num_layers:
                 next_lw = self.layers[lid + 1]
                 if next_lw.engram is None:
-                    mhc_post_collapse_rmsnorm_sm120(
-                        moe_red,
+                    self._all_reduce_mhc_bf16(
+                        moe_local,
                         h_cur,
                         ffn_post,
                         ffn_comb,
                         pm_nxt,
                         next_lw.attn_norm_weight,
                         out=x_norm,
-                        norm_eps=self.norm_eps,
                     )
                     x_norm_ready = True
                 else:
+                    moe_red = self.sub_red_buf[:rows]
+                    self._all_reduce_bf16(moe_local, moe_red)
                     mhc_post_collapse_rmsnorm_sm120(
                         moe_red,
                         h_cur,
@@ -2563,15 +2630,14 @@ class DeepSeekV41Sm120StepRunner:
                     )
                     x_norm_ready = False
             else:
-                mhc_post_collapse_rmsnorm_sm120(
-                    moe_red,
+                self._all_reduce_mhc_bf16(
+                    moe_local,
                     h_cur,
                     ffn_post,
                     ffn_comb,
                     pm_nxt,
                     self.final_norm_weight,
                     out=final_h,
-                    norm_eps=self.norm_eps,
                 )
 
         if num_layers == 0:
@@ -3766,6 +3832,8 @@ class DeepSeekV41Sm120StepRunner:
     def signal_abort(self) -> None:
         self.argmax_channel.signal_abort()
         self.shm_ag.signal_abort()
+        if self.ar_mhc is not None:
+            self.ar_mhc.signal_abort()
         if self.prefill_ar is not None:
             self.prefill_ar.signal_abort()
         self.shm_ar.signal_abort()
@@ -3836,6 +3904,8 @@ class DeepSeekV41Sm120StepRunner:
             self.dram_kv_tier.close()
         self.argmax_channel.close(abort=abort)
         self.shm_ag.close(abort=abort)
+        if self.ar_mhc is not None:
+            self.ar_mhc.close(abort=abort)
         if self.prefill_ar is not None:
             self.prefill_ar.close(abort=abort)
         self.shm_ar.close(abort=abort)
