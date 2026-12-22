@@ -578,6 +578,12 @@ class Qwen4AscendOps:
             self.has_gdn_wy_fused_kernels
             and hasattr(lib, "xengine_launch_qwen4_gdn_wy128_schur_wu_cube")
         )
+        self.has_gdn_wy_cube_scan = (
+            self.has_gdn_wy_cube_schur_wu
+            and hasattr(lib, "xengine_launch_qwen4_gdn_wy128_mb_blk_reduce_cube")
+            and hasattr(lib, "xengine_launch_qwen4_gdn_wy128_blk_scan_cube")
+            and hasattr(lib, "xengine_launch_qwen4_gdn_wy128_prop_vny_cube")
+        )
         if self.has_gdn_wy_kernels:
             lib.xengine_launch_qwen4_gdn_wy_pack.argtypes = [
                 ctypes.c_void_p,
@@ -646,7 +652,7 @@ class Qwen4AscendOps:
 
         if self.has_gdn_wy_fused_kernels:
             lib.xengine_launch_qwen4_gdn_wy_pack_from_conv.argtypes = (
-                [ctypes.c_void_p] * 13
+                [ctypes.c_void_p] * 14
                 + [ctypes.c_int32] * 6
                 + [ctypes.c_float, ctypes.c_int32, ctypes.c_void_p]
             )
@@ -673,6 +679,28 @@ class Qwen4AscendOps:
                 + [ctypes.c_int32, ctypes.c_void_p]
             )
             lib.xengine_launch_qwen4_gdn_wy128_schur_wu_cube.restype = None
+
+        if self.has_gdn_wy_cube_scan:
+            lib.xengine_launch_qwen4_gdn_wy128_mb_blk_reduce_cube.argtypes = (
+                [ctypes.c_void_p] * 9
+                + [ctypes.c_int32] * 3
+                + [ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_gdn_wy128_mb_blk_reduce_cube.restype = None
+
+            lib.xengine_launch_qwen4_gdn_wy128_blk_scan_cube.argtypes = (
+                [ctypes.c_void_p] * 4
+                + [ctypes.c_int32] * 3
+                + [ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_gdn_wy128_blk_scan_cube.restype = None
+
+            lib.xengine_launch_qwen4_gdn_wy128_prop_vny_cube.argtypes = (
+                [ctypes.c_void_p] * 8
+                + [ctypes.c_int32] * 3
+                + [ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_gdn_wy128_prop_vny_cube.restype = None
 
         lib.xengine_launch_qwen4_gdn_rmsnorm_gated.argtypes = [
             ctypes.c_void_p,
@@ -1573,6 +1601,90 @@ class Qwen4AscendOps:
             self._stream_ptr(t16_even.device),
         )
 
+    def gdn_wy128_mb_blk_reduce_cube(
+        self,
+        zero128: torch.Tensor,
+        eye64: torch.Tensor,
+        g_diag16: torch.Tensor,
+        w_neg: torch.Tensor,
+        u: torch.Tensor,
+        k_decay: torch.Tensor,
+        s_in: torch.Tensor,
+        s_all: torch.Tensor,
+        p_loc: torch.Tensor,
+        *,
+        n_chunks: int,
+        n_v: int,
+        blk_sz: int,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_gdn_wy128_mb_blk_reduce_cube(
+            zero128.data_ptr(),
+            eye64.data_ptr(),
+            g_diag16.data_ptr(),
+            w_neg.data_ptr(),
+            u.data_ptr(),
+            k_decay.data_ptr(),
+            s_in.data_ptr(),
+            s_all.data_ptr(),
+            p_loc.data_ptr(),
+            int(n_chunks),
+            int(n_v),
+            int(blk_sz),
+            self._stream_ptr(w_neg.device),
+        )
+
+    def gdn_wy128_blk_scan_cube(
+        self,
+        eye64: torch.Tensor,
+        p_loc: torch.Tensor,
+        s_all: torch.Tensor,
+        s_in: torch.Tensor,
+        *,
+        n_chunks: int,
+        n_v: int,
+        blk_sz: int,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_gdn_wy128_blk_scan_cube(
+            eye64.data_ptr(),
+            p_loc.data_ptr(),
+            s_all.data_ptr(),
+            s_in.data_ptr(),
+            int(n_chunks),
+            int(n_v),
+            int(blk_sz),
+            self._stream_ptr(s_all.device),
+        )
+
+    def gdn_wy128_prop_vny_cube(
+        self,
+        eye64: torch.Tensor,
+        w_neg: torch.Tensor,
+        u: torch.Tensor,
+        q_decay: torch.Tensor,
+        qkc: torch.Tensor,
+        p_loc: torch.Tensor,
+        s_all: torch.Tensor,
+        y_out: torch.Tensor,
+        *,
+        n_chunks: int,
+        n_v: int,
+        blk_sz: int,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_gdn_wy128_prop_vny_cube(
+            eye64.data_ptr(),
+            w_neg.data_ptr(),
+            u.data_ptr(),
+            q_decay.data_ptr(),
+            qkc.data_ptr(),
+            p_loc.data_ptr(),
+            s_all.data_ptr(),
+            y_out.data_ptr(),
+            int(n_chunks),
+            int(n_v),
+            int(blk_sz),
+            self._stream_ptr(w_neg.device),
+        )
+
     def gdn_wy_pack_2x2_tril(
         self,
         l0: torch.Tensor,
@@ -1629,6 +1741,7 @@ class Qwen4AscendOps:
         beta_out: torch.Tensor,
         g_last_exp_out: torch.Tensor,
         *,
+        g_diag16_out: torch.Tensor | None = None,
         valid_tokens: int,
         n_chunks: int,
         n_k: int,
@@ -1650,6 +1763,7 @@ class Qwen4AscendOps:
             g_cum_out.data_ptr(),
             beta_out.data_ptr(),
             g_last_exp_out.data_ptr(),
+            0 if g_diag16_out is None else g_diag16_out.data_ptr(),
             int(valid_tokens),
             int(n_chunks),
             int(n_k),
@@ -1678,7 +1792,7 @@ class Qwen4AscendOps:
     def gdn_wy_unpack_add_rmsnorm_gated(
         self,
         y1: torch.Tensor,
-        y2: torch.Tensor,
+        y2: torch.Tensor | None,
         qkvzba: torch.Tensor,
         norm_w: torch.Tensor,
         out: torch.Tensor,
@@ -1692,7 +1806,7 @@ class Qwen4AscendOps:
     ) -> None:
         self._lib.xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated(
             y1.data_ptr(),
-            y2.data_ptr(),
+            0 if y2 is None else y2.data_ptr(),
             qkvzba.data_ptr(),
             norm_w.data_ptr(),
             out.data_ptr(),
@@ -2795,6 +2909,16 @@ def qwen4_moe_bf16_grouped_matmul(
     return torch_npu.npu_moe_token_unpermute(dn_pad, safe_idx, probs=topk_w.to(torch.bfloat16))
 
 
+def select_qwen4_wy_cube_scan_blk_sz(n_chunks: int) -> int:
+    """Choose super-block size for 2-level Pure-AIC Cube WY-128 prefix scan."""
+    nc = int(n_chunks)
+    if nc >= 4 and (nc % 4) == 0:
+        return 4
+    if nc >= 2 and (nc % 2) == 0:
+        return 2
+    return 1
+
+
 class Qwen4ApcGdnGraphCache:
     """Stateless multi-segment NPUGraph cache for APC chunked GDN prefill.
 
@@ -2840,6 +2964,11 @@ class Qwen4ApcGdnGraphCache:
             and ops is not None
             and getattr(ops, "has_gdn_wy_cube_schur_wu", False)
         )
+        self.use_wy_cube_scan = bool(
+            self.use_wy_cube_schur_wu
+            and ops is not None
+            and getattr(ops, "has_gdn_wy_cube_scan", False)
+        )
         max_k = self.seg_counts[0] if self.seg_counts else 1
         max_tok = max_k * self.node_tokens
         self.s_in_buf = torch.zeros((1, self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
@@ -2852,6 +2981,16 @@ class Qwen4ApcGdnGraphCache:
             # Keep every BMM input 100% contiguous (CANN aclnnBmm inserts hidden contiguous
             # copies on strided batch views, adding +0.56..0.88 ms/36L).
             self.wy_zero128 = torch.zeros((128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_eye64 = (
+                torch.eye(64, dtype=torch.bfloat16, device=device)
+                if self.use_wy_cube_scan
+                else None
+            )
+            self.wy_g_diag16 = (
+                torch.zeros((bnv_max, 16, 16), dtype=torch.bfloat16, device=device)
+                if self.use_wy_cube_scan
+                else None
+            )
             if self.use_wy_cube_schur_wu:
                 # Contiguous wy_k_nk + contiguous stacked [k_nk; q_nk] fuses kk+qk into 1 BMM
                 # (0.321 ms vs 0.860 ms) with zero strided BMM inputs.
@@ -2905,10 +3044,16 @@ class Qwen4ApcGdnGraphCache:
             self.wy_s_chunks = self.wy_s_all[:max_chunks]
             self.wy_s_out_bf16 = self.wy_s_all[1:]
             self.s_out_buf = self.wy_s_out_bf16
-            self.wy_vn = torch.empty((max_chunks, self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
-            self.wy_tmp_vn = torch.empty((self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
-            self.wy_tmp_ds = torch.empty((self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
-            self.wy_y2 = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
+            if not self.use_wy_cube_scan:
+                self.wy_vn = torch.empty((max_chunks, self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
+                self.wy_tmp_vn = torch.empty((self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
+                self.wy_tmp_ds = torch.empty((self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
+                self.wy_y2 = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
+            else:
+                self.wy_vn = None
+                self.wy_tmp_vn = None
+                self.wy_tmp_ds = None
+                self.wy_y2 = None
             self.wy_eye = (
                 torch.eye(128, dtype=torch.bfloat16, device=device)
                 .view(1, 1, 128, 128)
@@ -2963,6 +3108,12 @@ class Qwen4ApcGdnGraphCache:
             self.wy_g_cum.zero_()
             self.wy_beta.zero_()
             self.wy_g_last_exp.fill_(1.0)
+            if self.wy_g_diag16 is not None:
+                self.wy_g_diag16.copy_(
+                    torch.eye(16, dtype=torch.bfloat16, device=self.device)
+                    .unsqueeze(0)
+                    .expand_as(self.wy_g_diag16)
+                )
         else:
             self.q_buf.zero_()
             self.k_buf.zero_()
@@ -3074,6 +3225,47 @@ class Qwen4ApcGdnGraphCache:
                         )
                         torch.bmm(self.wy_t128[:bnv], self.wy_k_beta[:bnv], out=self.wy_w[:bnv])
                         torch.bmm(self.wy_t128[:bnv], self.wy_v_beta[:bnv], out=self.wy_u[:bnv])
+                    if self.use_wy_cube_scan:
+                        assert self.wy_eye64 is not None and self.wy_g_diag16 is not None
+                        blk_sz = select_qwen4_wy_cube_scan_blk_sz(nc)
+                        _ops.gdn_wy128_mb_blk_reduce_cube(
+                            self.wy_zero128,
+                            self.wy_eye64,
+                            self.wy_g_diag16[:bnv],
+                            self.wy_w[:bnv],
+                            self.wy_u[:bnv],
+                            self.wy_k_decay[:nc].view(bnv, 128, 128),
+                            self.s_in_buf[0],
+                            self.wy_s_all[: nc + 1].view((nc + 1) * self.n_v, 128, 128),
+                            self.wy_t128[:bnv],
+                            n_chunks=nc,
+                            n_v=self.n_v,
+                            blk_sz=blk_sz,
+                        )
+                        if nc // blk_sz > 1:
+                            _ops.gdn_wy128_blk_scan_cube(
+                                self.wy_eye64,
+                                self.wy_t128[:bnv],
+                                self.wy_s_all[: nc + 1].view((nc + 1) * self.n_v, 128, 128),
+                                self.s_in_buf[0],
+                                n_chunks=nc,
+                                n_v=self.n_v,
+                                blk_sz=blk_sz,
+                            )
+                        _ops.gdn_wy128_prop_vny_cube(
+                            self.wy_eye64,
+                            self.wy_w[:bnv],
+                            self.wy_u[:bnv],
+                            self.wy_q_decay[:bnv],
+                            self.wy_qkc[:bnv],
+                            self.wy_t128[:bnv],
+                            self.wy_s_all[: nc + 1].view((nc + 1) * self.n_v, 128, 128),
+                            self.wy_y1[:bnv],
+                            n_chunks=nc,
+                            n_v=self.n_v,
+                            blk_sz=blk_sz,
+                        )
+                        return
                     if nc == 1:
                         s_cur = self.s_in_buf[0]
                         self.wy_s_chunks[0].copy_(s_cur)
@@ -3300,6 +3492,7 @@ def qwen4_gdn_chunk_prefill_npu(
                     cache.wy_g_cum,
                     cache.wy_beta,
                     cache.wy_g_last_exp,
+                    g_diag16_out=cache.wy_g_diag16 if cache.use_wy_cube_scan else None,
                     valid_tokens=n_tok,
                     n_chunks=graph_k,
                     n_k=n_k,
@@ -3310,7 +3503,7 @@ def qwen4_gdn_chunk_prefill_npu(
                 cache.graphs[graph_k].replay()
                 ops.gdn_wy_unpack_add_rmsnorm_gated(
                     cache.wy_y1,
-                    cache.wy_y2,
+                    None if cache.use_wy_cube_scan else cache.wy_y2,
                     qkvzba[b0:b1],
                     norm_w,
                     out[b0:b1],
@@ -3422,6 +3615,9 @@ def qwen4_gdn_chunk_prefill_npu(
                                     cache.wy_g_cum,
                                     cache.wy_beta,
                                     cache.wy_g_last_exp,
+                                    g_diag16_out=(
+                                        cache.wy_g_diag16 if cache.use_wy_cube_scan else None
+                                    ),
                                     valid_tokens=n_tok,
                                     n_chunks=graph_k,
                                     n_k=n_k,
@@ -3451,7 +3647,17 @@ def qwen4_gdn_chunk_prefill_npu(
                                     scale=scale,
                                 )
                             cache.graphs[graph_k].replay()
-                            if n_tok == graph_k * cache.node_tokens:
+                            if cache.use_wy_cube_scan:
+                                bnv_k = graph_k * n_v
+                                y_fused = (
+                                    cache.wy_y1[:bnv_k]
+                                    .view(graph_k, n_v, 128, 128)
+                                    .permute(0, 2, 1, 3)
+                                    .reshape(graph_k * 128, n_v, 128)
+                                )
+                                y_chunk[b0:b1].copy_(y_fused[:n_tok])
+                            elif n_tok == graph_k * cache.node_tokens:
+                                assert cache.wy_y2 is not None
                                 ops.gdn_wy_unpack_add(
                                     cache.wy_y1,
                                     cache.wy_y2,
@@ -3460,6 +3666,7 @@ def qwen4_gdn_chunk_prefill_npu(
                                     n_v=n_v,
                                 )
                             else:
+                                assert cache.wy_y2 is not None
                                 y_tmp = torch.empty(
                                     (graph_k * cache.node_tokens, n_v, 128),
                                     dtype=torch.bfloat16,

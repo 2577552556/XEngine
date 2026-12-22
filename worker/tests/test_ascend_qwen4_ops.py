@@ -3192,3 +3192,146 @@ def test_qwen4_gdn_wy128_cube_schur_wu_and_contig_kq_contracts() -> None:
     assert "self.wy_kq_nk.zero_()" in ops_src
     assert "if not self.use_wy_cube_schur_wu:" in ops_src
     assert "_ops.gdn_wy128_schur_wu_cube(" in ops_src
+
+
+def test_qwen4_gdn_wy128_cube_block_scan_vny_and_prep_schur_contracts() -> None:
+    """Ratchet Pure-AIC 2-level Cube WY-128 block scan, fused VNY, and 8-block prep_schur."""
+    import numpy as np
+
+    ops_path = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "kernels_ascend"
+        / "qwen4_ascend_ops.py"
+    )
+    cube_path = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "kernels_ascend"
+        / "csrc"
+        / "qwen4_cube_wy_kernels.cpp"
+    )
+    k_path = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "kernels_ascend"
+        / "csrc"
+        / "qwen4_ascend_kernels.cpp"
+    )
+    bridge_path = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "kernels_ascend"
+        / "csrc"
+        / "torch_bridge.cpp"
+    )
+
+    ops_src = ops_path.read_text(encoding="utf-8")
+    cube_src = cube_path.read_text(encoding="utf-8")
+    k_src = k_path.read_text(encoding="utf-8")
+    bridge_src = bridge_path.read_text(encoding="utf-8")
+
+    # Pure-math invariance of 2-level Block-4 affine scan + fused VNY across K in (1,2,4,8,16,24,32)
+    rng = np.random.default_rng(20261223)
+    d = 8
+    for nc in (1, 2, 4, 8, 16, 24, 32):
+        blk_sz = 4 if (nc >= 4 and nc % 4 == 0) else (2 if (nc >= 2 and nc % 2 == 0) else 1)
+        n_blks = nc // blk_sz
+        s0 = rng.standard_normal((d, d), dtype=np.float32) * 0.2
+        w_pos = rng.standard_normal((nc, d, d), dtype=np.float32) * 0.1
+        w_neg = -w_pos
+        u = rng.standard_normal((nc, d, d), dtype=np.float32) * 0.2
+        k_dec = rng.standard_normal((nc, d, d), dtype=np.float32) * 0.2
+        q_dec = rng.standard_normal((nc, d, d), dtype=np.float32) * 0.2
+        qkc = rng.standard_normal((nc, d, d), dtype=np.float32) * 0.2
+        g_exp = rng.uniform(0.3, 0.9, size=(nc,)).astype(np.float32)
+
+        # Sequential ground truth
+        s_ref = np.zeros((nc + 1, d, d), dtype=np.float32)
+        s_ref[0] = s0
+        y_ref = np.zeros((nc, d, d), dtype=np.float32)
+        for c in range(nc):
+            m_c = g_exp[c] * np.eye(d, dtype=np.float32) - w_pos[c].T @ k_dec[c]
+            b_c = u[c].T @ k_dec[c]
+            vn_c = u[c] - w_pos[c] @ s_ref[c].T
+            y_ref[c] = q_dec[c] @ s_ref[c].T + qkc[c] @ vn_c
+            s_ref[c + 1] = s_ref[c] @ m_c + b_c
+
+        # 3-phase Block-4 scan + fused VNY with negated W_neg
+        s_all = np.zeros((nc + 1, d, d), dtype=np.float32)
+        p_loc = np.zeros((nc, d, d), dtype=np.float32)
+        s_in = s0.copy()
+        # Phase 1: super-block local reduce
+        for b in range(n_blks):
+            c0 = b * blk_sz
+            if b == 0:
+                s_all[0] = s_in
+                s_run = s_in.copy()
+            for i in range(blk_sz):
+                c = c0 + i
+                m_c = w_neg[c].T @ k_dec[c] + g_exp[c] * np.eye(d, dtype=np.float32)
+                b_c = u[c].T @ k_dec[c]
+                if b > 0 and i == 0:
+                    p_run = m_c
+                    s_run = b_c
+                else:
+                    s_run = s_run @ m_c + b_c
+                    if b > 0:
+                        p_run = p_run @ m_c
+                s_all[c + 1] = s_run
+                if b > 0:
+                    p_loc[c] = p_run
+                if n_blks == 1 and i == blk_sz - 1:
+                    s_in = s_run.copy()
+        # Phase 2: super-block scan
+        if n_blks > 1:
+            s_blk = s_all[blk_sz].copy()
+            for b in range(1, n_blks):
+                c_end = (b + 1) * blk_sz - 1
+                s_blk = s_blk @ p_loc[c_end] + s_all[c_end + 1]
+                s_all[c_end + 1] = s_blk
+                if b == n_blks - 1:
+                    s_in = s_blk.copy()
+        # Phase 3: propagate + in-L1 vn + fused y
+        y_blk = np.zeros((nc, d, d), dtype=np.float32)
+        for b in range(n_blks):
+            c0 = b * blk_sz
+            s_blk_prev = s_all[c0].copy()
+            s_cur = s_blk_prev.copy()
+            for i in range(blk_sz):
+                c = c0 + i
+                vn = u[c] + w_neg[c] @ s_cur.T
+                y_blk[c] = q_dec[c] @ s_cur.T + qkc[c] @ vn
+                if i + 1 < blk_sz:
+                    if b == 0:
+                        s_cur = s_all[c + 1].copy()
+                    else:
+                        s_cur = s_blk_prev @ p_loc[c] + s_all[c + 1]
+                        s_all[c + 1] = s_cur
+
+        assert np.allclose(s_all, s_ref, atol=1e-4, rtol=1e-4)
+        assert np.allclose(s_in, s_ref[nc], atol=1e-4, rtol=1e-4)
+        assert np.allclose(y_blk, y_ref, atol=1e-4, rtol=1e-4)
+
+    # C++/Python/XENGINE_DISPATCH_STREAM contracts
+    assert "void qwen4_gdn_wy128_mb_blk_reduce_cube(" in cube_src
+    assert "void qwen4_gdn_wy128_blk_scan_cube(" in cube_src
+    assert "void qwen4_gdn_wy128_prop_vny_cube(" in cube_src
+    assert "Q4WyLoadATrans(" in cube_src
+    assert "Q4WyLoadBTrans(" in cube_src
+    assert "Q4WyMmadFusedY128(" in cube_src
+    assert "aclrtlaunch_qwen4_gdn_wy128_mb_blk_reduce_cube.h" in bridge_src
+    assert "aclrtlaunch_qwen4_gdn_wy128_blk_scan_cube.h" in bridge_src
+    assert "aclrtlaunch_qwen4_gdn_wy128_prop_vny_cube.h" in bridge_src
+    assert 'XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_mbr", [=](aclrtStream _xe_s)' in bridge_src
+    assert 'XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_bsc", [=](aclrtStream _xe_s)' in bridge_src
+    assert 'XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_vny", [=](aclrtStream _xe_s)' in bridge_src
+    assert "const bool emit_cube_scan_io = (g_diag16_out_gm != nullptr);" in k_src
+    assert "const bool has_y2 = (y2_gm != nullptr);" in k_src
+    assert "Causal half-width (16x64)" in k_src
+    assert "self.has_gdn_wy_cube_scan" in ops_src
+    assert "self.use_wy_cube_scan" in ops_src
+    assert "def select_qwen4_wy_cube_scan_blk_sz(" in ops_src
+    assert "_ops.gdn_wy128_mb_blk_reduce_cube(" in ops_src
+    assert "_ops.gdn_wy128_blk_scan_cube(" in ops_src
+    assert "_ops.gdn_wy128_prop_vny_cube(" in ops_src

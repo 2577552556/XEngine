@@ -94,6 +94,9 @@
 #include "aclrtlaunch_qwen4_gdn_wy_neg_add_diag.h"
 #include "aclrtlaunch_qwen4_gdn_wy128_prep_schur.h"
 #include "aclrtlaunch_qwen4_gdn_wy128_schur_wu_cube.h"
+#include "aclrtlaunch_qwen4_gdn_wy128_mb_blk_reduce_cube.h"
+#include "aclrtlaunch_qwen4_gdn_wy128_blk_scan_cube.h"
+#include "aclrtlaunch_qwen4_gdn_wy128_prop_vny_cube.h"
 #include "aclrtlaunch_qwen4_gdn_wy_pack_2x2_tril.h"
 #include "aclrtlaunch_qwen4_gdn_wy_unpack_add.h"
 #include "aclrtlaunch_qwen4_gdn_wy_unpack_add_rmsnorm_gated.h"
@@ -2502,6 +2505,7 @@ void xengine_launch_qwen4_gdn_wy_pack_from_conv(
     void* g_cum_out,
     void* beta_out,
     void* g_last_exp_out,
+    void* g_diag16_out,
     int32_t valid_tokens,
     int32_t n_chunks,
     int32_t n_k,
@@ -2519,7 +2523,7 @@ void xengine_launch_qwen4_gdn_wy_pack_from_conv(
             block_dim, _xe_s,
             qkv_conv, qkvzba, a_log, dt_bias,
             q_nk_out, k_nk_out, k_beta_out, v_beta_out, k_decay_out, q_decay_out,
-            g_cum_out, beta_out, g_last_exp_out,
+            g_cum_out, beta_out, g_last_exp_out, g_diag16_out,
             valid_tokens, n_chunks, n_k, n_v, conv_dim, proj_dim, scale,
             nk_mat_stride);
     });
@@ -2559,7 +2563,7 @@ void xengine_launch_qwen4_gdn_wy128_prep_schur(
     void* stream)
 {
     if (n_chunks <= 0 || n_k <= 0 || n_v <= 0) return;
-    uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(n_chunks) * n_v * 8);
+    uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(n_chunks) * n_v);
     XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_sch", [=](aclrtStream _xe_s) {
         ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy128_prep_schur)(
             block_dim, _xe_s,
@@ -2593,6 +2597,86 @@ void xengine_launch_qwen4_gdn_wy128_schur_wu_cube(
             zero128, t16_even, t16_odd, neg_b16, neg_b32, neg_b64,
             k_beta, v_beta, w_out, u_out,
             num_mats);
+    });
+}
+
+void xengine_launch_qwen4_gdn_wy128_mb_blk_reduce_cube(
+    void* zero128,
+    void* eye64,
+    void* g_diag16,
+    void* w_neg,
+    void* u,
+    void* k_decay,
+    void* s_in,
+    void* s_all,
+    void* p_loc,
+    int32_t n_chunks,
+    int32_t n_v,
+    int32_t blk_sz,
+    void* stream)
+{
+    if (n_chunks <= 0 || n_v <= 0 || blk_sz <= 0) return;
+    int64_t total = static_cast<int64_t>(n_chunks / blk_sz) * n_v;
+    if (total <= 0) return;
+    int64_t max_aic = static_cast<int64_t>(g_max_aiv_cores / 2);
+    if (max_aic <= 0) max_aic = 20;
+    uint32_t block_dim = static_cast<uint32_t>(total < max_aic ? total : max_aic);
+    XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_mbr", [=](aclrtStream _xe_s) {
+        ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy128_mb_blk_reduce_cube)(
+            block_dim, _xe_s,
+            zero128, eye64, g_diag16, w_neg, u, k_decay, s_in, s_all, p_loc,
+            n_chunks, n_v, blk_sz);
+    });
+}
+
+void xengine_launch_qwen4_gdn_wy128_blk_scan_cube(
+    void* eye64,
+    void* p_loc,
+    void* s_all,
+    void* s_in,
+    int32_t n_chunks,
+    int32_t n_v,
+    int32_t blk_sz,
+    void* stream)
+{
+    if (n_chunks <= 0 || n_v <= 0 || blk_sz <= 0) return;
+    if ((n_chunks / blk_sz) <= 1) return;
+    int64_t max_aic = static_cast<int64_t>(g_max_aiv_cores / 2);
+    if (max_aic <= 0) max_aic = 20;
+    uint32_t block_dim = static_cast<uint32_t>(n_v < max_aic ? n_v : max_aic);
+    XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_bsc", [=](aclrtStream _xe_s) {
+        ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy128_blk_scan_cube)(
+            block_dim, _xe_s,
+            eye64, p_loc, s_all, s_in,
+            n_chunks, n_v, blk_sz);
+    });
+}
+
+void xengine_launch_qwen4_gdn_wy128_prop_vny_cube(
+    void* eye64,
+    void* w_neg,
+    void* u,
+    void* q_decay,
+    void* qkc,
+    void* p_loc,
+    void* s_all,
+    void* y_out,
+    int32_t n_chunks,
+    int32_t n_v,
+    int32_t blk_sz,
+    void* stream)
+{
+    if (n_chunks <= 0 || n_v <= 0 || blk_sz <= 0) return;
+    int64_t total = static_cast<int64_t>(n_chunks / blk_sz) * n_v;
+    if (total <= 0) return;
+    int64_t max_aic = static_cast<int64_t>(g_max_aiv_cores / 2);
+    if (max_aic <= 0) max_aic = 20;
+    uint32_t block_dim = static_cast<uint32_t>(total < max_aic ? total : max_aic);
+    XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_vny", [=](aclrtStream _xe_s) {
+        ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy128_prop_vny_cube)(
+            block_dim, _xe_s,
+            eye64, w_neg, u, q_decay, qkc, p_loc, s_all, y_out,
+            n_chunks, n_v, blk_sz);
     });
 }
 
