@@ -1211,7 +1211,7 @@ class Qwen35DenseDcuStepRunner:
                 dcu_config=self.dcu_config,
             )
 
-            if rows > 8:
+            if rows >= 2:
                 gate_up = self.mlp_gate_up_buf[:rows]
                 torch.mm(normed, layer.mlp.w_gate_up_t, out=gate_up)
             else:

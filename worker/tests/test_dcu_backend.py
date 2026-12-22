@@ -76,16 +76,26 @@ def test_dcu_piecewise_allreduce_and_skinny_gemv_routes() -> None:
     assert select_dcu_allreduce_route(10240, cfg, p2p_available=False) == "rccl"
 
     assert should_use_dcu_skinny_gemv(1, 5120, 5120, cfg) is True
-    assert should_use_dcu_skinny_gemv(8, 5120, 5120, cfg) is True
+    assert should_use_dcu_skinny_gemv(2, 5120, 5120, cfg) is False
+    assert should_use_dcu_skinny_gemv(8, 5120, 5120, cfg) is False
     assert should_use_dcu_skinny_gemv(16, 5120, 5120, cfg) is False
     assert should_use_dcu_skinny_gemv(1, 5120, 5121, cfg) is False
-    # Small BF16 shapes (< 32 MiB) stay on hipblasLt; tall-skinny lm_head uses skinny at M <= 2.
+    # Regression guard for nebula#129 (Qwen3.5-4B concurrency 5 -> bucket 8):
+    # MLP projections must route to hipblasLt for M >= 2; lm_head (K >= 2048) only uses skinny at M <= 4.
+    assert should_use_dcu_skinny_gemv(1, 18432, 2560, cfg) is True
+    assert should_use_dcu_skinny_gemv(8, 18432, 2560, cfg) is False
+    assert should_use_dcu_skinny_gemv(8, 2560, 9216, cfg) is False
+    assert should_use_dcu_skinny_gemv(4, 248320, 2560, cfg) is True
+    assert should_use_dcu_skinny_gemv(5, 248320, 2560, cfg) is False
+    assert should_use_dcu_skinny_gemv(8, 248320, 2560, cfg) is False
+    # Small BF16 shapes (< 32 MiB) stay on hipblasLt; tall-skinny lm_head (K < 2048) uses skinny at M <= 2.
     assert should_use_dcu_skinny_gemv(1, 8224, 1024, cfg) is False
     assert should_use_dcu_skinny_gemv(8, 8224, 1024, cfg) is False
     assert should_use_dcu_skinny_gemv(1, 248320, 1024, cfg) is True
     assert should_use_dcu_skinny_gemv(2, 248320, 1024, cfg) is True
     assert should_use_dcu_skinny_gemv(8, 248320, 1024, cfg) is False
     assert should_use_dcu_skinny_gemv(1, 5120, 5120, cfg, is_quantized_weight=True) is True
+    assert should_use_dcu_skinny_gemv(8, 5120, 5120, cfg, is_quantized_weight=True) is True
     assert should_use_dcu_skinny_gemv(1, 5120, 5128, cfg, is_quantized_weight=True) is False
 
 

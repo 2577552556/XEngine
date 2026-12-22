@@ -281,13 +281,18 @@ def should_use_dcu_skinny_gemv(
     """Return True when BW1000 Wave64 skinny GEMV outperforms hipblasLt.
 
     Silicon measurements on BW1000_H (8 MiB L2, 301.6 TFLOPS BF16 hipblasLt):
-    - BF16 weights fitting near L2 (`N * K < 16M` elements, < 32 MiB): hipblasLt
-      runs in 11-24 us across M=1..64 and beats skinny GEMV on every shape.
-    - Large BF16 weights (`N * K >= 16M` elements, >= 32 MiB):
-      * Tall-skinny K < 2048 (e.g. `lm_head 248320x1024`): skinny wins 2.58x at
-        M <= 2 (`406.8 us` vs `1050.4 us`), while hipblasLt wins for M >= 4.
-      * Large K >= 2048 (e.g. `5120x5120`): skinny wins up to `skinny_gemv_max_m`
-        (M <= 8: `44.9-115.3 us` vs `150.3 us` hipblasLt floor).
+    - Normal BF16 projections (`N < 65536`):
+      * Small shapes (`N * K < 16M` elements, < 32 MiB): hipblasLt beats skinny
+        GEMV on every M.
+      * Large shapes (`N * K >= 16M`, e.g. `18432x2560`, `2560x9216`, `5120x5120`):
+        skinny GEMV only wins at `M == 1` (`K >= 2048`); by `M == 2` hipblasLt
+        already wins (`1.08x-1.21x`), and at `M == 8` (concurrency 5 decode bucket)
+        hipblasLt is `2.45x-2.77x` faster (`74-84 us` vs `205 us` on `18432x2560`).
+    - Ultra-tall BF16 `lm_head` (`N >= 65536`, e.g. `248320x1024`, `248320x2560`):
+      * `K < 2048`: skinny wins `2.58x` at `M <= 2`, hipblasLt wins for `M >= 4`.
+      * `K >= 2048`: skinny wins `1.86x-2.27x` at `M <= 4` (`1.01-1.49 ms` vs
+        `2.30-2.78 ms`), while hipblasLt wins `1.72x-2.48x` for `M >= 5`
+        (`1.04 ms` vs `1.78-2.60 ms`).
     - Quantized FP8-b128 / MXFP4-b32 weights: hipblasLt has no native FP8 GEMM on
       gfx936, so fused LDS-LUT skinny GEMV wins for all M <= `skinny_gemv_max_m`.
     """
@@ -302,12 +307,12 @@ def should_use_dcu_skinny_gemv(
         return m_rows <= 16
     if is_quantized_weight:
         return m_rows <= cfg.skinny_gemv_max_m
-    if m_rows == 1 and k_in >= 2048:
-        return True
     if n_out * k_in < 16_777_216:
         return False
-    effective_max_m = min(2, cfg.skinny_gemv_max_m) if k_in < 2048 else cfg.skinny_gemv_max_m
-    return m_rows <= effective_max_m
+    if n_out >= 65_536:
+        effective_max_m = min(2, cfg.skinny_gemv_max_m) if k_in < 2048 else min(4, cfg.skinny_gemv_max_m)
+        return m_rows <= effective_max_m
+    return m_rows == 1 and k_in >= 2048
 
 
 def clamp_mtp_avail_k(
