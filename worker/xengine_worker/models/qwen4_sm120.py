@@ -1117,6 +1117,7 @@ class Qwen4StepRunner:
                 exchange_group=self.exchange_group,
                 enable_pxb_p2p=self.p2p_report.pxb_shm_enabled,
                 enable_pxb_bfp=self.runtime_config.shm_pxb_bfp_mode,
+                stable_bfp_rows=self.runtime_config.qwen4_stable_bfp_rows,
             )
             default_ar_rows = (
                 4096

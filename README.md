@@ -150,6 +150,14 @@ Full 16-Die `DeepSeek-V4.1-Flash` Wave-7/8 and `Qwen3.8-Flash-Next` vs `vllm-asc
 
 All `XENGINE_*` worker runtime environment variables are centrally parsed and range-validated in [`worker/xengine_worker/env_config.py`](worker/xengine_worker/env_config.py) (`WorkerRuntimeConfig.from_env()`), logged once on `rank 0` startup (`xengine_worker_config ...`), and recorded (with secret keys redacted) in `BenchmarkProvenance.env_overrides`. Direct `os.environ` reads of `XENGINE_*` outside `env_config.py` are blocked in CI by [`worker/tests/test_hotpath_ast_guards.py`](worker/tests/test_hotpath_ast_guards.py).
 
+For Qwen4 on SM120, set `XENGINE_QWEN4_STABLE_BFP_ROWS=1` on every rank
+to keep each column on the same reducing rank when rows move. The default
+is off. This option applies to eligible two-shot PXB AllReduce calls with
+hybrid compression, TP8, eight blocks and 2048-column BF16 matrices.
+It changes rounding and may change generated tokens. It leaves small
+messages and fused operations unchanged. Reproducibility still depends on
+the rest of the model and runtime.
+
 ## Verification & CI Gates
 
 All CI runs on intranet Linux via [`./scripts/ci_linux.sh`](scripts/ci_linux.sh) (`--quiet` for compact output):

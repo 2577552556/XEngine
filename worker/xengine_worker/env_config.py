@@ -123,6 +123,16 @@ def env_float(
     return float(raw.strip())
 
 
+def _qwen4_stable_bfp_rows(env: Mapping[str, str]) -> bool:
+    key = "XENGINE_QWEN4_STABLE_BFP_ROWS"
+    value = env.get(key, "").strip().lower()
+    if value in ("", "0", "off", "false", "no"):
+        return False
+    if value in ("1", "on", "true", "yes"):
+        return True
+    raise ValueError(f"Unsupported {key}={value!r}, expected 0/off or 1/on")
+
+
 def parse_pxb_bfp_mode(environ: Mapping[str, str] | None = None) -> int:
     """Parse `XENGINE_SHM_ENABLE_PXB_BFP` (`0`/`off`, `1`/`on` hybrid, or `2` Stage-1-only)."""
     env = os.environ if environ is None else environ
@@ -211,6 +221,7 @@ class WorkerRuntimeConfig:
     p2p_min_pxb_bi_gbps: float = DEFAULT_MIN_PXB_BI_GBPS
     shm_enable_pxb_p2p: bool = True
     shm_pxb_bfp_mode: int = 1
+    qwen4_stable_bfp_rows: bool = False
     shm_max_ar_numel: int | None = None
     shm_max_ag_numel: int | None = None
 
@@ -585,6 +596,7 @@ class WorkerRuntimeConfig:
             p2p_min_pxb_bi_gbps=p2p_min_pxb_bi_gbps,
             shm_enable_pxb_p2p=env_flag("XENGINE_SHM_ENABLE_PXB_P2P", default=True, environ=env),
             shm_pxb_bfp_mode=parse_pxb_bfp_mode(env),
+            qwen4_stable_bfp_rows=_qwen4_stable_bfp_rows(env),
             shm_max_ar_numel=shm_max_ar_numel,
             shm_max_ag_numel=shm_max_ag_numel,
             sm120_policy_path=sm120.policy_path,
@@ -943,6 +955,7 @@ class WorkerRuntimeConfig:
             f"recurrent_ckpts={self.num_recurrent_checkpoints} "
             f"p2p_mode={self.p2p_mode} pxb_shm={int(self.shm_enable_pxb_p2p)} "
             f"pxb_bfp={self.shm_pxb_bfp_mode} "
+            f"qwen4_stable_bfp_rows={int(self.qwen4_stable_bfp_rows)} "
             f"min_pxb_gbps={self.p2p_min_pxb_bi_gbps:.1f} "
             f"shm_max_ar={self.shm_max_ar_numel if self.shm_max_ar_numel is not None else 'auto'} "
             f"shm_max_ag={self.shm_max_ag_numel if self.shm_max_ag_numel is not None else 'auto'} "
