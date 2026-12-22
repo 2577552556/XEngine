@@ -453,6 +453,16 @@ class DcuHipKernelLibrary:
         ]
         self._lib.xengine_dcu_qwen4_moe_tiled_bf16.restype = ci
 
+        self._lib.xengine_dcu_qwen4_moe_decode_w8a16.argtypes = [
+            vp, vp, f32p, vp, f32p, i32p, vp, vp, f32p, vp, vp, ci, ci, ci, vp
+        ]
+        self._lib.xengine_dcu_qwen4_moe_decode_w8a16.restype = ci
+
+        self._lib.xengine_dcu_qwen4_moe_tiled_w8a16.argtypes = [
+            vp, vp, f32p, vp, f32p, i32p, vp, vp, f32p, i32p, i32p, i32p, vp, vp, vp, ci, ci, ci, ci, vp
+        ]
+        self._lib.xengine_dcu_qwen4_moe_tiled_w8a16.restype = ci
+
         self._lib.xengine_dcu_qwen4_moe_bmm_prep_bf16.argtypes = [
             vp, i32p, i32p, i32p, i32p, vp, ci, ci, vp
         ]

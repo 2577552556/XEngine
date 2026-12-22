@@ -138,8 +138,12 @@ class _MoeWeights:
     w_router_shared_gu_t: torch.Tensor
     w_shared_down: torch.Tensor
     w_shared_down_t: torch.Tensor
-    w_experts_gate_up: torch.Tensor
-    w_experts_down: torch.Tensor
+    w_experts_gate_up: torch.Tensor | None
+    w_experts_down: torch.Tensor | None
+    w_experts_gate_up_i8: torch.Tensor | None = None
+    w_experts_gate_up_scale: torch.Tensor | None = None
+    w_experts_down_i8: torch.Tensor | None = None
+    w_experts_down_scale: torch.Tensor | None = None
 
 
 @dataclass
@@ -181,9 +185,12 @@ class _LaunchedDcuStep:
     sample_slots_out: list[int]
     is_speculative: bool = False
     token_ids_np: np.ndarray | None = None
+    positions_np: np.ndarray | None = None
     sample_rows_np: np.ndarray | None = None
     query_start_np: np.ndarray | None = None
     slot_np: np.ndarray | None = None
+    page_table_np: np.ndarray | None = None
+    restored_seq_indices: frozenset[int] = frozenset()
 
 
 def _build_rope_cos_sin(
@@ -229,11 +236,12 @@ class Qwen35MoeDcuStepRunner:
             0, int(getattr(runtime_config, "num_recurrent_checkpoints", 0))
         )
         self.spec_method = str(getattr(runtime_config, "spec_method", "none")).strip().lower()
-        if self.spec_method not in ("none", "ngram"):
+        if self.spec_method not in ("none", "ngram", "mtp"):
             raise RuntimeError(
                 f"Speculative decoding (spec_method={runtime_config.spec_method!r}) is not yet "
-                "supported on Qwen35MoeDcuStepRunner (supported: 'none', 'ngram')"
+                "supported on Qwen35MoeDcuStepRunner (supported: 'none', 'ngram', 'mtp')"
             )
+        self.mtp_drafter: Any = None
         self.num_spec_tokens = (
             max(1, int(getattr(runtime_config, "num_spec_tokens", 0)))
             if self.spec_method != "none"
@@ -341,6 +349,11 @@ class Qwen35MoeDcuStepRunner:
         self._load_all_weights()
         self._allocate_caches_and_workspaces()
 
+        if self.spec_method == "mtp":
+            from xengine_worker.models.qwen35_moe_dcu_mtp import Qwen35MoeDcuMtpDrafter
+
+            self.mtp_drafter = Qwen35MoeDcuMtpDrafter(self)
+
         self.start_events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
         self.end_events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
         self.penalty_state = SlotPenaltyState(self.max_seqs, device=self.device)
@@ -354,6 +367,8 @@ class Qwen35MoeDcuStepRunner:
             self._capture_decode_graphs()
             if self.spec_method != "none":
                 self._capture_verify_graphs()
+            if self.mtp_drafter is not None:
+                self.mtp_drafter.capture_graphs()
 
         self.exec_auditor = ExecutionPathAuditor(
             out_path=self.runtime_config.exec_audit_path,
@@ -365,7 +380,7 @@ class Qwen35MoeDcuStepRunner:
     def _to_gpu(self, tensor_cpu: torch.Tensor) -> torch.Tensor:
         return tensor_cpu.contiguous().to(self.device, non_blocking=False)
 
-    def _load_all_weights(self) -> None:
+    def _open_weight_reader(self) -> tuple[Any, Any, Any]:
         idx_path = self.model_dir / "model.safetensors.index.json"
         if idx_path.is_file():
             wmap: dict[str, str] = json.loads(idx_path.read_text(encoding="utf-8"))["weight_map"]
@@ -386,213 +401,278 @@ class Qwen35MoeDcuStepRunner:
                     return files[wmap[alt]].get_slice(alt)
                 raise KeyError(f"Weight {name!r} not found in checkpoint")
 
-        else:
-            single = safe_open(
-                str(self.model_dir / "model.safetensors"), framework="pt", device="cpu"
+            def close_reader() -> None:
+                files.clear()
+
+            return has_key, get_slice, close_reader
+
+        single = safe_open(
+            str(self.model_dir / "model.safetensors"), framework="pt", device="cpu"
+        )
+        avail = set(single.keys())
+
+        def has_key(name: str) -> bool:
+            return (name in avail) or (
+                name.replace("model.language_model.", "model.", 1) in avail
             )
-            avail = set(single.keys())
 
-            def has_key(name: str) -> bool:
-                return (name in avail) or (
-                    name.replace("model.language_model.", "model.", 1) in avail
-                )
+        def get_slice(name: str):
+            if name in avail:
+                return single.get_slice(name)
+            alt = name.replace("model.language_model.", "model.", 1)
+            if alt in avail:
+                return single.get_slice(alt)
+            raise KeyError(f"Weight {name!r} not found in checkpoint")
 
-            def get_slice(name: str):
-                if name in avail:
-                    return single.get_slice(name)
-                alt = name.replace("model.language_model.", "model.", 1)
-                if alt in avail:
-                    return single.get_slice(alt)
-                raise KeyError(f"Weight {name!r} not found in checkpoint")
+        def close_reader() -> None:
+            return None
 
-        def load_full(name: str, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
-            return self._to_gpu(get_slice(name)[:].to(dtype))
+        return has_key, get_slice, close_reader
 
+    def _load_moe_weights(self, has_key: Any, get_slice: Any, lpfx: str) -> _MoeWeights:
         r = self.rank
-        self.embed_w = load_full("model.language_model.embed_tokens.weight")
-        self.final_norm_w = load_full("model.language_model.norm.weight")
-
-        if has_key("lm_head.weight"):
-            lm_slice = get_slice("lm_head.weight")[
-                self.vocab_start : self.vocab_start + self.vocab_per_rank
-            ]
-            self.lm_head_w = self._to_gpu(lm_slice.to(torch.bfloat16))
-        else:
-            self.lm_head_w = self.embed_w[
-                self.vocab_start : self.vocab_start + self.vocab_per_rank
-            ].contiguous()
-        self.lm_head_w_t_contig = self.lm_head_w.t().contiguous()
-
-        self.layers: list[_LinearLayerWeights | _FullLayerWeights] = []
-        lin_idx = 0
-        kv_idx = 0
         il = self.inter_local
         c0 = r * il
         c1 = (r + 1) * il
         moe_inter_full = self.cfg.moe_intermediate_size
 
-        for lidx in range(self.cfg.num_hidden_layers):
-            lpfx = f"model.language_model.layers.{lidx}"
-            in_norm = load_full(f"{lpfx}.input_layernorm.weight")
-            post_norm = load_full(f"{lpfx}.post_attention_layernorm.weight")
+        router_w = self._to_gpu(get_slice(f"{lpfx}.mlp.gate.weight")[:].to(torch.bfloat16))
+        sh_gate_w = self._to_gpu(
+            get_slice(f"{lpfx}.mlp.shared_expert_gate.weight")[:].to(torch.bfloat16)
+        )
+        sh_gate_pad = torch.zeros((8, 2048), dtype=torch.bfloat16, device=self.device)
+        sh_gate_pad[0:1].copy_(sh_gate_w)
+        sh_gp = self._to_gpu(
+            get_slice(f"{lpfx}.mlp.shared_expert.gate_proj.weight")[c0:c1, :].to(torch.bfloat16)
+        )
+        sh_up = self._to_gpu(
+            get_slice(f"{lpfx}.mlp.shared_expert.up_proj.weight")[c0:c1, :].to(torch.bfloat16)
+        )
+        w_rs = torch.cat([router_w, sh_gate_pad, sh_gp, sh_up], dim=0).contiguous()
+        w_sd = self._to_gpu(
+            get_slice(f"{lpfx}.mlp.shared_expert.down_proj.weight")[:, c0:c1].to(torch.bfloat16)
+        )
 
-            router_w = load_full(f"{lpfx}.mlp.gate.weight")
-            sh_gate_w = load_full(f"{lpfx}.mlp.shared_expert_gate.weight")
-            sh_gate_pad = torch.zeros((8, 2048), dtype=torch.bfloat16, device=self.device)
-            sh_gate_pad[0:1].copy_(sh_gate_w)
-            sh_gp = self._to_gpu(
-                get_slice(f"{lpfx}.mlp.shared_expert.gate_proj.weight")[c0:c1, :].to(torch.bfloat16)
+        gu_key = f"{lpfx}.mlp.experts.gate_up_proj"
+        if has_key(gu_key):
+            gu_sl = get_slice(gu_key)
+            eg = self._to_gpu(gu_sl[:, c0:c1, :].to(torch.bfloat16))
+            eu = self._to_gpu(
+                gu_sl[:, moe_inter_full + c0 : moe_inter_full + c1, :].to(torch.bfloat16)
             )
-            sh_up = self._to_gpu(
-                get_slice(f"{lpfx}.mlp.shared_expert.up_proj.weight")[c0:c1, :].to(torch.bfloat16)
+            w_egu = torch.cat([eg, eu], dim=1).contiguous()
+            del eg, eu
+            w_edn = self._to_gpu(
+                get_slice(f"{lpfx}.mlp.experts.down_proj")[:, :, c0:c1].to(torch.bfloat16)
             )
-            w_rs = torch.cat([router_w, sh_gate_pad, sh_gp, sh_up], dim=0).contiguous()
-            w_sd = self._to_gpu(
-                get_slice(f"{lpfx}.mlp.shared_expert.down_proj.weight")[:, c0:c1].to(torch.bfloat16)
-            )
-
-            gu_key = f"{lpfx}.mlp.experts.gate_up_proj"
-            if has_key(gu_key):
-                gu_sl = get_slice(gu_key)
-                eg = self._to_gpu(gu_sl[:, c0:c1, :].to(torch.bfloat16))
-                eu = self._to_gpu(
-                    gu_sl[:, moe_inter_full + c0 : moe_inter_full + c1, :].to(torch.bfloat16)
+        else:
+            w_egu = torch.empty((256, 2 * il, 2048), dtype=torch.bfloat16, device=self.device)
+            w_edn = torch.empty((256, 2048, il), dtype=torch.bfloat16, device=self.device)
+            for e_idx in range(256):
+                ep = f"{lpfx}.mlp.experts.{e_idx}"
+                w_egu[e_idx, :il].copy_(
+                    self._to_gpu(get_slice(f"{ep}.gate_proj.weight")[c0:c1, :].to(torch.bfloat16))
                 )
-                w_egu = torch.cat([eg, eu], dim=1).contiguous()
-                del eg, eu
-                w_edn = self._to_gpu(
-                    get_slice(f"{lpfx}.mlp.experts.down_proj")[:, :, c0:c1].to(torch.bfloat16)
+                w_egu[e_idx, il:].copy_(
+                    self._to_gpu(get_slice(f"{ep}.up_proj.weight")[c0:c1, :].to(torch.bfloat16))
                 )
-            else:
-                w_egu = torch.empty((256, 2 * il, 2048), dtype=torch.bfloat16, device=self.device)
-                w_edn = torch.empty((256, 2048, il), dtype=torch.bfloat16, device=self.device)
-                for e_idx in range(256):
-                    ep = f"{lpfx}.mlp.experts.{e_idx}"
-                    w_egu[e_idx, :il].copy_(
-                        self._to_gpu(get_slice(f"{ep}.gate_proj.weight")[c0:c1, :].to(torch.bfloat16))
-                    )
-                    w_egu[e_idx, il:].copy_(
-                        self._to_gpu(get_slice(f"{ep}.up_proj.weight")[c0:c1, :].to(torch.bfloat16))
-                    )
-                    w_edn[e_idx].copy_(
-                        self._to_gpu(get_slice(f"{ep}.down_proj.weight")[:, c0:c1].to(torch.bfloat16))
-                    )
+                w_edn[e_idx].copy_(
+                    self._to_gpu(get_slice(f"{ep}.down_proj.weight")[:, c0:c1].to(torch.bfloat16))
+                )
 
-            moe = _MoeWeights(
+        if self.dcu_config.moe_w8a16 and (il & 63) == 0:
+            gu_scale = (
+                w_egu.float().abs().amax(dim=-1).clamp(min=1e-8) / 127.0
+            ).contiguous()
+            w_egu_i8 = (
+                (w_egu.float() / gu_scale.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8)
+            ).contiguous()
+            dn_scale = (
+                w_edn.float().abs().amax(dim=-1).clamp(min=1e-8) / 127.0
+            ).contiguous()
+            w_edn_i8 = (
+                (w_edn.float() / dn_scale.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8)
+            ).contiguous()
+            del w_egu, w_edn
+            return _MoeWeights(
                 w_router_shared_gu=w_rs,
                 w_router_shared_gu_t=w_rs.t().contiguous(),
                 w_shared_down=w_sd,
                 w_shared_down_t=w_sd.t().contiguous(),
-                w_experts_gate_up=w_egu,
-                w_experts_down=w_edn,
+                w_experts_gate_up=None,
+                w_experts_down=None,
+                w_experts_gate_up_i8=w_egu_i8,
+                w_experts_gate_up_scale=gu_scale,
+                w_experts_down_i8=w_edn_i8,
+                w_experts_down_scale=dn_scale,
             )
 
-            if self.cfg.layer_types[lidx] == "linear_attention":
-                apfx = f"{lpfx}.linear_attn"
-                qd_g = self.gdn_q_dim_global
-                qd_l = self.gdn_q_dim_local
-                vd_l = self.gdn_v_dim_local
-                vh_l = self.n_v_heads_local
-                qkv_s = get_slice(f"{apfx}.in_proj_qkv.weight")
-                wq = qkv_s[r * qd_l : (r + 1) * qd_l]
-                wk = qkv_s[qd_g + r * qd_l : qd_g + (r + 1) * qd_l]
-                wv = qkv_s[2 * qd_g + r * vd_l : 2 * qd_g + (r + 1) * vd_l]
-                wz = get_slice(f"{apfx}.in_proj_z.weight")[r * vd_l : (r + 1) * vd_l]
-                wb = get_slice(f"{apfx}.in_proj_b.weight")[r * vh_l : (r + 1) * vh_l]
-                wa = get_slice(f"{apfx}.in_proj_a.weight")[r * vh_l : (r + 1) * vh_l]
-                w_qkvzba = self._to_gpu(
-                    torch.cat([wq, wk, wv, wz, wb, wa], dim=0).to(torch.bfloat16)
-                )
-                cw_s = get_slice(f"{apfx}.conv1d.weight")
-                cw_q = cw_s[r * qd_l : (r + 1) * qd_l]
-                cw_k = cw_s[qd_g + r * qd_l : qd_g + (r + 1) * qd_l]
-                cw_v = cw_s[2 * qd_g + r * vd_l : 2 * qd_g + (r + 1) * vd_l]
-                conv_w = self._to_gpu(
-                    torch.cat([cw_q, cw_k, cw_v], dim=0).squeeze(1).to(torch.bfloat16)
-                )
-                self.layers.append(
-                    _LinearLayerWeights(
-                        layer_idx=lidx,
-                        state_idx=lin_idx,
-                        input_norm_w=in_norm,
-                        post_attn_norm_w=post_norm,
-                        w_qkvzba=w_qkvzba,
-                        w_qkvzba_t=w_qkvzba.t().contiguous(),
-                        conv_w=conv_w,
-                        a_log=self._to_gpu(
-                            get_slice(f"{apfx}.A_log")[r * vh_l : (r + 1) * vh_l].to(torch.float32)
-                        ),
-                        dt_bias=self._to_gpu(
-                            get_slice(f"{apfx}.dt_bias")[r * vh_l : (r + 1) * vh_l].to(
-                                torch.float32
-                            )
-                        ),
-                        gated_norm_w=load_full(f"{apfx}.norm.weight"),
-                        w_out_proj=(
-                            w_out_proj := self._to_gpu(
-                                get_slice(f"{apfx}.out_proj.weight")[
-                                    :, r * vd_l : (r + 1) * vd_l
-                                ].to(torch.bfloat16)
-                            )
-                        ),
-                        w_out_proj_t=w_out_proj.t().contiguous(),
-                        moe=moe,
-                    )
-                )
-                lin_idx += 1
-            else:
-                apfx = f"{lpfx}.self_attn"
-                q_s = get_slice(f"{apfx}.q_proj.weight")
-                k_s = get_slice(f"{apfx}.k_proj.weight")
-                v_s = get_slice(f"{apfx}.v_proj.weight")
-                hd = self.cfg.head_dim
-                if self.kv_replicated:
-                    ranks_per_kv = self.world_size // self.cfg.num_key_value_heads
-                    g_kv = r // ranks_per_kv
-                    q_rows_local = self.n_q_heads_local * hd * 2
-                    wq_g = q_s[r * q_rows_local : (r + 1) * q_rows_local]
-                    wk_g = k_s[g_kv * hd : (g_kv + 1) * hd]
-                    wv_g = v_s[g_kv * hd : (g_kv + 1) * hd]
-                    w_qkv = self._to_gpu(torch.cat([wq_g, wk_g, wv_g], dim=0).to(torch.bfloat16))
-                else:
-                    q_group_rows = self.n_q_per_kv * hd * 2
-                    kv_start = r * self.n_kv_heads_local
-                    groups: list[torch.Tensor] = []
-                    for kh in range(self.n_kv_heads_local):
-                        g_kv = kv_start + kh
-                        groups.extend(
-                            [
-                                q_s[g_kv * q_group_rows : (g_kv + 1) * q_group_rows],
-                                k_s[g_kv * hd : (g_kv + 1) * hd],
-                                v_s[g_kv * hd : (g_kv + 1) * hd],
-                            ]
-                        )
-                    w_qkv = self._to_gpu(torch.cat(groups, dim=0).to(torch.bfloat16))
-                qo_l = self.q_out_local_dim
-                w_o_proj = self._to_gpu(
-                    get_slice(f"{apfx}.o_proj.weight")[:, r * qo_l : (r + 1) * qo_l].to(
-                        torch.bfloat16
-                    )
-                )
-                self.layers.append(
-                    _FullLayerWeights(
-                        layer_idx=lidx,
-                        kv_idx=kv_idx,
-                        input_norm_w=in_norm,
-                        post_attn_norm_w=post_norm,
-                        w_qkv=w_qkv,
-                        w_qkv_t=w_qkv.t().contiguous(),
-                        q_norm_w=load_full(f"{apfx}.q_norm.weight"),
-                        k_norm_w=load_full(f"{apfx}.k_norm.weight"),
-                        w_o_proj=w_o_proj,
-                        w_o_proj_t=w_o_proj.t().contiguous(),
-                        moe=moe,
-                    )
-                )
-                kv_idx += 1
+        return _MoeWeights(
+            w_router_shared_gu=w_rs,
+            w_router_shared_gu_t=w_rs.t().contiguous(),
+            w_shared_down=w_sd,
+            w_shared_down_t=w_sd.t().contiguous(),
+            w_experts_gate_up=w_egu,
+            w_experts_down=w_edn,
+        )
 
-        self.num_linear_layers = lin_idx
-        self.num_full_layers = kv_idx
+    def _load_full_attn_layer(
+        self,
+        has_key: Any,
+        get_slice: Any,
+        lpfx: str,
+        *,
+        layer_idx: int,
+        kv_idx: int,
+    ) -> _FullLayerWeights:
+        r = self.rank
+        in_norm = self._to_gpu(get_slice(f"{lpfx}.input_layernorm.weight")[:].to(torch.bfloat16))
+        post_norm = self._to_gpu(
+            get_slice(f"{lpfx}.post_attention_layernorm.weight")[:].to(torch.bfloat16)
+        )
+        moe = self._load_moe_weights(has_key, get_slice, lpfx)
+        apfx = f"{lpfx}.self_attn"
+        q_s = get_slice(f"{apfx}.q_proj.weight")
+        k_s = get_slice(f"{apfx}.k_proj.weight")
+        v_s = get_slice(f"{apfx}.v_proj.weight")
+        hd = self.cfg.head_dim
+        if self.kv_replicated:
+            ranks_per_kv = self.world_size // self.cfg.num_key_value_heads
+            g_kv = r // ranks_per_kv
+            q_rows_local = self.n_q_heads_local * hd * 2
+            wq_g = q_s[r * q_rows_local : (r + 1) * q_rows_local]
+            wk_g = k_s[g_kv * hd : (g_kv + 1) * hd]
+            wv_g = v_s[g_kv * hd : (g_kv + 1) * hd]
+            w_qkv = self._to_gpu(torch.cat([wq_g, wk_g, wv_g], dim=0).to(torch.bfloat16))
+        else:
+            q_group_rows = self.n_q_per_kv * hd * 2
+            kv_start = r * self.n_kv_heads_local
+            groups: list[torch.Tensor] = []
+            for kh in range(self.n_kv_heads_local):
+                g_kv = kv_start + kh
+                groups.extend(
+                    [
+                        q_s[g_kv * q_group_rows : (g_kv + 1) * q_group_rows],
+                        k_s[g_kv * hd : (g_kv + 1) * hd],
+                        v_s[g_kv * hd : (g_kv + 1) * hd],
+                    ]
+                )
+            w_qkv = self._to_gpu(torch.cat(groups, dim=0).to(torch.bfloat16))
+        qo_l = self.q_out_local_dim
+        w_o_proj = self._to_gpu(
+            get_slice(f"{apfx}.o_proj.weight")[:, r * qo_l : (r + 1) * qo_l].to(torch.bfloat16)
+        )
+        return _FullLayerWeights(
+            layer_idx=layer_idx,
+            kv_idx=kv_idx,
+            input_norm_w=in_norm,
+            post_attn_norm_w=post_norm,
+            w_qkv=w_qkv,
+            w_qkv_t=w_qkv.t().contiguous(),
+            q_norm_w=self._to_gpu(get_slice(f"{apfx}.q_norm.weight")[:].to(torch.bfloat16)),
+            k_norm_w=self._to_gpu(get_slice(f"{apfx}.k_norm.weight")[:].to(torch.bfloat16)),
+            w_o_proj=w_o_proj,
+            w_o_proj_t=w_o_proj.t().contiguous(),
+            moe=moe,
+        )
+
+    def _load_all_weights(self) -> None:
+        has_key, get_slice, close_reader = self._open_weight_reader()
+        try:
+            def load_full(name: str, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+                return self._to_gpu(get_slice(name)[:].to(dtype))
+
+            r = self.rank
+            self.embed_w = load_full("model.language_model.embed_tokens.weight")
+            self.final_norm_w = load_full("model.language_model.norm.weight")
+
+            if has_key("lm_head.weight"):
+                lm_slice = get_slice("lm_head.weight")[
+                    self.vocab_start : self.vocab_start + self.vocab_per_rank
+                ]
+                self.lm_head_w = self._to_gpu(lm_slice.to(torch.bfloat16))
+            else:
+                self.lm_head_w = self.embed_w[
+                    self.vocab_start : self.vocab_start + self.vocab_per_rank
+                ].contiguous()
+            self.lm_head_w_t_contig = self.lm_head_w.t().contiguous()
+
+            self.layers: list[_LinearLayerWeights | _FullLayerWeights] = []
+            lin_idx = 0
+            kv_idx = 0
+
+            for lidx in range(self.cfg.num_hidden_layers):
+                lpfx = f"model.language_model.layers.{lidx}"
+                if self.cfg.layer_types[lidx] == "linear_attention":
+                    in_norm = load_full(f"{lpfx}.input_layernorm.weight")
+                    post_norm = load_full(f"{lpfx}.post_attention_layernorm.weight")
+                    moe = self._load_moe_weights(has_key, get_slice, lpfx)
+                    apfx = f"{lpfx}.linear_attn"
+                    qd_g = self.gdn_q_dim_global
+                    qd_l = self.gdn_q_dim_local
+                    vd_l = self.gdn_v_dim_local
+                    vh_l = self.n_v_heads_local
+                    qkv_s = get_slice(f"{apfx}.in_proj_qkv.weight")
+                    wq = qkv_s[r * qd_l : (r + 1) * qd_l]
+                    wk = qkv_s[qd_g + r * qd_l : qd_g + (r + 1) * qd_l]
+                    wv = qkv_s[2 * qd_g + r * vd_l : 2 * qd_g + (r + 1) * vd_l]
+                    wz = get_slice(f"{apfx}.in_proj_z.weight")[r * vd_l : (r + 1) * vd_l]
+                    wb = get_slice(f"{apfx}.in_proj_b.weight")[r * vh_l : (r + 1) * vh_l]
+                    wa = get_slice(f"{apfx}.in_proj_a.weight")[r * vh_l : (r + 1) * vh_l]
+                    w_qkvzba = self._to_gpu(
+                        torch.cat([wq, wk, wv, wz, wb, wa], dim=0).to(torch.bfloat16)
+                    )
+                    cw_s = get_slice(f"{apfx}.conv1d.weight")
+                    cw_q = cw_s[r * qd_l : (r + 1) * qd_l]
+                    cw_k = cw_s[qd_g + r * qd_l : qd_g + (r + 1) * qd_l]
+                    cw_v = cw_s[2 * qd_g + r * vd_l : 2 * qd_g + (r + 1) * vd_l]
+                    conv_w = self._to_gpu(
+                        torch.cat([cw_q, cw_k, cw_v], dim=0).squeeze(1).to(torch.bfloat16)
+                    )
+                    self.layers.append(
+                        _LinearLayerWeights(
+                            layer_idx=lidx,
+                            state_idx=lin_idx,
+                            input_norm_w=in_norm,
+                            post_attn_norm_w=post_norm,
+                            w_qkvzba=w_qkvzba,
+                            w_qkvzba_t=w_qkvzba.t().contiguous(),
+                            conv_w=conv_w,
+                            a_log=self._to_gpu(
+                                get_slice(f"{apfx}.A_log")[r * vh_l : (r + 1) * vh_l].to(
+                                    torch.float32
+                                )
+                            ),
+                            dt_bias=self._to_gpu(
+                                get_slice(f"{apfx}.dt_bias")[r * vh_l : (r + 1) * vh_l].to(
+                                    torch.float32
+                                )
+                            ),
+                            gated_norm_w=load_full(f"{apfx}.norm.weight"),
+                            w_out_proj=(
+                                w_out_proj := self._to_gpu(
+                                    get_slice(f"{apfx}.out_proj.weight")[
+                                        :, r * vd_l : (r + 1) * vd_l
+                                    ].to(torch.bfloat16)
+                                )
+                            ),
+                            w_out_proj_t=w_out_proj.t().contiguous(),
+                            moe=moe,
+                        )
+                    )
+                    lin_idx += 1
+                else:
+                    self.layers.append(
+                        self._load_full_attn_layer(
+                            has_key, get_slice, lpfx, layer_idx=lidx, kv_idx=kv_idx
+                        )
+                    )
+                    kv_idx += 1
+
+            self.num_linear_layers = lin_idx
+            self.num_full_layers = kv_idx
+        finally:
+            close_reader()
 
     def _allocate_caches_and_workspaces(self) -> None:
         dev = self.device
@@ -718,9 +798,9 @@ class Qwen35MoeDcuStepRunner:
         )
         self.pair_out_buf = torch.empty((max_t * 8, h), dtype=torch.bfloat16, device=dev)
         self.moe_out_buf = torch.empty((max_t, h), dtype=torch.bfloat16, device=dev)
-        max_tiles_128 = 256 + (128 * 8 + 15) // 16
-        self.moe_sorted_pairs_buf = torch.empty(max_tiles_128 * 16, dtype=torch.int32, device=dev)
-        self.moe_expert_ids_buf = torch.empty(max_tiles_128, dtype=torch.int32, device=dev)
+        max_tiles_alloc = 256 + (max(128, max_t) * 8 + 15) // 16
+        self.moe_sorted_pairs_buf = torch.empty(max_tiles_alloc * 16, dtype=torch.int32, device=dev)
+        self.moe_expert_ids_buf = torch.empty(max_tiles_alloc, dtype=torch.int32, device=dev)
         self.moe_num_tiles_buf = torch.zeros(1, dtype=torch.int32, device=dev)
         self.moe_expert_offs_buf = torch.empty(256, dtype=torch.int32, device=dev)
         self.bmm_pair_slot_buf = torch.empty(max_t * 8, dtype=torch.int32, device=dev)
@@ -1124,6 +1204,84 @@ class Qwen35MoeDcuStepRunner:
                 out=self.shared_out_buf[:rows],
             )
 
+        if moe.w_experts_gate_up_i8 is not None:
+            assert (
+                moe.w_experts_gate_up_scale is not None
+                and moe.w_experts_down_i8 is not None
+                and moe.w_experts_down_scale is not None
+            )
+            if rows <= 16:
+                err = int(
+                    raw.xengine_dcu_qwen4_moe_decode_w8a16(
+                        ctypes.c_void_p(int(normed.data_ptr())),
+                        ctypes.c_void_p(int(moe.w_experts_gate_up_i8.data_ptr())),
+                        ctypes.cast(
+                            ctypes.c_void_p(int(moe.w_experts_gate_up_scale.data_ptr())), f32p
+                        ),
+                        ctypes.c_void_p(int(moe.w_experts_down_i8.data_ptr())),
+                        ctypes.cast(
+                            ctypes.c_void_p(int(moe.w_experts_down_scale.data_ptr())), f32p
+                        ),
+                        ctypes.cast(ctypes.c_void_p(int(self.topk_ids_buf.data_ptr())), i32p),
+                        ctypes.c_void_p(int(self.topk_weights_buf.data_ptr())),
+                        ctypes.c_void_p(int(self.shared_out_buf.data_ptr())),
+                        ctypes.cast(
+                            ctypes.c_void_p(int(self.shared_gate_scale_buf.data_ptr())), f32p
+                        ),
+                        ctypes.c_void_p(int(self.moe_inter_buf.data_ptr())),
+                        ctypes.c_void_p(int(self.moe_out_buf.data_ptr())),
+                        self.inter_local,
+                        rows,
+                        num_active_rows,
+                        stream_ptr,
+                    )
+                )
+                if err != 0:
+                    raise RuntimeError(f"qwen4_moe_decode_w8a16 failed: hipError_t={err}")
+            else:
+                num_pairs = rows * 8
+                max_tiles = num_pairs if num_pairs < 256 else (256 + (num_pairs + 15) // 16)
+                err = int(
+                    raw.xengine_dcu_qwen4_moe_tiled_w8a16(
+                        ctypes.c_void_p(int(normed.data_ptr())),
+                        ctypes.c_void_p(int(moe.w_experts_gate_up_i8.data_ptr())),
+                        ctypes.cast(
+                            ctypes.c_void_p(int(moe.w_experts_gate_up_scale.data_ptr())), f32p
+                        ),
+                        ctypes.c_void_p(int(moe.w_experts_down_i8.data_ptr())),
+                        ctypes.cast(
+                            ctypes.c_void_p(int(moe.w_experts_down_scale.data_ptr())), f32p
+                        ),
+                        ctypes.cast(ctypes.c_void_p(int(self.topk_ids_buf.data_ptr())), i32p),
+                        ctypes.c_void_p(int(self.topk_weights_buf.data_ptr())),
+                        ctypes.c_void_p(int(self.shared_out_buf.data_ptr())),
+                        ctypes.cast(
+                            ctypes.c_void_p(int(self.shared_gate_scale_buf.data_ptr())), f32p
+                        ),
+                        ctypes.cast(
+                            ctypes.c_void_p(int(self.moe_sorted_pairs_buf.data_ptr())), i32p
+                        ),
+                        ctypes.cast(
+                            ctypes.c_void_p(int(self.moe_expert_ids_buf.data_ptr())), i32p
+                        ),
+                        ctypes.cast(
+                            ctypes.c_void_p(int(self.moe_num_tiles_buf.data_ptr())), i32p
+                        ),
+                        ctypes.c_void_p(int(self.moe_inter_buf.data_ptr())),
+                        ctypes.c_void_p(int(self.pair_out_buf.data_ptr())),
+                        ctypes.c_void_p(int(self.moe_out_buf.data_ptr())),
+                        self.inter_local,
+                        rows,
+                        num_active_rows,
+                        max_tiles,
+                        stream_ptr,
+                    )
+                )
+                if err != 0:
+                    raise RuntimeError(f"qwen4_moe_tiled_w8a16 failed: hipError_t={err}")
+            return self.moe_out_buf[:rows]
+
+        assert moe.w_experts_gate_up is not None and moe.w_experts_down is not None
         moe_decode_max_rows = 16 if (self.inter_local & 63) == 0 else 4
         if rows <= moe_decode_max_rows:
             err = int(
@@ -2103,11 +2261,14 @@ class Qwen35MoeDcuStepRunner:
         prefill_uniform_len = 0
         prefill_all_fresh = False
         has_save_slots = False
+        restored_seq_indices: set[int] = set()
+        is_spec_step = int(getattr(header, "is_dspark_verify", 0)) != 0
         is_spec_verify = (
-            int(getattr(header, "is_dspark_verify", 0)) != 0
+            is_spec_step
             and num_sample == total_tokens
             and total_tokens > num_seqs
         )
+        use_spec_finish = is_spec_verify or (self.mtp_drafter is not None and is_spec_step)
         if not is_decode:
             qsl_c = self.query_start_loc_cpu[: num_seqs + 1].numpy()
             qsl_c[:] = q_start_np
@@ -2152,6 +2313,9 @@ class Qwen35MoeDcuStepRunner:
                     if restore_pairs:
                         self._restore_recurrent_checkpoints(restore_pairs)
                         any_restored = True
+                        restored_seq_indices = {
+                            s_i for s_i in range(num_seqs) if int(restore_np[s_i]) >= 0
+                        }
                     save_np = plan.replay_mask(total_tokens).astype(np.int32)
                     save_dest[:] = np.where(save_np == 0xFF, -1, save_np)
                     has_save_slots = bool((save_dest >= 0).any())
@@ -2236,7 +2400,7 @@ class Qwen35MoeDcuStepRunner:
                     self.slots_gpu[:num_sample],
                     self.out_tokens_gpu[:num_sample, 0].to(torch.int64),
                 )
-            if self.is_result_rank or is_spec_verify:
+            if self.is_result_rank or use_spec_finish:
                 self._out_tokens_cpu[parity][:num_sample].copy_(
                     self.out_tokens_gpu[:num_sample], non_blocking=True
                 )
@@ -2249,11 +2413,14 @@ class Qwen35MoeDcuStepRunner:
             parity=parity,
             num_out=num_sample,
             sample_slots_out=sample_slots_out,
-            is_speculative=is_spec_verify,
-            token_ids_np=tok_np.copy() if is_spec_verify else None,
-            sample_rows_np=sample_rows_np.copy() if is_spec_verify else None,
-            query_start_np=q_start_np.copy() if is_spec_verify else None,
-            slot_np=slot_np.copy() if is_spec_verify else None,
+            is_speculative=use_spec_finish,
+            token_ids_np=tok_np.copy() if use_spec_finish else None,
+            positions_np=pos_np.copy() if use_spec_finish else None,
+            sample_rows_np=sample_rows_np.copy() if use_spec_finish else None,
+            query_start_np=q_start_np.copy() if use_spec_finish else None,
+            slot_np=slot_np.copy() if use_spec_finish else None,
+            page_table_np=pt_np.copy() if (use_spec_finish and self.mtp_drafter is not None) else None,
+            restored_seq_indices=frozenset(restored_seq_indices),
         )
 
     @torch.inference_mode()
@@ -2293,9 +2460,22 @@ class Qwen35MoeDcuStepRunner:
                     device=self.device,
                 )
                 self.slot_last_tok_gpu.index_copy_(0, self.slots_gpu[:n_v], last_toks)
+            drafts: dict[int, list[int]] = {}
+            if self.mtp_drafter is not None:
+                assert step.positions_np is not None and step.page_table_np is not None
+                drafts = self.mtp_drafter.draft(
+                    verified,
+                    token_ids=step.token_ids_np,
+                    positions=step.positions_np,
+                    req_slot_ids=step.slot_np,
+                    query_start_loc=step.query_start_np,
+                    page_table_np=step.page_table_np,
+                    target_hidden=self.normed_buf,
+                    apc_restored_seq_indices=step.restored_seq_indices,
+                )
             self.end_events[p].record()
             self.end_events[p].synchronize()
-            outputs = seq_results(verified, {}) if self.is_result_rank else []
+            outputs = seq_results(verified, drafts) if self.is_result_rank else []
         elif self.is_result_rank and step.num_out > 0:
             toks_np = self._out_tokens_np[p]
             lps_np = self._out_logprobs_np[p]
@@ -2322,6 +2502,10 @@ class Qwen35MoeDcuStepRunner:
         if self._closed:
             return
         self._closed = True
+        if self.mtp_drafter is not None:
+            with contextlib.suppress(Exception):
+                self.mtp_drafter.close()
+            self.mtp_drafter = None
         if abort:
             self.signal_abort()
         with contextlib.suppress(Exception):

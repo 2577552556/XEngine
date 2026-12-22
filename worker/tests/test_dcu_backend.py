@@ -242,6 +242,8 @@ def test_dcu_hip_csrc_exports_and_fingerprint() -> None:
         "xengine_dcu_qwen4_router_topk8_shared_act_bf16",
         "xengine_dcu_qwen4_moe_decode_bf16",
         "xengine_dcu_qwen4_moe_tiled_bf16",
+        "xengine_dcu_qwen4_moe_decode_w8a16",
+        "xengine_dcu_qwen4_moe_tiled_w8a16",
         "xengine_dcu_qwen4_moe_bmm_prep_bf16",
         "xengine_dcu_qwen4_moe_bmm_swiglu_bf16",
         "xengine_dcu_qwen4_moe_bmm_finish_bf16",
@@ -554,3 +556,22 @@ def test_dcu_phase5_kernel_invariants() -> None:
     assert "dcu_qwen35_gdn_prefill_reg_splitv_kernel" in q35_hip
     assert "if (num_seqs <= 16)" in q35_hip
     assert "n_v_heads * 16" in q35_hip
+
+
+def test_dcu_moe_w8a16_config_and_qwen35_mtp_capability() -> None:
+    """Verify XENGINE_DCU_MOE_W8A16 policy knob and Qwen3.5-MoE MTP capability."""
+    from xengine_worker.capabilities import CAPABILITY_MATRIX
+    from xengine_worker.dcu_config import DcuRuntimeConfig
+
+    default_cfg = DcuRuntimeConfig.from_env({})
+    assert default_cfg.moe_w8a16 is False
+    w8_cfg = DcuRuntimeConfig.from_env({"XENGINE_DCU_MOE_W8A16": "1"})
+    assert w8_cfg.moe_w8a16 is True
+
+    dcu_q35_moe = [
+        c for c in CAPABILITY_MATRIX if c.backend == "dcu" and "qwen3_5_moe" in c.model_types
+    ]
+    assert len(dcu_q35_moe) == 1
+    assert "mtp" in dcu_q35_moe[0].supports_spec_methods
+    assert "ngram" in dcu_q35_moe[0].supports_spec_methods
+    assert dcu_q35_moe[0].supports_apc is True

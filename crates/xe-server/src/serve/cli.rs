@@ -847,10 +847,14 @@ impl ServeArgs {
         if is_dcu_backend
             && speculative.enabled()
             && !((is_qwen4 && speculative_method == SpeculativeMethod::Mtp)
-                || (is_qwen35_moe && speculative_method == SpeculativeMethod::Ngram))
+                || (is_qwen35_moe
+                    && matches!(
+                        speculative_method,
+                        SpeculativeMethod::Ngram | SpeculativeMethod::Mtp
+                    )))
         {
             return Err(format!(
-                "--speculative-method {} is not supported for this model on Hygon DCU backend (supported: none, mtp on Qwen4, or ngram on Qwen3.5-MoE)",
+                "--speculative-method {} is not supported for this model on Hygon DCU backend (supported: none, mtp on Qwen4/Qwen3.5-MoE, or ngram on Qwen3.5-MoE)",
                 speculative_method.as_str()
             ));
         }
