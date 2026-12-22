@@ -178,6 +178,9 @@ def select_qwen4_mtp_tail_bucket(
     return 0
 
 
+QWEN4_FUSED_VERIFY_MAX_MTP_K = 4
+
+
 def classify_qwen4_fused_verify_mtp_regime(
     *,
     min_pos: int,
@@ -194,6 +197,7 @@ def classify_qwen4_fused_verify_mtp_regime(
     """
     if (
         num_draft_tokens <= 0
+        or num_draft_tokens > QWEN4_FUSED_VERIFY_MAX_MTP_K
         or min_pos < 0
         or max_last_pos_ub < min_last_pos
         or max_last_pos_ub + num_draft_tokens >= max_ctx

@@ -1516,7 +1516,12 @@ def test_qwen4_ascend_mtp_tail_graph_policy() -> None:
 
 def test_qwen4_ascend_fused_verify_mtp_policy_and_contracts() -> None:
     """Verify zero-sync device-side verify+rollback+MTP regime policy and kernel contracts."""
-    from xengine_worker.models._qwen4_common import classify_qwen4_fused_verify_mtp_regime
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_FUSED_VERIFY_MAX_MTP_K,
+        classify_qwen4_fused_verify_mtp_regime,
+    )
+
+    assert QWEN4_FUSED_VERIFY_MAX_MTP_K == 4
 
     tiers = (8192, 32768)
     # Short context (entire acceptance range below indexer_budget + 3 = 2051)
@@ -1615,11 +1620,36 @@ def test_qwen4_ascend_fused_verify_mtp_policy_and_contracts() -> None:
     ops_src = (root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
     runner_src = (root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
 
+    # K=4 aligns with the 4-slot rollback buffer; K>4 must fall back to CPU path
+    assert classify_qwen4_fused_verify_mtp_regime(
+        min_pos=0,
+        min_last_pos=64,
+        max_last_pos_ub=68,
+        num_draft_tokens=4,
+        max_ctx=32768,
+        indexer_budget=2048,
+        longctx_tiers=tiers,
+    ) == (False, 0)
+    assert (
+        classify_qwen4_fused_verify_mtp_regime(
+            min_pos=0,
+            min_last_pos=64,
+            max_last_pos_ub=69,
+            num_draft_tokens=5,
+            max_ctx=32768,
+            indexer_budget=2048,
+            longctx_tiers=tiers,
+        )
+        is None
+    )
+
     assert "qwen4_stage_verify_rollback_mtp" in kernel_src
     assert "if (dst_slot < 0 || src_slot < 0)" in kernel_src
     assert "xengine_launch_qwen4_stage_verify_rollback_mtp" in bridge_src
     assert "def stage_verify_rollback_mtp(" in ops_src
     assert "classify_qwen4_fused_verify_mtp_regime(" in runner_src
+    assert "mtp_k <= QWEN4_FUSED_VERIFY_MAX_MTP_K" in runner_src
+    assert "mtp_k <= 7" not in runner_src
     assert "self.ops.stage_verify_rollback_mtp(" in runner_src
     assert "step.fused_verify_mtp_num_seqs > 0" in runner_src
 

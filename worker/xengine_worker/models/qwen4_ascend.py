@@ -64,6 +64,7 @@ from xengine_worker.models._deepseek_v41_common import stage_and_sample_stochast
 from xengine_worker.models._qwen4_common import (
     DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE,
     QWEN4_DECODE_GRAPH_BUCKETS,
+    QWEN4_FUSED_VERIFY_MAX_MTP_K,
     QWEN4_LONGCTX_PREFILL_GRAPH_BUCKETS,
     QWEN4_PREFILL_GRAPH_BUCKETS,
     QWEN4_VERIFY_GRAPH_BUCKETS,
@@ -4121,7 +4122,7 @@ class Qwen4AscendStepRunner:
                     disable_sparse_indexer=self.disable_sparse_indexer,
                     longctx_tiers=self.longctx_tiers,
                 )
-                if regime is not None and mtp_k <= 7:
+                if regime is not None and mtp_k <= QWEN4_FUSED_VERIFY_MAX_MTP_K:
                     mtp_is_lc, mtp_lc_tier = regime
                     lc_src_graphs = (
                         mtp.longctx_mtp_full_graphs_high_batch
