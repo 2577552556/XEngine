@@ -119,6 +119,7 @@ class Qwen35MoeDcuMtpDrafter:
         self.draft_out_tokens_batch_gpu = torch.zeros(
             (max(1, runner.max_seqs), k), dtype=torch.int32, device=self.device
         )
+        self._draft_done_event = torch.cuda.Event()
         self.draft_out_tokens_cpu = torch.zeros(
             (max(1, runner.max_seqs), k), dtype=torch.int32, pin_memory=True
         )
@@ -662,7 +663,9 @@ class Qwen35MoeDcuMtpDrafter:
         self.draft_out_tokens_cpu[:n_drafted].copy_(
             self.draft_out_tokens_batch_gpu[:n_drafted], non_blocking=True
         )
-        torch.cuda.current_stream(self.device).synchronize()
+        # The host must wait for the pinned token copy before reading the batch.
+        self._draft_done_event.record(torch.cuda.current_stream(self.device))
+        self._draft_done_event.synchronize()
         rows_list = self.draft_out_tokens_cpu[:n_drafted].tolist()
         return {
             slot: [int(tok) for tok in rows_list[i][:avail_k]]
