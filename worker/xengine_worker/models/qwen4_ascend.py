@@ -95,6 +95,7 @@ from xengine_worker.models._qwen4_common import (
     plan_qwen4_longctx_prefill_tiles,
     resolve_qwen4_effective_mtp_k,
     select_qwen4_decode_bucket,
+    select_qwen4_lcp_single_apc_save,
     select_qwen4_longctx_prefill_bucket,
     select_qwen4_mtp_full_bucket,
     select_qwen4_p2p_ar_mode,
@@ -844,6 +845,8 @@ class Qwen4AscendStepRunner:
             tuple[int, int, int],
             list[tuple[Any, Any, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
         ] = {}
+        self._lcp_apc_enabled_keys: set[tuple[int, int, int]] = set()
+        self._lcp_apc_staged: tuple[int, int] = (-1, -1)
         self._apc_gdn_graph_cache: Qwen4ApcGdnGraphCache | None = None
         if self.enable_npugraph:
             self._capture_decode_graphs()
@@ -1515,6 +1518,10 @@ class Qwen4AscendStepRunner:
         self._apc_restore_src_npu: torch.Tensor | None = None
         self._apc_restore_dst_cpu: torch.Tensor | None = None
         self._apc_restore_dst_npu: torch.Tensor | None = None
+        self._lcp_apc_meta_cpu: torch.Tensor | None = None
+        self._lcp_apc_meta_npu: torch.Tensor | None = None
+        self._lcp_apc_row_npu: torch.Tensor | None = None
+        self._lcp_apc_dst_npu: torch.Tensor | None = None
         if self.num_recurrent_checkpoints > 0:
             n_ckpt = self.num_recurrent_checkpoints
             self._apc_gdn_ssm_states = torch.zeros(
@@ -1542,6 +1549,10 @@ class Qwen4AscendStepRunner:
             self._apc_restore_src_npu = torch.zeros(max_b, dtype=torch.int32, device=dev)
             self._apc_restore_dst_cpu = torch.zeros(max_b, dtype=torch.int32, pin_memory=True)
             self._apc_restore_dst_npu = torch.zeros(max_b, dtype=torch.int32, device=dev)
+            self._lcp_apc_meta_cpu = torch.full((2, 2), -1, dtype=torch.int32, pin_memory=True)
+            self._lcp_apc_meta_npu = torch.full((2,), -1, dtype=torch.int32, device=dev)
+            self._lcp_apc_row_npu = self._lcp_apc_meta_npu[0:1]
+            self._lcp_apc_dst_npu = self._lcp_apc_meta_npu[1:2]
 
         # Staging buffers (pinned host + NPU)
         self.token_ids_cpu = torch.zeros(mt, dtype=torch.int64, pin_memory=True)
@@ -2301,6 +2312,8 @@ class Qwen4AscendStepRunner:
         sample_last_row_npu: torch.Tensor | None = None,
         qsa_num_splits_override: int = 0,
         apc_save_ids_np: np.ndarray | None = None,
+        lcp_apc_save_row_npu: torch.Tensor | None = None,
+        lcp_apc_save_dst_npu: torch.Tensor | None = None,
         q_start_np: np.ndarray | None = None,
         slot_np: np.ndarray | None = None,
         pos_np: np.ndarray | None = None,
@@ -3251,6 +3264,12 @@ class Qwen4AscendStepRunner:
                             )
                             for rel, cid in zip(rel_rows, ckpt_ids, strict=True):
                                 self._apc_gdn_conv_states[gl, cid].copy_(full_qkv[rel + 1 : rel + 4])
+                use_lcp_apc = (
+                    lcp_apc_save_row_npu is not None
+                    and lcp_apc_save_dst_npu is not None
+                    and self._apc_gdn_conv_states is not None
+                    and self._apc_gdn_ssm_states is not None
+                )
                 qkv_conv = ops.gdn_conv1d(
                     qkvzba,
                     gdn.conv_w,
@@ -3265,18 +3284,18 @@ class Qwen4AscendStepRunner:
                     save_states=self.save_gdn_conv_states[gl] if is_verify else None,
                     apc_conv_states=(
                         self._apc_gdn_conv_states[gl]
-                        if (fused_apc_conv and self._apc_gdn_conv_states is not None)
+                        if ((fused_apc_conv or use_lcp_apc) and self._apc_gdn_conv_states is not None)
                         else None
                     ),
                     apc_src_rows=(
                         apc_plan.gdn_conv_end_rows_i32
                         if (fused_apc_conv and apc_plan is not None)
-                        else None
+                        else (lcp_apc_save_row_npu if use_lcp_apc else None)
                     ),
                     apc_dst_ids=(
                         apc_plan.ckpt_dst_i32
                         if (fused_apc_conv and apc_plan is not None)
-                        else None
+                        else (lcp_apc_save_dst_npu if use_lcp_apc else None)
                     ),
                 )
                 if use_chunk_gdn:
@@ -3342,6 +3361,13 @@ class Qwen4AscendStepRunner:
                         gate_is_sigmoid=self.gate_is_sigmoid,
                         is_decode=is_decode,
                         save_ssm_states=self.save_gdn_ssm_states[gl] if is_verify else None,
+                        apc_ssm_states=(
+                            self._apc_gdn_ssm_states[gl]
+                            if (use_lcp_apc and self._apc_gdn_ssm_states is not None)
+                            else None
+                        ),
+                        apc_save_row=lcp_apc_save_row_npu if use_lcp_apc else None,
+                        apc_save_dst=lcp_apc_save_dst_npu if use_lcp_apc else None,
                         y_raw=self.gdn_y_chunk_buf[:rows],
                         v_splits=choose_qwen4_gdn_v_splits(
                             num_seqs, self.n_v_local, ops._aiv_cores, rows=rows
@@ -4205,6 +4231,30 @@ class Qwen4AscendStepRunner:
                     )
                 )
             ws_lcp = self.longctx_prefill_fia_ws[n_tiles]
+            can_lcp_apc = (
+                self._lcp_apc_meta_npu is not None
+                and self._lcp_apc_row_npu is not None
+                and self._lcp_apc_dst_npu is not None
+                and self._apc_gdn_ssm_states is not None
+                and self._apc_gdn_conv_states is not None
+                and (
+                    self.ple is None
+                    or (
+                        self._apc_ple_conv_state is not None
+                        and self._apc_ple_tok_hist is not None
+                    )
+                )
+                and self.ops.has_gdn_conv1d_prefill_apc
+                and self.ops.has_gdn_delta_recurrence_splitv_apc
+                and choose_qwen4_gdn_v_splits(
+                    1, self.n_v_local, self.ops._aiv_cores, rows=rows_b
+                )
+                in (2, 4, 8)
+                and self.n_v_local <= 32
+            )
+            if can_lcp_apc and self._lcp_apc_meta_npu is not None:
+                self._lcp_apc_meta_npu.fill_(-1)
+                self._lcp_apc_staged = (-1, -1)
             for tier in self.longctx_tiers:
                 self.token_ids_npu[:rows_b].zero_()
                 self.positions_npu[:rows_b].copy_(
@@ -4229,6 +4279,12 @@ class Qwen4AscendStepRunner:
                     _tier: int = tier,
                     _ws: torch.Tensor = ws_lcp,
                     _tasks: list[Any] | None = None,
+                    _apc_row: torch.Tensor | None = (
+                        self._lcp_apc_row_npu if can_lcp_apc else None
+                    ),
+                    _apc_dst: torch.Tensor | None = (
+                        self._lcp_apc_dst_npu if can_lcp_apc else None
+                    ),
                 ) -> None:
                     h_out = self._forward_backbone(
                         tokens_npu=self.token_ids_npu[:_rows],
@@ -4248,6 +4304,8 @@ class Qwen4AscendStepRunner:
                         fia_sparse_tiled_ws=_ws,
                         fia_sparse_tiled_tasks=_tasks,
                         sample_last_row_npu=self.sample_rows_npu[:1],
+                        lcp_apc_save_row_npu=_apc_row,
+                        lcp_apc_save_dst_npu=_apc_dst,
                     )
                     h_sample = torch.index_select(h_out, 0, self.sample_rows_npu[:1])
                     dense_bf16_gemm(h_sample, self.lm_head_w_t, out=self.local_logits_buf[:1])
@@ -4276,6 +4334,8 @@ class Qwen4AscendStepRunner:
                 torch.npu.synchronize()
                 self._fia_has_prev = False
                 self.longctx_prefill_graphs[(tier, rows_b, 1)] = g_lcp
+                if can_lcp_apc:
+                    self._lcp_apc_enabled_keys.add((tier, rows_b, 1))
                 if lcp_tasks:
                     self.longctx_prefill_fia_tasks[(tier, rows_b, 1)] = lcp_tasks
         self._zero_dummy_states()
@@ -4945,6 +5005,7 @@ class Qwen4AscendStepRunner:
             p_lc_key: tuple[int, int, int] | None = None
             p_rows_b = 0
             p_seq_b = 0
+            lcp_apc_save: tuple[int, int] | None = None
             if (
                 not use_verify_graph
                 and not is_spec_verify
@@ -4953,12 +5014,11 @@ class Qwen4AscendStepRunner:
                 and not has_mrope_delta
                 and not is_multimodal
                 and not need_stochastic_path
-                and apc_save_ids_np is None
                 and num_sample == num_seqs
                 and num_sample > 0
             ):
                 if not is_longctx:
-                    if max_kv_len <= self._fia_decode_max_kv:
+                    if apc_save_ids_np is None and max_kv_len <= self._fia_decode_max_kv:
                         p_short_key = select_qwen4_prefill_bucket(
                             total_tokens, num_seqs, self.prefill_graphs
                         )
@@ -4966,12 +5026,27 @@ class Qwen4AscendStepRunner:
                             p_rows_b, p_seq_b = p_short_key
                             prefill_graph = self.prefill_graphs[p_short_key]
                 elif lc_tier > 0 and int(pos_np.min()) >= self.cfg.indexer_budget + 4:
-                    p_lc_key = select_qwen4_longctx_prefill_bucket(
+                    cand_lc_key = select_qwen4_longctx_prefill_bucket(
                         total_tokens, num_seqs, lc_tier, self.longctx_prefill_graphs
                     )
-                    if p_lc_key is not None:
-                        _, p_rows_b, p_seq_b = p_lc_key
-                        prefill_graph = self.longctx_prefill_graphs[p_lc_key]
+                    if cand_lc_key is not None:
+                        if apc_save_ids_np is None:
+                            p_lc_key = cand_lc_key
+                            _, p_rows_b, p_seq_b = p_lc_key
+                            prefill_graph = self.longctx_prefill_graphs[p_lc_key]
+                        elif cand_lc_key in self._lcp_apc_enabled_keys:
+                            lcp_apc_save = select_qwen4_lcp_single_apc_save(
+                                apc_save_ids_np,
+                                num_seqs=num_seqs,
+                                total_tokens=total_tokens,
+                                num_recurrent_checkpoints=self.num_recurrent_checkpoints,
+                                positions=pos_np,
+                                compress_ratio=self.cfg.indexer_compress_ratio,
+                            )
+                            if lcp_apc_save is not None:
+                                p_lc_key = cand_lc_key
+                                _, p_rows_b, p_seq_b = p_lc_key
+                                prefill_graph = self.longctx_prefill_graphs[p_lc_key]
             use_prefill_graph = prefill_graph is not None
             copy_seqs = v_bucket if use_verify_graph else (p_seq_b if use_prefill_graph else num_seqs)
             copy_rows = (
@@ -5555,6 +5630,20 @@ class Qwen4AscendStepRunner:
                 plc_fia_tasks = (
                     self.longctx_prefill_fia_tasks.get(p_lc_key) if p_lc_key is not None else None
                 )
+                if p_lc_key is not None and p_lc_key in self._lcp_apc_enabled_keys:
+                    target_apc = lcp_apc_save if lcp_apc_save is not None else (-1, -1)
+                    if target_apc != self._lcp_apc_staged:
+                        assert (
+                            self._lcp_apc_meta_cpu is not None
+                            and self._lcp_apc_meta_npu is not None
+                        )
+                        meta_c = self._lcp_apc_meta_cpu[parity].numpy()
+                        meta_c[0] = target_apc[0]
+                        meta_c[1] = target_apc[1]
+                        self._lcp_apc_meta_npu.copy_(
+                            self._lcp_apc_meta_cpu[parity], non_blocking=True
+                        )
+                        self._lcp_apc_staged = target_apc
                 prefill_graph.replay()
                 cu_fia: list[int] | None = None
                 kv_fia: list[int] | None = None
@@ -5602,6 +5691,16 @@ class Qwen4AscendStepRunner:
                             )
                             for r in range(total_tokens)
                         ] + [1] * (copy_rows - total_tokens)
+                if lcp_apc_save is not None and self.ple is not None:
+                    apc_rel, apc_cid = lcp_apc_save
+                    if self._apc_ple_tok_hist is not None:
+                        self._apc_ple_tok_hist[apc_cid].copy_(
+                            self.token_ids_npu[apc_rel - 1 : apc_rel + 1]
+                        )
+                    if self._apc_ple_conv_state is not None:
+                        self._apc_ple_conv_state[apc_cid].copy_(
+                            self.ple_gvn_buf[apc_rel - 8 : apc_rel + 1]
+                        )
                 if self.exec_auditor.enabled:
                     self.exec_auditor.record_graph_step(
                         phase="prefill", num_tokens=total_tokens, bucket=p_rows_b, used_graph=True
@@ -6174,6 +6273,10 @@ class Qwen4AscendStepRunner:
         self.longctx_verify_fia_tasks.clear()
         self.longctx_verify_fia_tasks_high_batch.clear()
         self.longctx_prefill_fia_tasks.clear()
+        self._lcp_apc_enabled_keys.clear()
+        self._lcp_apc_staged = (-1, -1)
+        if self._lcp_apc_meta_npu is not None:
+            self._lcp_apc_meta_npu.fill_(-1)
         if self._apc_gdn_graph_cache is not None:
             self._apc_gdn_graph_cache.clear()
         if self.mtp_drafter is not None:

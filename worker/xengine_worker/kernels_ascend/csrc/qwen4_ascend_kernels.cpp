@@ -3215,6 +3215,9 @@ extern "C" __global__ __aicore__ void qwen4_gdn_conv1d_prefill_state(
             int32_t cid = i32Buf.GetValue(8);
             AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+            if (abs_row < 2 || cid < 0) {
+                continue;
+            }
 
             AscendC::DataCopyPad(
                 stBf16,

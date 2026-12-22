@@ -508,6 +508,41 @@ class Qwen4AscendOps:
             ]
             lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm.restype = None
 
+        self.has_gdn_delta_recurrence_splitv_apc = hasattr(
+            lib, "xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm"
+        )
+        if self.has_gdn_delta_recurrence_splitv_apc:
+            lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm.restype = None
+
         lib.xengine_launch_qwen4_gdn_prefill_prep.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -1278,9 +1313,51 @@ class Qwen4AscendOps:
         gate_is_sigmoid: bool = True,
         is_decode: bool = True,
         save_ssm_states: torch.Tensor | None = None,
+        apc_ssm_states: torch.Tensor | None = None,
+        apc_save_row: torch.Tensor | None = None,
+        apc_save_dst: torch.Tensor | None = None,
         y_raw: torch.Tensor | None = None,
         v_splits: int = 1,
     ) -> torch.Tensor:
+        if (
+            apc_ssm_states is not None
+            and apc_save_row is not None
+            and apc_save_dst is not None
+            and self.has_gdn_delta_recurrence_splitv_apc
+            and y_raw is not None
+            and v_splits in (2, 4, 8)
+            and n_v <= 32
+        ):
+            self._lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm(
+                qkv_conv.data_ptr(),
+                qkvzba.data_ptr(),
+                ssm_states.data_ptr(),
+                0 if save_ssm_states is None else save_ssm_states.data_ptr(),
+                apc_ssm_states.data_ptr(),
+                apc_save_row.data_ptr(),
+                apc_save_dst.data_ptr(),
+                a_log.data_ptr(),
+                dt_bias.data_ptr(),
+                norm_w.data_ptr(),
+                y_raw.data_ptr(),
+                out.data_ptr(),
+                qsl.data_ptr(),
+                req_slots.data_ptr(),
+                positions.data_ptr(),
+                int(qkv_conv.shape[0]),
+                int(num_seqs),
+                int(n_k),
+                int(n_v),
+                int(conv_dim),
+                int(qkvzba.shape[1]),
+                float(eps),
+                1 if gate_is_sigmoid else 0,
+                1 if is_decode else 0,
+                1 if save_ssm_states is not None else 0,
+                int(v_splits),
+                self._stream_ptr(qkv_conv.device),
+            )
+            return out
         if (
             self.has_gdn_delta_recurrence_splitv
             and y_raw is not None

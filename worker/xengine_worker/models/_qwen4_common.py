@@ -979,3 +979,45 @@ def should_use_qwen4_fused_apc_gdn_conv_save(
         and 0 < int(num_seqs) <= 512
         and int(num_ckpts) > 0
     )
+
+
+def select_qwen4_lcp_single_apc_save(
+    apc_save_ids: Sequence[int],
+    *,
+    num_seqs: int,
+    total_tokens: int,
+    num_recurrent_checkpoints: int,
+    positions: Sequence[int] | None = None,
+    compress_ratio: int = 4,
+    min_rel_row: int = 8,
+) -> tuple[int, int] | None:
+    """Return `(rel_row, ckpt_id)` when a single-sequence warm-suffix prefill saves
+    exactly one APC recurrent checkpoint whose PLE/GDN history windows (`rel_row >= 8`)
+    lie strictly inside the current step and whose boundary aligns with the QSA Block-4
+    indexer compression cadence (`(pos + 1) % compress_ratio == 0`), enabling single-replay
+    captured long-context prefill NPUGraphs with in-graph APC checkpoint capture.
+    """
+    if num_seqs != 1 or total_tokens <= min_rel_row or num_recurrent_checkpoints <= 0:
+        return None
+    limit = min(int(total_tokens), len(apc_save_ids))
+    found_rel = -1
+    found_cid = -1
+    for rel in range(limit):
+        cid = int(apc_save_ids[rel])
+        if cid >= 0:
+            if found_rel >= 0:
+                return None
+            found_rel = rel
+            found_cid = cid
+    if (
+        found_rel < int(min_rel_row)
+        or found_cid < 0
+        or found_cid >= int(num_recurrent_checkpoints)
+    ):
+        return None
+    if positions is not None and compress_ratio > 1:
+        if found_rel >= len(positions):
+            return None
+        if (int(positions[found_rel]) + 1) % int(compress_ratio) != 0:
+            return None
+    return (found_rel, found_cid)

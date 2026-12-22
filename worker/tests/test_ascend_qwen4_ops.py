@@ -3014,3 +3014,105 @@ def test_qwen4_prefill_gdn_conv_apc_and_qsa_prologue_contracts() -> None:
     assert "xengine_launch_qwen4_gdn_conv1d_prefill_apc" in bridge_src
     assert "has_gdn_conv1d_prefill_apc" in ops_src
     assert "should_use_qwen4_fused_apc_gdn_conv_save(" in runner_src
+
+
+def test_qwen4_lcp_single_apc_save_policy_and_contracts() -> None:
+    from xengine_worker.models._qwen4_common import select_qwen4_lcp_single_apc_save
+
+    # Agentic-8k turn-2 shape: 182 suffix tokens starting at pos=8320, 1 ckpt at rel=127 (pos=8447)
+    save_ids = [-1] * 182
+    save_ids[127] = 66
+    pos_8k = list(range(8320, 8320 + 182))
+    assert (
+        select_qwen4_lcp_single_apc_save(
+            save_ids,
+            num_seqs=1,
+            total_tokens=182,
+            num_recurrent_checkpoints=255,
+            positions=pos_8k,
+        )
+        == (127, 66)
+    )
+    # Boundary case: exact 128-token suffix with checkpoint on the final token (rel=127)
+    save_128 = [-1] * 127 + [21]
+    assert (
+        select_qwen4_lcp_single_apc_save(
+            save_128,
+            num_seqs=1,
+            total_tokens=128,
+            num_recurrent_checkpoints=255,
+            positions=list(range(2688, 2688 + 128)),
+        )
+        == (127, 21)
+    )
+    # Rejects 0 checkpoints, >=2 checkpoints, multi-seq, rel < 8, out-of-range cid, misaligned pos
+    assert (
+        select_qwen4_lcp_single_apc_save(
+            [-1] * 182, num_seqs=1, total_tokens=182, num_recurrent_checkpoints=255
+        )
+        is None
+    )
+    save_two = [-1] * 256
+    save_two[127] = 10
+    save_two[255] = 11
+    assert (
+        select_qwen4_lcp_single_apc_save(
+            save_two, num_seqs=1, total_tokens=256, num_recurrent_checkpoints=255
+        )
+        is None
+    )
+    assert (
+        select_qwen4_lcp_single_apc_save(
+            save_ids, num_seqs=2, total_tokens=182, num_recurrent_checkpoints=255
+        )
+        is None
+    )
+    save_early = [-1] * 32
+    save_early[7] = 3
+    assert (
+        select_qwen4_lcp_single_apc_save(
+            save_early, num_seqs=1, total_tokens=32, num_recurrent_checkpoints=255
+        )
+        is None
+    )
+    save_oob = [-1] * 182
+    save_oob[127] = 255
+    assert (
+        select_qwen4_lcp_single_apc_save(
+            save_oob, num_seqs=1, total_tokens=182, num_recurrent_checkpoints=255
+        )
+        is None
+    )
+    assert (
+        select_qwen4_lcp_single_apc_save(
+            save_ids,
+            num_seqs=1,
+            total_tokens=182,
+            num_recurrent_checkpoints=255,
+            positions=list(range(8321, 8321 + 182)),
+        )
+        is None
+    )
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    k_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    mix_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_mix_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    bridge_src = (worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
+        encoding="utf-8"
+    )
+    ops_src = (worker_root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    assert "if (abs_row < 2 || cid < 0)" in k_src
+    assert "qwen4_gdn_delta_recurrence_splitv_apc_gated_norm" in mix_src
+    assert "template <bool HAS_APC_SAVE>" in mix_src
+    assert "aclrtlaunch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm.h" in bridge_src
+    assert "xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm" in bridge_src
+    assert 'XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_sva", [=](aclrtStream _xe_s)' in bridge_src
+    assert "has_gdn_delta_recurrence_splitv_apc" in ops_src
+    assert "select_qwen4_lcp_single_apc_save(" in runner_src
+    assert "_lcp_apc_enabled_keys" in runner_src

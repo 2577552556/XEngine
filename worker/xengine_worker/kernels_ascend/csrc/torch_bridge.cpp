@@ -87,6 +87,7 @@
 #include "aclrtlaunch_qwen4_gdn_conv1d_prefill_state.h"
 #include "aclrtlaunch_qwen4_gdn_delta_recurrence_gated_norm.h"
 #include "aclrtlaunch_qwen4_gdn_delta_recurrence_splitv_gated_norm.h"
+#include "aclrtlaunch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm.h"
 #include "aclrtlaunch_qwen4_gdn_prefill_prep.h"
 #include "aclrtlaunch_qwen4_gdn_wy_pack.h"
 #include "aclrtlaunch_qwen4_gdn_wy_pack_from_conv.h"
@@ -2375,6 +2376,52 @@ void xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm(
         ACLRT_LAUNCH_KERNEL(qwen4_gdn_delta_recurrence_splitv_gated_norm)(
             block_dim, _xe_s,
             qkv_conv, qkvzba, ssm_states, save_ssm_states, a_log, dt_bias, norm_w,
+            y_raw, out, qsl, req_slots, positions, num_seqs, n_k, n_v, conv_dim,
+            proj_dim, eps, gate_is_sigmoid, is_decode, has_save, v_splits);
+    });
+}
+
+void xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm(
+    void* qkv_conv,
+    void* qkvzba,
+    void* ssm_states,
+    void* save_ssm_states,
+    void* apc_ssm_states,
+    void* apc_save_row,
+    void* apc_save_dst,
+    void* a_log,
+    void* dt_bias,
+    void* norm_w,
+    void* y_raw,
+    void* out,
+    void* qsl,
+    void* req_slots,
+    void* positions,
+    int32_t num_rows,
+    int32_t num_seqs,
+    int32_t n_k,
+    int32_t n_v,
+    int32_t conv_dim,
+    int32_t proj_dim,
+    float eps,
+    int32_t gate_is_sigmoid,
+    int32_t is_decode,
+    int32_t has_save,
+    int32_t v_splits,
+    void* stream)
+{
+    if (num_seqs <= 0 || n_v <= 0 || num_rows <= 0) return;
+    int64_t p1 = static_cast<int64_t>(num_seqs) * n_v * v_splits;
+    int64_t p2 = static_cast<int64_t>(num_rows) * n_v;
+    uint32_t aiv_needed = xengine_clamp_block_dim(p1 > p2 ? p1 : p2);
+    uint32_t block_dim = (aiv_needed + 1U) / 2U;
+    if (block_dim == 0U) block_dim = 1U;
+    XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_sva", [=](aclrtStream _xe_s) {
+        ACLRT_LAUNCH_KERNEL(qwen4_gdn_delta_recurrence_splitv_apc_gated_norm)(
+            block_dim, _xe_s,
+            qkv_conv, qkvzba, ssm_states, save_ssm_states,
+            apc_ssm_states, apc_save_row, apc_save_dst,
+            a_log, dt_bias, norm_w,
             y_raw, out, qsl, req_slots, positions, num_seqs, n_k, n_v, conv_dim,
             proj_dim, eps, gate_is_sigmoid, is_decode, has_save, v_splits);
     });
