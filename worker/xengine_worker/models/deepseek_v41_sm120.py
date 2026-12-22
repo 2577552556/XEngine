@@ -36,6 +36,11 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from xengine_worker import dsv41_pxb as pxb
+from xengine_worker.dsv41_capture import (
+    plan_long_decode_tiers,
+    plan_long_verify_tiers,
+    select_tiered_graph,
+)
 from xengine_worker.dsv41_kv import ArenaCost, available_bytes
 from xengine_worker.dsv41_tail import TailKey, prefill_tail_key, reserve_tail
 from xengine_worker.env_config import WorkerRuntimeConfig
@@ -428,11 +433,25 @@ class DeepSeekV41Sm120StepRunner:
             (self.max_model_len + 127) // 128,
         )
         self.decode_graph_max_seq_len = min(self.max_model_len, 4096)
-        self.long_decode_graph_max_seq_len = min(
-            self.max_model_len, self.runtime_config.dsv41_sm120_graph_max_len
-        )
         self.max_graph_bucket = min(
             self.max_seqs, int(bridge.superblock.max_decode_graph_seqs)
+        )
+        self.decode_buckets: tuple[int, ...] = tuple(
+            b for b in DECODE_GRAPH_BUCKETS if 0 < b <= self.max_graph_bucket
+        )
+        self.long_decode_tier_specs: tuple[tuple[int, tuple[int, ...]], ...] = (
+            plan_long_decode_tiers(
+                decode_graph_max_seq_len=self.decode_graph_max_seq_len,
+                base_long_max_seq_len=self.runtime_config.dsv41_sm120_graph_max_len,
+                max_model_len=self.max_model_len,
+                decode_buckets=self.decode_buckets,
+                explicit_graph_max_len=self.runtime_config.explicit_dsv41_sm120_graph_max_len,
+            )
+        )
+        self.long_decode_graph_max_seq_len = (
+            self.long_decode_tier_specs[-1][0]
+            if self.long_decode_tier_specs
+            else min(self.max_model_len, self.runtime_config.dsv41_sm120_graph_max_len)
         )
 
         # SM120 Host-mapped SHM Collectives + Argmax + AllGather
@@ -602,9 +621,6 @@ class DeepSeekV41Sm120StepRunner:
         self._allocate_workspaces()
 
         # Prepare shared b12x MXFP4 MoE executor across all 40 layers
-        self.decode_buckets: tuple[int, ...] = tuple(
-            b for b in DECODE_GRAPH_BUCKETS if 0 < b <= self.max_graph_bucket
-        )
         verify_width = self.num_spec_tokens + 1 if self.num_spec_tokens > 0 else 1
         verify_warm_rows = (
             tuple(b * verify_width for b in self.decode_buckets if b * verify_width <= min(256, self.max_step_tokens))
@@ -677,8 +693,10 @@ class DeepSeekV41Sm120StepRunner:
             self.decode_graph_max_seq_len,
         )
         self.all_keys_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.long_decode_tiers: list[tuple[int, dict[int, torch.cuda.CUDAGraph]]] = []
         self.long_decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.long_verify_tiers: list[tuple[int, dict[int, torch.cuda.CUDAGraph]]] = []
         self.long_verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.verify_graph_main_x: dict[int, torch.Tensor | None] = {}
         if self.runtime_config.kv_budget_fraction:
@@ -720,6 +738,9 @@ class DeepSeekV41Sm120StepRunner:
                 if (self.prefill_ar is not None and self.runtime_config.dsv41_pxb_prefill)
                 else (f"pipe_pxb{pxb.PIPE_BLOCKS}" if self.prefill_ar is not None else "off")
             )
+            long_tiers_desc = [
+                f"{tl}:{list(tg.keys())}" for tl, tg in self.long_decode_tiers
+            ]
             print(
                 f"[DeepSeekV41Sm120StepRunner] ready (zero-vLLM, requires_vllm=False): "
                 f"world_size={self.world_size} max_model_len={self.max_model_len} "
@@ -728,6 +749,7 @@ class DeepSeekV41Sm120StepRunner:
                 f"ep_scope={ep_desc} prefill_ar={prefill_ar_desc} "
                 f"shm_max_ar_numel={self.shm_max_ar_numel} dspark={self.dspark_enabled} "
                 f"buckets={list(self.decode_graphs.keys())} "
+                f"long_tiers={long_tiers_desc} "
                 f"verify_buckets={sorted(self.verify_graphs.keys())} "
                 f"hbm_alloc={alloc_gib:.2f}GiB init_s={time.monotonic() - t0:.1f}s",
                 flush=True,
@@ -1676,8 +1698,13 @@ class DeepSeekV41Sm120StepRunner:
         # Explicit SM120 workspace arena (for replicated 32-head indexer score tiles — replaces vLLM WorkspaceManager)
         max_rows = self.max_step_tokens
         max_c_cap = max(2048, self.max_model_len)
+        max_long_tier_elems = max(
+            (max(tb) * tl for tl, tb in self.long_decode_tier_specs if tb),
+            default=0,
+        )
         min_graph_elems = max(
-            max(self.max_graph_bucket, 48) * max(self.long_decode_graph_max_seq_len, 4096),
+            max_long_tier_elems,
+            max(self.max_graph_bucket, 48) * max(self.decode_graph_max_seq_len, 4096),
             256 * max(self.decode_graph_max_seq_len, 4096),
         )
         score_tile_elems = max(min_graph_elems, min(max_rows * max_c_cap, 32 * 1024 * 1024))
@@ -2615,8 +2642,8 @@ class DeepSeekV41Sm120StepRunner:
                 if capture_all_keys:
                     _run_bucket(b, self.all_keys_bound)
                 _run_bucket(b, self.decode_graph_max_seq_len)
-            if self.long_decode_graph_max_seq_len > self.decode_graph_max_seq_len:
-                _run_bucket(max_b, self.long_decode_graph_max_seq_len)
+            for tier_len, tier_buckets in self.long_decode_tier_specs:
+                _run_bucket(max(tier_buckets), tier_len)
         capture_stream.synchronize()
         dist.barrier(group=self.exchange_group)
 
@@ -2634,14 +2661,18 @@ class DeepSeekV41Sm120StepRunner:
                 capture_stream.synchronize()
                 dist.barrier(group=self.exchange_group)
                 self.all_keys_graphs[b] = all_keys
-        if self.long_decode_graph_max_seq_len > self.decode_graph_max_seq_len:
-            for b in reversed(self.decode_buckets):
+        for tier_len, tier_buckets in self.long_decode_tier_specs:
+            tier_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+            for b in reversed(tier_buckets):
                 g_long = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g_long, pool=graph_pool, stream=capture_stream):
-                    _run_bucket(b, self.long_decode_graph_max_seq_len)
+                    _run_bucket(b, tier_len)
                 capture_stream.synchronize()
                 dist.barrier(group=self.exchange_group)
-                self.long_decode_graphs[b] = g_long
+                tier_graphs[b] = g_long
+            self.long_decode_tiers.append((tier_len, tier_graphs))
+        if self.long_decode_tiers:
+            self.long_decode_graphs = self.long_decode_tiers[0][1]
 
         has_verify = (
             self.spec_method != "none"
@@ -2699,8 +2730,10 @@ class DeepSeekV41Sm120StepRunner:
                 self.verify_graphs[vb] = vg
                 self.verify_graph_main_x[vb] = v_mx
 
-            if self.long_decode_graph_max_seq_len > self.decode_graph_max_seq_len:
-                long_v_buckets = [b for b in (1, 2, 4, 8) if b in verify_buckets]
+            for tier_len, long_v_buckets in plan_long_verify_tiers(
+                self.long_decode_tier_specs, verify_buckets
+            ):
+                tier_vgraphs: dict[int, torch.cuda.CUDAGraph] = {}
                 for vb in long_v_buckets:
                     rows = vb * width
                     self.token_ids_gpu[:rows].zero_()
@@ -2725,7 +2758,7 @@ class DeepSeekV41Sm120StepRunner:
                                 rows=rows,
                                 num_seqs=vb,
                                 qsl_gpu=self.verify_qsl_gpu[: vb + 1],
-                                max_seq_len_bound=self.long_decode_graph_max_seq_len,
+                                max_seq_len_bound=tier_len,
                                 uniform_width=width,
                             )
                             self._sample_rows_into_argmax(vh, None, rows, all_ranks=True)
@@ -2738,13 +2771,16 @@ class DeepSeekV41Sm120StepRunner:
                             rows=rows,
                             num_seqs=vb,
                             qsl_gpu=self.verify_qsl_gpu[: vb + 1],
-                            max_seq_len_bound=self.long_decode_graph_max_seq_len,
+                            max_seq_len_bound=tier_len,
                             uniform_width=width,
                         )
                         self._sample_rows_into_argmax(vh, None, rows, all_ranks=True)
                     capture_stream.synchronize()
                     dist.barrier(group=self.exchange_group)
-                    self.long_verify_graphs[vb] = vg_long
+                    tier_vgraphs[vb] = vg_long
+                self.long_verify_tiers.append((tier_len, tier_vgraphs))
+            if self.long_verify_tiers:
+                self.long_verify_graphs = self.long_verify_tiers[0][1]
 
         if self.dspark_drafter is not None:
             self.dspark_drafter.capture_graphs(graph_pool, capture_stream)
@@ -2842,22 +2878,19 @@ class DeepSeekV41Sm120StepRunner:
         is_ragged_verify = False
         if (
             is_spec_step
-            and (self.verify_graphs or self.long_verify_graphs)
+            and (self.verify_graphs or self.long_verify_tiers)
             and num_sample == total_tokens
             and not is_sampling
         ):
             for tier_len, tier_vgraphs in (
                 (self.decode_graph_max_seq_len, self.verify_graphs),
-                (self.long_decode_graph_max_seq_len, self.long_verify_graphs),
+                *self.long_verify_tiers,
             ):
                 if not tier_vgraphs or max_s_len > tier_len:
                     continue
-                max_vb = max(tier_vgraphs)
-                if num_seqs > max_vb:
-                    continue
-                cand_vb = select_decode_bucket(num_seqs, max_vb)
-                if cand_vb not in tier_vgraphs:
-                    continue
+                cand_vb = min((b for b in tier_vgraphs if b >= num_seqs), default=0)
+                if cand_vb <= 0:
+                    break
                 if is_uniform_verify:
                     v_bucket = cand_vb
                     verify_graph_obj = tier_vgraphs[cand_vb]
@@ -2888,12 +2921,12 @@ class DeepSeekV41Sm120StepRunner:
             elif max_s_len <= self.decode_graph_max_seq_len and cand in self.decode_graphs:
                 decode_bucket = cand
                 decode_graph_obj = self.decode_graphs[cand]
-            elif (
-                max_s_len <= self.long_decode_graph_max_seq_len
-                and cand in self.long_decode_graphs
-            ):
-                decode_bucket = cand
-                decode_graph_obj = self.long_decode_graphs[cand]
+            elif self.long_decode_tiers:
+                decode_bucket, decode_graph_obj = select_tiered_graph(
+                    self.long_decode_tiers,
+                    seq_len=max_s_len,
+                    num_seqs=num_seqs,
+                )
 
         self._h2d_done_event.synchronize()
         self.start_events[parity].record()
@@ -3516,8 +3549,10 @@ class DeepSeekV41Sm120StepRunner:
         self.tail_graphs.clear()
         self.all_keys_graphs.clear()
         self.decode_graphs.clear()
+        self.long_decode_tiers.clear()
         self.long_decode_graphs.clear()
         self.verify_graphs.clear()
+        self.long_verify_tiers.clear()
         self.long_verify_graphs.clear()
         self.verify_graph_main_x.clear()
         if self.dspark_drafter is not None:
@@ -3537,11 +3572,11 @@ class DeepSeekV41Sm120StepRunner:
         stages: list[str] = []
         if self.decode_graphs:
             stages.append("decode")
-        if self.long_decode_graphs:
+        if self.long_decode_tiers:
             stages.append("long_decode")
         if self.verify_graphs:
             stages.append("verify")
-        if self.long_verify_graphs:
+        if self.long_verify_tiers:
             stages.append("long_verify")
         if self.dspark_drafter is not None and (
             self.dspark_drafter.draft_graphs or self.dspark_drafter.post_verify_draft_graphs
@@ -3561,8 +3596,10 @@ class DeepSeekV41Sm120StepRunner:
         self.tail_graphs.clear()
         self.all_keys_graphs.clear()
         self.decode_graphs.clear()
+        self.long_decode_tiers.clear()
         self.long_decode_graphs.clear()
         self.verify_graphs.clear()
+        self.long_verify_tiers.clear()
         self.long_verify_graphs.clear()
         self.verify_graph_main_x.clear()
         if self.dspark_drafter is not None:
