@@ -562,6 +562,98 @@ def test_prefill_compressor_ring_matches_scalar_reference() -> None:
             assert torch.equal(score, s.cpu())
 
 
+def test_prefill_compressor_ring_gpu_kernel_matches_reference_and_graphs() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("requires SM120 GPU")
+    from evokernels.sm120.dsv41_native_ops import (
+        update_prefill_compressor_ring,
+        update_prefill_compressor_ring_gpu_sm120,
+    )
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(123)
+    head_dim = 64
+    max_seqs = 8
+    bucket_rows = 64
+
+    # Pack 4 sequences with varied odd/even starts and lengths + trailing padded rows
+    seq_specs = [(1, 0, 1), (2, 1, 1), (3, 15, 19), (4, 126, 25)]
+    qsl_list = [0]
+    pos_list: list[int] = []
+    slot_list: list[int] = []
+    valid_list: list[bool] = []
+    for slot_id, start_pos, length in seq_specs:
+        qsl_list.append(qsl_list[-1] + length)
+        for off in range(length):
+            p = start_pos + off
+            pos_list.append(p)
+            slot_list.append(slot_id)
+            valid_list.append((p % 7) != 0)
+    total_rows = qsl_list[-1]
+    while len(qsl_list) < max_seqs + 1:
+        qsl_list.append(total_rows)
+    while len(pos_list) < bucket_rows:
+        pos_list.append(0)
+        slot_list.append(0)
+        valid_list.append(False)
+
+    state_init = torch.randn(max_seqs + 1, 8, 2, head_dim, device=device)
+    state_init[0].zero_()
+    gate = torch.randn(bucket_rows, 2 * head_dim, device=device)
+    slots = torch.tensor(slot_list, dtype=torch.int64, device=device)
+    positions = torch.tensor(pos_list, dtype=torch.int32, device=device)
+    rings = ((positions // 2) & 7).to(torch.int64)
+    valid = torch.tensor(valid_list, dtype=torch.bool, device=device)
+    qsl = torch.tensor(qsl_list, dtype=torch.int32, device=device)
+    prev_rows = (torch.arange(bucket_rows, dtype=torch.int64, device=device) - 1).clamp(min=0)
+    base_kv = gate[:, :head_dim].index_select(0, prev_rows).contiguous()
+    base_sc = gate[:, head_dim:].index_select(0, prev_rows).contiguous()
+
+    ref_state = state_init.clone()
+    ref_kv = base_kv.clone()
+    ref_sc = base_sc.clone()
+    for s_i in range(len(seq_specs)):
+        s_beg, s_end = qsl_list[s_i], qsl_list[s_i + 1]
+        update_prefill_compressor_ring(
+            ref_state, gate, slots, rings, valid, ref_kv, ref_sc, s_beg, s_end, pos_list[s_beg],
+        )
+
+    # Eager GPU kernel parity
+    gpu_state = state_init.clone()
+    gpu_kv = base_kv.clone()
+    gpu_sc = base_sc.clone()
+    update_prefill_compressor_ring_gpu_sm120(
+        gpu_state, gate, slots, positions, rings, valid, qsl, gpu_kv, gpu_sc, max_seqs,
+    )
+    assert torch.equal(ref_state[1:], gpu_state[1:])
+    assert torch.equal(gpu_state[0], torch.zeros_like(gpu_state[0]))
+    assert torch.equal(ref_kv[:total_rows], gpu_kv[:total_rows])
+    assert torch.equal(ref_sc[:total_rows], gpu_sc[:total_rows])
+
+    # CUDA Graph capture + replay parity
+    g_state = state_init.clone()
+    g_kv = base_kv.clone()
+    g_sc = base_sc.clone()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            update_prefill_compressor_ring_gpu_sm120(
+                g_state, gate, slots, positions, rings, valid, qsl, g_kv, g_sc, max_seqs,
+            )
+    torch.cuda.current_stream().wait_stream(stream)
+    g_state.copy_(state_init)
+    g_kv.copy_(base_kv)
+    g_sc.copy_(base_sc)
+    graph.replay()
+    assert torch.equal(ref_state[1:], g_state[1:])
+    assert torch.equal(g_state[0], torch.zeros_like(g_state[0]))
+    assert torch.equal(ref_kv[:total_rows], g_kv[:total_rows])
+    assert torch.equal(ref_sc[:total_rows], g_sc[:total_rows])
+
+
 def test_shared_expert_down_projection_uses_one_padded_loader() -> None:
     runner = next(p for p in _ZERO_VLLM_FILES if p.name == "deepseek_v41_sm120.py")
     tree = ast.parse(runner.read_text(encoding="utf-8"))

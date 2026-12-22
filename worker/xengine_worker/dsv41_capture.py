@@ -14,6 +14,55 @@ EXTRA_LONG_DECODE_TIERS: tuple[tuple[int, tuple[int, ...]], ...] = (
     (65536, (1, 2, 4, 8, 16)),
     (131072, (1, 2, 4, 8)),
 )
+PREFILL_ALL_KEYS_ROW_BUCKETS: tuple[int, ...] = (
+    16,
+    64,
+    160,
+    320,
+    640,
+    1024,
+    1536,
+    2048,
+)
+PREFILL_BASE_ROW_BUCKETS: tuple[int, ...] = (
+    16,
+    64,
+    160,
+    320,
+    640,
+    1024,
+    1536,
+    2048,
+    2560,
+    3072,
+    3584,
+    4096,
+)
+PREFILL_8K_ROW_BUCKETS: tuple[int, ...] = (
+    16,
+    64,
+    256,
+    2048,
+    3072,
+    4096,
+)
+PREFILL_MID_LONG_ROW_BUCKETS: tuple[int, ...] = (
+    16,
+    64,
+    256,
+    4096,
+)
+PREFILL_LONG_ROW_BUCKETS: tuple[int, ...] = (
+    16,
+    64,
+    256,
+)
+PREFILL_8K_TIER_LEN: int = 8192
+PREFILL_MID_LONG_TIER_LEN: int = 16384
+PREFILL_SMALL_ALWAYS_GRAPH_MAX_TOKENS: int = 640
+PREFILL_MEDIUM_MAX_PAD_ROWS: int = 512
+PREFILL_MEDIUM_MAX_TOKENS: int = 2048
+PREFILL_LARGE_MAX_PAD_ROWS: int = 128
 
 
 def _select_tier_buckets(
@@ -114,6 +163,85 @@ def select_tiered_graph(
                 return 0, None
             cand = min((b for b in tier_graphs if b >= num_seqs), default=0)
             if cand > 0:
+                return cand, tier_graphs[cand]
+            return 0, None
+    return 0, None
+
+
+def plan_prefill_graph_tiers(
+    *,
+    max_step_tokens: int,
+    all_keys_bound: int,
+    decode_graph_max_seq_len: int,
+    long_decode_tiers: Sequence[tuple[int, Sequence[int]]],
+    dspark_enabled: bool,
+    max_prefill_rows_cap: int | None = None,
+) -> tuple[tuple[int, tuple[int, ...]], ...]:
+    """Plan ascending `(max_seq_len, row_buckets)` tiers for varlen prefill CUDA Graphs."""
+    row_cap = int(max_step_tokens)
+    if max_prefill_rows_cap is not None:
+        row_cap = min(row_cap, int(max_prefill_rows_cap))
+    if row_cap <= 0 or decode_graph_max_seq_len <= 0:
+        return ()
+
+    def _fit(buckets: Sequence[int]) -> tuple[int, ...]:
+        return tuple(int(b) for b in buckets if 0 < int(b) <= row_cap)
+
+    tiers: list[tuple[int, tuple[int, ...]]] = []
+    if not dspark_enabled and 0 < all_keys_bound < decode_graph_max_seq_len:
+        ak_buckets = _fit(PREFILL_ALL_KEYS_ROW_BUCKETS)
+        if ak_buckets:
+            tiers.append((int(all_keys_bound), ak_buckets))
+
+    base_buckets = _fit(PREFILL_BASE_ROW_BUCKETS)
+    if base_buckets:
+        tiers.append((int(decode_graph_max_seq_len), base_buckets))
+
+    long_limits = sorted({int(tl) for tl, _ in long_decode_tiers if int(tl) > decode_graph_max_seq_len})
+    if long_limits:
+        if decode_graph_max_seq_len < PREFILL_8K_TIER_LEN < long_limits[0]:
+            b_8k = _fit(PREFILL_8K_ROW_BUCKETS)
+            if b_8k:
+                tiers.append((PREFILL_8K_TIER_LEN, b_8k))
+        if decode_graph_max_seq_len < PREFILL_MID_LONG_TIER_LEN < long_limits[0]:
+            mid_buckets = _fit(PREFILL_MID_LONG_ROW_BUCKETS)
+            if mid_buckets:
+                tiers.append((PREFILL_MID_LONG_TIER_LEN, mid_buckets))
+        for tier_len in long_limits:
+            if tier_len <= PREFILL_8K_TIER_LEN:
+                raw = PREFILL_8K_ROW_BUCKETS
+            elif tier_len <= DEFAULT_LONG_DECODE_TIER_LEN:
+                raw = PREFILL_MID_LONG_ROW_BUCKETS
+            else:
+                raw = PREFILL_LONG_ROW_BUCKETS
+            fit_b = _fit(raw)
+            if fit_b:
+                tiers.append((tier_len, fit_b))
+    return tuple(tiers)
+
+
+def select_prefill_graph(
+    tiers: Sequence[tuple[int, Mapping[int, _GraphT]]],
+    *,
+    seq_len: int,
+    num_tokens: int,
+) -> tuple[int, _GraphT | None]:
+    """Select the tightest prefill `(row_bucket, graph)` when padding stays within break-even."""
+    if num_tokens <= 0 or seq_len <= 0:
+        return 0, None
+    for tier_len, tier_graphs in tiers:
+        if seq_len <= tier_len:
+            if not tier_graphs:
+                return 0, None
+            cand = min((b for b in tier_graphs if b >= num_tokens), default=0)
+            if cand <= 0:
+                return 0, None
+            pad = cand - num_tokens
+            if num_tokens <= PREFILL_SMALL_ALWAYS_GRAPH_MAX_TOKENS:
+                return cand, tier_graphs[cand]
+            if num_tokens <= PREFILL_MEDIUM_MAX_TOKENS and pad <= PREFILL_MEDIUM_MAX_PAD_ROWS:
+                return cand, tier_graphs[cand]
+            if pad <= PREFILL_LARGE_MAX_PAD_ROWS:
                 return cand, tier_graphs[cand]
             return 0, None
     return 0, None

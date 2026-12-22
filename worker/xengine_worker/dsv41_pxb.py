@@ -40,11 +40,12 @@ def select_prefill_ar_route(
     is_capturing: bool,
 ) -> str:
     """Select the SM120 SHM/PXB AllReduce route (`owner_prefill`, `pipe56`, or `base`)."""
-    if not has_prefill_ar or not is_bf16_contiguous or is_capturing:
+    if not has_prefill_ar or not is_bf16_contiguous:
         return "base"
     if owner_preserving:
         if (
-            len(shape) == 2
+            not is_capturing
+            and len(shape) == 2
             and shape[1] == HIDDEN
             and MIN_ROWS <= shape[0] <= min(max_step_tokens, MAX_ROWS)
         ):

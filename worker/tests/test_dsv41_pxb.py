@@ -83,7 +83,21 @@ def test_select_prefill_ar_route():
             )
             == "pipe56"
         )
-    # CUDA graph capture always stays on base channel
+    # CUDA graph capture keeps <=256 rows on base and allows pipe56 for >256-row prefill graphs
+    assert (
+        select_prefill_ar_route(
+            has_prefill_ar=True,
+            owner_preserving=False,
+            prefill_capacity_elements=cap,
+            max_step_tokens=4096,
+            hidden_size=HIDDEN,
+            shape=(256, HIDDEN),
+            numel=256 * HIDDEN,
+            is_bf16_contiguous=True,
+            is_capturing=True,
+        )
+        == "base"
+    )
     assert (
         select_prefill_ar_route(
             has_prefill_ar=True,
@@ -93,6 +107,20 @@ def test_select_prefill_ar_route():
             hidden_size=HIDDEN,
             shape=(512, HIDDEN),
             numel=512 * HIDDEN,
+            is_bf16_contiguous=True,
+            is_capturing=True,
+        )
+        == "pipe56"
+    )
+    assert (
+        select_prefill_ar_route(
+            has_prefill_ar=True,
+            owner_preserving=True,
+            prefill_capacity_elements=2048 * HIDDEN,
+            max_step_tokens=4096,
+            hidden_size=HIDDEN,
+            shape=(1024, HIDDEN),
+            numel=1024 * HIDDEN,
             is_bf16_contiguous=True,
             is_capturing=True,
         )
