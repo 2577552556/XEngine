@@ -376,6 +376,7 @@ class DeepSeekV41Sm120DSparkDrafter:
                 partial_m=runner.attn_partial_m,
                 partial_l=runner.attn_partial_l,
                 sm_scale=runner.sm_scale,
+                use_splitk=(rows <= 64 and not runner.runtime_config.dsv41_stable_prefill),
             )
 
             apply_rope_inplace_sm120(

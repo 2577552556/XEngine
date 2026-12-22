@@ -2293,6 +2293,11 @@ class DeepSeekV41Sm120StepRunner:
             and self.runtime_config.enable_sm120_mhc_overlap
             and not self.dspark_enabled
         )
+        use_sparse_splitk = (
+            uniform_width > 0
+            and rows <= 64
+            and not self.runtime_config.dsv41_stable_prefill
+        )
         main_stream = torch.cuda.current_stream(self.device)
 
         for lid, lw in enumerate(self.layers):
@@ -2414,6 +2419,7 @@ class DeepSeekV41Sm120StepRunner:
                 partial_m=self.attn_partial_m,
                 partial_l=self.attn_partial_l,
                 sm_scale=self.sm_scale,
+                use_splitk=use_sparse_splitk,
             )
 
             apply_rope_inplace_sm120(attn_o, cos_sin, pos_i32, rope_dim=64, inverse=True)

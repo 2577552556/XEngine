@@ -729,3 +729,94 @@ def test_tail_graph_replay_masks_extra_columns_and_refreshes_page_table() -> Non
         assert torch.equal(scores[:, :exact.shape[1]], exact)
         for row in range(4):
             assert (scores[row, (start + row + 1) // 2:] < -1.0e20).all()
+
+
+def test_sparse_attn_splitk_parity_and_batch_invariance() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("requires SM120 GPU")
+    from evokernels.sm120.dsv41_native_ops import sparse_attn_sm120_forward
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(4104)
+    kv_arena = torch.randn((2048, 512), dtype=torch.bfloat16, device=device) * 0.15
+    attn_sink = torch.randn((8,), dtype=torch.float32, device=device) * 0.5
+    p_acc = torch.empty((64 * 8, 8, 512), dtype=torch.float32, device=device)
+    p_m = torch.empty((64 * 8, 8), dtype=torch.float32, device=device)
+    p_l = torch.empty((64 * 8, 8), dtype=torch.float32, device=device)
+    sm_scale = 512.0**-0.5
+
+    for max_topk, valid_cnt in ((128, 45), (136, 133), (640, 210), (640, 640)):
+        q_full = torch.randn((64, 8, 512), dtype=torch.bfloat16, device=device) * 0.15
+        idxs_full = torch.randint(0, 2048, (64, max_topk), dtype=torch.int32, device=device)
+        if valid_cnt < max_topk:
+            idxs_full[:, valid_cnt:] = -1
+
+        out_single = torch.empty_like(q_full[:1])
+        sparse_attn_sm120_forward(
+            q_full[:1],
+            kv_arena,
+            attn_sink,
+            idxs_full[:1],
+            out=out_single,
+            partial_acc=p_acc,
+            partial_m=p_m,
+            partial_l=p_l,
+            sm_scale=sm_scale,
+            use_splitk=False,
+        )
+
+        # Bit-for-bit batch invariance of row 0 across M in {1, 8, 64} with Split-K enabled.
+        outs: list[torch.Tensor] = []
+        for rows in (1, 8, 64):
+            out_k = torch.empty_like(q_full[:rows])
+            sparse_attn_sm120_forward(
+                q_full[:rows],
+                kv_arena,
+                attn_sink,
+                idxs_full[:rows],
+                out=out_k,
+                partial_acc=p_acc,
+                partial_m=p_m,
+                partial_l=p_l,
+                sm_scale=sm_scale,
+                use_splitk=True,
+            )
+            outs.append(out_k)
+        assert torch.equal(outs[0][0].view(torch.uint16), outs[1][0].view(torch.uint16))
+        assert torch.equal(outs[0][0].view(torch.uint16), outs[2][0].view(torch.uint16))
+        assert (outs[0][0].float() - out_single[0].float()).abs().max().item() < 5e-3
+
+        # Exact FP32 reference check for row 0.
+        valid = idxs_full[0] >= 0
+        k0 = kv_arena[idxs_full[0, valid]].float()
+        s0 = (q_full[0].float() @ k0.T) * sm_scale
+        p0 = torch.softmax(torch.cat([s0, attn_sink.unsqueeze(1)], dim=1), dim=-1)[:, :-1]
+        ref0 = (p0 @ k0).to(torch.bfloat16)
+        assert (outs[0][0].float() - ref0.float()).abs().max().item() < 2e-2
+
+    # Verify CUDA Graph capture + replay safety with Split-K enabled.
+    q_g = torch.randn((8, 8, 512), dtype=torch.bfloat16, device=device) * 0.15
+    idxs_g = torch.randint(0, 2048, (8, 640), dtype=torch.int32, device=device)
+    idxs_g[:, 192:] = -1
+    out_eager = torch.empty_like(q_g)
+    out_graph = torch.empty_like(q_g)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        sparse_attn_sm120_forward(
+            q_g, kv_arena, attn_sink, idxs_g,
+            out=out_eager, partial_acc=p_acc, partial_m=p_m, partial_l=p_l,
+            sm_scale=sm_scale, use_splitk=True,
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            sparse_attn_sm120_forward(
+                q_g, kv_arena, attn_sink, idxs_g,
+                out=out_graph, partial_acc=p_acc, partial_m=p_m, partial_l=p_l,
+                sm_scale=sm_scale, use_splitk=True,
+            )
+    torch.cuda.current_stream().wait_stream(stream)
+    out_graph.zero_()
+    graph.replay()
+    assert torch.equal(out_graph.view(torch.uint16), out_eager.view(torch.uint16))
