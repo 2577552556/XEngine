@@ -13,9 +13,9 @@ COPY deploy/agentic/agentic.py /opt/xengine/agentic.py
 # Refresh the Python worker and offline kernels on top of the pinned server image.
 COPY worker /opt/xengine/worker
 RUN cd /opt/xengine/worker/third_party && sha256sum -c evokernels.sha256 && \
-    python3 -m pip install --no-index --no-deps --force-reinstall evokernels-0.2.4-py3-none-any.whl && \
+    python3 -m pip install --no-index --no-deps --force-reinstall evokernels-0.2.5-py3-none-any.whl && \
     python3 -m pip install --no-index --no-deps --force-reinstall --no-build-isolation /opt/xengine/worker
-RUN python3 -c "from importlib.metadata import version; assert version('xengine-worker') == '1.7.4'; assert version('evokernels') == '0.2.4'" && \
+RUN python3 -c "from importlib.metadata import version; assert version('xengine-worker') == '1.7.4'; assert version('evokernels') == '0.2.5'" && \
     nebula up --help >/dev/null && xe-server serve --help >/dev/null
 EXPOSE 8081
 STOPSIGNAL SIGTERM

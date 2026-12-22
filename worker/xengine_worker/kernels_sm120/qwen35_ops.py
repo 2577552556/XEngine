@@ -2287,6 +2287,7 @@ def _router_softmax256_topk8_and_shared_act_kernel(
     stride_rs_row,
     num_active_rows,
     INTER_LOCAL: tl.constexpr = 64,
+    PACKED: tl.constexpr = False,
 ):
     # router_shared row (264 + 2 * INTER_LOCAL cols):
     # [0:256]                                  router logits
@@ -2314,20 +2315,32 @@ def _router_softmax256_topk8_and_shared_act_kernel(
     exp_l = tl.exp(logits - max_l)
     probs = exp_l / tl.sum(exp_l, axis=0)
 
-    # Extract exact top-8 in registers with deterministic smallest-index tie-break matching torch.topk
     k8 = tl.arange(0, 8)
     top_vals = tl.zeros([8], dtype=tl.float32)
     top_ids = tl.full([8], 256, dtype=tl.int32)
-    cur = probs
+    # Nonnegative finite FP32 probabilities sort by their bit patterns.
+    # Smaller expert IDs win ties. Offset by one so zero can mark a removed
+    # expert even when softmax underflows to zero for the remaining experts.
+    if PACKED:
+        cur = (probs.to(tl.int32, bitcast=True).to(tl.int64) << 8) + (256 - e)
+    else:
+        cur = probs
     w_sum = 0.0
     for k in tl.static_range(0, 8):
-        best_val = tl.max(cur, axis=0)
-        is_best = cur == best_val
-        best_idx = tl.min(tl.where(is_best, e, 256), axis=0).to(tl.int32)
+        if PACKED:
+            best = tl.max(cur, axis=0)
+            raw = best - 1
+            best_idx = 255 - (raw & 255).to(tl.int32)
+            best_val = (raw >> 8).to(tl.int32).to(tl.float32, bitcast=True)
+            cur = tl.where(cur == best, 0, cur)
+        else:
+            best_val = tl.max(cur, axis=0)
+            is_best = cur == best_val
+            best_idx = tl.min(tl.where(is_best, e, 256), axis=0).to(tl.int32)
+            cur = tl.where(e == best_idx, -1.0, cur)
         top_vals = tl.where(k8 == k, best_val, top_vals)
         top_ids = tl.where(k8 == k, best_idx, top_ids)
         w_sum += best_val
-        cur = tl.where(e == best_idx, -1.0, cur)
 
     w_denom = tl.where(w_sum > 0.0, w_sum, 1.0)
     tl.store(topk_ids_ptr + row * 8 + k8, top_ids)
@@ -2951,6 +2964,7 @@ def sparse_moe_tp8_forward(
         router_shared_buf.stride(0),
         num_active_rows,
         INTER_LOCAL=inter_local,
+        PACKED=rows == 8 and inter_local == 64,
         num_warps=4,
     )
     torch.matmul(shared_inter_buf[:rows], w_shared_down.t(), out=shared_out_buf[:rows])
