@@ -57,6 +57,7 @@ from xengine_worker.shm_bridge import (
     StepPlanView,
     select_decode_bucket,
 )
+from xengine_worker.spec_decode import VerifiedSequence, seq_results, verify_batch
 
 
 @dataclass(frozen=True)
@@ -178,6 +179,11 @@ class _LaunchedDcuStep:
     parity: int
     num_out: int
     sample_slots_out: list[int]
+    is_speculative: bool = False
+    token_ids_np: np.ndarray | None = None
+    sample_rows_np: np.ndarray | None = None
+    query_start_np: np.ndarray | None = None
+    slot_np: np.ndarray | None = None
 
 
 def _build_rope_cos_sin(
@@ -219,16 +225,20 @@ class Qwen35MoeDcuStepRunner:
         self.world_size = int(self.geometry.world_size)
         self.is_result_rank = self.rank == 0
         self.runtime_config = runtime_config
-        if int(getattr(runtime_config, "num_recurrent_checkpoints", 0)) > 0:
-            raise RuntimeError(
-                "Automatic Prefix Caching (APC) recurrent state checkpointing is not yet supported "
-                "on Qwen35MoeDcuStepRunner; pass --no-enable-prefix-caching"
-            )
-        if str(getattr(runtime_config, "spec_method", "none")).strip().lower() != "none":
+        self.num_recurrent_checkpoints = max(
+            0, int(getattr(runtime_config, "num_recurrent_checkpoints", 0))
+        )
+        self.spec_method = str(getattr(runtime_config, "spec_method", "none")).strip().lower()
+        if self.spec_method not in ("none", "ngram"):
             raise RuntimeError(
                 f"Speculative decoding (spec_method={runtime_config.spec_method!r}) is not yet "
-                "supported on Qwen35MoeDcuStepRunner"
+                "supported on Qwen35MoeDcuStepRunner (supported: 'none', 'ngram')"
             )
+        self.num_spec_tokens = (
+            max(1, int(getattr(runtime_config, "num_spec_tokens", 0)))
+            if self.spec_method != "none"
+            else 0
+        )
         self.dcu_config: DcuRuntimeConfig = runtime_config.dcu
         self.cfg = Qwen35MoeDcuConfig.from_model_dir(self.model_dir)
         self._closed = False
@@ -314,7 +324,14 @@ class Qwen35MoeDcuStepRunner:
             self.cfg.max_position_embeddings,
             self.max_pages_per_seq * self.page_block_tokens,
         )
-        self.max_sample_rows = max(self.max_seqs, min(self.max_step_tokens, self.max_seqs * 2))
+        self.max_sample_rows = (
+            max(self.max_seqs * 8, min(self.max_step_tokens, self.max_seqs * 8))
+            if self.spec_method != "none"
+            else max(self.max_seqs, min(self.max_step_tokens, self.max_seqs * 2))
+        )
+        self.num_cached_recurrent_slots = self.num_recurrent_checkpoints + (
+            self.max_seqs * 8 if self.spec_method != "none" else 0
+        )
         self._has_grouped_mm = hasattr(torch, "_grouped_mm")
 
         self.cos_gpu, self.sin_gpu = _build_rope_cos_sin(
@@ -331,9 +348,12 @@ class Qwen35MoeDcuStepRunner:
         self._warmup_prefill_kernels()
 
         self.decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.decode_graph_enabled = bool(self.dcu_config.enable_hip_graph)
         if self.decode_graph_enabled:
             self._capture_decode_graphs()
+            if self.spec_method != "none":
+                self._capture_verify_graphs()
 
         self.exec_auditor = ExecutionPathAuditor(
             out_path=self.runtime_config.exec_audit_path,
@@ -621,6 +641,33 @@ class Qwen35MoeDcuStepRunner:
             dtype=torch.float32,
             device=dev,
         )
+        self.cached_conv_states: torch.Tensor | None = None
+        self.cached_ssm_states: torch.Tensor | None = None
+        self.save_slot_ids_cpu: torch.Tensor | None = None
+        self.save_slot_ids_gpu: torch.Tensor | None = None
+        self._save_slot_ids_np: np.ndarray | None = None
+        if self.num_cached_recurrent_slots > 0:
+            n_ckpt = self.num_cached_recurrent_slots
+            self.cached_conv_states = torch.zeros(
+                (
+                    self.num_linear_layers,
+                    n_ckpt,
+                    self.gdn_conv_dim_local,
+                    self.cfg.linear_conv_kernel_dim - 1,
+                ),
+                dtype=torch.bfloat16,
+                device=dev,
+            )
+            self.cached_ssm_states = torch.zeros(
+                (self.num_linear_layers, n_ckpt, self.n_v_heads_local, 128, 128),
+                dtype=torch.float32,
+                device=dev,
+            )
+            self.save_slot_ids_cpu = torch.full(
+                (2, max_t), -1, dtype=torch.int32, pin_memory=True
+            )
+            self._save_slot_ids_np = self.save_slot_ids_cpu.numpy()
+            self.save_slot_ids_gpu = torch.full((max_t,), -1, dtype=torch.int32, device=dev)
 
         # Backbone workspaces
         self.hidden_buf = torch.empty((max_t, h), dtype=torch.bfloat16, device=dev)
@@ -816,6 +863,54 @@ class Qwen35MoeDcuStepRunner:
         self.samp_pres_gpu = torch.zeros(sr_cap, dtype=torch.float32, device=dev)
         self.samp_freq_gpu = torch.zeros(sr_cap, dtype=torch.float32, device=dev)
         self.samp_reset_gpu = torch.zeros(sr_cap, dtype=torch.int32, device=dev)
+
+    def _restore_recurrent_checkpoints(self, restore_pairs: list[tuple[int, int]]) -> None:
+        """Restore GDN conv/SSM recurrent states from APC checkpoints into live slots."""
+        if not restore_pairs:
+            return
+        if self.cached_conv_states is None or self.cached_ssm_states is None:
+            raise RuntimeError("APC checkpoint restore requested without cached recurrent pools")
+        for live_slot, ckpt_slot in restore_pairs:
+            if not (0 <= live_slot < self.max_seqs):
+                raise RuntimeError(
+                    f"[APC-Restore-01] Invalid live_slot={live_slot} (max_seqs={self.max_seqs})"
+                )
+            if not (0 <= ckpt_slot < self.num_cached_recurrent_slots):
+                raise RuntimeError(
+                    f"[APC-Restore-01] Invalid ckpt_slot={ckpt_slot} "
+                    f"(capacity={self.num_cached_recurrent_slots})"
+                )
+        if len(restore_pairs) == 1:
+            dst_s, src_c = restore_pairs[0]
+            self.conv_states[:, dst_s].copy_(self.cached_conv_states[:, src_c])
+            self.ssm_states[:, dst_s].copy_(self.cached_ssm_states[:, src_c])
+        else:
+            src_idx = torch.tensor(
+                [src_c for _, src_c in restore_pairs], dtype=torch.int64, device=self.device
+            )
+            dst_idx = torch.tensor(
+                [dst_s for dst_s, _ in restore_pairs], dtype=torch.int64, device=self.device
+            )
+            self.conv_states.index_copy_(
+                1, dst_idx, self.cached_conv_states.index_select(1, src_idx)
+            )
+            self.ssm_states.index_copy_(
+                1, dst_idx, self.cached_ssm_states.index_select(1, src_idx)
+            )
+
+    def _rollback_recurrent_states(self, verified: list[VerifiedSequence]) -> None:
+        if self.cached_conv_states is None or self.cached_ssm_states is None:
+            raise RuntimeError("speculative verification requires recurrent scratch states")
+        for sequence in verified:
+            num_drafts = len(sequence.rows) - 1
+            num_accepted = len(sequence.accepted_tokens)
+            if num_drafts <= 0 or num_accepted > num_drafts:
+                continue
+            scratch_slot = (
+                self.num_recurrent_checkpoints + sequence.batch_index * 8 + num_accepted - 1
+            )
+            self.conv_states[:, sequence.req_slot].copy_(self.cached_conv_states[:, scratch_slot])
+            self.ssm_states[:, sequence.req_slot].copy_(self.cached_ssm_states[:, scratch_slot])
 
     def _all_reduce(self, tensor: torch.Tensor, *, skip_collectives: bool = False) -> torch.Tensor:
         if self.world_size <= 1 or skip_collectives:
@@ -1213,6 +1308,7 @@ class Qwen35MoeDcuStepRunner:
         skip_collectives: bool = False,
         prefill_uniform_len: int = 0,
         prefill_all_fresh: bool = False,
+        has_save_slots: bool = False,
     ) -> torch.Tensor:
         assert self._lib is not None
         raw = self._lib.raw
@@ -1328,6 +1424,24 @@ class Qwen35MoeDcuStepRunner:
                     if err != 0:
                         raise RuntimeError(f"gdn_decode failed: hipError_t={err}")
                 else:
+                    save_ptr = (
+                        ctypes.cast(ctypes.c_void_p(int(self.save_slot_ids_gpu.data_ptr())), i32p)
+                        if (has_save_slots and self.save_slot_ids_gpu is not None)
+                        else ctypes.cast(ctypes.c_void_p(0), i32p)
+                    )
+                    conv_ckpt_ptr = (
+                        ctypes.c_void_p(int(self.cached_conv_states[layer.state_idx].data_ptr()))
+                        if (has_save_slots and self.cached_conv_states is not None)
+                        else ctypes.c_void_p(0)
+                    )
+                    ssm_ckpt_ptr = (
+                        ctypes.cast(
+                            ctypes.c_void_p(int(self.cached_ssm_states[layer.state_idx].data_ptr())),
+                            f32p,
+                        )
+                        if (has_save_slots and self.cached_ssm_states is not None)
+                        else ctypes.cast(ctypes.c_void_p(0), f32p)
+                    )
                     err = int(
                         raw.xengine_dcu_qwen35_conv1d_prefill_bf16(
                             ctypes.c_void_p(int(qkvzba.data_ptr())),
@@ -1337,8 +1451,8 @@ class Qwen35MoeDcuStepRunner:
                             pos_ptr,
                             req_ptr,
                             ctypes.c_void_p(int(self.qkv_conv_buf.data_ptr())),
-                            ctypes.cast(ctypes.c_void_p(0), i32p),
-                            ctypes.c_void_p(0),
+                            save_ptr,
+                            conv_ckpt_ptr,
                             stride_qkvzba,
                             self.gdn_conv_dim_local,
                             num_seqs,
@@ -1348,7 +1462,8 @@ class Qwen35MoeDcuStepRunner:
                     if err != 0:
                         raise RuntimeError(f"conv1d_prefill failed: hipError_t={err}")
                     use_wy_prefill = (
-                        prefill_uniform_len >= 64
+                        not has_save_slots
+                        and prefill_uniform_len >= 64
                         and (prefill_uniform_len & 63) == 0
                         and num_seqs * prefill_uniform_len == num_active_rows
                     )
@@ -1378,8 +1493,8 @@ class Qwen35MoeDcuStepRunner:
                                     ctypes.c_void_p(int(self.gdn_raw_out_buf.data_ptr())), f32p
                                 ),
                                 ctypes.c_void_p(int(self.lin_normed_buf.data_ptr())),
-                                ctypes.cast(ctypes.c_void_p(0), i32p),
-                                ctypes.cast(ctypes.c_void_p(0), f32p),
+                                save_ptr,
+                                ssm_ckpt_ptr,
                                 stride_qkvzba,
                                 self.n_k_heads_local,
                                 self.n_v_heads_local,
@@ -1844,6 +1959,54 @@ class Qwen35MoeDcuStepRunner:
             self.decode_graphs[b] = g
         torch.cuda.synchronize(self.device)
 
+    def _capture_verify_graphs(self) -> None:
+        if (self.world_size > 1 and not self.collectives.p2p_available) or (
+            self.save_slot_ids_gpu is None
+        ):
+            return
+        max_w = min(self.num_spec_tokens + 1, 8, self.max_step_tokens)
+        for width in range(2, max_w + 1):
+            self.token_ids_gpu[:width].zero_()
+            self.positions_gpu[:width].copy_(
+                torch.arange(1, width + 1, dtype=torch.int32, device=self.device)
+            )
+            self.req_slots_gpu[:width].fill_(self.dummy_slot)
+            self.slot_mapping_gpu[:width].fill_(self.dummy_page * self.page_block_tokens)
+            self.row_seq_ids_gpu[:width].zero_()
+            self.query_start_loc_gpu[0] = 0
+            self.query_start_loc_gpu[1] = width
+            self.seq_lens_gpu[0] = width + 1
+            self.block_table_gpu[0].fill_(self.dummy_page)
+            self.save_slot_ids_gpu[:width].fill_(-1)
+            for rel in range(width - 1):
+                self.save_slot_ids_gpu[rel] = self.num_recurrent_checkpoints + rel
+            h = self._forward_backbone(
+                rows=width,
+                num_seqs=1,
+                num_active_rows=width,
+                is_decode=False,
+                prefill_uniform_len=width,
+                prefill_all_fresh=False,
+                has_save_slots=True,
+            )
+            self._sample_rows_into_argmax(h, None, width)
+            torch.cuda.synchronize(self.device)
+
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                h_g = self._forward_backbone(
+                    rows=width,
+                    num_seqs=1,
+                    num_active_rows=width,
+                    is_decode=False,
+                    prefill_uniform_len=width,
+                    prefill_all_fresh=False,
+                    has_save_slots=True,
+                )
+                self._sample_rows_into_argmax(h_g, None, width)
+            self.verify_graphs[width] = g
+        torch.cuda.synchronize(self.device)
+
     @torch.inference_mode()
     def launch(self, plan: StepPlanView, header: StepHeader) -> _LaunchedDcuStep | None:
         total_tokens = int(header.num_encoder_tokens)
@@ -1939,6 +2102,12 @@ class Qwen35MoeDcuStepRunner:
 
         prefill_uniform_len = 0
         prefill_all_fresh = False
+        has_save_slots = False
+        is_spec_verify = (
+            int(getattr(header, "is_dspark_verify", 0)) != 0
+            and num_sample == total_tokens
+            and total_tokens > num_seqs
+        )
         if not is_decode:
             qsl_c = self.query_start_loc_cpu[: num_seqs + 1].numpy()
             qsl_c[:] = q_start_np
@@ -1955,11 +2124,54 @@ class Qwen35MoeDcuStepRunner:
             self.prefill_seq_slots_gpu[:num_seqs].copy_(
                 self.prefill_seq_slots_cpu[:num_seqs], non_blocking=True
             )
+            any_restored = False
+            if (
+                self.num_cached_recurrent_slots > 0
+                and self.save_slot_ids_cpu is not None
+                and self.save_slot_ids_gpu is not None
+                and self._save_slot_ids_np is not None
+            ):
+                save_dest = self._save_slot_ids_np[parity, :total_tokens]
+                if is_spec_verify:
+                    save_dest.fill(-1)
+                    for seq_idx in range(num_seqs):
+                        begin = int(q_start_np[seq_idx])
+                        end = int(q_start_np[seq_idx + 1])
+                        for row in range(begin, end - 1):
+                            save_dest[row] = (
+                                self.num_recurrent_checkpoints + seq_idx * 8 + row - begin
+                            )
+                    has_save_slots = True
+                elif self.num_recurrent_checkpoints > 0:
+                    restore_np = plan.compressor_slot_ids(num_seqs)
+                    restore_pairs = [
+                        (int(seq_slots_np[s_i]), int(restore_np[s_i]))
+                        for s_i in range(num_seqs)
+                        if int(restore_np[s_i]) >= 0
+                    ]
+                    if restore_pairs:
+                        self._restore_recurrent_checkpoints(restore_pairs)
+                        any_restored = True
+                    save_np = plan.replay_mask(total_tokens).astype(np.int32)
+                    save_dest[:] = np.where(save_np == 0xFF, -1, save_np)
+                    has_save_slots = bool((save_dest >= 0).any())
+                else:
+                    save_dest.fill(-1)
+                if has_save_slots:
+                    self.save_slot_ids_gpu[:total_tokens].copy_(
+                        self.save_slot_ids_cpu[parity, :total_tokens], non_blocking=True
+                    )
             seq_token_lens = q_start_np[1:] - q_start_np[:-1]
             if int(seq_token_lens.min()) == int(seq_token_lens.max()) and int(seq_token_lens[0]) > 0:
                 prefill_uniform_len = int(seq_token_lens[0])
-                prefill_all_fresh = bool((pos_np[q_start_np[:-1]] == 0).all())
+                prefill_all_fresh = (not any_restored) and bool((pos_np[q_start_np[:-1]] == 0).all())
 
+        use_verify_graph = (
+            is_spec_verify
+            and num_seqs == 1
+            and not need_stochastic
+            and total_tokens in self.verify_graphs
+        )
         if use_decode_graph:
             self.decode_graphs[bucket].replay()
             if need_stochastic:
@@ -1974,6 +2186,8 @@ class Qwen35MoeDcuStepRunner:
                     use_logit_mask=is_logit_mask,
                     sample_slots_np=sample_slots_arr,
                 )
+        elif use_verify_graph:
+            self.verify_graphs[total_tokens].replay()
         else:
             final_hidden = self._forward_backbone(
                 rows=total_tokens,
@@ -1982,6 +2196,7 @@ class Qwen35MoeDcuStepRunner:
                 is_decode=is_decode,
                 prefill_uniform_len=prefill_uniform_len,
                 prefill_all_fresh=prefill_all_fresh,
+                has_save_slots=has_save_slots,
             )
             sr_gpu: torch.Tensor | None = None
             if not (is_decode and num_sample == total_tokens):
@@ -2011,14 +2226,17 @@ class Qwen35MoeDcuStepRunner:
 
         sample_slots_out = [int(slot_np[int(r_i)]) for r_i in sample_rows_np]
         if num_sample > 0:
-            self.slots_cpu[:num_sample].numpy()[:] = np.asarray(sample_slots_out, dtype=np.int64)
-            self.slots_gpu[:num_sample].copy_(self.slots_cpu[:num_sample], non_blocking=True)
-            self.slot_last_tok_gpu.index_copy_(
-                0,
-                self.slots_gpu[:num_sample],
-                self.out_tokens_gpu[:num_sample, 0].to(torch.int64),
-            )
-            if self.is_result_rank:
+            if not is_spec_verify:
+                self.slots_cpu[:num_sample].numpy()[:] = np.asarray(
+                    sample_slots_out, dtype=np.int64
+                )
+                self.slots_gpu[:num_sample].copy_(self.slots_cpu[:num_sample], non_blocking=True)
+                self.slot_last_tok_gpu.index_copy_(
+                    0,
+                    self.slots_gpu[:num_sample],
+                    self.out_tokens_gpu[:num_sample, 0].to(torch.int64),
+                )
+            if self.is_result_rank or is_spec_verify:
                 self._out_tokens_cpu[parity][:num_sample].copy_(
                     self.out_tokens_gpu[:num_sample], non_blocking=True
                 )
@@ -2028,7 +2246,14 @@ class Qwen35MoeDcuStepRunner:
 
         self.end_events[parity].record()
         return _LaunchedDcuStep(
-            parity=parity, num_out=num_sample, sample_slots_out=sample_slots_out
+            parity=parity,
+            num_out=num_sample,
+            sample_slots_out=sample_slots_out,
+            is_speculative=is_spec_verify,
+            token_ids_np=tok_np.copy() if is_spec_verify else None,
+            sample_rows_np=sample_rows_np.copy() if is_spec_verify else None,
+            query_start_np=q_start_np.copy() if is_spec_verify else None,
+            slot_np=slot_np.copy() if is_spec_verify else None,
         )
 
     @torch.inference_mode()
@@ -2038,7 +2263,40 @@ class Qwen35MoeDcuStepRunner:
         p = step.parity
         self.end_events[p].synchronize()
         outputs: list[SeqResult] = []
-        if self.is_result_rank and step.num_out > 0:
+        if step.is_speculative:
+            assert (
+                step.token_ids_np is not None
+                and step.sample_rows_np is not None
+                and step.query_start_np is not None
+                and step.slot_np is not None
+            )
+            toks_np = self._out_tokens_np[p][: step.num_out]
+            lps_np = self._out_logprobs_np[p][: step.num_out]
+            verified = verify_batch(
+                predictions=toks_np[:, 0],
+                logprob_bits=lps_np[:, 0],
+                token_ids=step.token_ids_np,
+                sample_rows=step.sample_rows_np,
+                query_start_loc=step.query_start_np,
+                req_slot_ids=step.slot_np,
+            )
+            self._rollback_recurrent_states(verified)
+            if verified:
+                n_v = len(verified)
+                self.slots_cpu[:n_v].numpy()[:] = np.asarray(
+                    [v.req_slot for v in verified], dtype=np.int64
+                )
+                self.slots_gpu[:n_v].copy_(self.slots_cpu[:n_v], non_blocking=True)
+                last_toks = torch.tensor(
+                    [int(v.accepted_tokens[-1]) for v in verified],
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+                self.slot_last_tok_gpu.index_copy_(0, self.slots_gpu[:n_v], last_toks)
+            self.end_events[p].record()
+            self.end_events[p].synchronize()
+            outputs = seq_results(verified, {}) if self.is_result_rank else []
+        elif self.is_result_rank and step.num_out > 0:
             toks_np = self._out_tokens_np[p]
             lps_np = self._out_logprobs_np[p]
             for i in range(step.num_out):

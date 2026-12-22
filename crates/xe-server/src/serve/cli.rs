@@ -563,13 +563,14 @@ impl ServeArgs {
         let explicit_enable_apc =
             values.get("--enable-prefix-caching").map(String::as_str) == Some("true");
         let is_qwen4 = is_qwen4_exp_dir(&model_dir);
+        let is_qwen35_moe = is_qwen35_moe_dir(&model_dir);
         let apc_unsupported_reason: Option<&'static str> = if is_hy4 {
             Some(
                 "--enable-prefix-caching is not supported on hy_v4_flash (decoupled SWA ring + Indexed MLA pools); omit it or pass --no-enable-prefix-caching",
             )
-        } else if is_dcu_backend && !is_qwen4 {
+        } else if is_dcu_backend && !(is_qwen4 || is_qwen35_moe) {
             Some(
-                "--enable-prefix-caching is not yet supported on non-Qwen4 Hygon DCU models (GDN/Conv recurrent state restore unverified); omit it or pass --no-enable-prefix-caching",
+                "--enable-prefix-caching is not yet supported on non-Qwen4/Qwen3.5-MoE Hygon DCU models (GDN/Conv recurrent state restore unverified); omit it or pass --no-enable-prefix-caching",
             )
         } else {
             None
@@ -845,10 +846,11 @@ impl ServeArgs {
         }
         if is_dcu_backend
             && speculative.enabled()
-            && !(is_qwen4 && speculative_method == SpeculativeMethod::Mtp)
+            && !((is_qwen4 && speculative_method == SpeculativeMethod::Mtp)
+                || (is_qwen35_moe && speculative_method == SpeculativeMethod::Ngram))
         {
             return Err(format!(
-                "--speculative-method {} is not supported for this model on Hygon DCU backend (supported: none, or mtp on Qwen4)",
+                "--speculative-method {} is not supported for this model on Hygon DCU backend (supported: none, mtp on Qwen4, or ngram on Qwen3.5-MoE)",
                 speculative_method.as_str()
             ));
         }
@@ -1345,6 +1347,21 @@ pub(super) fn is_deepseek_v41_dir(model_dir: &Path) -> bool {
                 .map(str::to_owned)
         })
         .is_some_and(|kind| kind == "deepseek_v41")
+}
+
+pub(super) fn is_qwen35_moe_dir(model_dir: &Path) -> bool {
+    let config = model_dir.join("config.json");
+    std::fs::read_to_string(config)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|value| {
+            value
+                .get("model_type")
+                .or_else(|| value.get("text_config").and_then(|tc| tc.get("model_type")))
+                .and_then(|kind| kind.as_str())
+                .map(str::to_owned)
+        })
+        .is_some_and(|kind| kind == "qwen3_5_moe")
 }
 
 pub(super) fn is_qwen4_exp_dir(model_dir: &Path) -> bool {
