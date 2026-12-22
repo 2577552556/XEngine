@@ -71,7 +71,7 @@ COPY worker /opt/xengine/worker
 COPY scripts/prepare_sm120_overlay.sh /opt/xengine/scripts/prepare_sm120_overlay.sh
 
 RUN cd /opt/xengine/worker/third_party && sha256sum -c evokernels.sha256 && \
-    python3 -m pip install --break-system-packages --no-index --no-deps --force-reinstall evokernels-0.2.5-py3-none-any.whl && \
+    python3 -m pip install --break-system-packages --no-index --no-deps --force-reinstall evokernels-0.2.6-py3-none-any.whl && \
     python3 -c "import evokernels.sm120"
 RUN python3 -m pip install --break-system-packages --no-cache-dir --no-deps --no-build-isolation /opt/xengine/worker
 
