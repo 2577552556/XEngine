@@ -436,7 +436,7 @@ class DeepSeekV41Sm120StepRunner:
         )
 
         # SM120 Host-mapped SHM Collectives + Argmax + AllGather
-        ar_cap = max(self.max_step_tokens, 512) * max(self.hidden_size, 6144)
+        ar_cap = max(self.max_step_tokens, 512) * max(self.hidden_size, pxb.ENGRAM_HIDDEN)
         self.shm_ar = HostMappedShmAllReduce(
             name=allreduce_name,
             rank=self.rank,
@@ -446,12 +446,67 @@ class DeepSeekV41Sm120StepRunner:
             threads=allreduce_threads,
             exchange_group=self.exchange_group,
             enable_pxb_p2p=self.p2p_report.pxb_shm_enabled,
+            pxb_max_elements=ar_cap,
             enable_pxb_bfp=self.runtime_config.shm_pxb_bfp_mode,
         )
-        default_ar_rows = 2048 if self.shm_ar.pxb_enabled else 384
         self.shm_max_ar_numel = self.runtime_config.effective_shm_max_ar_numel(
-            default_ar_rows * self.hidden_size
+            pxb.default_shm_max_ar_numel(
+                pxb_enabled=self.shm_ar.pxb_enabled,
+                max_step_tokens=self.max_step_tokens,
+                hidden_size=self.hidden_size,
+            )
         )
+        self.prefill_ar: HostMappedShmAllReduce | None = None
+        if self.runtime_config.dsv41_pxb_prefill:
+            if not (
+                self.world_size == pxb.OWNERS
+                and self.hidden_size == pxb.HIDDEN
+                and self.shm_ar.blocks == pxb.BASE_BLOCKS
+                and self.shm_ar.pxb_enabled
+                and self.runtime_config.shm_pxb_bfp_mode == 1
+                and self.max_step_tokens >= pxb.MIN_ROWS
+            ):
+                raise ValueError("PXB prefill requires TP8, H=5120, PXB BFP=1 and 8 base blocks")
+            # The pipeline needs independent ring counters for all 56 blocks.
+            self.prefill_ar = HostMappedShmAllReduce(
+                name=f"{allreduce_name}_prefill",
+                rank=self.rank,
+                world_size=self.world_size,
+                capacity_elements=min(self.max_step_tokens, pxb.MAX_ROWS) * pxb.HIDDEN,
+                blocks=pxb.PIPE_BLOCKS,
+                threads=self.shm_ar.threads,
+                exchange_group=self.exchange_group,
+                enable_pxb_p2p=True,
+                enable_pxb_bfp=1,
+            )
+            if not self.prefill_ar.pxb_enabled:
+                self.prefill_ar.close(abort=True)
+                self.prefill_ar = None
+                raise RuntimeError("PXB prefill ring unavailable")
+        elif (
+            not self.runtime_config.dsv41_stable_prefill
+            and self.world_size == pxb.OWNERS
+            and self.shm_ar.pxb_enabled
+            and self.runtime_config.shm_pxb_bfp_mode == 1
+            and self.shm_ar.blocks == pxb.BASE_BLOCKS
+            and self.max_step_tokens > pxb.PIPE_MIN_ROWS
+            and self.shm_max_ar_numel > pxb.PIPE_MIN_ROWS * self.hidden_size
+        ):
+            self.prefill_ar = HostMappedShmAllReduce(
+                name=f"{allreduce_name}_prefill",
+                rank=self.rank,
+                world_size=self.world_size,
+                capacity_elements=ar_cap,
+                blocks=pxb.PIPE_BLOCKS,
+                threads=self.shm_ar.threads,
+                exchange_group=self.exchange_group,
+                enable_pxb_p2p=True,
+                pxb_max_elements=ar_cap,
+                enable_pxb_bfp=1,
+            )
+            if not self.prefill_ar.pxb_enabled:
+                self.prefill_ar.close(abort=True)
+                self.prefill_ar = None
         self.shm_ag = HostMappedShmAllGather(
             name=f"{allreduce_name}_ag",
             rank=self.rank,
@@ -626,7 +681,6 @@ class DeepSeekV41Sm120StepRunner:
         self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.long_verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.verify_graph_main_x: dict[int, torch.Tensor | None] = {}
-        self.prefill_ar: HostMappedShmAllReduce | None = None
         if self.runtime_config.kv_budget_fraction:
             self._calibrate_kv()
         if self.runtime_config.dsv41_decode_clusters:
@@ -641,31 +695,6 @@ class DeepSeekV41Sm120StepRunner:
             self._capture_decode_graphs()
         self._register_static_audit_routes()
         if self.runtime_config.dsv41_pxb_prefill:
-            if not (
-                self.world_size == pxb.OWNERS
-                and self.hidden_size == pxb.HIDDEN
-                and self.shm_ar.blocks == pxb.BASE_BLOCKS
-                and self.shm_ar.pxb_enabled
-                and self.runtime_config.shm_pxb_bfp_mode == 1
-                and self.max_step_tokens >= pxb.MIN_ROWS
-            ):
-                raise ValueError("PXB prefill requires TP8, H=5120, PXB BFP=1 and 8 base blocks")
-            # The pipeline needs independent ring counters for all 56 blocks.
-            self.prefill_ar = HostMappedShmAllReduce(
-                name=f"{allreduce_name}_prefill",
-                rank=self.rank,
-                world_size=self.world_size,
-                capacity_elements=min(self.max_step_tokens, pxb.MAX_ROWS) * pxb.HIDDEN,
-                blocks=pxb.PIPE_BLOCKS,
-                threads=self.shm_ar.threads,
-                exchange_group=self.exchange_group,
-                enable_pxb_p2p=True,
-                enable_pxb_bfp=1,
-            )
-            if not self.prefill_ar.pxb_enabled:
-                self.prefill_ar.close(abort=True)
-                self.prefill_ar = None
-                raise RuntimeError("PXB prefill ring unavailable")
             from xengine_worker.dsv41_layout import copy_layout
 
             self._layout_copy = copy_layout
@@ -686,12 +715,18 @@ class DeepSeekV41Sm120StepRunner:
                 if self.ep_plan is not None
                 else f"group(tp={self.world_size},inter={self.inter_per_rank})"
             )
+            prefill_ar_desc = (
+                f"owner_pxb{pxb.PIPE_BLOCKS}"
+                if (self.prefill_ar is not None and self.runtime_config.dsv41_pxb_prefill)
+                else (f"pipe_pxb{pxb.PIPE_BLOCKS}" if self.prefill_ar is not None else "off")
+            )
             print(
                 f"[DeepSeekV41Sm120StepRunner] ready (zero-vLLM, requires_vllm=False): "
                 f"world_size={self.world_size} max_model_len={self.max_model_len} "
                 f"kv_pages={self.num_kv_pages} swa_pages={self.num_swa_pages} "
                 f"dram_blocks={self.runtime_config.dram_kv_blocks} "
-                f"ep_scope={ep_desc} dspark={self.dspark_enabled} "
+                f"ep_scope={ep_desc} prefill_ar={prefill_ar_desc} "
+                f"shm_max_ar_numel={self.shm_max_ar_numel} dspark={self.dspark_enabled} "
                 f"buckets={list(self.decode_graphs.keys())} "
                 f"verify_buckets={sorted(self.verify_graphs.keys())} "
                 f"hbm_alloc={alloc_gib:.2f}GiB init_s={time.monotonic() - t0:.1f}s",
@@ -1818,27 +1853,44 @@ class DeepSeekV41Sm120StepRunner:
         return out
 
     def _all_reduce_bf16(self, src: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-        nbytes = int(src.numel()) * int(src.element_size())
-        if src.numel() <= self.shm_max_ar_numel:
-            pipeline = (
-                self.prefill_ar is not None
-                and src.ndim == 2 and src.shape[1] == pxb.HIDDEN
-                and pxb.MIN_ROWS <= src.shape[0] <= min(self.max_step_tokens, pxb.MAX_ROWS)
-                and src.dtype == out.dtype == torch.bfloat16
-                and src.shape == out.shape and src.is_contiguous() and out.is_contiguous()
-                and not torch.cuda.is_current_stream_capturing()
+        numel = int(src.numel())
+        nbytes = numel * int(src.element_size())
+        if numel <= self.shm_max_ar_numel and numel <= self.shm_ar.capacity_elements:
+            route = pxb.select_prefill_ar_route(
+                has_prefill_ar=self.prefill_ar is not None,
+                owner_preserving=self.runtime_config.dsv41_pxb_prefill,
+                prefill_capacity_elements=(
+                    self.prefill_ar.capacity_elements if self.prefill_ar is not None else 0
+                ),
+                max_step_tokens=self.max_step_tokens,
+                hidden_size=self.hidden_size,
+                shape=tuple(src.shape),
+                numel=numel,
+                is_bf16_contiguous=(
+                    src.dtype == out.dtype == torch.bfloat16
+                    and src.shape == out.shape
+                    and src.is_contiguous()
+                    and out.is_contiguous()
+                ),
+                is_capturing=torch.cuda.is_current_stream_capturing(),
             )
-            algo = "shm_pxb" if self.shm_ar.pxb_enabled else "shm_v5"
-            if pipeline:
+            if route == "owner_prefill":
                 algo = "shm_pxb_owner_prefill"
+            elif route == "pipe56":
+                algo = "shm_pxb_pipe56"
+            else:
+                algo = "shm_pxb" if self.shm_ar.pxb_enabled else "shm_v5"
             self.exec_auditor.record_collective(
                 "all_reduce",
                 algo_configured=algo,
                 algo_executed=algo,
                 payload_bytes=nbytes,
             )
-            if pipeline:
+            if route == "owner_prefill":
                 return self._reduce_pxb_prefill(src, out)
+            if route == "pipe56":
+                assert self.prefill_ar is not None
+                return self.prefill_ar.all_reduce(src, output=out)
             return self.shm_ar.all_reduce(src, output=out)
         self.exec_auditor.record_collective(
             "all_reduce",
