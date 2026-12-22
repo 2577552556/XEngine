@@ -493,6 +493,77 @@ class Qwen4AscendOps:
         ]
         lib.xengine_launch_qwen4_gdn_prefill_prep.restype = None
 
+        self.has_gdn_wy_kernels = (
+            hasattr(lib, "xengine_launch_qwen4_gdn_wy_pack")
+            and hasattr(lib, "xengine_launch_qwen4_gdn_wy128_prep_schur")
+            and hasattr(lib, "xengine_launch_qwen4_gdn_wy_pack_2x2_tril")
+            and hasattr(lib, "xengine_launch_qwen4_gdn_wy_unpack_add")
+        )
+        if self.has_gdn_wy_kernels:
+            lib.xengine_launch_qwen4_gdn_wy_pack.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qwen4_gdn_wy_pack.restype = None
+
+            lib.xengine_launch_qwen4_gdn_wy128_prep_schur.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qwen4_gdn_wy128_prep_schur.restype = None
+
+            lib.xengine_launch_qwen4_gdn_wy_pack_2x2_tril.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qwen4_gdn_wy_pack_2x2_tril.restype = None
+
+            lib.xengine_launch_qwen4_gdn_wy_unpack_add.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qwen4_gdn_wy_unpack_add.restype = None
+
         lib.xengine_launch_qwen4_gdn_rmsnorm_gated.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -1110,6 +1181,126 @@ class Qwen4AscendOps:
             int(conv_dim),
             int(qkvzba.shape[1]),
             self._stream_ptr(qkv_conv.device),
+        )
+
+    def gdn_wy_pack(
+        self,
+        q_in: torch.Tensor,
+        k_in: torch.Tensor,
+        v_in: torch.Tensor,
+        beta_in: torch.Tensor,
+        g_in: torch.Tensor,
+        q_nk_out: torch.Tensor,
+        k_nk_out: torch.Tensor,
+        k_beta_out: torch.Tensor,
+        v_beta_out: torch.Tensor,
+        k_decay_out: torch.Tensor,
+        q_decay_out: torch.Tensor,
+        g_cum_out: torch.Tensor,
+        beta_out: torch.Tensor,
+        g_last_exp_out: torch.Tensor,
+        *,
+        n_chunks: int,
+        n_k: int,
+        n_v: int,
+        scale: float = 128.0**-0.5,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_gdn_wy_pack(
+            q_in.data_ptr(),
+            k_in.data_ptr(),
+            v_in.data_ptr(),
+            beta_in.data_ptr(),
+            g_in.data_ptr(),
+            q_nk_out.data_ptr(),
+            k_nk_out.data_ptr(),
+            k_beta_out.data_ptr(),
+            v_beta_out.data_ptr(),
+            k_decay_out.data_ptr(),
+            q_decay_out.data_ptr(),
+            g_cum_out.data_ptr(),
+            beta_out.data_ptr(),
+            g_last_exp_out.data_ptr(),
+            int(n_chunks),
+            int(n_k),
+            int(n_v),
+            float(scale),
+            self._stream_ptr(q_in.device),
+        )
+
+    def gdn_wy128_prep_schur(
+        self,
+        kk_in: torch.Tensor,
+        qk_in: torch.Tensor,
+        g_cum_in: torch.Tensor,
+        beta_in: torch.Tensor,
+        qk_causal_out: torch.Tensor,
+        t16_even_out: torch.Tensor,
+        t16_odd_out: torch.Tensor,
+        neg_b16_out: torch.Tensor,
+        neg_b32_out: torch.Tensor,
+        neg_b64_out: torch.Tensor,
+        *,
+        n_chunks: int,
+        n_k: int,
+        n_v: int,
+        scale: float = 128.0**-0.5,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_gdn_wy128_prep_schur(
+            kk_in.data_ptr(),
+            qk_in.data_ptr(),
+            g_cum_in.data_ptr(),
+            beta_in.data_ptr(),
+            qk_causal_out.data_ptr(),
+            t16_even_out.data_ptr(),
+            t16_odd_out.data_ptr(),
+            neg_b16_out.data_ptr(),
+            neg_b32_out.data_ptr(),
+            neg_b64_out.data_ptr(),
+            int(n_chunks),
+            int(n_k),
+            int(n_v),
+            float(scale),
+            self._stream_ptr(kk_in.device),
+        )
+
+    def gdn_wy_pack_2x2_tril(
+        self,
+        l0: torch.Tensor,
+        l1: torch.Tensor,
+        off: torch.Tensor,
+        dst_even: torch.Tensor,
+        *,
+        dst_odd: torch.Tensor | None = None,
+        num_mats: int,
+        s: int,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_gdn_wy_pack_2x2_tril(
+            l0.data_ptr(),
+            l1.data_ptr(),
+            off.data_ptr(),
+            dst_even.data_ptr(),
+            dst_odd.data_ptr() if dst_odd is not None else 0,
+            int(num_mats),
+            int(s),
+            self._stream_ptr(l0.device),
+        )
+
+    def gdn_wy_unpack_add(
+        self,
+        y1: torch.Tensor,
+        y2: torch.Tensor,
+        y_out: torch.Tensor,
+        *,
+        n_chunks: int,
+        n_v: int,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_gdn_wy_unpack_add(
+            y1.data_ptr(),
+            y2.data_ptr(),
+            y_out.data_ptr(),
+            int(n_chunks),
+            int(n_v),
+            self._stream_ptr(y1.device),
         )
 
     def gdn_rmsnorm_gated(
@@ -2072,9 +2263,12 @@ def qwen4_moe_bf16_grouped_matmul(
 class Qwen4ApcGdnGraphCache:
     """Stateless multi-segment NPUGraph cache for APC chunked GDN prefill.
 
-    Captures chained `K`-segment (`K in (8, 4, 1)`) `npu_chunk_gated_delta_rule` graphs of
-    `node_tokens=128` tokens each with `torch.cat` output packing and in-graph state carry,
-    shared across all 36 GDN layers (~7 MiB static workspace, 0-ULP bit-exact).
+    When Ascend C WY Schur kernels (`qwen4_gdn_wy_pack` + `qwen4_gdn_wy128_prep_schur` +
+    `qwen4_gdn_wy_pack_2x2_tril` + `qwen4_gdn_wy_unpack_add`) are available and
+    `node_tokens == 128`, captures Chunk-128 Block-16 Schur WY Cube+AIV NPUGraphs for
+    multi-segment `K >= 2` (`K in (16, 8, 4)`) with direct-view zero-copy input packing,
+    direct-view fused output add+transpose, and exact per-node APC checkpoint emission, while
+    keeping the CANN `npu_chunk_gated_delta_rule` graph for single-segment `K == 1`.
     """
 
     def __init__(
@@ -2084,43 +2278,240 @@ class Qwen4ApcGdnGraphCache:
         n_v: int,
         device: torch.device,
         node_tokens: int = 128,
-        seg_counts: tuple[int, ...] = (8, 4, 1),
+        seg_counts: tuple[int, ...] = (16, 8, 4, 1),
+        ops: Qwen4AscendOps | None = None,
     ) -> None:
         self.n_k = int(n_k)
         self.n_v = int(n_v)
         self.device = device
         self.node_tokens = int(node_tokens)
         self.seg_counts = tuple(sorted((int(k) for k in seg_counts if int(k) > 0), reverse=True))
+        self._ops = ops
+        self.use_wy_graphs = bool(
+            ops is not None
+            and getattr(ops, "has_gdn_wy_kernels", False)
+            and self.node_tokens == 128
+            and self.n_k > 0
+            and self.n_v > 0
+            and (self.n_v % self.n_k) == 0
+            and self.n_v <= 32
+        )
         max_k = self.seg_counts[0] if self.seg_counts else 1
         max_tok = max_k * self.node_tokens
-        self.q_buf = torch.empty((max_tok, self.n_k, 128), dtype=torch.bfloat16, device=device)
-        self.k_buf = torch.empty((max_tok, self.n_k, 128), dtype=torch.bfloat16, device=device)
-        self.v_buf = torch.empty((max_tok, self.n_v, 128), dtype=torch.bfloat16, device=device)
-        self.beta_buf = torch.empty((max_tok, self.n_v), dtype=torch.bfloat16, device=device)
-        self.g_buf = torch.empty((max_tok, self.n_v), dtype=torch.float32, device=device)
         self.s_in_buf = torch.zeros((1, self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
         self.y_out_buf = torch.empty((max_tok, self.n_v, 128), dtype=torch.bfloat16, device=device)
         self.s_out_buf = torch.empty((max_k, self.n_v, 128, 128), dtype=torch.float32, device=device)
         self.len_seg_t = torch.tensor([self.node_tokens], dtype=torch.int32, device=device)
+        self.wy_k_set: set[int] = set()
+        if self.use_wy_graphs:
+            max_chunks = max_k
+            bnk_max = max_chunks * self.n_k
+            bnv_max = max_chunks * self.n_v
+            self.wy_q_nk = torch.empty((bnk_max, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_k_nk = torch.empty((bnk_max, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_k_beta = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_v_beta = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_k_decay = torch.empty((max_chunks, self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_q_decay = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_g_cum = torch.empty((max_chunks, self.n_v, 128), dtype=torch.float32, device=device)
+            self.wy_beta = torch.empty((max_chunks, self.n_v, 128), dtype=torch.float32, device=device)
+            self.wy_g_last_exp = torch.empty((max_chunks, self.n_v, 1, 1), dtype=torch.bfloat16, device=device)
+            self.wy_kk = torch.empty((bnk_max, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_qk = torch.empty((bnk_max, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_qkc = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
+            # Block-16 -> 32 -> 64 -> 128 Schur complement buffers
+            self.wy_t16_even = torch.empty((bnv_max * 4, 16, 16), dtype=torch.bfloat16, device=device)
+            self.wy_t16_odd = torch.empty((bnv_max * 4, 16, 16), dtype=torch.bfloat16, device=device)
+            self.wy_nb16 = torch.empty((bnv_max * 4, 16, 16), dtype=torch.bfloat16, device=device)
+            self.wy_tmp16 = torch.empty((bnv_max * 4, 16, 16), dtype=torch.bfloat16, device=device)
+            self.wy_off16 = torch.empty((bnv_max * 4, 16, 16), dtype=torch.bfloat16, device=device)
+            self.wy_t32_even = torch.empty((bnv_max * 2, 32, 32), dtype=torch.bfloat16, device=device)
+            self.wy_t32_odd = torch.empty((bnv_max * 2, 32, 32), dtype=torch.bfloat16, device=device)
+            self.wy_nb32 = torch.empty((bnv_max * 2, 32, 32), dtype=torch.bfloat16, device=device)
+            self.wy_tmp32 = torch.empty((bnv_max * 2, 32, 32), dtype=torch.bfloat16, device=device)
+            self.wy_off32 = torch.empty((bnv_max * 2, 32, 32), dtype=torch.bfloat16, device=device)
+            self.wy_t64_even = torch.empty((bnv_max, 64, 64), dtype=torch.bfloat16, device=device)
+            self.wy_t64_odd = torch.empty((bnv_max, 64, 64), dtype=torch.bfloat16, device=device)
+            self.wy_nb64 = torch.empty((bnv_max, 64, 64), dtype=torch.bfloat16, device=device)
+            self.wy_tmp64 = torch.empty((bnv_max, 64, 64), dtype=torch.bfloat16, device=device)
+            self.wy_off64 = torch.empty((bnv_max, 64, 64), dtype=torch.bfloat16, device=device)
+            self.wy_t128 = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_w = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_u = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_s_chunks = torch.empty((max_chunks, self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_vn = torch.empty((max_chunks, self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_tmp_vn = torch.empty((self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_tmp_ds = torch.empty((self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_y1 = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_y2 = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
+            # Single-segment CANN graph buffers for kseg == 1 (128 tokens)
+            self.q_buf = torch.empty((self.node_tokens, self.n_k, 128), dtype=torch.bfloat16, device=device)
+            self.k_buf = torch.empty((self.node_tokens, self.n_k, 128), dtype=torch.bfloat16, device=device)
+            self.v_buf = torch.empty((self.node_tokens, self.n_v, 128), dtype=torch.bfloat16, device=device)
+            self.beta_buf = torch.empty((self.node_tokens, self.n_v), dtype=torch.bfloat16, device=device)
+            self.g_buf = torch.empty((self.node_tokens, self.n_v), dtype=torch.float32, device=device)
+        else:
+            self.q_buf = torch.empty((max_tok, self.n_k, 128), dtype=torch.bfloat16, device=device)
+            self.k_buf = torch.empty((max_tok, self.n_k, 128), dtype=torch.bfloat16, device=device)
+            self.v_buf = torch.empty((max_tok, self.n_v, 128), dtype=torch.bfloat16, device=device)
+            self.beta_buf = torch.empty((max_tok, self.n_v), dtype=torch.bfloat16, device=device)
+            self.g_buf = torch.empty((max_tok, self.n_v), dtype=torch.float32, device=device)
         self.graphs: dict[int, Any] = {}
 
     def clear(self) -> None:
         self.graphs.clear()
+        self.wy_k_set.clear()
 
     def capture(self, *, graph_pool: Any = None) -> None:
         import torch_npu
 
         self.graphs.clear()
+        self.wy_k_set.clear()
+        nt = self.node_tokens
+        scale = 128.0**-0.5
+
         self.q_buf.zero_()
         self.k_buf.zero_()
         self.v_buf.zero_()
         self.beta_buf.zero_()
         self.g_buf.zero_()
         self.s_in_buf.zero_()
-        nt = self.node_tokens
-        scale = 128.0**-0.5
+
+        wy_ops: Qwen4AscendOps | None = None
+        if self.use_wy_graphs:
+            assert self._ops is not None
+            wy_ops = self._ops
+            self.wy_q_nk.zero_()
+            self.wy_k_nk.zero_()
+            self.wy_k_beta.zero_()
+            self.wy_v_beta.zero_()
+            self.wy_k_decay.zero_()
+            self.wy_q_decay.zero_()
+            self.wy_g_cum.zero_()
+            self.wy_beta.zero_()
+            self.wy_g_last_exp.fill_(1.0)
 
         for kseg in self.seg_counts:
+            if self.use_wy_graphs and kseg >= 2:
+                assert wy_ops is not None
+
+                def _wy_body(_k: int = kseg, _ops: Qwen4AscendOps = wy_ops) -> None:
+                    nc = _k
+                    bnk = nc * self.n_k
+                    bnv = nc * self.n_v
+                    q_nk = self.wy_q_nk[:bnk]
+                    k_nk = self.wy_k_nk[:bnk]
+                    kk = self.wy_kk[:bnk]
+                    qk = self.wy_qk[:bnk]
+                    torch.bmm(k_nk, k_nk.transpose(1, 2), out=kk)
+                    torch.bmm(q_nk, k_nk.transpose(1, 2), out=qk)
+                    _ops.gdn_wy128_prep_schur(
+                        kk,
+                        qk,
+                        self.wy_g_cum[:nc],
+                        self.wy_beta[:nc],
+                        self.wy_qkc[:bnv],
+                        self.wy_t16_even[: bnv * 4],
+                        self.wy_t16_odd[: bnv * 4],
+                        self.wy_nb16[: bnv * 4],
+                        self.wy_nb32[: bnv * 2],
+                        self.wy_nb64[:bnv],
+                        n_chunks=nc,
+                        n_k=self.n_k,
+                        n_v=self.n_v,
+                        scale=scale,
+                    )
+                    # Schur merge 16 -> 32 (writing directly to split even/odd T32 buffers)
+                    m16 = bnv * 4
+                    torch.bmm(
+                        self.wy_nb16[:m16], self.wy_t16_even[:m16], out=self.wy_tmp16[:m16]
+                    )
+                    torch.bmm(
+                        self.wy_t16_odd[:m16], self.wy_tmp16[:m16], out=self.wy_off16[:m16]
+                    )
+                    m32 = bnv * 2
+                    _ops.gdn_wy_pack_2x2_tril(
+                        self.wy_t16_even[:m16],
+                        self.wy_t16_odd[:m16],
+                        self.wy_off16[:m16],
+                        self.wy_t32_even[:m32],
+                        dst_odd=self.wy_t32_odd[:m32],
+                        num_mats=m16,
+                        s=16,
+                    )
+                    # Schur merge 32 -> 64 (writing directly to split even/odd T64 buffers)
+                    torch.bmm(
+                        self.wy_nb32[:m32], self.wy_t32_even[:m32], out=self.wy_tmp32[:m32]
+                    )
+                    torch.bmm(
+                        self.wy_t32_odd[:m32], self.wy_tmp32[:m32], out=self.wy_off32[:m32]
+                    )
+                    _ops.gdn_wy_pack_2x2_tril(
+                        self.wy_t32_even[:m32],
+                        self.wy_t32_odd[:m32],
+                        self.wy_off32[:m32],
+                        self.wy_t64_even[:bnv],
+                        dst_odd=self.wy_t64_odd[:bnv],
+                        num_mats=m32,
+                        s=32,
+                    )
+                    # Schur merge 64 -> 128
+                    torch.bmm(
+                        self.wy_nb64[:bnv], self.wy_t64_even[:bnv], out=self.wy_tmp64[:bnv]
+                    )
+                    torch.bmm(
+                        self.wy_t64_odd[:bnv], self.wy_tmp64[:bnv], out=self.wy_off64[:bnv]
+                    )
+                    _ops.gdn_wy_pack_2x2_tril(
+                        self.wy_t64_even[:bnv],
+                        self.wy_t64_odd[:bnv],
+                        self.wy_off64[:bnv],
+                        self.wy_t128[:bnv],
+                        num_mats=bnv,
+                        s=64,
+                    )
+                    torch.bmm(self.wy_t128[:bnv], self.wy_k_beta[:bnv], out=self.wy_w[:bnv])
+                    torch.bmm(self.wy_t128[:bnv], self.wy_v_beta[:bnv], out=self.wy_u[:bnv])
+                    w_v = self.wy_w[:bnv].view(nc, self.n_v, 128, 128)
+                    u_v = self.wy_u[:bnv].view(nc, self.n_v, 128, 128)
+                    s_cur = self.s_in_buf[0]
+                    for c in range(nc):
+                        self.wy_s_chunks[c].copy_(s_cur)
+                        torch.bmm(w_v[c], s_cur.transpose(1, 2), out=self.wy_tmp_vn)
+                        torch.sub(u_v[c], self.wy_tmp_vn, out=self.wy_vn[c])
+                        torch.bmm(
+                            self.wy_vn[c].transpose(1, 2),
+                            self.wy_k_decay[c],
+                            out=self.wy_tmp_ds,
+                        )
+                        s_cur.mul_(self.wy_g_last_exp[c]).add_(self.wy_tmp_ds)
+                        self.s_out_buf[c].copy_(s_cur)
+                    torch.bmm(
+                        self.wy_q_decay[:bnv],
+                        self.wy_s_chunks[:nc].view(bnv, 128, 128).transpose(1, 2),
+                        out=self.wy_y1[:bnv],
+                    )
+                    torch.bmm(
+                        self.wy_qkc[:bnv],
+                        self.wy_vn[:nc].view(bnv, 128, 128),
+                        out=self.wy_y2[:bnv],
+                    )
+
+                _wy_body()
+                torch.npu.synchronize(self.device)
+                gr = torch.npu.NPUGraph()
+                ctx = (
+                    torch.npu.graph(gr, pool=graph_pool)
+                    if graph_pool is not None
+                    else torch.npu.graph(gr)
+                )
+                with ctx:
+                    _wy_body()
+                gr.replay()
+                torch.npu.synchronize(self.device)
+                self.graphs[kseg] = gr
+                self.wy_k_set.add(kseg)
+                continue
 
             def _body(_k: int = kseg) -> None:
                 cur = self.s_in_buf
@@ -2255,6 +2646,8 @@ def qwen4_gdn_chunk_prefill_npu(
         if use_graph_cache:
             assert apc_gdn_graph_cache is not None and apc_gdn_chunk_plans is not None
             cache = apc_gdn_graph_cache
+            wy_k_set = getattr(cache, "wy_k_set", ())
+            scale = 128.0**-0.5
             for (slot, spos, segments), chunk_plan in zip(
                 apc_gdn_segments, apc_gdn_chunk_plans, strict=True
             ):
@@ -2270,13 +2663,43 @@ def qwen4_gdn_chunk_prefill_npu(
                         n_tok = b1 - b0
                         if cur_s.data_ptr() != cache.s_in_buf.data_ptr():
                             cache.s_in_buf[0].copy_(cur_s[0])
-                        cache.q_buf[:n_tok].copy_(q_l2[b0:b1])
-                        cache.k_buf[:n_tok].copy_(k_l2[b0:b1])
-                        cache.v_buf[:n_tok].copy_(v_in[b0:b1])
-                        cache.beta_buf[:n_tok].copy_(beta[b0:b1])
-                        cache.g_buf[:n_tok].copy_(g[b0:b1])
-                        cache.graphs[count].replay()
-                        y_chunk[b0:b1].copy_(cache.y_out_buf[:n_tok])
+                        if count in wy_k_set:
+                            ops.gdn_wy_pack(
+                                q_l2[b0:b1],
+                                k_l2[b0:b1],
+                                v_in[b0:b1],
+                                beta[b0:b1],
+                                g[b0:b1],
+                                cache.wy_q_nk,
+                                cache.wy_k_nk,
+                                cache.wy_k_beta,
+                                cache.wy_v_beta,
+                                cache.wy_k_decay,
+                                cache.wy_q_decay,
+                                cache.wy_g_cum,
+                                cache.wy_beta,
+                                cache.wy_g_last_exp,
+                                n_chunks=count,
+                                n_k=n_k,
+                                n_v=n_v,
+                                scale=scale,
+                            )
+                            cache.graphs[count].replay()
+                            ops.gdn_wy_unpack_add(
+                                cache.wy_y1,
+                                cache.wy_y2,
+                                y_chunk[b0:b1],
+                                n_chunks=count,
+                                n_v=n_v,
+                            )
+                        else:
+                            cache.q_buf[:n_tok].copy_(q_l2[b0:b1])
+                            cache.k_buf[:n_tok].copy_(k_l2[b0:b1])
+                            cache.v_buf[:n_tok].copy_(v_in[b0:b1])
+                            cache.beta_buf[:n_tok].copy_(beta[b0:b1])
+                            cache.g_buf[:n_tok].copy_(g[b0:b1])
+                            cache.graphs[count].replay()
+                            y_chunk[b0:b1].copy_(cache.y_out_buf[:n_tok])
                         if count == 1:
                             apc_save_ssm_states[contig_cid0].copy_(cache.s_out_buf[0])
                         elif contig_cid0 >= 0:
@@ -2284,7 +2707,9 @@ def qwen4_gdn_chunk_prefill_npu(
                                 cache.s_out_buf[:count]
                             )
                         elif ckpt_idx_t is not None:
-                            apc_save_ssm_states.index_copy_(0, ckpt_idx_t, cache.s_out_buf[:count])
+                            apc_save_ssm_states.index_copy_(
+                                0, ckpt_idx_t, cache.s_out_buf[:count]
+                            )
                         cur_s = cache.s_in_buf
                     else:
                         seg_beg, seg_end, ckpt_id, seg_len_t = segments[seg_idx]
@@ -2295,7 +2720,7 @@ def qwen4_gdn_chunk_prefill_npu(
                             beta=beta[seg_beg:seg_end],
                             initial_state=cur_s,
                             actual_seq_lengths=seg_len_t,
-                            scale=128.0**-0.5,
+                            scale=scale,
                             g=g[seg_beg:seg_end],
                         )
                         y_chunk[seg_beg:seg_end].copy_(y_seg)

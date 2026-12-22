@@ -2110,12 +2110,11 @@ def test_qwen4_ascend_prefill_hc_and_apc_gdn_graph_contract() -> None:
     for t_pf in (64, 128, 208, 256, 352, 416, 512, 2810):
         assert select_qwen4_hc_prefill_fastpath(t_pf) is True
 
-    # 2810-tok cold APC prompt: 21x128 checkpoint segments + 122-tok tail -> 8 + 8 + 4 + 1 + eager
+    # 2810-tok cold APC prompt: 21x128 checkpoint segments + 122-tok tail -> 16 + 4 + 1 + eager
     seg_lens = [QWEN4_APC_GDN_NODE_TOKENS] * 21 + [122]
     seg_cids = list(range(21)) + [-1]
     assert plan_qwen4_apc_gdn_segment_chunks(seg_lens, seg_cids) == [
-        ("graph", 0, 8),
-        ("graph", 8, 8),
+        ("graph", 0, 16),
         ("graph", 16, 4),
         ("graph", 20, 1),
         ("eager", 21, 1),
@@ -2146,7 +2145,7 @@ def test_qwen4_ascend_prefill_hc_and_apc_gdn_graph_contract() -> None:
     with pytest.raises(ValueError):
         plan_qwen4_apc_gdn_segment_chunks([128], [0, 1])
 
-    assert QWEN4_APC_GDN_GRAPH_SEG_COUNTS == (8, 4, 1)
+    assert QWEN4_APC_GDN_GRAPH_SEG_COUNTS == (16, 8, 4, 1)
 
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
     bridge_src = (worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
@@ -2159,10 +2158,60 @@ def test_qwen4_ascend_prefill_hc_and_apc_gdn_graph_contract() -> None:
     assert "qwen4_hc_up_mix_mean_prefill" in bridge_src
     assert "qwen4_hc_combine_and_rmsnorm_prefill" in bridge_src
     assert "if (num_rows >= 64" in bridge_src
+    assert "xengine_launch_qwen4_gdn_wy_pack" in bridge_src
+    assert "xengine_launch_qwen4_gdn_wy128_prep_schur" in bridge_src
+    assert "xengine_launch_qwen4_gdn_wy_pack_2x2_tril" in bridge_src
+    assert "xengine_launch_qwen4_gdn_wy_unpack_add" in bridge_src
     assert "class Qwen4ApcGdnGraphCache:" in ops_src
+    assert "gdn_wy128_prep_schur" in ops_src
+    assert "gdn_wy_unpack_add" in ops_src
     assert "self._apc_gdn_graph_cache" in runner_src
     assert "self._apc_gdn_graph_cache.clear()" in runner_src
     assert "self._apc_gdn_graph_cache.capture(graph_pool=self.graph_pool)" in runner_src
+
+    # Verify Block-16 Schur complement inversion stability on adversarial 128-identical-token A
+    import numpy as np
+
+    k_const = np.full((128, 128), 1.0 / np.sqrt(128.0), dtype=np.float32)
+    kk = k_const @ k_const.T
+    g_cum = np.arange(1, 129, dtype=np.float32) * (-0.001)
+    g_diff = np.minimum(g_cum[:, None] - g_cum[None, :], 0.0)
+    a_mat = np.tril(kk * np.exp(g_diff) * 0.8, k=-1)
+    eye128 = np.eye(128, dtype=np.float32)
+
+    def _inv16(sub: np.ndarray) -> np.ndarray:
+        t = np.eye(16, dtype=np.float32)
+        for m in range(15):
+            for r in range(m + 1, 16):
+                t[r] -= sub[r, m] * t[m]
+        return t
+
+    t16 = [_inv16(a_mat[b * 16 : (b + 1) * 16, b * 16 : (b + 1) * 16]) for b in range(8)]
+    t32 = []
+    for i in range(4):
+        l0, l1 = t16[2 * i], t16[2 * i + 1]
+        b_off = a_mat[(2 * i + 1) * 16 : (2 * i + 2) * 16, 2 * i * 16 : (2 * i + 1) * 16]
+        m32 = np.zeros((32, 32), dtype=np.float32)
+        m32[:16, :16] = l0
+        m32[16:, 16:] = l1
+        m32[16:, :16] = -l1 @ (b_off @ l0)
+        t32.append(m32)
+    t64 = []
+    for i in range(2):
+        l0, l1 = t32[2 * i], t32[2 * i + 1]
+        b_off = a_mat[(2 * i + 1) * 32 : (2 * i + 2) * 32, 2 * i * 32 : (2 * i + 1) * 32]
+        m64 = np.zeros((64, 64), dtype=np.float32)
+        m64[:32, :32] = l0
+        m64[32:, 32:] = l1
+        m64[32:, :32] = -l1 @ (b_off @ l0)
+        t64.append(m64)
+    b64 = a_mat[64:128, 0:64]
+    t128 = np.zeros((128, 128), dtype=np.float32)
+    t128[:64, :64] = t64[0]
+    t128[64:, 64:] = t64[1]
+    t128[64:, :64] = -t64[1] @ (b64 @ t64[0])
+    residual = float(np.max(np.abs((eye128 + a_mat) @ t128 - eye128)))
+    assert residual < 1.0e-5, f"Schur complement residual too high: {residual}"
 
 
 def test_qwen4_ascend_short_kv_gqa_and_fused_spec_results_contract() -> None:

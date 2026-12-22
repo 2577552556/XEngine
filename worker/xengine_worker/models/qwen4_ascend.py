@@ -842,6 +842,7 @@ class Qwen4AscendStepRunner:
                     device=self.device,
                     node_tokens=QWEN4_APC_GDN_NODE_TOKENS,
                     seg_counts=QWEN4_APC_GDN_GRAPH_SEG_COUNTS,
+                    ops=self.ops,
                 )
                 self._apc_gdn_graph_cache.capture(graph_pool=self.graph_pool)
             if self.mtp_drafter is not None:
