@@ -4309,7 +4309,8 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
     int32_t n_v,
     int32_t conv_dim,
     int32_t proj_dim,
-    float scale)
+    float scale,
+    int32_t nk_mat_stride)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     constexpr int32_t C = 128;
@@ -4431,6 +4432,8 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
     const uint32_t ba_src_gap = static_cast<uint32_t>((proj_dim - ba_elems) * 2);
     const uint16_t conv_stride_blk = static_cast<uint16_t>((conv_dim - Q4_GDN_D) / 16);
 
+    if (nk_mat_stride < C * Q4_GDN_D) nk_mat_stride = C * Q4_GDN_D;
+
     for (int32_t task = bid; task < total; task += nblocks) {
         int32_t c = task / n_v;
         int32_t hv = task % n_v;
@@ -4441,7 +4444,9 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
         if (chunk_valid < 0) chunk_valid = 0;
         if (chunk_valid > C) chunk_valid = C;
 
-        int64_t dst_nk_base = static_cast<int64_t>(c * n_k + hk) * C * Q4_GDN_D;
+        const bool write_kq_stack = (nk_mat_stride >= 2 * C * Q4_GDN_D);
+        int64_t dst_q_nk_base = static_cast<int64_t>(c * n_k + hk) * nk_mat_stride;
+        int64_t dst_k_nk_base = static_cast<int64_t>(c * n_k + hk) * (C * Q4_GDN_D);
         int64_t dst_nv_base = static_cast<int64_t>(task) * C * Q4_GDN_D;
 
         if (chunk_valid == 0) {
@@ -4463,9 +4468,13 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
             for (int32_t tb = 0; tb < C / TILE_T; ++tb) {
                 int64_t nv_off = dst_nv_base + static_cast<int64_t>(tb * TILE_T) * Q4_GDN_D;
                 if (write_nk) {
-                    int64_t nk_off = dst_nk_base + static_cast<int64_t>(tb * TILE_T) * Q4_GDN_D;
-                    AscendC::DataCopy(qNkG[nk_off], out0Bf16_0, TILE_ELEMS);
-                    AscendC::DataCopy(kNkG[nk_off], out0Bf16_0, TILE_ELEMS);
+                    int64_t q_off = dst_q_nk_base + static_cast<int64_t>(tb * TILE_T) * Q4_GDN_D;
+                    int64_t k_off_c = dst_k_nk_base + static_cast<int64_t>(tb * TILE_T) * Q4_GDN_D;
+                    AscendC::DataCopy(qNkG[q_off], out0Bf16_0, TILE_ELEMS);
+                    AscendC::DataCopy(kNkG[k_off_c], out0Bf16_0, TILE_ELEMS);
+                    if (write_kq_stack) {
+                        AscendC::DataCopy(qNkG[q_off - C * Q4_GDN_D], out0Bf16_0, TILE_ELEMS);
+                    }
                 }
                 AscendC::DataCopy(kBetaG[nv_off], out0Bf16_0, TILE_ELEMS);
                 AscendC::DataCopy(vBetaG[nv_off], out0Bf16_0, TILE_ELEMS);
@@ -4597,7 +4606,8 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
             if (tile_valid < 0) tile_valid = 0;
             if (tile_valid > TILE_T) tile_valid = TILE_T;
             int64_t nv_off = dst_nv_base + static_cast<int64_t>(t_rel) * Q4_GDN_D;
-            int64_t nk_off = dst_nk_base + static_cast<int64_t>(t_rel) * Q4_GDN_D;
+            int64_t q_nk_off = dst_q_nk_base + static_cast<int64_t>(t_rel) * Q4_GDN_D;
+            int64_t k_nk_off = dst_k_nk_base + static_cast<int64_t>(t_rel) * Q4_GDN_D;
 
             // Prefetch next valid tile into slot `nxt` before running V-pipe on `cur`
             if (tb + 1 < kNumTiles) {
@@ -4639,8 +4649,11 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
                 Q4SetFlagSlot<AscendC::HardEvent::V_MTE3>(cur);
                 Q4WaitFlagSlot<AscendC::HardEvent::V_MTE3>(cur);
                 if (write_nk) {
-                    AscendC::DataCopy(qNkG[nk_off], out0, TILE_ELEMS);
-                    AscendC::DataCopy(kNkG[nk_off], out0, TILE_ELEMS);
+                    AscendC::DataCopy(qNkG[q_nk_off], out0, TILE_ELEMS);
+                    AscendC::DataCopy(kNkG[k_nk_off], out0, TILE_ELEMS);
+                    if (write_kq_stack) {
+                        AscendC::DataCopy(qNkG[q_nk_off - C * Q4_GDN_D], out0, TILE_ELEMS);
+                    }
                 }
                 AscendC::DataCopy(kBetaG[nv_off], out0, TILE_ELEMS);
                 AscendC::DataCopy(vBetaG[nv_off], out0, TILE_ELEMS);
@@ -4758,8 +4771,11 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
                 Q4SetFlagSlot<AscendC::HardEvent::V_MTE3>(cur);
                 Q4WaitFlagSlot<AscendC::HardEvent::V_MTE3>(cur);
                 if (write_nk) {
-                    AscendC::DataCopy(qNkG[nk_off], qNkO, TILE_ELEMS);
-                    AscendC::DataCopy(kNkG[nk_off], kNkO, TILE_ELEMS);
+                    AscendC::DataCopy(qNkG[q_nk_off], qNkO, TILE_ELEMS);
+                    AscendC::DataCopy(kNkG[k_nk_off], kNkO, TILE_ELEMS);
+                    if (write_kq_stack) {
+                        AscendC::DataCopy(qNkG[q_nk_off - C * Q4_GDN_D], kNkO, TILE_ELEMS);
+                    }
                 }
                 AscendC::DataCopy(kBetaG[nv_off], out0, TILE_ELEMS);
                 AscendC::DataCopy(vBetaG[nv_off], out1, TILE_ELEMS);
@@ -4925,7 +4941,8 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy128_prep_schur(
     int32_t n_chunks,
     int32_t n_k,
     int32_t n_v,
-    float scale)
+    float scale,
+    int32_t nk_mat_stride)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     constexpr int32_t C = 128;
@@ -5009,6 +5026,8 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy128_prep_schur(
     AscendC::UnaryRepeatParams repExtractNegA{1, 1, 2, 16};
     AscendC::BinaryRepeatParams repRowSweepMul{1, 1, 1, 2, 2, 1};
 
+    if (nk_mat_stride < C * C) nk_mat_stride = C * C;
+
     // Prefetch first task into slot 0
     {
         int32_t mat_id0 = bid >> 3;
@@ -5016,7 +5035,9 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy128_prep_schur(
         int32_t c0 = mat_id0 / n_v;
         int32_t hv0 = mat_id0 % n_v;
         int32_t hk0 = hv0 / v_per_k;
-        int64_t nk_strip0 = (static_cast<int64_t>(c0 * n_k + hk0) * C + blk0 * S) * C;
+        int64_t nk_strip0 =
+            static_cast<int64_t>(c0 * n_k + hk0) * nk_mat_stride
+            + static_cast<int64_t>(blk0 * S) * C;
         AscendC::DataCopy(kkBf16_0, kkG[nk_strip0], STRIP);
         AscendC::DataCopy(qkBf16_0, qkG[nk_strip0], STRIP);
         AscendC::DataCopy(gCumUb_0, gCumG[static_cast<int64_t>(mat_id0) * C], C);
@@ -5041,7 +5062,9 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy128_prep_schur(
             int32_t c_n = mat_n / n_v;
             int32_t hv_n = mat_n % n_v;
             int32_t hk_n = hv_n / v_per_k;
-            int64_t nk_strip_n = (static_cast<int64_t>(c_n * n_k + hk_n) * C + blk_n * S) * C;
+            int64_t nk_strip_n =
+                static_cast<int64_t>(c_n * n_k + hk_n) * nk_mat_stride
+                + static_cast<int64_t>(blk_n * S) * C;
             auto& kkInN = (nxt == 0) ? kkBf16_0 : kkBf16_1;
             auto& qkInN = (nxt == 0) ? qkBf16_0 : qkBf16_1;
             auto& gcInN = (nxt == 0) ? gCumUb_0 : gCumUb_1;

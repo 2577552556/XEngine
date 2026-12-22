@@ -46,6 +46,7 @@ ascendc_library(xengine_dsv41_kernels STATIC
     dsv41_mix_w8a8_gemm_kernels.cpp
     dsv41_standalone_aiv_kernels.cpp
     qwen4_ascend_kernels.cpp
+    qwen4_cube_wy_kernels.cpp
     qwen4_mix_kernels.cpp
     qwen4_mix_prefill_kernels.cpp
 )

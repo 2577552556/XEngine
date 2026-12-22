@@ -3116,3 +3116,79 @@ def test_qwen4_lcp_single_apc_save_policy_and_contracts() -> None:
     assert "has_gdn_delta_recurrence_splitv_apc" in ops_src
     assert "select_qwen4_lcp_single_apc_save(" in runner_src
     assert "_lcp_apc_enabled_keys" in runner_src
+
+
+def test_qwen4_gdn_wy128_cube_schur_wu_and_contig_kq_contracts() -> None:
+    """Ratchet pure-AIC WY-128 Schur+W/U Cube kernel, contiguous kk+qk layout, and math."""
+    import numpy as np
+
+    rng = np.random.default_rng(44)
+    # Verify exact 4-level block Schur complement (16->32->64->128) + top-64 K=64 / bot-64 K=128
+    # W/U formulation matches full inverse (I + strict_tril(A))^{-1} @ {K_beta, V_beta}.
+    raw = rng.standard_normal((128, 128), dtype=np.float32) * 0.05
+    a_low = np.tril(raw, k=-1)
+    m_full = np.eye(128, dtype=np.float32) + a_low
+    t_ref = np.linalg.inv(m_full)
+    kb = rng.standard_normal((128, 128), dtype=np.float32) * 0.2
+    vb = rng.standard_normal((128, 128), dtype=np.float32) * 0.2
+
+    t_l1 = np.zeros((128, 128), dtype=np.float32)
+    for b in range(8):
+        r0 = b * 16
+        t_l1[r0 : r0 + 16, r0 : r0 + 16] = np.linalg.inv(m_full[r0 : r0 + 16, r0 : r0 + 16])
+    # Level 1 (16 -> 32)
+    for p in range(4):
+        e0, o0 = (2 * p) * 16, (2 * p + 1) * 16
+        neg_b16 = -a_low[o0 : o0 + 16, e0 : e0 + 16]
+        t_l1[o0 : o0 + 16, e0 : e0 + 16] = (
+            t_l1[o0 : o0 + 16, o0 : o0 + 16] @ (neg_b16 @ t_l1[e0 : e0 + 16, e0 : e0 + 16])
+        )
+    # Level 2 (32 -> 64)
+    for q in range(2):
+        e0, o0 = (4 * q) * 16, (4 * q + 2) * 16
+        neg_b32 = -a_low[o0 : o0 + 32, e0 : e0 + 32]
+        t_l1[o0 : o0 + 32, e0 : e0 + 32] = (
+            t_l1[o0 : o0 + 32, o0 : o0 + 32] @ (neg_b32 @ t_l1[e0 : e0 + 32, e0 : e0 + 32])
+        )
+    # Level 3 (64 -> 128)
+    neg_b64 = -a_low[64:128, 0:64]
+    t_l1[64:128, 0:64] = t_l1[64:128, 64:128] @ (neg_b64 @ t_l1[0:64, 0:64])
+    assert np.max(np.abs(t_l1 - t_ref)) < 1.0e-5
+
+    # Level 4: top half skips upper-right zero quadrant (K=64), bottom half uses full K=128
+    w_out = np.concatenate([t_l1[:64, :64] @ kb[:64, :], t_l1[64:, :] @ kb], axis=0)
+    u_out = np.concatenate([t_l1[:64, :64] @ vb[:64, :], t_l1[64:, :] @ vb], axis=0)
+    assert np.max(np.abs(w_out - t_ref @ kb)) < 1.0e-5
+    assert np.max(np.abs(u_out - t_ref @ vb)) < 1.0e-5
+
+    csrc_dir = (
+        Path(__file__).resolve().parents[1] / "xengine_worker" / "kernels_ascend" / "csrc"
+    )
+    cube_src = (csrc_dir / "qwen4_cube_wy_kernels.cpp").read_text(encoding="utf-8")
+    cmake_src = (csrc_dir / "CMakeLists.txt").read_text(encoding="utf-8")
+    k_src = (csrc_dir / "qwen4_ascend_kernels.cpp").read_text(encoding="utf-8")
+    bridge_src = (csrc_dir / "torch_bridge.cpp").read_text(encoding="utf-8")
+    ops_src = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "kernels_ascend"
+        / "qwen4_ascend_ops.py"
+    ).read_text(encoding="utf-8")
+
+    assert "#define ASCENDC_CUBE_ONLY" in cube_src
+    assert "KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);" in cube_src
+    assert "void qwen4_gdn_wy128_schur_wu_cube(" in cube_src
+    assert "AscendC::Fixpipe<bfloat16_t, float, AscendC::CFG_NZ>(" in cube_src
+    assert "QuantMode_t::F322BF16" in cube_src
+    assert "qwen4_cube_wy_kernels.cpp" in cmake_src
+    assert "aclrtlaunch_qwen4_gdn_wy128_schur_wu_cube.h" in bridge_src
+    assert "xengine_launch_qwen4_gdn_wy128_schur_wu_cube" in bridge_src
+    assert 'XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_cwu", [=](aclrtStream _xe_s)' in bridge_src
+    assert "const bool write_kq_stack = (nk_mat_stride >= 2 * C * Q4_GDN_D);" in k_src
+    assert "self.has_gdn_wy_cube_schur_wu" in ops_src
+    assert "self.use_wy_cube_schur_wu" in ops_src
+    assert "self.wy_zero128" in ops_src
+    assert "self.wy_kq_nk = torch.empty((bnk_max, 256, 128)" in ops_src
+    assert "self.wy_kq_nk.zero_()" in ops_src
+    assert "if not self.use_wy_cube_schur_wu:" in ops_src
+    assert "_ops.gdn_wy128_schur_wu_cube(" in ops_src

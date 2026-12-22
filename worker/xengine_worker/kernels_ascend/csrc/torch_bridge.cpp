@@ -93,6 +93,7 @@
 #include "aclrtlaunch_qwen4_gdn_wy_pack_from_conv.h"
 #include "aclrtlaunch_qwen4_gdn_wy_neg_add_diag.h"
 #include "aclrtlaunch_qwen4_gdn_wy128_prep_schur.h"
+#include "aclrtlaunch_qwen4_gdn_wy128_schur_wu_cube.h"
 #include "aclrtlaunch_qwen4_gdn_wy_pack_2x2_tril.h"
 #include "aclrtlaunch_qwen4_gdn_wy_unpack_add.h"
 #include "aclrtlaunch_qwen4_gdn_wy_unpack_add_rmsnorm_gated.h"
@@ -2508,6 +2509,7 @@ void xengine_launch_qwen4_gdn_wy_pack_from_conv(
     int32_t conv_dim,
     int32_t proj_dim,
     float scale,
+    int32_t nk_mat_stride,
     void* stream)
 {
     if (n_chunks <= 0 || n_k <= 0 || n_v <= 0) return;
@@ -2518,7 +2520,8 @@ void xengine_launch_qwen4_gdn_wy_pack_from_conv(
             qkv_conv, qkvzba, a_log, dt_bias,
             q_nk_out, k_nk_out, k_beta_out, v_beta_out, k_decay_out, q_decay_out,
             g_cum_out, beta_out, g_last_exp_out,
-            valid_tokens, n_chunks, n_k, n_v, conv_dim, proj_dim, scale);
+            valid_tokens, n_chunks, n_k, n_v, conv_dim, proj_dim, scale,
+            nk_mat_stride);
     });
 }
 
@@ -2552,6 +2555,7 @@ void xengine_launch_qwen4_gdn_wy128_prep_schur(
     int32_t n_k,
     int32_t n_v,
     float scale,
+    int32_t nk_mat_stride,
     void* stream)
 {
     if (n_chunks <= 0 || n_k <= 0 || n_v <= 0) return;
@@ -2561,7 +2565,34 @@ void xengine_launch_qwen4_gdn_wy128_prep_schur(
             block_dim, _xe_s,
             kk_in, qk_in, g_cum_in, beta_in,
             qk_causal_out, t16_even_out, t16_odd_out, neg_b16_out, neg_b32_out, neg_b64_out,
-            n_chunks, n_k, n_v, scale);
+            n_chunks, n_k, n_v, scale, nk_mat_stride);
+    });
+}
+
+void xengine_launch_qwen4_gdn_wy128_schur_wu_cube(
+    void* zero128,
+    void* t16_even,
+    void* t16_odd,
+    void* neg_b16,
+    void* neg_b32,
+    void* neg_b64,
+    void* k_beta,
+    void* v_beta,
+    void* w_out,
+    void* u_out,
+    int32_t num_mats,
+    void* stream)
+{
+    if (num_mats <= 0) return;
+    int64_t max_aic = static_cast<int64_t>(g_max_aiv_cores / 2);
+    if (max_aic <= 0) max_aic = 20;
+    uint32_t block_dim = static_cast<uint32_t>(num_mats < max_aic ? num_mats : max_aic);
+    XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_cwu", [=](aclrtStream _xe_s) {
+        ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy128_schur_wu_cube)(
+            block_dim, _xe_s,
+            zero128, t16_even, t16_odd, neg_b16, neg_b32, neg_b64,
+            k_beta, v_beta, w_out, u_out,
+            num_mats);
     });
 }
 
