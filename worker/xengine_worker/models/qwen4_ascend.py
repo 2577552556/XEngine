@@ -2417,10 +2417,12 @@ class Qwen4AscendStepRunner:
         lc_tile_n = 0
         lc_tile_row_mask: torch.Tensor | None = None
         lc_tile_denom: torch.Tensor | None = None
+        lc_tile_min_pos: torch.Tensor | None = None
         lc_tile_max_pos: torch.Tensor | None = None
         lc_tile_future_mask: torch.Tensor | None = None
         lc_tile_local_mask: torch.Tensor | None = None
         lc_tile_tts: torch.Tensor | None = None
+        use_fused_cube_epi = ops.has_qsa_cube_idx_score_epilogue
         if (
             is_longctx
             and not self.no_aclnn
@@ -2461,16 +2463,17 @@ class Qwen4AscendStepRunner:
                     _t_ends = _t_starts + (_tm - 1)
                     _t_min_idx = torch.minimum(_t_starts, _last_i64)
                     _t_max_idx = torch.minimum(_t_ends, _last_i64)
-                    _t_min_pos = torch.index_select(positions_npu, 0, _t_min_idx).unsqueeze(1)
+                    lc_tile_min_pos = torch.index_select(positions_npu, 0, _t_min_idx)
                     lc_tile_max_pos = torch.index_select(positions_npu, 0, _t_max_idx)
-                    _t_vis_blks = (lc_tile_max_pos.unsqueeze(1) + 1) >> 2
-                    _blk_ids = self.idx_blk_arange[:_mb].unsqueeze(0)
-                    lc_tile_future_mask = _blk_ids >= _t_vis_blks
-                    lc_tile_local_mask = (_blk_ids * 4 + 3 >= _t_min_pos) & (
-                        _blk_ids < _t_vis_blks
-                    )
+                    if not use_fused_cube_epi:
+                        _t_vis_blks = (lc_tile_max_pos.unsqueeze(1) + 1) >> 2
+                        _blk_ids = self.idx_blk_arange[:_mb].unsqueeze(0)
+                        lc_tile_future_mask = _blk_ids >= _t_vis_blks
+                        lc_tile_local_mask = (_blk_ids * 4 + 3 >= lc_tile_min_pos.unsqueeze(1)) & (
+                            _blk_ids < _t_vis_blks
+                        )
                     lc_tile_tts = tok_to_seq_npu[:lc_tile_n]
-                else:
+                elif not use_fused_cube_epi:
                     _vis_blks = torch.clamp(positions_npu + 1, min=0) >> 2
                     lc_idx_mask = self.idx_blk_arange[:_mb].unsqueeze(0) >= _vis_blks.unsqueeze(1)
 
@@ -2494,6 +2497,7 @@ class Qwen4AscendStepRunner:
                 topk_blocks=self.topk_blocks,
                 tile_m=QWEN4_LONGCTX_PREFILL_TILE_M,
                 block_table=block_table_npu,
+                use_fused_cube_epilogue=use_fused_cube_epi,
             )
 
         # Initial GroupedGemmaRMSNorm for Layer 0 attn_hc
@@ -2856,9 +2860,12 @@ class Qwen4AscendStepRunner:
                     and lc_bt_flat is not None
                     and lc_tile_row_mask is not None
                     and lc_tile_denom is not None
+                    and lc_tile_min_pos is not None
                     and lc_tile_max_pos is not None
-                    and lc_tile_future_mask is not None
-                    and lc_tile_local_mask is not None
+                    and (
+                        use_fused_cube_epi
+                        or (lc_tile_future_mask is not None and lc_tile_local_mask is not None)
+                    )
                     and lc_tile_tts is not None
                     and lc_tile_n <= self.sparse_k_buf.shape[0]
                 ):
@@ -2878,17 +2885,37 @@ class Qwen4AscendStepRunner:
                     k_flat = torch.index_select(
                         self.idx_k_comp_caches[ql], 0, lc_bt_flat
                     ).view(lc_cube_max_blks, self.cfg.indexer_head_dim)
-                    dots = torch.matmul(
-                        st_q.reshape(lc_tile_n * self.cfg.indexer_n_heads, self.cfg.indexer_head_dim),
+                    dots = torch.mm(
+                        st_q.reshape(
+                            lc_tile_n * self.cfg.indexer_n_heads, self.cfg.indexer_head_dim
+                        ),
                         k_flat.transpose(0, 1),
                     )
-                    sc_buf = (
-                        torch.relu(dots.float())
-                        .view(lc_tile_n, self.cfg.indexer_n_heads, lc_cube_max_blks)
-                        .sum(dim=1)
-                    )
-                    sc_buf.masked_fill_(lc_tile_future_mask, -1.0e30)
-                    sc_buf.masked_fill_(lc_tile_local_mask, 1.0e20)
+                    if use_fused_cube_epi:
+                        sc_need = lc_tile_n * lc_cube_max_blks
+                        sc_buf = (
+                            self.idx_scores_buf.view(-1)[:sc_need].view(
+                                lc_tile_n, lc_cube_max_blks
+                            )
+                            if sc_need <= self.idx_scores_buf.numel()
+                            else torch.empty(
+                                (lc_tile_n, lc_cube_max_blks),
+                                dtype=torch.float32,
+                                device=self.device,
+                            )
+                        )
+                        ops.qsa_cube_idx_score_epilogue(
+                            dots, lc_tile_max_pos, sc_buf, min_pos=lc_tile_min_pos
+                        )
+                    else:
+                        assert lc_tile_future_mask is not None and lc_tile_local_mask is not None
+                        sc_buf = (
+                            torch.relu(dots.float())
+                            .view(lc_tile_n, self.cfg.indexer_n_heads, lc_cube_max_blks)
+                            .sum(dim=1)
+                        )
+                        sc_buf.masked_fill_(lc_tile_future_mask, -1.0e30)
+                        sc_buf.masked_fill_(lc_tile_local_mask, 1.0e20)
                     _, topk_b = torch.topk(
                         sc_buf, k=self.topk_blocks, dim=-1, largest=True, sorted=False
                     )
@@ -3004,22 +3031,52 @@ class Qwen4AscendStepRunner:
                 else:
                     sparse_blks: torch.Tensor | None = None
                     if is_longctx:
-                        if lc_bt_flat is not None and lc_idx_mask is not None:
-                            k_flat = torch.index_select(
-                                self.idx_k_comp_caches[ql], 0, lc_bt_flat
-                            ).view(num_seqs, lc_cube_max_blks, self.cfg.indexer_head_dim)
-                            iq_grp = iq_b.view(
-                                num_seqs,
-                                (rows // num_seqs) * self.cfg.indexer_n_heads,
-                                self.cfg.indexer_head_dim,
-                            )
-                            dots = torch.bmm(iq_grp, k_flat.transpose(1, 2))
-                            sc_buf = (
-                                torch.relu(dots.float())
-                                .view(rows, self.cfg.indexer_n_heads, lc_cube_max_blks)
-                                .sum(dim=1)
-                            )
-                            sc_buf.masked_fill_(lc_idx_mask, -1.0e30)
+                        if lc_bt_flat is not None and (
+                            use_fused_cube_epi or lc_idx_mask is not None
+                        ):
+                            if num_seqs == 1:
+                                k_flat = torch.index_select(
+                                    self.idx_k_comp_caches[ql], 0, lc_bt_flat
+                                ).view(lc_cube_max_blks, self.cfg.indexer_head_dim)
+                                dots = torch.mm(
+                                    iq_b.view(
+                                        rows * self.cfg.indexer_n_heads,
+                                        self.cfg.indexer_head_dim,
+                                    ),
+                                    k_flat.transpose(0, 1),
+                                )
+                            else:
+                                k_flat = torch.index_select(
+                                    self.idx_k_comp_caches[ql], 0, lc_bt_flat
+                                ).view(num_seqs, lc_cube_max_blks, self.cfg.indexer_head_dim)
+                                iq_grp = iq_b.view(
+                                    num_seqs,
+                                    (rows // num_seqs) * self.cfg.indexer_n_heads,
+                                    self.cfg.indexer_head_dim,
+                                )
+                                dots = torch.bmm(iq_grp, k_flat.transpose(1, 2))
+                            if use_fused_cube_epi:
+                                sc_need = rows * lc_cube_max_blks
+                                sc_buf = (
+                                    self.idx_scores_buf.view(-1)[:sc_need].view(
+                                        rows, lc_cube_max_blks
+                                    )
+                                    if sc_need <= self.idx_scores_buf.numel()
+                                    else torch.empty(
+                                        (rows, lc_cube_max_blks),
+                                        dtype=torch.float32,
+                                        device=self.device,
+                                    )
+                                )
+                                ops.qsa_cube_idx_score_epilogue(dots, positions_npu, sc_buf)
+                            else:
+                                assert lc_idx_mask is not None
+                                sc_buf = (
+                                    torch.relu(dots.float())
+                                    .view(rows, self.cfg.indexer_n_heads, lc_cube_max_blks)
+                                    .sum(dim=1)
+                                )
+                                sc_buf.masked_fill_(lc_idx_mask, -1.0e30)
                             _, topk_b = torch.topk(
                                 sc_buf, k=self.topk_blocks, dim=-1, largest=True, sorted=False
                             )

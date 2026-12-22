@@ -2662,9 +2662,10 @@ def test_qwen4_sort32_prefill_router_and_cube_idx_score_contracts() -> None:
         should_use_qwen4_qsa_cube_idx_score,
     )
 
-    assert QWEN4_QSA_CUBE_IDX_SCORE_MIN_BLKS == 4096
-    assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=1, sparse_max_blks=2048) is False
-    assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=1, sparse_max_blks=4095) is False
+    assert QWEN4_QSA_CUBE_IDX_SCORE_MIN_BLKS == 2048
+    assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=1, sparse_max_blks=1024) is False
+    assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=1, sparse_max_blks=2047) is False
+    assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=1, sparse_max_blks=2048) is True
     assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=1, sparse_max_blks=4096) is True
     assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=1, sparse_max_blks=7168) is True
     assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=2, sparse_max_blks=7168) is False
@@ -2723,6 +2724,16 @@ def test_qwen4_sort32_prefill_router_and_cube_idx_score_contracts() -> None:
     assert "num_rows > 512 && num_experts == 512" in bridge_src
     assert "should_use_qwen4_qsa_cube_idx_score(" in ops_src
     assert "plan.cube_bt_flat" in ops_src
+    assert "qwen4_qsa_cube_idx_score_epilogue" in k_src
+    assert "aclrtlaunch_qwen4_qsa_cube_idx_score_epilogue.h" in bridge_src
+    assert "xengine_launch_qwen4_qsa_cube_idx_score_epilogue" in bridge_src
+    assert 'XENGINE_DISPATCH_STREAM(stream, "xe_q4_idx_epi", [=](aclrtStream _xe_s)' in bridge_src
+    assert "qsa_cube_idx_score_epilogue(" in ops_src
+    assert "cube_k_flat_buf" in ops_src
+    assert "cube_dots_buf" in ops_src
+    assert "ops.qsa_cube_idx_score_epilogue(" in runner_src
+    mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
+    assert "ops.qsa_cube_idx_score_epilogue(" in mtp_src
     assert "lc_tile_n >= 2" not in runner_src
     assert "num_tiles >= 2" not in ops_src
 

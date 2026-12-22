@@ -875,7 +875,7 @@ def plan_qwen4_qsa_prefill_sparse_split(
     return dense_spans, sparse_tiles
 
 
-QWEN4_QSA_CUBE_IDX_SCORE_MIN_BLKS: int = 4096
+QWEN4_QSA_CUBE_IDX_SCORE_MIN_BLKS: int = 2048
 
 
 def should_use_qwen4_qsa_cube_idx_score(
@@ -885,9 +885,10 @@ def should_use_qwen4_qsa_cube_idx_score(
 ) -> bool:
     """Return True when single-sequence sparse QSA indexer scoring should use Cube matmul.
 
-    On Ascend 910B4-1 (20 AIC / 40 AIV), the pure-AIV paged `qsa_idx_score` kernel is faster
-    at <= 2048 blocks (8K context) due to zero page-gather overhead, while Cube BF16 matmul
-    overtakes at >= 4096 blocks (16K-32K context: 2.84ms vs 5.56ms across 12 QSA layers at 28K).
+    On Ascend 910B4-1 (20 AIC / 40 AIV), with the fused Ascend C `qsa_cube_idx_score_epilogue`
+    and pre-allocated `index_select`/`torch.mm` output buffers, Cube BF16 matmul overtakes the
+    pure-AIV paged `qsa_idx_score` kernel starting at 2048 blocks (8K context: ~0.9ms vs 1.53ms
+    AIV across 12 QSA layers; 12K: ~0.85ms vs 2.27ms; 28K: ~1.0ms vs 5.38ms).
     """
     return int(num_sparse_seqs) == 1 and int(sparse_max_blks) >= QWEN4_QSA_CUBE_IDX_SCORE_MIN_BLKS
 

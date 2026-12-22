@@ -7311,6 +7311,300 @@ extern "C" __global__ __aicore__ void qwen4_qsa_tile_mean_idx_q(
 }
 
 // ============================================================================
+// 14a-1b. Fused QSA Cube Indexer Score Epilogue ([N, 4, B] BF16 -> [N, B] FP32)
+//         Replaces 5 PyTorch ops:
+//           sc = relu(dots.float()).view(N, 4, B).sum(dim=1)
+//           sc.masked_fill_(blk >= vis_blk, -1.0e30)
+//           sc.masked_fill_(blk >= local_start & blk < vis_blk, 1.0e20)  // optional
+//         Uses 2D (row, col_tile) 40-core partitioning, preloaded pos metadata,
+//         2-slot ping-pong MTE2/V/MTE3 double buffering, and zero-MTE2 bypass
+//         for pure-future / pure-local tiles.
+// ============================================================================
+__aicore__ inline void Q4CubeIdxLoadTile(
+    AscendC::LocalTensor<bfloat16_t>& dst,
+    AscendC::GlobalTensor<bfloat16_t>& dotsG,
+    int32_t row,
+    int32_t c_beg,
+    int32_t n,
+    int32_t num_blks,
+    int32_t tile_b)
+{
+    const bool aligned = ((num_blks & 15) == 0) && ((n & 15) == 0);
+    if (aligned) {
+        for (int32_t h = 0; h < 4; ++h) {
+            const int64_t off = (static_cast<int64_t>(row) * 4 + h) * num_blks + c_beg;
+            AscendC::DataCopy(dst[h * tile_b], dotsG[off], n);
+        }
+    } else {
+        AscendC::DataCopyExtParams cp{1, static_cast<uint32_t>(n * 2), 0, 0, 0};
+        AscendC::DataCopyPadExtParams<bfloat16_t> pad{false, 0, 0, static_cast<bfloat16_t>(0.0f)};
+        for (int32_t h = 0; h < 4; ++h) {
+            const int64_t off = (static_cast<int64_t>(row) * 4 + h) * num_blks + c_beg;
+            AscendC::DataCopyPad(dst[h * tile_b], dotsG[off], cp, pad);
+        }
+    }
+}
+
+__aicore__ inline int32_t Q4CubeIdxClassifyTile(
+    int32_t t,
+    int32_t n_col_tiles,
+    int32_t tile_b,
+    int32_t num_blks,
+    bool preload_meta,
+    int32_t has_min_pos,
+    AscendC::LocalTensor<int32_t>& maxPosUb,
+    AscendC::LocalTensor<int32_t>& minPosUb,
+    AscendC::GlobalTensor<int32_t>& maxPosG,
+    AscendC::GlobalTensor<int32_t>& minPosG,
+    int32_t& row,
+    int32_t& c_beg,
+    int32_t& n,
+    int32_t& vis_blk,
+    int32_t& local_start)
+{
+    row = t / n_col_tiles;
+    c_beg = (t - row * n_col_tiles) * tile_b;
+    n = num_blks - c_beg;
+    if (n > tile_b) n = tile_b;
+    int32_t max_p = 0;
+    int32_t min_p = 0;
+    if (preload_meta) {
+        max_p = maxPosUb.GetValue(row);
+        if (has_min_pos) {
+            min_p = minPosUb.GetValue(row);
+        }
+    } else {
+        AscendC::DataCopyExtParams cp1{1, 4u, 0, 0, 0};
+        AscendC::DataCopyPadExtParams<int32_t> pad32{false, 0, 0, 0};
+        AscendC::DataCopyPad(maxPosUb, maxPosG[row], cp1, pad32);
+        if (has_min_pos) {
+            AscendC::DataCopyPad(minPosUb, minPosG[row], cp1, pad32);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+        max_p = maxPosUb.GetValue(0);
+        if (has_min_pos) {
+            min_p = minPosUb.GetValue(0);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
+    }
+    vis_blk = (max_p + 1 > 0) ? ((max_p + 1) >> 2) : 0;
+    local_start = has_min_pos ? ((min_p > 0) ? (min_p >> 2) : 0) : vis_blk;
+    if (c_beg >= vis_blk) return 2;
+    if (c_beg >= local_start && c_beg + n <= vis_blk) return 1;
+    return 0;
+}
+
+extern "C" __global__ __aicore__ void qwen4_qsa_cube_idx_score_epilogue(
+    GM_ADDR dots_gm,
+    GM_ADDR max_pos_gm,
+    GM_ADDR min_pos_gm,
+    GM_ADDR out_gm,
+    int32_t num_rows,
+    int32_t num_blks,
+    int32_t tile_b,
+    int32_t has_min_pos)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    constexpr int32_t MAX_TILE_B = 1024;
+    constexpr int32_t MAX_META_ROWS = 256;
+
+    const int32_t bid = AscendC::GetBlockIdx();
+    const int32_t nblocks = AscendC::GetBlockNum();
+    if (num_rows <= 0 || num_blks <= 0 || tile_b <= 0 || tile_b > MAX_TILE_B) return;
+
+    const int32_t n_col_tiles = (num_blks + tile_b - 1) / tile_b;
+    const int32_t total_tiles = num_rows * n_col_tiles;
+    const int32_t per_core = (total_tiles + nblocks - 1) / nblocks;
+    const int32_t t_beg = bid * per_core;
+    int32_t t_end = t_beg + per_core;
+    if (t_end > total_tiles) t_end = total_tiles;
+    if (t_beg >= t_end) return;
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
+    pipe.InitBuffer(ub, 64 * 1024);
+    uint32_t off = 0;
+    auto inBf16_0 = Q4UbAlloc<bfloat16_t>(ub, 4 * MAX_TILE_B, off); // 8 KB
+    auto inBf16_1 = Q4UbAlloc<bfloat16_t>(ub, 4 * MAX_TILE_B, off); // 8 KB
+    auto dotsFp32 = Q4UbAlloc<float>(ub, 4 * MAX_TILE_B, off);      // 16 KB
+    auto outFp32_0 = Q4UbAlloc<float>(ub, MAX_TILE_B, off);         // 4 KB
+    auto outFp32_1 = Q4UbAlloc<float>(ub, MAX_TILE_B, off);         // 4 KB
+    auto iotaFp32 = Q4UbAlloc<float>(ub, MAX_TILE_B, off);          // 4 KB
+    auto posFp32 = Q4UbAlloc<float>(ub, MAX_TILE_B, off);           // 4 KB
+    auto constLocalF = Q4UbAlloc<float>(ub, MAX_TILE_B, off);       // 4 KB
+    auto constFutureF = Q4UbAlloc<float>(ub, MAX_TILE_B, off);      // 4 KB
+    auto maskBits = Q4UbAlloc<uint8_t>(ub, MAX_TILE_B / 8, off);    // 128 B
+    auto maxPosUb = Q4UbAlloc<int32_t>(ub, MAX_META_ROWS, off);     // 1 KB
+    auto minPosUb = Q4UbAlloc<int32_t>(ub, MAX_META_ROWS, off);     // 1 KB
+
+    AscendC::GlobalTensor<bfloat16_t> dotsG;
+    AscendC::GlobalTensor<int32_t> maxPosG, minPosG;
+    AscendC::GlobalTensor<float> outG;
+    dotsG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(dots_gm));
+    maxPosG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(max_pos_gm));
+    if (has_min_pos) {
+        minPosG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(min_pos_gm));
+    }
+    outG.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(out_gm));
+
+    // Preload row metadata once when num_rows <= MAX_META_ROWS (zero per-tile MTE2_S stalls).
+    const bool preload_meta = (num_rows <= MAX_META_ROWS);
+    AscendC::DataCopyPadExtParams<int32_t> pad32{false, 0, 0, 0};
+    if (preload_meta) {
+        AscendC::DataCopyExtParams cpMeta{1, static_cast<uint32_t>(num_rows * 4), 0, 0, 0};
+        AscendC::DataCopyPad(maxPosUb, maxPosG, cpMeta, pad32);
+        if (has_min_pos) {
+            AscendC::DataCopyPad(minPosUb, minPosG, cpMeta, pad32);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+    }
+
+    // Initialize V-pipe constant tables once per core (16 scalar writes + V-pipe doubling).
+    for (int32_t i = 0; i < 16; ++i) {
+        iotaFp32.SetValue(i, static_cast<float>(i));
+    }
+    AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+    for (int32_t step = 16; step < tile_b; step <<= 1) {
+        AscendC::Adds(iotaFp32[step], iotaFp32, static_cast<float>(step), step);
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+    AscendC::Duplicate(constLocalF, 1.0e20f, tile_b);
+    AscendC::Duplicate(constFutureF, -1.0e30f, tile_b);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    if (preload_meta) {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+    }
+
+    bool slot_in_flight[2] = {false, false};
+    bool slot_v_done[2] = {false, false};
+    bool slot_out_in_flight[2] = {false, false};
+
+    // Prefetch first tile (t_beg) into slot 0 if it needs MTE2.
+    {
+        int32_t r0, cb0, n0, vb0, ls0;
+        if (Q4CubeIdxClassifyTile(
+                t_beg, n_col_tiles, tile_b, num_blks, preload_meta, has_min_pos,
+                maxPosUb, minPosUb, maxPosG, minPosG, r0, cb0, n0, vb0, ls0) == 0) {
+            Q4CubeIdxLoadTile(inBf16_0, dotsG, r0, cb0, n0, num_blks, tile_b);
+            Q4SetFlagSlot<AscendC::HardEvent::MTE2_V>(0);
+            slot_in_flight[0] = true;
+        }
+    }
+
+    for (int32_t t = t_beg; t < t_end; ++t) {
+        const int32_t cur = (t - t_beg) & 1;
+        const int32_t nxt = cur ^ 1;
+        int32_t row, c_beg, n, vis_blk, local_start;
+        const int32_t kind = Q4CubeIdxClassifyTile(
+            t, n_col_tiles, tile_b, num_blks, preload_meta, has_min_pos,
+            maxPosUb, minPosUb, maxPosG, minPosG, row, c_beg, n, vis_blk, local_start);
+
+        // Issue prefetch for t + 1 into nxt slot before V compute on cur slot.
+        if (t + 1 < t_end) {
+            int32_t nr, ncb, nn, nvb, nls;
+            if (Q4CubeIdxClassifyTile(
+                    t + 1, n_col_tiles, tile_b, num_blks, preload_meta, has_min_pos,
+                    maxPosUb, minPosUb, maxPosG, minPosG, nr, ncb, nn, nvb, nls) == 0) {
+                if (slot_v_done[nxt]) {
+                    Q4WaitFlagSlot<AscendC::HardEvent::V_MTE2>(nxt);
+                    slot_v_done[nxt] = false;
+                }
+                auto& inNxt = (nxt == 0) ? inBf16_0 : inBf16_1;
+                Q4CubeIdxLoadTile(inNxt, dotsG, nr, ncb, nn, num_blks, tile_b);
+                Q4SetFlagSlot<AscendC::HardEvent::MTE2_V>(nxt);
+                slot_in_flight[nxt] = true;
+            }
+        }
+
+        if (slot_out_in_flight[cur]) {
+            Q4WaitFlagSlot<AscendC::HardEvent::MTE3_V>(cur);
+            slot_out_in_flight[cur] = false;
+        }
+        auto& outCur = (cur == 0) ? outFp32_0 : outFp32_1;
+        const int32_t n_align = (n + 15) & ~15;
+
+        if (kind == 2) {
+            AscendC::Duplicate(outCur, -1.0e30f, n_align);
+            AscendC::PipeBarrier<PIPE_V>();
+        } else if (kind == 1) {
+            AscendC::Duplicate(outCur, 1.0e20f, n_align);
+            AscendC::PipeBarrier<PIPE_V>();
+        } else {
+            if (slot_in_flight[cur]) {
+                Q4WaitFlagSlot<AscendC::HardEvent::MTE2_V>(cur);
+                slot_in_flight[cur] = false;
+            }
+            auto& inCur = (cur == 0) ? inBf16_0 : inBf16_1;
+            AscendC::Cast(dotsFp32, inCur, AscendC::RoundMode::CAST_NONE, 4 * tile_b);
+            Q4SetFlagSlot<AscendC::HardEvent::V_MTE2>(cur);
+            slot_v_done[cur] = true;
+            AscendC::PipeBarrier<PIPE_V>();
+
+            AscendC::Maxs(dotsFp32, dotsFp32, 0.0f, 4 * tile_b);
+            AscendC::PipeBarrier<PIPE_V>();
+
+            // Sequential sum ((h0 + h1) + h2) + h3 matches PyTorch sum(dim=1) exactly;
+            // tree sum (h0 + h1) + (h2 + h3) uses 1 fewer PipeBarrier.
+            AscendC::Add(dotsFp32[0], dotsFp32[0], dotsFp32[tile_b], n_align);
+            AscendC::Add(dotsFp32[2 * tile_b], dotsFp32[2 * tile_b], dotsFp32[3 * tile_b], n_align);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Add(outCur, dotsFp32[0], dotsFp32[2 * tile_b], n_align);
+            AscendC::PipeBarrier<PIPE_V>();
+
+            const int32_t c_end = c_beg + n;
+            const bool has_local = (local_start < vis_blk) && (c_end > local_start) && (c_beg < vis_blk);
+            const bool has_future = (c_end > vis_blk);
+            if (has_local || has_future) {
+                const int32_t n_cmp = (n + 63) & ~63;
+                AscendC::Adds(posFp32, iotaFp32, static_cast<float>(c_beg), n_cmp);
+                AscendC::PipeBarrier<PIPE_V>();
+                if (has_local) {
+                    AscendC::CompareScalar(
+                        maskBits, posFp32, static_cast<float>(local_start), AscendC::CMPMODE::GE, n_cmp);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Select(
+                        outCur, maskBits, constLocalF, outCur, AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, n_cmp);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
+                if (has_future) {
+                    AscendC::CompareScalar(
+                        maskBits, posFp32, static_cast<float>(vis_blk), AscendC::CMPMODE::GE, n_cmp);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Select(
+                        outCur, maskBits, constFutureF, outCur, AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, n_cmp);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
+            }
+        }
+
+        Q4SetFlagSlot<AscendC::HardEvent::V_MTE3>(cur);
+        Q4WaitFlagSlot<AscendC::HardEvent::V_MTE3>(cur);
+        const int64_t out_off = static_cast<int64_t>(row) * num_blks + c_beg;
+        if (((num_blks & 7) == 0) && ((n & 7) == 0)) {
+            AscendC::DataCopy(outG[out_off], outCur, n);
+        } else {
+            AscendC::DataCopyExtParams cpOut{1, static_cast<uint32_t>(n * 4), 0, 0, 0};
+            AscendC::DataCopyPad(outG[out_off], outCur, cpOut);
+        }
+        Q4SetFlagSlot<AscendC::HardEvent::MTE3_V>(cur);
+        slot_out_in_flight[cur] = true;
+    }
+
+    for (int32_t s = 0; s < 2; ++s) {
+        if (slot_v_done[s]) {
+            Q4WaitFlagSlot<AscendC::HardEvent::V_MTE2>(s);
+        }
+        if (slot_out_in_flight[s]) {
+            Q4WaitFlagSlot<AscendC::HardEvent::MTE3_V>(s);
+        }
+    }
+}
+
+// ============================================================================
 // 14a-2. Exact Ascending int32 Row Sort (Hardware V-pipe Sort32 + MrgSort, K <= 1024)
 //        Uses hardware Sort32 + 4-way MrgSort + Extract for |v| <= 2^23 (all QSA block IDs),
 //        with exact LSD radix fallback for arbitrary large int32 values.

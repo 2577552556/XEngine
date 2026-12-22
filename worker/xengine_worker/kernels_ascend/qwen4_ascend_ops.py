@@ -712,6 +712,22 @@ class Qwen4AscendOps:
             ]
             lib.xengine_launch_qwen4_qsa_sort_int32_rows.restype = None
 
+        self.has_qsa_cube_idx_score_epilogue = hasattr(
+            lib, "xengine_launch_qwen4_qsa_cube_idx_score_epilogue"
+        )
+        if self.has_qsa_cube_idx_score_epilogue:
+            lib.xengine_launch_qwen4_qsa_cube_idx_score_epilogue.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qwen4_qsa_cube_idx_score_epilogue.restype = None
+
         lib.xengine_launch_qwen4_qsa_gather_sparse_kv.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -1698,6 +1714,26 @@ class Qwen4AscendOps:
             self._stream_ptr(idx_q.device),
         )
         return out
+
+    def qsa_cube_idx_score_epilogue(
+        self,
+        dots: torch.Tensor,
+        max_pos: torch.Tensor,
+        scores_out: torch.Tensor,
+        *,
+        min_pos: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        self._lib.xengine_launch_qwen4_qsa_cube_idx_score_epilogue(
+            dots.data_ptr(),
+            max_pos.data_ptr(),
+            0 if min_pos is None else min_pos.data_ptr(),
+            scores_out.data_ptr(),
+            int(scores_out.shape[0]),
+            int(scores_out.shape[1]),
+            0 if min_pos is None else 1,
+            self._stream_ptr(dots.device),
+        )
+        return scores_out
 
     def qsa_sort_int32_rows(
         self,
@@ -3514,6 +3550,8 @@ class QsaSparsePrefillPlan:
     cube_bt_flat: torch.Tensor | None = None
     cube_future_mask: torch.Tensor | None = None
     cube_local_mask: torch.Tensor | None = None
+    cube_k_flat_buf: torch.Tensor | None = None
+    cube_dots_buf: torch.Tensor | None = None
 
 
 def build_qwen4_qsa_sparse_prefill_plan(
@@ -3525,6 +3563,7 @@ def build_qwen4_qsa_sparse_prefill_plan(
     topk_blocks: int = 512,
     tile_m: int = QWEN4_LONGCTX_PREFILL_TILE_M,
     block_table: torch.Tensor | None = None,
+    use_fused_cube_epilogue: bool = False,
 ) -> QsaSparsePrefillPlan:
     """Precompute dense/sparse QSA split and device metadata once per prefill step."""
     dense_spans, sparse_tiles = plan_qwen4_qsa_prefill_sparse_split(
@@ -3583,6 +3622,8 @@ def build_qwen4_qsa_sparse_prefill_plan(
         cube_bt_flat: torch.Tensor | None = None
         cube_future_mask: torch.Tensor | None = None
         cube_local_mask: torch.Tensor | None = None
+        cube_k_flat_buf: torch.Tensor | None = None
+        cube_dots_buf: torch.Tensor | None = None
         unique_sparse_seqs = sorted(set(tile_seq_list))
         cube_pages = sparse_max_blks // 4
         if (
@@ -3596,11 +3637,20 @@ def build_qwen4_qsa_sparse_prefill_plan(
         ):
             seq_i = unique_sparse_seqs[0]
             cube_bt_flat = block_table[seq_i, :cube_pages].to(torch.int64).contiguous()
-            blk_ids = torch.arange(sparse_max_blks, dtype=torch.int32, device=device).unsqueeze(0)
-            vis_blks = ((tile_max_pos_npu + 1) // 4).unsqueeze(1)
-            local_start = (tile_min_pos_npu.clamp_min(0) // 4).unsqueeze(1)
-            cube_future_mask = blk_ids >= vis_blks
-            cube_local_mask = (blk_ids >= local_start) & (blk_ids < vis_blks)
+            cube_k_flat_buf = torch.empty(
+                (cube_pages, 4, 128), dtype=torch.bfloat16, device=device
+            )
+            cube_dots_buf = torch.empty(
+                (len(sparse_tiles) * 4, sparse_max_blks), dtype=torch.bfloat16, device=device
+            )
+            if not use_fused_cube_epilogue:
+                blk_ids = torch.arange(
+                    sparse_max_blks, dtype=torch.int32, device=device
+                ).unsqueeze(0)
+                vis_blks = ((tile_max_pos_npu + 1) // 4).unsqueeze(1)
+                local_start = (tile_min_pos_npu.clamp_min(0) // 4).unsqueeze(1)
+                cube_future_mask = blk_ids >= vis_blks
+                cube_local_mask = (blk_ids >= local_start) & (blk_ids < vis_blks)
     else:
         sparse_spans = []
         sparse_kv_lens = []
@@ -3615,6 +3665,8 @@ def build_qwen4_qsa_sparse_prefill_plan(
         cube_bt_flat = None
         cube_future_mask = None
         cube_local_mask = None
+        cube_k_flat_buf = None
+        cube_dots_buf = None
 
     return QsaSparsePrefillPlan(
         dense_spans=dense_spans,
@@ -3637,6 +3689,8 @@ def build_qwen4_qsa_sparse_prefill_plan(
         cube_bt_flat=cube_bt_flat,
         cube_future_mask=cube_future_mask,
         cube_local_mask=cube_local_mask,
+        cube_k_flat_buf=cube_k_flat_buf,
+        cube_dots_buf=cube_dots_buf,
     )
 
 
@@ -3715,6 +3769,7 @@ def qwen4_qsa_prefill_sparse_fia(
             topk_blocks=topk_blocks,
             tile_m=tile_m,
             block_table=block_table,
+            use_fused_cube_epilogue=ops.has_qsa_cube_idx_score_epilogue,
         )
     )
     out = out_buf if out_buf is not None else torch.empty_like(q)
@@ -3794,18 +3849,37 @@ def qwen4_qsa_prefill_sparse_fia(
                 ],
                 dim=0,
             )
-        if (
-            plan.cube_bt_flat is not None
-            and plan.cube_future_mask is not None
-            and plan.cube_local_mask is not None
+        if plan.cube_bt_flat is not None and (
+            ops.has_qsa_cube_idx_score_epilogue
+            or (plan.cube_future_mask is not None and plan.cube_local_mask is not None)
         ):
-            k_flat = torch.index_select(idx_k_comp_cache, 0, plan.cube_bt_flat).view(
-                plan.sparse_max_blks, 128
-            )
-            dots = torch.matmul(st_q.reshape(num_tiles * 4, 128), k_flat.transpose(0, 1))
-            sc = torch.relu(dots.float()).view(num_tiles, 4, plan.sparse_max_blks).sum(dim=1)
-            sc.masked_fill_(plan.cube_future_mask, -1.0e30)
-            sc.masked_fill_(plan.cube_local_mask, 1.0e20)
+            k_flat = (
+                torch.index_select(
+                    idx_k_comp_cache, 0, plan.cube_bt_flat, out=plan.cube_k_flat_buf
+                )
+                if plan.cube_k_flat_buf is not None
+                else torch.index_select(idx_k_comp_cache, 0, plan.cube_bt_flat)
+            ).view(plan.sparse_max_blks, 128)
+            if plan.cube_dots_buf is not None:
+                dots = torch.mm(
+                    st_q.reshape(num_tiles * 4, 128),
+                    k_flat.transpose(0, 1),
+                    out=plan.cube_dots_buf,
+                )
+            else:
+                dots = torch.mm(st_q.reshape(num_tiles * 4, 128), k_flat.transpose(0, 1))
+            if ops.has_qsa_cube_idx_score_epilogue:
+                sc = ops.qsa_cube_idx_score_epilogue(
+                    dots,
+                    plan.tile_max_pos_npu,
+                    plan.sc_buf,
+                    min_pos=plan.tile_min_pos_npu,
+                )
+            else:
+                assert plan.cube_future_mask is not None and plan.cube_local_mask is not None
+                sc = torch.relu(dots.float()).view(num_tiles, 4, plan.sparse_max_blks).sum(dim=1)
+                sc.masked_fill_(plan.cube_future_mask, -1.0e30)
+                sc.masked_fill_(plan.cube_local_mask, 1.0e20)
         else:
             sc = ops.qsa_idx_score(
                 st_q,

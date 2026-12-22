@@ -103,6 +103,7 @@
 #include "aclrtlaunch_qwen4_qsa_idx_k_compress_prefill_tail.h"
 #include "aclrtlaunch_qwen4_qsa_idx_score.h"
 #include "aclrtlaunch_qwen4_qsa_tile_mean_idx_q.h"
+#include "aclrtlaunch_qwen4_qsa_cube_idx_score_epilogue.h"
 #include "aclrtlaunch_qwen4_qsa_sort_int32_rows.h"
 #include "aclrtlaunch_qwen4_qsa_gather_sparse_kv.h"
 #include "aclrtlaunch_qwen4_qsa_paged_gqa_fwd.h"
@@ -2713,6 +2714,33 @@ void xengine_launch_qwen4_qsa_tile_mean_idx_q(
         ACLRT_LAUNCH_KERNEL(qwen4_qsa_tile_mean_idx_q)(
             block_dim, _xe_s,
             idx_q, tile_begs, tile_lens, out, num_tiles);
+    });
+}
+
+void xengine_launch_qwen4_qsa_cube_idx_score_epilogue(
+    void* dots,
+    void* max_pos,
+    void* min_pos,
+    void* scores_out,
+    int32_t num_rows,
+    int32_t num_blks,
+    int32_t has_min_pos,
+    void* stream)
+{
+    if (num_rows <= 0 || num_blks <= 0) return;
+    int32_t tile_b = 1024;
+    while (tile_b > 64) {
+        int64_t n_col = (static_cast<int64_t>(num_blks) + tile_b - 1) / tile_b;
+        if (static_cast<int64_t>(num_rows) * n_col >= 40) break;
+        tile_b >>= 1;
+    }
+    int64_t n_col_tiles = (static_cast<int64_t>(num_blks) + tile_b - 1) / tile_b;
+    uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * n_col_tiles);
+    XENGINE_DISPATCH_STREAM(stream, "xe_q4_idx_epi", [=](aclrtStream _xe_s) {
+        ACLRT_LAUNCH_KERNEL(qwen4_qsa_cube_idx_score_epilogue)(
+            block_dim, _xe_s,
+            dots, max_pos, min_pos, scores_out,
+            num_rows, num_blks, tile_b, has_min_pos);
     });
 }
 
