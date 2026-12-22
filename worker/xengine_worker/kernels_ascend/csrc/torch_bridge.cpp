@@ -2481,7 +2481,7 @@ void xengine_launch_qwen4_gdn_wy_neg_add_diag(
     void* stream)
 {
     if (num_mats <= 0) return;
-    uint32_t block_dim = xengine_clamp_block_dim(num_mats);
+    uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_mats) * 4);
     XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_nad", [=](aclrtStream _xe_s) {
         ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_neg_add_diag)(
             block_dim, _xe_s,

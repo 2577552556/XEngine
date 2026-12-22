@@ -2559,6 +2559,39 @@ def test_qwen4_ascend_fused_parallel_scan_wy_apc_gdn_contract() -> None:
     assert "gdn_wy_unpack_add_rmsnorm_gated" in ops_src
     assert "plan_qwen4_apc_gdn_wy_padded_chunks" in runner_src
     assert "apc_gdn_all_wy" in runner_src
+    assert "s_scan[step:].add_(tmp_b[:n_rem])" in ops_src
+
+    # 9. Mathematical invariance: In-place zero-copy wy_s_out_bf16 Hillis-Steele scan
+    # matches sequential affine recurrence across every non-trivial nc in (2, 4, 8, 16, 24, 32).
+    for nc_t in (2, 4, 8, 16, 24, 32):
+        d_t = 8
+        s0_t = rng.standard_normal((d_t, d_t), dtype=np.float32) * 0.2
+        ms = [
+            0.9 * np.eye(d_t, dtype=np.float32)
+            - (rng.standard_normal((d_t, d_t), dtype=np.float32) * 0.08) ** 2
+            for _ in range(nc_t)
+        ]
+        bs = [rng.standard_normal((d_t, d_t), dtype=np.float32) * 0.1 for _ in range(nc_t)]
+        seq_t = []
+        sc_t = s0_t.copy()
+        for c in range(nc_t):
+            sc_t = sc_t @ ms[c] + bs[c]
+            seq_t.append(sc_t.copy())
+        m_cur = np.stack(ms, axis=0)
+        s_scan = np.stack(bs, axis=0)
+        s_scan[0] = s_scan[0] + s0_t @ m_cur[0]
+        step_t = 1
+        while step_t < nc_t:
+            n_rem_t = nc_t - step_t
+            tmp_t = np.matmul(s_scan[:n_rem_t], m_cur[step_t:])
+            s_scan[step_t:] = s_scan[step_t:] + tmp_t
+            if step_t * 2 < nc_t:
+                m_start_t = step_t * 2
+                m_nxt = m_cur.copy()
+                m_nxt[m_start_t:] = np.matmul(m_cur[step_t : nc_t - step_t], m_cur[m_start_t:])
+                m_cur = m_nxt
+            step_t *= 2
+        assert np.max(np.abs(s_scan - np.stack(seq_t, axis=0))) < 1.0e-5, f"nc={nc_t} mismatch"
 
 
 def test_qwen4_async_taskq_dispatch_policy_and_contracts() -> None:
