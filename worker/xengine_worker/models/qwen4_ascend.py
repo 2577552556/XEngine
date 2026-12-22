@@ -78,6 +78,7 @@ from xengine_worker.models._qwen4_common import (
     select_qwen4_decode_bucket,
     select_qwen4_longctx_prefill_bucket,
     select_qwen4_mtp_full_bucket,
+    select_qwen4_p2p_ar_mode,
     select_qwen4_prefill_bucket,
     select_qwen4_verify_graph_plan,
 )
@@ -455,6 +456,11 @@ class Qwen4AscendStepRunner:
         torch.npu.set_compile_mode(jit_compile=False)
         torch.npu.config.allow_internal_format = self.use_nz_weights
         self.device = torch.device("npu", self.rank)
+        try:
+            _dev_name = str(torch.npu.get_device_name(self.rank))
+        except Exception:
+            _dev_name = ""
+        self._is_atlas_a2 = "910b" in _dev_name.lower()
         pin_process_to_device_numa(self.rank)
 
         self.cfg = _Qwen4AscendConfig.from_model_dir(self.model_dir)
@@ -1654,6 +1660,26 @@ class Qwen4AscendStepRunner:
         self._samp_freq_npu = torch.zeros(sc, dtype=torch.float32, device=dev)
         self._samp_reset_npu = torch.zeros(sc, dtype=torch.uint8, device=dev)
 
+    def _resolve_p2p_ar_handles(
+        self, rows: int, *, is_moe: bool = False
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        comm = self.comm
+        mode = select_qwen4_p2p_ar_mode(
+            rows,
+            self.cfg.hidden_size,
+            self.world_size,
+            p2p_enabled=bool(
+                comm._p2p_enabled
+                and comm._p2p_peer_ptrs is not None
+                and comm._p2p_epoch is not None
+            ),
+            is_atlas_a2=self._is_atlas_a2,
+            is_moe=is_moe,
+        )
+        if mode == "p2p":
+            return comm._p2p_peer_ptrs, comm._p2p_epoch
+        return None, None
+
     def _run_moe_sublayer(
         self,
         mx: torch.Tensor,
@@ -1663,7 +1689,11 @@ class Qwen4AscendStepRunner:
         in_sp: bool,
         rows_pad: int,
         local_rows: int,
-    ) -> torch.Tensor:
+        fuse_hyper: torch.Tensor | None = None,
+        fuse_inj: torch.Tensor | None = None,
+        fuse_next_w: torch.Tensor | None = None,
+        fuse_next_h_norm: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
         ops = self.ops
         comm = self.comm
         rs = dense_bf16_gemm(mx, moe.w_router_shared_t)
@@ -1692,15 +1722,16 @@ class Qwen4AscendStepRunner:
         ):
             ws = self.mix_moe_ws
             if not in_sp and rows <= ws.max_tokens:
-                can_p2p = (
-                    self.world_size > 1
-                    and comm._p2p_enabled
-                    and comm._p2p_peer_ptrs is not None
-                    and comm._p2p_epoch is not None
-                    and self.world_size * rows * self.cfg.hidden_size * 2 <= 8 * 1024 * 1024
-                )
-                if can_p2p:
-                    return ops.mix_w8a8_moe(
+                p2p_ptrs, p2p_ep = self._resolve_p2p_ar_handles(rows, is_moe=True)
+                if p2p_ptrs is not None and p2p_ep is not None:
+                    do_fuse = (
+                        fuse_hyper is not None
+                        and fuse_inj is not None
+                        and fuse_hyper.is_contiguous()
+                        and fuse_inj.is_contiguous()
+                        and (fuse_next_h_norm is None or fuse_next_h_norm.is_contiguous())
+                    )
+                    out = ops.mix_w8a8_moe(
                         mx,
                         tid,
                         tw,
@@ -1717,9 +1748,15 @@ class Qwen4AscendStepRunner:
                         top_k=self.cfg.num_experts_per_tok,
                         shared_partial=shared_partial,
                         shared_gate=sg,
-                        peer_ptrs=comm._p2p_peer_ptrs,
-                        epoch=comm._p2p_epoch,
+                        peer_ptrs=p2p_ptrs,
+                        epoch=p2p_ep,
+                        hyper=fuse_hyper if do_fuse else None,
+                        inj=fuse_inj if do_fuse else None,
+                        next_w=fuse_next_w if do_fuse else None,
+                        next_h_norm=fuse_next_h_norm if do_fuse else None,
+                        eps=self.eps,
                     )
+                    return None if do_fuse else out
                 moe_partial = ops.mix_w8a8_moe(
                     mx,
                     tid,
@@ -1738,7 +1775,7 @@ class Qwen4AscendStepRunner:
                     shared_partial=shared_partial,
                     shared_gate=sg,
                 )
-                return comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
+                return comm.all_reduce_bf16(moe_partial, output=None, prefer_p2p=False)
 
             # Hybrid prefill fast path: single-launch W8A8 Cube GMM for rows > 256 (2.8x faster than chunked MIX)
             if (
@@ -2735,6 +2772,7 @@ class Qwen4AscendStepRunner:
                     gdn_out_2d = gdn_out.view(rows, self.n_v_local * self.cfg.linear_value_head_dim)
                 attn_partial = dense_bf16_gemm(gdn_out_2d, gdn.w_out_t)
 
+            attn_fused_hc = False
             if in_sp:
                 if rows_pad > rows:
                     self.sp_ag_buf[:rows].copy_(attn_partial)
@@ -2747,17 +2785,49 @@ class Qwen4AscendStepRunner:
                         attn_partial, output=self.sp_rs_buf[:local_rows]
                     )
             else:
-                attn_sub = comm.all_reduce_bf16(attn_partial, output=self.ar_out_buf[:rows])
+                p2p_ptrs, p2p_ep = (
+                    self._resolve_p2p_ar_handles(rows, is_moe=False)
+                    if ops.has_p2p_ar_hc_combine_rmsnorm
+                    else (None, None)
+                )
+                if (
+                    p2p_ptrs is not None
+                    and p2p_ep is not None
+                    and attn_partial.is_contiguous()
+                    and hyper_cur.is_contiguous()
+                    and attn_inj.is_contiguous()
+                    and hc_n.is_contiguous()
+                ):
+                    ops.p2p_ar_hc_combine_rmsnorm(
+                        attn_partial,
+                        p2p_ptrs,
+                        p2p_ep,
+                        hyper_cur,
+                        attn_inj,
+                        next_w=lyr.mlp_hc.norm_w,
+                        next_h_norm=hc_n,
+                        rank=self.rank,
+                        world_size=self.world_size,
+                        eps=self.eps,
+                    )
+                    attn_fused_hc = True
+                else:
+                    attn_sub = comm.all_reduce_bf16(
+                        attn_partial,
+                        output=None if attn_partial.is_contiguous() else self.ar_out_buf[:rows],
+                        prefer_p2p=p2p_ptrs is not None,
+                    )
 
-            # Fused Attn HC combine + MLP HC norm
-            ops.hc_combine_and_rmsnorm(
-                hyper_cur,
-                attn_sub,
-                attn_inj,
-                next_w=lyr.mlp_hc.norm_w,
-                next_h_norm=hc_n,
-                eps=self.eps,
-            )
+            if not attn_fused_hc:
+                # Fused Attn HC combine + MLP HC norm
+                ops.hc_combine_and_rmsnorm(
+                    hyper_cur,
+                    attn_sub,
+                    attn_inj,
+                    next_w=lyr.mlp_hc.norm_w,
+                    next_h_norm=hc_n,
+                    eps=self.eps,
+                )
 
             # ---- MoE Sublayer ----
             mx_local, mlp_inj = self._hc_pre_mix(hc_n, lyr.mlp_hc)
@@ -2768,6 +2838,22 @@ class Qwen4AscendStepRunner:
             else:
                 mx = mx_local
 
+            has_deepstack_add = deepstack_buf is not None and i < deepstack_buf.shape[0]
+            can_fuse_moe_hc = not in_sp and not has_deepstack_add
+            if can_fuse_moe_hc:
+                if i + 1 == self.cfg.ple_layer_idx and self.ple is not None:
+                    fuse_next_w: torch.Tensor | None = None
+                    fuse_next_hn: torch.Tensor | None = None
+                elif i + 1 < self.cfg.num_hidden_layers:
+                    fuse_next_w = self.layers[i + 1].attn_hc.norm_w
+                    fuse_next_hn = hc_n
+                else:
+                    fuse_next_w = self.final_hc.norm_w
+                    fuse_next_hn = hc_n
+            else:
+                fuse_next_w = None
+                fuse_next_hn = None
+
             moe_sub = self._run_moe_sublayer(
                 mx,
                 lyr.moe,
@@ -2775,12 +2861,17 @@ class Qwen4AscendStepRunner:
                 in_sp=in_sp,
                 rows_pad=rows_pad,
                 local_rows=local_rows,
+                fuse_hyper=hyper_cur if can_fuse_moe_hc else None,
+                fuse_inj=mlp_inj if can_fuse_moe_hc else None,
+                fuse_next_w=fuse_next_w,
+                fuse_next_h_norm=fuse_next_hn,
             )
 
             # Fused MLP HC combine + next layer's Attn HC norm (or final_hc norm on last layer).
             # Leave un-normed after Layer (ple_layer_idx - 1) because PLE mutates hyper first!
-            has_deepstack_add = deepstack_buf is not None and i < deepstack_buf.shape[0]
-            if i + 1 == self.cfg.ple_layer_idx and self.ple is not None:
+            if moe_sub is None:
+                pass
+            elif i + 1 == self.cfg.ple_layer_idx and self.ple is not None:
                 ops.hc_combine_and_rmsnorm(hyper_cur, moe_sub, mlp_inj, next_w=None, eps=self.eps)
                 if has_deepstack_add and deepstack_buf is not None:
                     hyper_cur.add_(deepstack_buf[i].repeat(1, self.cfg.hc_count))

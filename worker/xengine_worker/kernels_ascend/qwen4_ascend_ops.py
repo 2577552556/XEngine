@@ -690,9 +690,22 @@ class Qwen4AscendOps:
 
         if hasattr(lib, "xengine_launch_qwen4_mix_w8a8_moe"):
             lib.xengine_launch_qwen4_mix_w8a8_moe.argtypes = (
-                [ctypes.c_void_p] * 27 + [ctypes.c_int32] * 11 + [ctypes.c_void_p]
+                [ctypes.c_void_p] * 31
+                + [ctypes.c_int32] * 12
+                + [ctypes.c_float, ctypes.c_void_p]
             )
             lib.xengine_launch_qwen4_mix_w8a8_moe.restype = None
+
+        self.has_p2p_ar_hc_combine_rmsnorm = hasattr(
+            lib, "xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm"
+        )
+        if self.has_p2p_ar_hc_combine_rmsnorm:
+            lib.xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm.argtypes = (
+                [ctypes.c_void_p] * 7
+                + [ctypes.c_int32] * 4
+                + [ctypes.c_float, ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm.restype = None
 
     @staticmethod
     def _stream_ptr(device: torch.device) -> int:
@@ -1494,6 +1507,36 @@ class Qwen4AscendOps:
             self._stream_ptr(tails.device),
         )
 
+    def p2p_ar_hc_combine_rmsnorm(
+        self,
+        local_in: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        hyper: torch.Tensor,
+        inj: torch.Tensor,
+        *,
+        next_w: torch.Tensor | None = None,
+        next_h_norm: torch.Tensor | None = None,
+        rank: int,
+        world_size: int,
+        eps: float = 1.0e-6,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm(
+            local_in.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            hyper.data_ptr(),
+            inj.data_ptr(),
+            0 if next_w is None else next_w.data_ptr(),
+            0 if next_h_norm is None else next_h_norm.data_ptr(),
+            int(local_in.shape[0]),
+            int(local_in.shape[1]),
+            int(rank),
+            int(world_size),
+            float(eps),
+            self._stream_ptr(local_in.device),
+        )
+
     def has_mix_w8a8_moe(self) -> bool:
         return hasattr(self._lib, "xengine_launch_qwen4_mix_w8a8_moe")
 
@@ -1518,18 +1561,26 @@ class Qwen4AscendOps:
         shared_gate: torch.Tensor | None = None,
         peer_ptrs: torch.Tensor | None = None,
         epoch: torch.Tensor | None = None,
+        use_mc_p2p: bool = False,
+        hyper: torch.Tensor | None = None,
+        inj: torch.Tensor | None = None,
+        next_w: torch.Tensor | None = None,
+        next_h_norm: torch.Tensor | None = None,
+        eps: float = 1.0e-6,
     ) -> torch.Tensor:
         has_shared = 1 if (shared_partial is not None and shared_gate is not None) else 0
+        slot_cap = (32 if use_mc_p2p else 8) * 1024 * 1024
         do_p2p = (
             1
             if (
                 peer_ptrs is not None
                 and epoch is not None
                 and world_size > 1
-                and world_size * int(x.numel()) * 2 <= 8 * 1024 * 1024
+                and world_size * int(x.numel()) * 2 <= slot_cap
             )
             else 0
         )
+        fuse_hc = do_p2p and hyper is not None and inj is not None
         self._lib.xengine_launch_qwen4_mix_w8a8_moe(
             x.data_ptr(),
             topk_ids.data_ptr(),
@@ -1558,6 +1609,10 @@ class Qwen4AscendOps:
             ws.c2_i32.data_ptr(),
             ws.y_local.data_ptr(),
             out.data_ptr(),
+            hyper.data_ptr() if fuse_hc and hyper is not None else 0,
+            inj.data_ptr() if fuse_hc and inj is not None else 0,
+            next_w.data_ptr() if fuse_hc and next_w is not None else 0,
+            next_h_norm.data_ptr() if fuse_hc and next_h_norm is not None else 0,
             int(x.shape[0]),
             int(x.shape[1]),
             int(w2_nz.shape[2]) * int(w2_nz.shape[5]) * 32,
@@ -1569,6 +1624,8 @@ class Qwen4AscendOps:
             int(ws.max_slots),
             has_shared,
             do_p2p,
+            1 if (do_p2p and use_mc_p2p) else 0,
+            float(eps),
             self._stream_ptr(x.device),
         )
         return out

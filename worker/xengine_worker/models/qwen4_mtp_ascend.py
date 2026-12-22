@@ -569,27 +569,67 @@ class Qwen4MtpAscendDrafter:
         attn_partial = dense_bf16_gemm(
             attn_out_heads.reshape(rows, r.q_out_local_dim), lyr.qsa.w_o_t
         )
-        attn_out = r.comm.all_reduce_bf16(attn_partial, output=r.ar_out_buf[:rows])
-
-        # 4. Inject attn_out + fused MLP HC norm -> MoE -> AllReduce
-        ops.hc_combine_and_rmsnorm(
-            hyper, attn_out, attn_inj, next_w=lyr.mlp_hc.norm_w, next_h_norm=hc_n, eps=self.eps
+        p2p_ptrs, p2p_ep = (
+            r._resolve_p2p_ar_handles(rows, is_moe=False)
+            if ops.has_p2p_ar_hc_combine_rmsnorm
+            else (None, None)
         )
+        if (
+            p2p_ptrs is not None
+            and p2p_ep is not None
+            and attn_inj is not None
+            and attn_partial.is_contiguous()
+            and hyper.is_contiguous()
+            and attn_inj.is_contiguous()
+            and hc_n.is_contiguous()
+        ):
+            ops.p2p_ar_hc_combine_rmsnorm(
+                attn_partial,
+                p2p_ptrs,
+                p2p_ep,
+                hyper,
+                attn_inj,
+                next_w=lyr.mlp_hc.norm_w,
+                next_h_norm=hc_n,
+                rank=self.rank,
+                world_size=self.world_size,
+                eps=self.eps,
+            )
+        else:
+            attn_out = r.comm.all_reduce_bf16(
+                attn_partial,
+                output=None if attn_partial.is_contiguous() else r.ar_out_buf[:rows],
+                prefer_p2p=p2p_ptrs is not None,
+            )
+            # 4. Inject attn_out + fused MLP HC norm -> MoE -> AllReduce
+            ops.hc_combine_and_rmsnorm(
+                hyper, attn_out, attn_inj, next_w=lyr.mlp_hc.norm_w, next_h_norm=hc_n, eps=self.eps
+            )
         mx, mlp_inj = r._hc_pre_mix(hc_n, lyr.mlp_hc)
 
         moe_out = r._run_moe_sublayer(
-            mx, lyr.moe, rows=rows, in_sp=False, rows_pad=rows, local_rows=rows
+            mx,
+            lyr.moe,
+            rows=rows,
+            in_sp=False,
+            rows_pad=rows,
+            local_rows=rows,
+            fuse_hyper=hyper,
+            fuse_inj=mlp_inj,
+            fuse_next_w=self.final_hc.norm_w,
+            fuse_next_h_norm=hc_n,
         )
 
         # 5. Inject mlp_out + fused final HC norm -> sample_hidden
-        ops.hc_combine_and_rmsnorm(
-            hyper,
-            moe_out,
-            mlp_inj,
-            next_w=self.final_hc.norm_w,
-            next_h_norm=hc_n,
-            eps=self.eps,
-        )
+        if moe_out is not None:
+            ops.hc_combine_and_rmsnorm(
+                hyper,
+                moe_out,
+                mlp_inj,
+                next_w=self.final_hc.norm_w,
+                next_h_norm=hc_n,
+                eps=self.eps,
+            )
         sample_hidden, _ = r._hc_pre_mix(hc_n, self.final_hc)
         return sample_hidden, hyper
 

@@ -95,6 +95,7 @@
 #include "aclrtlaunch_qwen4_mtp_idx_k_tail_copy.h"
 #include "aclrtlaunch_qwen4_stage_verify_rollback_mtp.h"
 #include "aclrtlaunch_qwen4_mix_w8a8_moe.h"
+#include "aclrtlaunch_qwen4_p2p_ar_hc_combine_rmsnorm.h"
 #include "aclrtlaunch_dsv41_rmsnorm_bf16.h"
 #include "aclrtlaunch_dsv41_swiglu_limited_bf16.h"
 #include "aclrtlaunch_dsv41_dynamic_quant_i8.h"
@@ -2524,6 +2525,10 @@ void xengine_launch_qwen4_mix_w8a8_moe(
     void* c2_i32,
     void* y_local,
     void* moe_out,
+    void* hyper,
+    void* inj,
+    void* next_w,
+    void* next_h_norm,
     int32_t T,
     int32_t H,
     int32_t I,
@@ -2535,6 +2540,8 @@ void xengine_launch_qwen4_mix_w8a8_moe(
     int32_t max_slots,
     int32_t has_shared,
     int32_t do_p2p_ar,
+    int32_t use_mc_p2p,
+    float eps,
     void* stream)
 {
     if (T <= 0 || H <= 0 || I <= 0) return;
@@ -2570,6 +2577,10 @@ void xengine_launch_qwen4_mix_w8a8_moe(
         c2_i32,
         y_local,
         moe_out,
+        hyper,
+        inj,
+        next_w,
+        next_h_norm,
         T,
         H,
         I,
@@ -2580,7 +2591,43 @@ void xengine_launch_qwen4_mix_w8a8_moe(
         top_k,
         max_slots,
         has_shared,
-        do_p2p_ar);
+        do_p2p_ar,
+        use_mc_p2p,
+        eps);
+}
+
+void xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm(
+    void* local_in,
+    void* peer_ptrs,
+    void* epoch,
+    void* hyper,
+    void* inj,
+    void* next_w,
+    void* next_h_norm,
+    int32_t T,
+    int32_t H,
+    int32_t rank,
+    int32_t world_size,
+    float eps,
+    void* stream)
+{
+    if (T <= 0 || H <= 0 || world_size <= 1) return;
+    uint32_t block_dim = static_cast<uint32_t>(world_size);
+    ACLRT_LAUNCH_KERNEL(qwen4_p2p_ar_hc_combine_rmsnorm)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        local_in,
+        peer_ptrs,
+        epoch,
+        hyper,
+        inj,
+        next_w,
+        next_h_norm,
+        T,
+        H,
+        rank,
+        world_size,
+        eps);
 }
 
 void xengine_launch_indexer_relu_wsum_bf16(

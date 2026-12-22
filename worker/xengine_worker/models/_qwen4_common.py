@@ -412,6 +412,31 @@ def choose_qwen4_gdn_v_splits(
     return best_vs
 
 
+def select_qwen4_p2p_ar_mode(
+    rows: int,
+    hidden_size: int,
+    world_size: int,
+    *,
+    p2p_enabled: bool,
+    is_atlas_a2: bool = False,
+    is_moe: bool = False,
+) -> str:
+    """Select AllReduce transport mode: `"p2p"` (fused HCCS P2P) or `"hccl"` (HCCL AIV ring).
+
+    Atlas A2 (`Ascend910B*`) has narrower per-link HCCS bandwidth than Atlas A3 (`910C`), so
+    HCCL AIV ring AllReduce (`1.75x` link traffic) outperforms all-to-all P2P (`7x` traffic)
+    above 320 KiB total for Attention (`T <= 8` at TP8/H=2560) and 1280 KiB total for fused
+    40-core MoE Stage 5b (`T <= 32`).
+    """
+    if rows <= 0 or hidden_size <= 0 or world_size <= 1 or not p2p_enabled:
+        return "hccl"
+    if (hidden_size & 63) != 0:
+        return "hccl"
+    total_bytes = int(world_size) * int(rows) * int(hidden_size) * 2
+    cap = ((1280 if is_moe else 320) * 1024) if is_atlas_a2 else (8 * 1024 * 1024)
+    return "p2p" if total_bytes <= cap else "hccl"
+
+
 def has_nvfp4_experts(weight_map: Mapping[str, str], mlp_prefix: str) -> bool:
     """ModelOpt mixed-precision exports may omit config_groups entirely."""
     return f"{mlp_prefix}experts.0.gate_proj.weight_scale_2" in weight_map

@@ -1922,3 +1922,63 @@ def test_qwen4_adaptive_mtp_dual_width_and_warm_replay_contract() -> None:
     assert "g_pf.replay()" in runner_src
     assert "g_lcp.replay()" in runner_src
     assert "g_short.replay()" in mtp_src
+
+
+def test_qwen4_p2p_ar_hc_fusion_policy_and_contracts() -> None:
+    from xengine_worker.models._qwen4_common import select_qwen4_p2p_ar_mode
+
+    # Atlas A2 (910B): P2P wins on small decode/verify payloads, HCCL ring wins on larger ones
+    for rows in (1, 4, 8):
+        assert (
+            select_qwen4_p2p_ar_mode(rows, 2560, 8, p2p_enabled=True, is_atlas_a2=True, is_moe=False)
+            == "p2p"
+        )
+    for rows in (16, 32, 64, 128, 208, 416):
+        assert (
+            select_qwen4_p2p_ar_mode(rows, 2560, 8, p2p_enabled=True, is_atlas_a2=True, is_moe=False)
+            == "hccl"
+        )
+    # Atlas A2 fused MoE Stage 5b wins up through T=32 (1280 KiB), HCCL wins at T>=64
+    for rows in (1, 4, 16, 32):
+        assert (
+            select_qwen4_p2p_ar_mode(rows, 2560, 8, p2p_enabled=True, is_atlas_a2=True, is_moe=True)
+            == "p2p"
+        )
+    for rows in (64, 128, 208, 416):
+        assert (
+            select_qwen4_p2p_ar_mode(rows, 2560, 8, p2p_enabled=True, is_atlas_a2=True, is_moe=True)
+            == "hccl"
+        )
+    # Atlas A3 (910C) keeps full 8 MiB P2P slot
+    assert (
+        select_qwen4_p2p_ar_mode(128, 2560, 8, p2p_enabled=True, is_atlas_a2=False, is_moe=False)
+        == "p2p"
+    )
+    assert (
+        select_qwen4_p2p_ar_mode(208, 2560, 8, p2p_enabled=True, is_atlas_a2=False, is_moe=False)
+        == "hccl"
+    )
+    # Disabled P2P, world_size=1, or unaligned H falls back to HCCL
+    assert (
+        select_qwen4_p2p_ar_mode(4, 2560, 8, p2p_enabled=False, is_atlas_a2=True, is_moe=False)
+        == "hccl"
+    )
+    assert (
+        select_qwen4_p2p_ar_mode(4, 2560, 1, p2p_enabled=True, is_atlas_a2=True, is_moe=False)
+        == "hccl"
+    )
+    assert (
+        select_qwen4_p2p_ar_mode(4, 2500, 8, p2p_enabled=True, is_atlas_a2=True, is_moe=False)
+        == "hccl"
+    )
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
+    ops_src = (worker_root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+
+    assert "ops.p2p_ar_hc_combine_rmsnorm(" in runner_src
+    assert "fuse_hyper=hyper_cur if can_fuse_moe_hc else None" in runner_src
+    assert "ops.p2p_ar_hc_combine_rmsnorm(" in mtp_src
+    assert "fuse_hyper=hyper," in mtp_src
+    assert "xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm" in ops_src
