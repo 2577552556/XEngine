@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "xengine-worker"
-version = "1.7.3"
+version = "1.7.4"
 description = "Explicit step GPU worker for xengine (NVIDIA SM120 & T-Head PPU-ZW810E SAIL)"
 requires-python = ">=3.11"
 license = { text = "MIT" }
