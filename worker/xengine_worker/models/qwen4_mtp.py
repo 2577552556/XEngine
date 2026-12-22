@@ -181,13 +181,18 @@ class Qwen4MtpDrafter:
         )
         # Single-GPU MTP drafting is always greedy argmax; INT8 screen + Cauchy-Schwarz
         # BF16 rescore cuts lm_head HBM traffic ~2x with provably exact argmax.
+        _shared_cert = getattr(runner, "_certified_head", None)
         self._certified_head: CertifiedArgmaxHead | None = (
-            CertifiedArgmaxHead(runner.lm_head_weight, max_rows=max(16, mb), kmax=128)
-            if runner.world_size == 1
-            and runner.lm_head_weight.device.type == "cuda"
-            and runner.lm_head_weight.dtype == torch.bfloat16
-            and runner.lm_head_weight.is_contiguous()
-            else None
+            _shared_cert
+            if _shared_cert is not None
+            else (
+                CertifiedArgmaxHead(runner.lm_head_weight, max_rows=max(16, mb), kmax=128)
+                if runner.world_size == 1
+                and runner.lm_head_weight.device.type == "cuda"
+                and runner.lm_head_weight.dtype == torch.bfloat16
+                and runner.lm_head_weight.is_contiguous()
+                else None
+            )
         )
 
         self.mtp_graphs: dict[int, torch.cuda.CUDAGraph] = {}
