@@ -2069,6 +2069,101 @@ def qwen4_moe_bf16_grouped_matmul(
     return torch_npu.npu_moe_token_unpermute(dn_pad, safe_idx, probs=topk_w.to(torch.bfloat16))
 
 
+class Qwen4ApcGdnGraphCache:
+    """Stateless multi-segment NPUGraph cache for APC chunked GDN prefill.
+
+    Captures chained `K`-segment (`K in (8, 4, 1)`) `npu_chunk_gated_delta_rule` graphs of
+    `node_tokens=128` tokens each with `torch.cat` output packing and in-graph state carry,
+    shared across all 36 GDN layers (~7 MiB static workspace, 0-ULP bit-exact).
+    """
+
+    def __init__(
+        self,
+        *,
+        n_k: int,
+        n_v: int,
+        device: torch.device,
+        node_tokens: int = 128,
+        seg_counts: tuple[int, ...] = (8, 4, 1),
+    ) -> None:
+        self.n_k = int(n_k)
+        self.n_v = int(n_v)
+        self.device = device
+        self.node_tokens = int(node_tokens)
+        self.seg_counts = tuple(sorted((int(k) for k in seg_counts if int(k) > 0), reverse=True))
+        max_k = self.seg_counts[0] if self.seg_counts else 1
+        max_tok = max_k * self.node_tokens
+        self.q_buf = torch.empty((max_tok, self.n_k, 128), dtype=torch.bfloat16, device=device)
+        self.k_buf = torch.empty((max_tok, self.n_k, 128), dtype=torch.bfloat16, device=device)
+        self.v_buf = torch.empty((max_tok, self.n_v, 128), dtype=torch.bfloat16, device=device)
+        self.beta_buf = torch.empty((max_tok, self.n_v), dtype=torch.bfloat16, device=device)
+        self.g_buf = torch.empty((max_tok, self.n_v), dtype=torch.float32, device=device)
+        self.s_in_buf = torch.zeros((1, self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
+        self.y_out_buf = torch.empty((max_tok, self.n_v, 128), dtype=torch.bfloat16, device=device)
+        self.s_out_buf = torch.empty((max_k, self.n_v, 128, 128), dtype=torch.float32, device=device)
+        self.len_seg_t = torch.tensor([self.node_tokens], dtype=torch.int32, device=device)
+        self.graphs: dict[int, Any] = {}
+
+    def clear(self) -> None:
+        self.graphs.clear()
+
+    def capture(self, *, graph_pool: Any = None) -> None:
+        import torch_npu
+
+        self.graphs.clear()
+        self.q_buf.zero_()
+        self.k_buf.zero_()
+        self.v_buf.zero_()
+        self.beta_buf.zero_()
+        self.g_buf.zero_()
+        self.s_in_buf.zero_()
+        nt = self.node_tokens
+        scale = 128.0**-0.5
+
+        for kseg in self.seg_counts:
+
+            def _body(_k: int = kseg) -> None:
+                cur = self.s_in_buf
+                ys_list: list[torch.Tensor] = []
+                cs_list: list[torch.Tensor] = []
+                for idx in range(_k):
+                    b0 = idx * nt
+                    b1 = b0 + nt
+                    ys, cur = torch_npu.npu_chunk_gated_delta_rule(
+                        self.q_buf[b0:b1],
+                        self.k_buf[b0:b1],
+                        self.v_buf[b0:b1],
+                        beta=self.beta_buf[b0:b1],
+                        initial_state=cur,
+                        actual_seq_lengths=self.len_seg_t,
+                        scale=scale,
+                        g=self.g_buf[b0:b1],
+                    )
+                    ys_list.append(ys)
+                    cs_list.append(cur)
+                if _k == 1:
+                    self.y_out_buf[:nt].copy_(ys_list[0])
+                    self.s_out_buf[0].copy_(cs_list[0][0])
+                else:
+                    torch.cat(ys_list, dim=0, out=self.y_out_buf[: _k * nt])
+                    self.s_out_buf[:_k].copy_(torch.cat(cs_list, dim=0))
+                self.s_in_buf[0].copy_(cur[0])
+
+            _body()
+            torch.npu.synchronize(self.device)
+            gr = torch.npu.NPUGraph()
+            ctx = (
+                torch.npu.graph(gr, pool=graph_pool)
+                if graph_pool is not None
+                else torch.npu.graph(gr)
+            )
+            with ctx:
+                _body()
+            gr.replay()
+            torch.npu.synchronize(self.device)
+            self.graphs[kseg] = gr
+
+
 def qwen4_gdn_chunk_prefill_npu(
     ops: Qwen4AscendOps,
     qkv_conv: torch.Tensor,
@@ -2097,6 +2192,8 @@ def qwen4_gdn_chunk_prefill_npu(
     y_chunk_buf: torch.Tensor | None = None,
     apc_gdn_segments: list[tuple[int, int, list[tuple[int, int, int, torch.Tensor]]]] | None = None,
     apc_save_ssm_states: torch.Tensor | None = None,
+    apc_gdn_graph_cache: Qwen4ApcGdnGraphCache | None = None,
+    apc_gdn_chunk_plans: list[list[tuple[str, int, int, int, torch.Tensor | None]]] | None = None,
 ) -> torch.Tensor:
     """Prefill GDN via CANN `npu_chunk_gated_delta_rule` (Cube+Vector) with Ascend C prep/norm."""
     import torch_npu
@@ -2149,32 +2246,112 @@ def qwen4_gdn_chunk_prefill_npu(
             if y_chunk_buf is not None and y_chunk_buf.shape[0] >= total_tokens
             else torch.empty((total_tokens, n_v, 128), dtype=torch.bfloat16, device=device)
         )
-        init_1 = (
-            init_states_buf[:1]
-            if init_states_buf is not None and init_states_buf.shape[0] >= 1
-            else torch.empty((1, n_v, 128, 128), dtype=torch.bfloat16, device=device)
+        use_graph_cache = (
+            apc_gdn_graph_cache is not None
+            and bool(apc_gdn_graph_cache.graphs)
+            and apc_gdn_chunk_plans is not None
+            and len(apc_gdn_chunk_plans) == len(apc_gdn_segments)
         )
-        for slot, spos, segments in apc_gdn_segments:
-            if spos == 0:
-                init_1.zero_()
+        if use_graph_cache:
+            assert apc_gdn_graph_cache is not None and apc_gdn_chunk_plans is not None
+            cache = apc_gdn_graph_cache
+            for (slot, spos, segments), chunk_plan in zip(
+                apc_gdn_segments, apc_gdn_chunk_plans, strict=True
+            ):
+                if spos == 0:
+                    cache.s_in_buf.zero_()
+                else:
+                    cache.s_in_buf[0].copy_(ssm_states[slot])
+                cur_s = cache.s_in_buf
+                for mode, seg_idx, count, contig_cid0, ckpt_idx_t in chunk_plan:
+                    if mode == "graph":
+                        b0 = segments[seg_idx][0]
+                        b1 = segments[seg_idx + count - 1][1]
+                        n_tok = b1 - b0
+                        if cur_s.data_ptr() != cache.s_in_buf.data_ptr():
+                            cache.s_in_buf[0].copy_(cur_s[0])
+                        cache.q_buf[:n_tok].copy_(q_l2[b0:b1])
+                        cache.k_buf[:n_tok].copy_(k_l2[b0:b1])
+                        cache.v_buf[:n_tok].copy_(v_in[b0:b1])
+                        cache.beta_buf[:n_tok].copy_(beta[b0:b1])
+                        cache.g_buf[:n_tok].copy_(g[b0:b1])
+                        cache.graphs[count].replay()
+                        y_chunk[b0:b1].copy_(cache.y_out_buf[:n_tok])
+                        if count == 1:
+                            apc_save_ssm_states[contig_cid0].copy_(cache.s_out_buf[0])
+                        elif contig_cid0 >= 0:
+                            apc_save_ssm_states[contig_cid0 : contig_cid0 + count].copy_(
+                                cache.s_out_buf[:count]
+                            )
+                        elif ckpt_idx_t is not None:
+                            apc_save_ssm_states.index_copy_(0, ckpt_idx_t, cache.s_out_buf[:count])
+                        cur_s = cache.s_in_buf
+                    else:
+                        seg_beg, seg_end, ckpt_id, seg_len_t = segments[seg_idx]
+                        y_seg, cur_s = torch_npu.npu_chunk_gated_delta_rule(
+                            q_l2[seg_beg:seg_end],
+                            k_l2[seg_beg:seg_end],
+                            v_in[seg_beg:seg_end],
+                            beta=beta[seg_beg:seg_end],
+                            initial_state=cur_s,
+                            actual_seq_lengths=seg_len_t,
+                            scale=128.0**-0.5,
+                            g=g[seg_beg:seg_end],
+                        )
+                        y_chunk[seg_beg:seg_end].copy_(y_seg)
+                        if ckpt_id >= 0:
+                            apc_save_ssm_states[ckpt_id].copy_(cur_s[0])
+                ssm_states[slot].copy_(cur_s[0])
+        else:
+            init_1 = (
+                init_states_buf[:1]
+                if init_states_buf is not None and init_states_buf.shape[0] >= 1
+                else torch.empty((1, n_v, 128, 128), dtype=torch.bfloat16, device=device)
+            )
+            y_parts: list[torch.Tensor] = []
+            ckpt_states: list[torch.Tensor] = []
+            ckpt_ids_flat: list[int] = []
+            for slot, spos, segments in apc_gdn_segments:
+                if spos == 0:
+                    init_1.zero_()
+                else:
+                    init_1[0].copy_(ssm_states[slot])
+                cur_s = init_1
+                for seg_beg, seg_end, ckpt_id, seg_len_t in segments:
+                    y_seg, cur_s = torch_npu.npu_chunk_gated_delta_rule(
+                        q_l2[seg_beg:seg_end],
+                        k_l2[seg_beg:seg_end],
+                        v_in[seg_beg:seg_end],
+                        beta=beta[seg_beg:seg_end],
+                        initial_state=cur_s,
+                        actual_seq_lengths=seg_len_t,
+                        scale=128.0**-0.5,
+                        g=g[seg_beg:seg_end],
+                    )
+                    y_parts.append(y_seg)
+                    if ckpt_id >= 0:
+                        ckpt_states.append(cur_s)
+                        ckpt_ids_flat.append(ckpt_id)
+                ssm_states[slot].copy_(cur_s[0])
+            if len(y_parts) == 1:
+                y_chunk = y_parts[0]
             else:
-                init_1[0].copy_(ssm_states[slot])
-            cur_s = init_1
-            for seg_beg, seg_end, ckpt_id, seg_len_t in segments:
-                y_seg, cur_s = torch_npu.npu_chunk_gated_delta_rule(
-                    q_l2[seg_beg:seg_end],
-                    k_l2[seg_beg:seg_end],
-                    v_in[seg_beg:seg_end],
-                    beta=beta[seg_beg:seg_end],
-                    initial_state=cur_s,
-                    actual_seq_lengths=seg_len_t,
-                    scale=128.0**-0.5,
-                    g=g[seg_beg:seg_end],
-                )
-                y_chunk[seg_beg:seg_end].copy_(y_seg)
-                if ckpt_id >= 0:
-                    apc_save_ssm_states[ckpt_id].copy_(cur_s[0])
-            ssm_states[slot].copy_(cur_s[0])
+                torch.cat(y_parts, dim=0, out=y_chunk)
+            if ckpt_states:
+                if len(ckpt_states) == 1:
+                    apc_save_ssm_states[ckpt_ids_flat[0]].copy_(ckpt_states[0][0])
+                else:
+                    stacked = torch.cat(ckpt_states, dim=0).to(apc_save_ssm_states.dtype)
+                    if all(
+                        ckpt_ids_flat[j] == ckpt_ids_flat[0] + j
+                        for j in range(1, len(ckpt_ids_flat))
+                    ):
+                        apc_save_ssm_states[
+                            ckpt_ids_flat[0] : ckpt_ids_flat[0] + len(ckpt_ids_flat)
+                        ].copy_(stacked)
+                    else:
+                        idx_t = torch.tensor(ckpt_ids_flat, dtype=torch.int64, device=device)
+                        apc_save_ssm_states.index_copy_(0, idx_t, stacked)
     else:
         num_seqs = len(req_slots_list)
         init_states = (

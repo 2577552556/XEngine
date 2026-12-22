@@ -46,6 +46,7 @@ from xengine_worker.kernels_ascend.hccl_collectives import (
     init_hccl_group,
 )
 from xengine_worker.kernels_ascend.qwen4_ascend_ops import (
+    Qwen4ApcGdnGraphCache,
     Qwen4MixMoeWorkspace,
     build_qwen4_neox_cos_sin_table,
     cast_weight_nz,
@@ -63,6 +64,8 @@ from xengine_worker.kernels_ascend.qwen4_ascend_ops import (
 from xengine_worker.models._deepseek_v41_common import stage_and_sample_stochastic_logits
 from xengine_worker.models._qwen4_common import (
     DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE,
+    QWEN4_APC_GDN_GRAPH_SEG_COUNTS,
+    QWEN4_APC_GDN_NODE_TOKENS,
     QWEN4_DECODE_GRAPH_BUCKETS,
     QWEN4_FUSED_VERIFY_MAX_MTP_K,
     QWEN4_LONGCTX_PREFILL_GRAPH_BUCKETS,
@@ -80,6 +83,7 @@ from xengine_worker.models._qwen4_common import (
     compute_qwen4_h2d_pack_layout,
     compute_qwen4_sample_capacity,
     is_qwen4_verify_graph_eligible,
+    plan_qwen4_apc_gdn_segment_chunks,
     resolve_qwen4_effective_mtp_k,
     select_qwen4_decode_bucket,
     select_qwen4_longctx_prefill_bucket,
@@ -394,6 +398,7 @@ class _ApcStepPlan:
     gdn_conv_src_i64: torch.Tensor | None
     seq_entries: list[tuple[int, int, int, int, list[int], list[int]]]
     gdn_segments: list[tuple[int, int, list[tuple[int, int, int, torch.Tensor]]]]
+    gdn_chunk_plans: list[list[tuple[str, int, int, int, torch.Tensor | None]]] | None = None
 
 
 class Qwen4AscendStepRunner:
@@ -816,9 +821,19 @@ class Qwen4AscendStepRunner:
             tuple[int, int, int],
             list[tuple[Any, Any, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
         ] = {}
+        self._apc_gdn_graph_cache: Qwen4ApcGdnGraphCache | None = None
         if self.enable_npugraph:
             self._capture_decode_graphs()
             self._capture_prefill_graphs()
+            if self.has_chunk_gdn and self.num_recurrent_checkpoints > 0:
+                self._apc_gdn_graph_cache = Qwen4ApcGdnGraphCache(
+                    n_k=self.n_k_local,
+                    n_v=self.n_v_local,
+                    device=self.device,
+                    node_tokens=QWEN4_APC_GDN_NODE_TOKENS,
+                    seg_counts=QWEN4_APC_GDN_GRAPH_SEG_COUNTS,
+                )
+                self._apc_gdn_graph_cache.capture(graph_pool=self.graph_pool)
             if self.mtp_drafter is not None:
                 self._capture_verify_graphs()
                 self.mtp_drafter.capture_graphs()
@@ -2002,6 +2017,37 @@ class Qwen4AscendStepRunner:
             beg = end
 
         ckpt_dst_i64 = torch.tensor(dst_list, dtype=torch.int64, device=self.device)
+        gdn_chunk_plans: list[list[tuple[str, int, int, int, torch.Tensor | None]]] | None = None
+        if self._apc_gdn_graph_cache is not None and self._apc_gdn_graph_cache.graphs:
+            cache = self._apc_gdn_graph_cache
+            graph_ks = tuple(cache.graphs.keys())
+            gdn_chunk_plans = []
+            for _slot, _spos, segs in gdn_segments:
+                raw_plan = plan_qwen4_apc_gdn_segment_chunks(
+                    [seg_end - seg_beg for seg_beg, seg_end, _, _ in segs],
+                    [cid for _, _, cid, _ in segs],
+                    node_tokens=cache.node_tokens,
+                    graph_ks=graph_ks,
+                )
+                seq_plan: list[tuple[str, int, int, int, torch.Tensor | None]] = []
+                for mode, seg_idx, count in raw_plan:
+                    if mode == "graph":
+                        cids = [segs[seg_idx + j][2] for j in range(count)]
+                        if count == 1 or all(cids[j] == cids[0] + j for j in range(1, count)):
+                            seq_plan.append((mode, seg_idx, count, cids[0], None))
+                        else:
+                            seq_plan.append(
+                                (
+                                    mode,
+                                    seg_idx,
+                                    count,
+                                    -1,
+                                    torch.tensor(cids, dtype=torch.int64, device=self.device),
+                                )
+                            )
+                    else:
+                        seq_plan.append((mode, seg_idx, count, -1, None))
+                gdn_chunk_plans.append(seq_plan)
         return _ApcStepPlan(
             ckpt_dst_i64=ckpt_dst_i64,
             ple_tok_fast=ple_tok_fast,
@@ -2024,6 +2070,7 @@ class Qwen4AscendStepRunner:
             ),
             seq_entries=seq_entries,
             gdn_segments=gdn_segments,
+            gdn_chunk_plans=gdn_chunk_plans,
         )
 
     def _forward_backbone(
@@ -2777,6 +2824,10 @@ class Qwen4AscendStepRunner:
                             self._apc_gdn_ssm_states[gl]
                             if (apc_plan is not None and self._apc_gdn_ssm_states is not None)
                             else None
+                        ),
+                        apc_gdn_graph_cache=self._apc_gdn_graph_cache,
+                        apc_gdn_chunk_plans=(
+                            apc_plan.gdn_chunk_plans if apc_plan is not None else None
                         ),
                     )
                 else:
@@ -5454,6 +5505,8 @@ class Qwen4AscendStepRunner:
         self.longctx_verify_fia_tasks.clear()
         self.longctx_verify_fia_tasks_high_batch.clear()
         self.longctx_prefill_fia_tasks.clear()
+        if self._apc_gdn_graph_cache is not None:
+            self._apc_gdn_graph_cache.clear()
         if self.mtp_drafter is not None:
             for attr in (
                 "mtp_full_graphs",
@@ -5483,6 +5536,8 @@ class Qwen4AscendStepRunner:
         self.graph_pool = torch.npu.graph_pool_handle()
         self._capture_decode_graphs()
         self._capture_prefill_graphs()
+        if self._apc_gdn_graph_cache is not None:
+            self._apc_gdn_graph_cache.capture(graph_pool=self.graph_pool)
         if self.mtp_drafter is not None:
             self._capture_verify_graphs()
             self.mtp_drafter.capture_graphs()

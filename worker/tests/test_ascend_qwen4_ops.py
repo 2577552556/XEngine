@@ -2089,3 +2089,77 @@ def test_qwen4_packed_step_io_layout_and_contracts() -> None:
     assert "xengine_launch_qwen4_unpack_step_inputs" in ops_src
     assert "xengine_launch_qwen4_stage_prefill_mtp" in ops_src
     assert "xengine_launch_qwen4_pack_step_outputs" in ops_src
+
+
+def test_qwen4_ascend_prefill_hc_and_apc_gdn_graph_contract() -> None:
+    """Ratchet: prefill-only HC T>=64 dispatch guard and multi-segment APC GDN graph planner."""
+    from pathlib import Path
+
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_APC_GDN_GRAPH_SEG_COUNTS,
+        QWEN4_APC_GDN_NODE_TOKENS,
+        QWEN4_HC_PREFILL_MIN_ROWS,
+        plan_qwen4_apc_gdn_segment_chunks,
+        select_qwen4_hc_prefill_fastpath,
+    )
+
+    # Decode/verify shapes (T<=32) must stay on untouched incumbent HC kernels
+    assert QWEN4_HC_PREFILL_MIN_ROWS == 64
+    for t_dec in (0, 1, 4, 8, 16, 24, 32, 63):
+        assert select_qwen4_hc_prefill_fastpath(t_dec) is False
+    for t_pf in (64, 128, 208, 256, 352, 416, 512, 2810):
+        assert select_qwen4_hc_prefill_fastpath(t_pf) is True
+
+    # 2810-tok cold APC prompt: 21x128 checkpoint segments + 122-tok tail -> 8 + 8 + 4 + 1 + eager
+    seg_lens = [QWEN4_APC_GDN_NODE_TOKENS] * 21 + [122]
+    seg_cids = list(range(21)) + [-1]
+    assert plan_qwen4_apc_gdn_segment_chunks(seg_lens, seg_cids) == [
+        ("graph", 0, 8),
+        ("graph", 8, 8),
+        ("graph", 16, 4),
+        ("graph", 20, 1),
+        ("eager", 21, 1),
+    ]
+
+    # Single-checkpoint warm suffix (128 + 9) -> 1 graph + 1 eager
+    assert plan_qwen4_apc_gdn_segment_chunks([128, 9], [42, -1]) == [
+        ("graph", 0, 1),
+        ("eager", 1, 1),
+    ]
+
+    # Non-checkpoint 128-tok segment or non-128 segment stays eager; subsequent run uses graph
+    assert plan_qwen4_apc_gdn_segment_chunks(
+        [128, 64, 128, 128, 128, 128, 128], [-1, 1, 2, 3, 4, 5, 6]
+    ) == [
+        ("eager", 0, 1),
+        ("eager", 1, 1),
+        ("graph", 2, 4),
+        ("graph", 6, 1),
+    ]
+
+    # Empty graph_ks falls back cleanly to eager
+    assert plan_qwen4_apc_gdn_segment_chunks([128, 128], [0, 1], graph_ks=()) == [
+        ("eager", 0, 1),
+        ("eager", 1, 1),
+    ]
+    assert plan_qwen4_apc_gdn_segment_chunks([], []) == []
+    with pytest.raises(ValueError):
+        plan_qwen4_apc_gdn_segment_chunks([128], [0, 1])
+
+    assert QWEN4_APC_GDN_GRAPH_SEG_COUNTS == (8, 4, 1)
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    bridge_src = (worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
+        encoding="utf-8"
+    )
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    ops_src = (worker_root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+    assert "qwen4_grouped_gemma_rmsnorm_prefill" in bridge_src
+    assert "qwen4_hc_down_act_prefill" in bridge_src
+    assert "qwen4_hc_up_mix_mean_prefill" in bridge_src
+    assert "qwen4_hc_combine_and_rmsnorm_prefill" in bridge_src
+    assert "if (num_rows >= 64" in bridge_src
+    assert "class Qwen4ApcGdnGraphCache:" in ops_src
+    assert "self._apc_gdn_graph_cache" in runner_src
+    assert "self._apc_gdn_graph_cache.clear()" in runner_src
+    assert "self._apc_gdn_graph_cache.capture(graph_pool=self.graph_pool)" in runner_src

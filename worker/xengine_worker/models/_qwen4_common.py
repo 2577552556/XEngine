@@ -512,3 +512,63 @@ def compute_qwen4_d2h_pack_len(
     ):
         return None
     return 2 * int(num_out) + int(k_draft) * int(num_seqs)
+
+
+QWEN4_HC_PREFILL_MIN_ROWS: int = 64
+QWEN4_APC_GDN_NODE_TOKENS: int = 128
+QWEN4_APC_GDN_GRAPH_SEG_COUNTS: tuple[int, ...] = (8, 4, 1)
+
+
+def select_qwen4_hc_prefill_fastpath(rows: int) -> bool:
+    """Return True when HC vector ops should use the prefill-only double-buffered kernels.
+
+    Strictly gates on `rows >= 64` so decode/verify steps (`T <= 32`) continue executing
+    the exact incumbent kernels with zero register/UB or timing perturbation.
+    """
+    return int(rows) >= QWEN4_HC_PREFILL_MIN_ROWS
+
+
+def plan_qwen4_apc_gdn_segment_chunks(
+    seg_lens: Sequence[int],
+    seg_ckpt_ids: Sequence[int],
+    *,
+    node_tokens: int = QWEN4_APC_GDN_NODE_TOKENS,
+    graph_ks: Sequence[int] = QWEN4_APC_GDN_GRAPH_SEG_COUNTS,
+) -> list[tuple[str, int, int]]:
+    """Greedily partition APC GDN segments into multi-segment NPUGraph replays and eager tails.
+
+    Returns a list of `(mode, start_seg_idx, count)` tuples where:
+      - `mode == "graph"`: replay the captured `count`-segment NPUGraph covering `count`
+        consecutive full `node_tokens`-length checkpoint segments starting at `start_seg_idx`.
+      - `mode == "eager"`: run a single eager `npu_chunk_gated_delta_rule` segment (`count == 1`).
+    """
+    n = len(seg_lens)
+    if n != len(seg_ckpt_ids):
+        raise ValueError("seg_lens and seg_ckpt_ids must have the same length")
+    ks = sorted((int(k) for k in graph_ks if int(k) > 0), reverse=True)
+    plan: list[tuple[str, int, int]] = []
+    i = 0
+    while i < n:
+        if ks and int(seg_lens[i]) == int(node_tokens) and int(seg_ckpt_ids[i]) >= 0:
+            run_end = i
+            while (
+                run_end < n
+                and int(seg_lens[run_end]) == int(node_tokens)
+                and int(seg_ckpt_ids[run_end]) >= 0
+            ):
+                run_end += 1
+            rem = run_end - i
+            while rem > 0:
+                chosen = next((k for k in ks if k <= rem), 0)
+                if chosen > 0:
+                    plan.append(("graph", i, chosen))
+                    i += chosen
+                    rem -= chosen
+                else:
+                    plan.append(("eager", i, 1))
+                    i += 1
+                    rem -= 1
+        else:
+            plan.append(("eager", i, 1))
+            i += 1
+    return plan

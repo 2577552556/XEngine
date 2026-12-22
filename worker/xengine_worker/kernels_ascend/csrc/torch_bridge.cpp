@@ -60,10 +60,14 @@
 #include "aclrtlaunch_dsv41_engram_lookup_dequant.h"
 #include "aclrtlaunch_dsv41_engram_gated_residual.h"
 #include "aclrtlaunch_qwen4_grouped_gemma_rmsnorm.h"
+#include "aclrtlaunch_qwen4_grouped_gemma_rmsnorm_prefill.h"
 #include "aclrtlaunch_qwen4_ungrouped_gemma_rmsnorm.h"
 #include "aclrtlaunch_qwen4_hc_down_act.h"
+#include "aclrtlaunch_qwen4_hc_down_act_prefill.h"
 #include "aclrtlaunch_qwen4_hc_up_mix_mean.h"
+#include "aclrtlaunch_qwen4_hc_up_mix_mean_prefill.h"
 #include "aclrtlaunch_qwen4_hc_combine_and_rmsnorm.h"
+#include "aclrtlaunch_qwen4_hc_combine_and_rmsnorm_prefill.h"
 #include "aclrtlaunch_qwen4_ple_hist_advance.h"
 #include "aclrtlaunch_qwen4_ple_hist_advance_prefill_fwd.h"
 #include "aclrtlaunch_qwen4_ple_hist_advance_prefill_state.h"
@@ -1847,6 +1851,11 @@ void xengine_launch_qwen4_grouped_gemma_rmsnorm(
 {
     if (num_rows <= 0 || hidden_size <= 0) return;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * 4);
+    if (num_rows >= 64 && hidden_size <= 2560 && (hidden_size & 15) == 0) {
+        ACLRT_LAUNCH_KERNEL(qwen4_grouped_gemma_rmsnorm_prefill)(
+            block_dim, reinterpret_cast<aclrtStream>(stream), x, w, out, num_rows, hidden_size, eps);
+        return;
+    }
     ACLRT_LAUNCH_KERNEL(qwen4_grouped_gemma_rmsnorm)(
         block_dim, reinterpret_cast<aclrtStream>(stream), x, w, out, num_rows, hidden_size, eps);
 }
@@ -1864,6 +1873,13 @@ void xengine_launch_qwen4_hc_down_act(
     void* down_inj, void* low_out, void* inj_out, int32_t num_rows, int32_t stride, int32_t hc_low, void* stream)
 {
     if (num_rows <= 0 || hc_low <= 0) return;
+    if (num_rows >= 64 && hc_low <= 320 && (hc_low & 15) == 0 && stride >= hc_low) {
+        int64_t total_chunks = (static_cast<int64_t>(num_rows) + 7) / 8;
+        uint32_t block_dim = xengine_clamp_block_dim(total_chunks);
+        ACLRT_LAUNCH_KERNEL(qwen4_hc_down_act_prefill)(
+            block_dim, reinterpret_cast<aclrtStream>(stream), down_inj, low_out, inj_out, num_rows, stride, hc_low);
+        return;
+    }
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
     ACLRT_LAUNCH_KERNEL(qwen4_hc_down_act)(
         block_dim, reinterpret_cast<aclrtStream>(stream), down_inj, low_out, inj_out, num_rows, stride, hc_low);
@@ -1873,6 +1889,12 @@ void xengine_launch_qwen4_hc_up_mix_mean(
     void* up, void* h_norm, void* mixed_out, int32_t num_rows, int32_t hidden_size, void* stream)
 {
     if (num_rows <= 0 || hidden_size <= 0) return;
+    if (num_rows >= 64 && hidden_size <= 2560 && (hidden_size & 31) == 0) {
+        uint32_t block_dim = xengine_clamp_block_dim(num_rows);
+        ACLRT_LAUNCH_KERNEL(qwen4_hc_up_mix_mean_prefill)(
+            block_dim, reinterpret_cast<aclrtStream>(stream), up, h_norm, mixed_out, num_rows, hidden_size);
+        return;
+    }
     int64_t n_chunks = hidden_size / 256;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * n_chunks);
     ACLRT_LAUNCH_KERNEL(qwen4_hc_up_mix_mean)(
@@ -1892,6 +1914,12 @@ void xengine_launch_qwen4_hc_combine_and_rmsnorm(
 {
     if (num_rows <= 0 || hidden_size <= 0) return;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * 4);
+    if (num_rows >= 64 && hidden_size <= 2560 && (hidden_size & 15) == 0) {
+        ACLRT_LAUNCH_KERNEL(qwen4_hc_combine_and_rmsnorm_prefill)(
+            block_dim, reinterpret_cast<aclrtStream>(stream),
+            hyper, sub_out, inj, next_w, next_h_norm, num_rows, hidden_size, eps);
+        return;
+    }
     ACLRT_LAUNCH_KERNEL(qwen4_hc_combine_and_rmsnorm)(
         block_dim, reinterpret_cast<aclrtStream>(stream),
         hyper, sub_out, inj, next_w, next_h_norm, num_rows, hidden_size, eps);
