@@ -496,6 +496,18 @@ __device__ __forceinline__ float softplus_f32(float x) {
     return (x > 20.0f) ? x : logf(1.0f + expf(x));
 }
 
+// Match tl.sigmoid's exp2 approximation and reciprocal before multiplying
+// by x. Direct x / (1 + exp(-x)) rounds differently at BF16 boundaries.
+__device__ __forceinline__ float gdn_sigmoid(float x) {
+    return __fdividef(1.0f, 1.0f + __expf(-x));
+}
+
+__device__ __forceinline__ float gdn_gate(float x, int mode) {
+    const float sig = gdn_sigmoid(x);
+    return mode != 0 ? sig : x * sig;
+}
+
+template <bool TritonGate = false>
 __device__ __forceinline__ float conv1d_silu_bf16_round(
     const __nv_bfloat16* __restrict__ qkvzba_row,
     __nv_bfloat16* __restrict__ conv_slot_base,
@@ -519,7 +531,7 @@ __device__ __forceinline__ float conv1d_silu_bf16_round(
     const __nv_bfloat16* cw = conv_w + c * 4;
     const float acc = __bfloat162float(cw[0]) * s0 + __bfloat162float(cw[1]) * s1 +
                       __bfloat162float(cw[2]) * s2 + __bfloat162float(cw[3]) * x;
-    return __bfloat162float(__float2bfloat16_rn(silu_f32(acc)));
+    return __bfloat162float(__float2bfloat16_rn(TritonGate ? gdn_gate(acc, 0) : silu_f32(acc)));
 }
 
 template <typename StateT>
@@ -563,6 +575,22 @@ __device__ __forceinline__ void store_state4_vk<__nv_bfloat16>(
 // Single-launch SM120 Cluster-2 (`__cluster_dims__(2, 1, 1)`, 512 threads) `[V, K]` GDN Decode:
 // CTA 0 computes Q_kh + V_{2*kh}, CTA 1 computes K_kh + V_{2*kh+1}, all 8 state rows per
 // warp are preloaded before DSMEM Q/K exchange, and GatedRMSNormSiLU runs CTA-locally.
+// Match the SM120 Triton 3.8 machine code for both recurrent dot products.
+// It rounds z and w first, then contracts the x and y products into FMAs.
+// A left fold can move a near-cancelling result across a BF16 boundary.
+__device__ __forceinline__ float gdn_dot4(float4 a, float4 b) {
+    return __fmaf_rn(a.x, b.x, __fmul_rn(a.z, b.z)) +
+           __fmaf_rn(a.y, b.y, __fmul_rn(a.w, b.w));
+}
+
+__device__ __forceinline__ float gdn_sum4(const float* partial) {
+    return (partial[0] + partial[2]) + (partial[1] + partial[3]);
+}
+
+__device__ __forceinline__ float gdn_softplus(float x) {
+    return (x > 20.0f) ? x : logf(1.0f + __expf(x));
+}
+
 template <typename StateT>
 __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(512, 1) void gdn_decode_fused_cluster2_512_vk_kernel(
     const __nv_bfloat16* __restrict__ qkvzba,
@@ -637,18 +665,18 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(512, 1) void gdn_decode_f
         float qk_val = 0.0f;
         if (tid < 128) {
             const int c_qk = (cta_rank == 0) ? (kh * 128 + tid) : (256 + kh * 128 + tid);
-            qk_val = conv1d_silu_bf16_round(row_ptr, conv_slot, conv_w, c_qk, pos);
+            qk_val = conv1d_silu_bf16_round<true>(row_ptr, conv_slot, conv_w, c_qk, pos);
         } else if (tid < 256) {
             const int d_v = tid - 128;
             const int c_v = 512 + vh * 128 + d_v;
-            s_v[d_v] = conv1d_silu_bf16_round(row_ptr, conv_slot, conv_w, c_v, pos);
+            s_v[d_v] = conv1d_silu_bf16_round<true>(row_ptr, conv_slot, conv_w, c_v, pos);
         } else if (tid == 256) {
             const float b_raw = __bfloat162float(row_ptr[1536 + vh]);
             const float a_raw = __bfloat162float(row_ptr[1540 + vh]);
             const float al = a_log[vh];
             const float db = __bfloat162float(dt_bias[vh]);
-            s_meta[1] = 1.0f / (1.0f + expf(-b_raw));
-            s_meta[2] = expf(-expf(al) * softplus_f32(a_raw + db));
+            s_meta[1] = gdn_sigmoid(b_raw);
+            s_meta[2] = __expf(-__expf(al) * gdn_softplus(a_raw + db));
         }
 
         if (warp_id < 4) {
@@ -659,13 +687,12 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(512, 1) void gdn_decode_f
         }
         __syncthreads();
         if (tid == 0) {
-            const float sq = s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3];
-            const float extra = (cta_rank == 0) ? 0.08838834764831845f : 1.0f;
-            s_meta[0] = rsqrtf(sq + 1.0e-6f) * extra;
+            const float sq = gdn_sum4(s_warp);
+            s_meta[0] = rsqrtf(sq + 1.0e-6f);
         }
         __syncthreads();
         if (tid < 128) {
-            s_my_qk_norm[tid] = qk_val * s_meta[0];
+            s_my_qk_norm[tid] = qk_val * s_meta[0] * ((cta_rank == 0) ? 0.08838834764831845f : 1.0f);
         }
     }
 
@@ -695,7 +722,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(512, 1) void gdn_decode_f
             st4.y *= decay;
             st4.z *= decay;
             st4.w *= decay;
-            const float kv_p = st4.x * k4.x + st4.y * k4.y + st4.z * k4.z + st4.w * k4.w;
+            const float kv_p = gdn_dot4(st4, k4);
             const float kv_mem = warp_reduce_sum(kv_p);
             const float delta = (s_v[vr] - kv_mem) * beta;
             st4.x += k4.x * delta;
@@ -703,7 +730,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(512, 1) void gdn_decode_f
             st4.z += k4.z * delta;
             st4.w += k4.w * delta;
             store_state4_vk(state_base, vr, lane, st4);
-            const float out_p = st4.x * q4.x + st4.y * q4.y + st4.z * q4.z + st4.w * q4.w;
+            const float out_p = gdn_dot4(st4, q4);
             const float out_v = warp_reduce_sum(out_p);
             if (lane == 0) {
                 s_out[vr] = __bfloat162float(__float2bfloat16_rn(out_v));
@@ -720,7 +747,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(512, 1) void gdn_decode_f
         }
         __syncthreads();
         if (tid == 0) {
-            const float h_sq = s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3];
+            const float h_sq = gdn_sum4(s_warp);
             s_meta[3] = rsqrtf(h_sq * (1.0f / 128.0f) + eps);
         }
         __syncthreads();
@@ -730,7 +757,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(512, 1) void gdn_decode_f
                 __bfloat162float(__float2bfloat16_rn(s_out[tid] * inv_rms)) * norm_w[tid];
             const float z = __bfloat162float(row_ptr[1024 + vh * 128 + tid]);
             gated_out[row * stride_out_row + vh * 128 + tid] =
-                __float2bfloat16_rn(normed * gate_act_f32(z, gate_mode));
+                __float2bfloat16_rn(normed * gdn_gate(z, gate_mode));
         }
     } else {
         if (tid < 128) {
@@ -770,9 +797,9 @@ __global__ void gdn_decode_prologue_conv_qknorm_kernel(
     __nv_bfloat16* conv_slot = conv_state + slot * stride_conv_slot;
 
     const int c_qk = (tid < 128) ? (kh * 128 + tid) : (256 + kh * 128 + (tid - 128));
-    const float qk_val = conv1d_silu_bf16_round(row_ptr, conv_slot, conv_w, c_qk, pos);
+    const float qk_val = conv1d_silu_bf16_round<true>(row_ptr, conv_slot, conv_w, c_qk, pos);
     const int c_v = 512 + kh * 256 + tid;
-    const float v_val = conv1d_silu_bf16_round(row_ptr, conv_slot, conv_w, c_v, pos);
+    const float v_val = conv1d_silu_bf16_round<true>(row_ptr, conv_slot, conv_w, c_v, pos);
     v_out[row * 512 + kh * 256 + tid] = __float2bfloat16_rn(v_val);
 
     const float w_sq = warp_reduce_sum(qk_val * qk_val);
@@ -781,13 +808,12 @@ __global__ void gdn_decode_prologue_conv_qknorm_kernel(
     }
     __syncthreads();
     if (tid == 0) {
-        s_scales[0] =
-            rsqrtf(s_sq[0] + s_sq[1] + s_sq[2] + s_sq[3] + 1.0e-6f) * 0.08838834764831845f;
-        s_scales[1] = rsqrtf(s_sq[4] + s_sq[5] + s_sq[6] + s_sq[7] + 1.0e-6f);
+        s_scales[0] = rsqrtf(gdn_sum4(s_sq) + 1.0e-6f);
+        s_scales[1] = rsqrtf(gdn_sum4(s_sq + 4) + 1.0e-6f);
     }
     __syncthreads();
     if (tid < 128) {
-        qk_norm_out[row * 512 + kh * 128 + tid] = qk_val * s_scales[0];
+        qk_norm_out[row * 512 + kh * 128 + tid] = qk_val * s_scales[0] * 0.08838834764831845f;
     } else {
         qk_norm_out[row * 512 + 256 + kh * 128 + (tid - 128)] = qk_val * s_scales[1];
     }
@@ -850,10 +876,10 @@ __global__ __launch_bounds__(512, 1) void gdn_decode_vhead512_epilogue_vk_kernel
     const float4 q4 = reinterpret_cast<const float4*>(qk_norm + row * 512 + kh * 128)[lane];
     const float4 k4 = reinterpret_cast<const float4*>(qk_norm + row * 512 + 256 + kh * 128)[lane];
     const __nv_bfloat16* row_ptr = qkvzba + row * stride_qkvzba_row;
-    const float beta = 1.0f / (1.0f + expf(-__bfloat162float(row_ptr[1536 + vh])));
-    const float decay = expf(
-        -expf(a_log[vh]) *
-        softplus_f32(__bfloat162float(row_ptr[1540 + vh]) + __bfloat162float(dt_bias[vh])));
+    const float beta = gdn_sigmoid(__bfloat162float(row_ptr[1536 + vh]));
+    const float decay = __expf(
+        -__expf(a_log[vh]) *
+        gdn_softplus(__bfloat162float(row_ptr[1540 + vh]) + __bfloat162float(dt_bias[vh])));
     const __nv_bfloat16* v_ptr = v_conv + row * 512 + vh * 128;
 
     #pragma unroll
@@ -864,16 +890,14 @@ __global__ __launch_bounds__(512, 1) void gdn_decode_vhead512_epilogue_vk_kernel
         st4.y *= decay;
         st4.z *= decay;
         st4.w *= decay;
-        const float kv_mem =
-            warp_reduce_sum(st4.x * k4.x + st4.y * k4.y + st4.z * k4.z + st4.w * k4.w);
+        const float kv_mem = warp_reduce_sum(gdn_dot4(st4, k4));
         const float delta = (__bfloat162float(v_ptr[vr]) - kv_mem) * beta;
         st4.x += k4.x * delta;
         st4.y += k4.y * delta;
         st4.z += k4.z * delta;
         st4.w += k4.w * delta;
         store_state4_vk(state_base, vr, lane, st4);
-        const float out_v =
-            warp_reduce_sum(st4.x * q4.x + st4.y * q4.y + st4.z * q4.z + st4.w * q4.w);
+        const float out_v = warp_reduce_sum(gdn_dot4(st4, q4));
         if (lane == 0) {
             s_out[vr] = __bfloat162float(__float2bfloat16_rn(out_v));
         }
@@ -889,8 +913,7 @@ __global__ __launch_bounds__(512, 1) void gdn_decode_vhead512_epilogue_vk_kernel
     }
     __syncthreads();
     if (tid == 0) {
-        s_inv_rms =
-            rsqrtf((s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3]) * (1.0f / 128.0f) + eps);
+        s_inv_rms = rsqrtf(gdn_sum4(s_warp) * (1.0f / 128.0f) + eps);
     }
     __syncthreads();
     if (tid < 128) {
@@ -898,7 +921,7 @@ __global__ __launch_bounds__(512, 1) void gdn_decode_vhead512_epilogue_vk_kernel
             __bfloat162float(__float2bfloat16_rn(s_out[tid] * s_inv_rms)) * norm_w[tid];
         const float z = __bfloat162float(row_ptr[1024 + vh * 128 + tid]);
         gated_out[row * 512 + vh * 128 + tid] =
-            __float2bfloat16_rn(normed * gate_act_f32(z, gate_mode));
+            __float2bfloat16_rn(normed * gdn_gate(z, gate_mode));
     }
 }
 
@@ -950,10 +973,10 @@ __global__ void gdn_decode_32tile_vk_kernel(
     const float4 q4 = reinterpret_cast<const float4*>(qk_norm + row * 512 + kh * 128)[lane];
     const float4 k4 = reinterpret_cast<const float4*>(qk_norm + row * 512 + 256 + kh * 128)[lane];
     const __nv_bfloat16* row_ptr = qkvzba + row * stride_qkvzba_row;
-    const float beta = 1.0f / (1.0f + expf(-__bfloat162float(row_ptr[1536 + vh])));
-    const float decay = expf(
-        -expf(a_log[vh]) *
-        softplus_f32(__bfloat162float(row_ptr[1540 + vh]) + __bfloat162float(dt_bias[vh])));
+    const float beta = gdn_sigmoid(__bfloat162float(row_ptr[1536 + vh]));
+    const float decay = __expf(
+        -__expf(a_log[vh]) *
+        gdn_softplus(__bfloat162float(row_ptr[1540 + vh]) + __bfloat162float(dt_bias[vh])));
     const __nv_bfloat16* v_ptr = v_conv + row * 512 + vh * 128;
     __nv_bfloat16* out_ptr = raw_out + row * 512 + vh * 128;
 
@@ -965,16 +988,14 @@ __global__ void gdn_decode_32tile_vk_kernel(
         st4.y *= decay;
         st4.z *= decay;
         st4.w *= decay;
-        const float kv_mem =
-            warp_reduce_sum(st4.x * k4.x + st4.y * k4.y + st4.z * k4.z + st4.w * k4.w);
+        const float kv_mem = warp_reduce_sum(gdn_dot4(st4, k4));
         const float delta = (__bfloat162float(v_ptr[vr]) - kv_mem) * beta;
         st4.x += k4.x * delta;
         st4.y += k4.y * delta;
         st4.z += k4.z * delta;
         st4.w += k4.w * delta;
         store_state4_vk(state_base, vr, lane, st4);
-        const float out_v =
-            warp_reduce_sum(st4.x * q4.x + st4.y * q4.y + st4.z * q4.z + st4.w * q4.w);
+        const float out_v = warp_reduce_sum(gdn_dot4(st4, q4));
         if (lane == 0) {
             out_ptr[vr] = __float2bfloat16_rn(out_v);
         }
@@ -992,37 +1013,23 @@ __global__ void gdn_rmsnorm_gated_silu_decode_cuda_kernel(
     int gate_mode) {
     const int64_t row = blockIdx.x;
     const int tid = threadIdx.x;
-    const int v_head = tid >> 5;
-    const int lane = tid & 31;
-    const int base_off = v_head * 128 + lane * 4;
+    const int offset = blockIdx.y * 128 + tid;
     if (row >= num_active_rows) {
-        *reinterpret_cast<uint2*>(gated_out + row * 512 + base_off) = make_uint2(0, 0);
+        gated_out[row * 512 + offset] = __float2bfloat16_rn(0.0f);
         return;
     }
-    const uint2 rx = *reinterpret_cast<const uint2*>(raw_out + row * 512 + base_off);
-    const uint2 rz =
-        *reinterpret_cast<const uint2*>(qkvzba + row * stride_qkvzba_row + 1024 + base_off);
-    const float4 wf = *reinterpret_cast<const float4*>(norm_w + lane * 4);
-    const float2 xf01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rx.x));
-    const float2 xf23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rx.y));
-    const float2 zf01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rz.x));
-    const float2 zf23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rz.y));
-    const float sq = xf01.x * xf01.x + xf01.y * xf01.y + xf23.x * xf23.x + xf23.y * xf23.y;
-    const float inv_rms = rsqrtf(warp_reduce_sum(sq) * (1.0f / 128.0f) + eps);
-    const float2 nf01 =
-        __bfloat1622float2(__floats2bfloat162_rn(xf01.x * inv_rms, xf01.y * inv_rms));
-    const float2 nf23 =
-        __bfloat1622float2(__floats2bfloat162_rn(xf23.x * inv_rms, xf23.y * inv_rms));
-    const __nv_bfloat162 out01 = __floats2bfloat162_rn(
-        (nf01.x * wf.x) * gate_act_f32(zf01.x, gate_mode),
-        (nf01.y * wf.y) * gate_act_f32(zf01.y, gate_mode));
-    const __nv_bfloat162 out23 = __floats2bfloat162_rn(
-        (nf23.x * wf.z) * gate_act_f32(zf23.x, gate_mode),
-        (nf23.y * wf.w) * gate_act_f32(zf23.y, gate_mode));
-    uint2 packed_out;
-    packed_out.x = *reinterpret_cast<const uint32_t*>(&out01);
-    packed_out.y = *reinterpret_cast<const uint32_t*>(&out23);
-    *reinterpret_cast<uint2*>(gated_out + row * 512 + base_off) = packed_out;
+    // One CTA per head gives the same four warp reductions as the fused modes.
+    __shared__ float partial[4];
+    const float x = __bfloat162float(raw_out[row * 512 + offset]);
+    const float sq = warp_reduce_sum(x * x);
+    if ((tid & 31) == 0) {
+        partial[tid >> 5] = sq;
+    }
+    __syncthreads();
+    const float inv_rms = rsqrtf(gdn_sum4(partial) * (1.0f / 128.0f) + eps);
+    const float normed = __bfloat162float(__float2bfloat16_rn(x * inv_rms)) * norm_w[tid];
+    const float z = __bfloat162float(qkvzba[row * stride_qkvzba_row + 1024 + offset]);
+    gated_out[row * 512 + offset] = __float2bfloat16_rn(normed * gdn_gate(z, gate_mode));
 }
 
 __global__ void gdn_conv1d_prefill_varlen_cuda_kernel(
@@ -3088,7 +3095,7 @@ void launch_gdn_decode_split_vk_cuda(
                 stride_ssm_head,
                 num_active_rows);
         }
-        gdn_rmsnorm_gated_silu_decode_cuda_kernel<<<static_cast<unsigned int>(num_rows), 128, 0, stream>>>(
+        gdn_rmsnorm_gated_silu_decode_cuda_kernel<<<dim3(static_cast<unsigned int>(num_rows), 4), 128, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(raw_out_ptr),
             reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
             norm_w_ptr,

@@ -247,7 +247,7 @@ run_ci_steps() {
 
   sync_venv_if_needed
   (cd worker/third_party && sha256sum -c evokernels.sha256)
-  run_step "install offline EvoKernels" uv pip install --no-index --no-deps --reinstall --python .venv/bin/python worker/third_party/evokernels-0.2.6-py3-none-any.whl
+  run_step "install offline EvoKernels" uv pip install --no-index --no-deps --reinstall --python .venv/bin/python worker/third_party/evokernels-0.2.7-py3-none-any.whl
   run_step "ruff check worker/" .venv/bin/ruff check worker/
 
   # Note: `worker[test]` on the CPU-only Linux CI host does not install PyTorch or
@@ -352,7 +352,7 @@ elif [ "$QUIET_MODE" -eq 1 ]; then
 fi
 
 (cd worker/third_party && sha256sum -c evokernels.sha256)
-run_step "install offline EvoKernels" uv pip install --no-index --no-deps --reinstall --python .venv/bin/python worker/third_party/evokernels-0.2.6-py3-none-any.whl
+run_step "install offline EvoKernels" uv pip install --no-index --no-deps --reinstall --python .venv/bin/python worker/third_party/evokernels-0.2.7-py3-none-any.whl
 run_step "ruff check worker/" .venv/bin/ruff check worker/
 
 run_step "pytest CPU/SHM/AST suites" .venv/bin/pytest -q --tb=short \
