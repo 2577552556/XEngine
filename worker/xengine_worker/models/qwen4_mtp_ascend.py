@@ -238,8 +238,8 @@ class Qwen4MtpAscendDrafter:
             rd.get("mtp.fc_embedding.weight", dev).transpose(0, 1).contiguous(), enable=nz
         )
         self.fc_hid_w_t = cast_weight_nz(
-            rd.get("mtp.fc_hidden.weight", dev).transpose(0, 1).contiguous(), enable=nz
-        )
+            rd.get("mtp.fc_hidden.weight", dev).contiguous(), enable=nz
+        ).t()
         self.layer = r._load_qsa_moe_layer("mtp.layers.0.", qsa_idx=0)
         self.final_hc = r._load_hc_weights("mtp.hyper_connection_mixer.", has_inject=False)
 
@@ -339,7 +339,14 @@ class Qwen4MtpAscendDrafter:
         ax, attn_inj = r._hc_pre_mix(hc_n, lyr.attn_hc)
 
         # 3. QSA forward (own KV + idx_k_comp_cache + idx_k_tails)
-        qkv_idx = dense_bf16_gemm(ax, lyr.qsa.w_qkv_idx_t)
+        qkv_dim = int(lyr.qsa.w_qkv_idx_t.shape[1])
+        qkv_idx_need = rows * qkv_dim
+        qkv_idx_out = (
+            r.qkv_proj_buf.view(-1)[:qkv_idx_need].view(rows, qkv_dim)
+            if qkv_idx_need <= r.qkv_proj_buf.numel()
+            else None
+        )
+        qkv_idx = dense_bf16_gemm(ax, lyr.qsa.w_qkv_idx_t, out=qkv_idx_out)
         q_buf = r.q_buf[:rows]
         g_buf = r.gate_buf[:rows]
         iq_buf = r.idx_q_buf[:rows]
@@ -674,8 +681,13 @@ class Qwen4MtpAscendDrafter:
                     sm_scale=self.sm_scale,
                 )
 
+        attn_partial_out = (
+            r.attn_partial_buf[:out_rows] if out_rows <= r.attn_partial_buf.shape[0] else None
+        )
         attn_partial = dense_bf16_gemm(
-            attn_out_heads.reshape(out_rows, r.q_out_local_dim), lyr.qsa.w_o_t
+            attn_out_heads.reshape(out_rows, r.q_out_local_dim),
+            lyr.qsa.w_o_t,
+            out=attn_partial_out,
         )
         p2p_ptrs, p2p_ep = (
             r._resolve_p2p_ar_handles(out_rows, is_moe=False)

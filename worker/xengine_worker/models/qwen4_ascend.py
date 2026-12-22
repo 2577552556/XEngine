@@ -80,6 +80,7 @@ from xengine_worker.models._qwen4_common import (
     QWEN4_PREFILL_GRAPH_BUCKETS,
     QWEN4_SHORT_KV_GQA_MAX_LEN,
     QWEN4_VERIFY_GRAPH_BUCKETS,
+    align_qwen4_hc_down_rows,
     build_qwen4_fused_spec_results,
     choose_qwen4_gdn_v_splits,
     classify_qwen4_fused_prefill_mtp_regime,
@@ -918,7 +919,7 @@ class Qwen4AscendStepRunner:
         if has_inject:
             w_inj = rd.get(f"{prefix}block_inject_weight.weight", dev)
             w_down = _pad_rows_align(torch.cat([w_down, w_inj], dim=0), 32)
-        w_down_t = cast_weight_nz(w_down.transpose(0, 1).contiguous(), enable=nz)
+        w_down_t = cast_weight_nz(w_down.contiguous(), enable=nz).t()
         w_up_t = cast_weight_nz(
             rd.get(f"{prefix}input_mix_weight_up.weight", dev).transpose(0, 1).contiguous(),
             enable=nz,
@@ -946,7 +947,7 @@ class Qwen4AscendStepRunner:
         w_rs = _pad_rows_align(
             torch.cat([w_gate, w_sgate, w_sh_g, w_sh_u], dim=0), 32
         ).to(dev).contiguous()
-        w_router_shared_t = cast_weight_nz(w_rs.transpose(0, 1).contiguous(), enable=nz)
+        w_router_shared_t = cast_weight_nz(w_rs, enable=nz).t()
 
         w_sh_dn = (
             rd.get_cpu(f"{prefix}shared_expert.down_proj.weight")[:, sh_lo:sh_hi]
@@ -1594,10 +1595,27 @@ class Qwen4AscendStepRunner:
         # Forward activation workspaces (reused across layers & NPUGraph captures)
         mt_pad = ((mt + self.world_size - 1) // self.world_size) * self.world_size
         self.hyper_buf = torch.empty((mt_pad, hc_h), dtype=torch.bfloat16, device=dev)
-        self.hc_norm_buf = torch.empty((mt_pad, hc_h), dtype=torch.bfloat16, device=dev)
+        self.hc_norm_buf = torch.zeros((mt_pad, hc_h), dtype=torch.bfloat16, device=dev)
+        self._hc_down_out_dim = ((self.cfg.hc_lowrank + self.cfg.hc_count + 31) // 32) * 32
+        self.hc_down_buf = torch.empty((mt_pad, self._hc_down_out_dim), dtype=torch.bfloat16, device=dev)
+        self.hc_up_buf = torch.empty(
+            (max(512, mt_pad // max(1, self.world_size)), hc_h),
+            dtype=torch.bfloat16,
+            device=dev,
+        )
         self.hc_low_buf = torch.empty((mt_pad, self.cfg.hc_lowrank), dtype=torch.bfloat16, device=dev)
         self.hc_inj_buf = torch.empty((mt_pad, self.cfg.hc_count), dtype=torch.bfloat16, device=dev)
         self.hc_mixed_buf = torch.empty((mt_pad, h), dtype=torch.bfloat16, device=dev)
+        qkv_proj_max_dim = max(
+            ((self.gdn_proj_dim + 31) // 32) * 32,
+            ((self.qkv_idx_dim + 31) // 32) * 32,
+        )
+        self.qkv_proj_buf = torch.empty(
+            (mt, qkv_proj_max_dim), dtype=torch.bfloat16, device=dev
+        )
+        self.attn_partial_buf = torch.empty((mt_pad, h), dtype=torch.bfloat16, device=dev)
+        self._moe_rs_dim = ((self.cfg.num_experts + 1 + 2 * self.sh_inter_local + 31) // 32) * 32
+        self.moe_rs_buf = torch.empty((mt, self._moe_rs_dim), dtype=torch.bfloat16, device=dev)
         self.ar_out_buf = torch.empty((mt_pad, h), dtype=torch.bfloat16, device=dev)
         self.sp_ag_buf = torch.empty((mt_pad, h), dtype=torch.bfloat16, device=dev)
         self.sp_rs_buf = torch.empty((mt_pad // self.world_size, h), dtype=torch.bfloat16, device=dev)
@@ -1787,7 +1805,14 @@ class Qwen4AscendStepRunner:
     ) -> torch.Tensor | None:
         ops = self.ops
         comm = self.comm
-        rs = dense_bf16_gemm(mx, moe.w_router_shared_t)
+        rs_dim = int(moe.w_router_shared_t.shape[1])
+        rs_need = rows * rs_dim
+        rs_out = (
+            self.moe_rs_buf.view(-1)[:rs_need].view(rows, rs_dim)
+            if rs_need <= self.moe_rs_buf.numel()
+            else None
+        )
+        rs = dense_bf16_gemm(mx, moe.w_router_shared_t, out=rs_out)
         tw = self.moe_topk_w[:rows]
         tid = self.moe_topk_ids[:rows]
         sg = self.moe_shared_gate[:rows]
@@ -1801,7 +1826,8 @@ class Qwen4AscendStepRunner:
             num_experts=self.cfg.num_experts,
             top_k=self.cfg.num_experts_per_tok,
         )
-        shared_partial = dense_bf16_gemm(sa, moe.w_shared_down_t)
+        sh_out = self.attn_partial_buf[:rows] if rows <= self.attn_partial_buf.shape[0] else None
+        shared_partial = dense_bf16_gemm(sa, moe.w_shared_down_t, out=sh_out)
 
         if (
             self.use_mix_w8a8_moe
@@ -1989,11 +2015,31 @@ class Qwen4AscendStepRunner:
         self, h_norm: torch.Tensor, hc: _HcWeights
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         rows = int(h_norm.shape[0])
-        down_inj = dense_bf16_gemm(h_norm, hc.w_down_t)
+        down_dim = int(hc.w_down_t.shape[1])
+        rows_gemm = rows
+        h_in = h_norm
+        if h_norm.data_ptr() == self.hc_norm_buf.data_ptr():
+            rows_gemm = align_qwen4_hc_down_rows(
+                rows,
+                has_inject=hc.has_inject,
+                capacity=min(self.hc_norm_buf.shape[0], self.hc_down_buf.shape[0]),
+            )
+            if rows_gemm > rows:
+                h_in = self.hc_norm_buf[:rows_gemm]
+        down_need = rows_gemm * down_dim
+        down_out = (
+            self.hc_down_buf.view(-1)[:down_need].view(rows_gemm, down_dim)
+            if down_need <= self.hc_down_buf.numel()
+            else None
+        )
+        down_inj = dense_bf16_gemm(h_in, hc.w_down_t, out=down_out)
+        if rows_gemm > rows:
+            down_inj = down_inj[:rows]
         low = self.hc_low_buf[:rows]
         inj = self.hc_inj_buf[:rows] if hc.has_inject else None
         self.ops.hc_down_act(down_inj, low, inj)
-        up = dense_bf16_gemm(low, hc.w_up_t)
+        up_out = self.hc_up_buf[:rows] if rows <= self.hc_up_buf.shape[0] else None
+        up = dense_bf16_gemm(low, hc.w_up_t, out=up_out)
         mixed = self.ops.hc_up_mix_mean(up, h_norm, self.hc_mixed_buf[:rows])
         return mixed, inj
 
@@ -2521,7 +2567,14 @@ class Qwen4AscendStepRunner:
                 assert lyr.qsa is not None
                 qsa = lyr.qsa
                 ql = qsa.qsa_idx
-                qkv_idx = dense_bf16_gemm(ax, qsa.w_qkv_idx_t)
+                qkv_dim = int(qsa.w_qkv_idx_t.shape[1])
+                qkv_need = rows * qkv_dim
+                qkv_idx_out = (
+                    self.qkv_proj_buf.view(-1)[:qkv_need].view(rows, qkv_dim)
+                    if qkv_need <= self.qkv_proj_buf.numel()
+                    else None
+                )
+                qkv_idx = dense_bf16_gemm(ax, qsa.w_qkv_idx_t, out=qkv_idx_out)
                 q_b = self.q_buf[:rows]
                 g_b = self.gate_buf[:rows]
                 iq_b = self.idx_q_buf[:rows]
@@ -3029,13 +3082,22 @@ class Qwen4AscendStepRunner:
                             sm_scale=self.sm_scale,
                         )
                 attn_partial = dense_bf16_gemm(
-                    attn_heads.reshape(rows, self.q_out_local_dim), qsa.w_o_t
+                    attn_heads.reshape(rows, self.q_out_local_dim),
+                    qsa.w_o_t,
+                    out=self.attn_partial_buf[:rows],
                 )
             else:
                 assert lyr.gdn is not None
                 gdn = lyr.gdn
                 gl = gdn.gdn_idx
-                qkvzba = dense_bf16_gemm(ax, gdn.w_qkvzba_t)
+                gdn_dim = int(gdn.w_qkvzba_t.shape[1])
+                gdn_need = rows * gdn_dim
+                qkvzba_out = (
+                    self.qkv_proj_buf.view(-1)[:gdn_need].view(rows, gdn_dim)
+                    if gdn_need <= self.qkv_proj_buf.numel()
+                    else None
+                )
+                qkvzba = dense_bf16_gemm(ax, gdn.w_qkvzba_t, out=qkvzba_out)
                 if apc_plan is not None and self._apc_gdn_conv_states is not None:
                     if apc_plan.gdn_conv_fast and apc_plan.gdn_conv_src_i64 is not None:
                         gdn_snaps = (
@@ -3139,15 +3201,16 @@ class Qwen4AscendStepRunner:
                         ),
                     )
                     gdn_out_2d = gdn_out.view(rows, self.n_v_local * self.cfg.linear_value_head_dim)
-                attn_partial = dense_bf16_gemm(gdn_out_2d, gdn.w_out_t)
+                attn_partial = dense_bf16_gemm(
+                    gdn_out_2d, gdn.w_out_t, out=self.attn_partial_buf[:rows]
+                )
 
             attn_fused_hc = False
             if in_sp:
                 if rows_pad > rows:
-                    self.sp_ag_buf[:rows].copy_(attn_partial)
-                    self.sp_ag_buf[rows:rows_pad].zero_()
+                    self.attn_partial_buf[rows:rows_pad].zero_()
                     attn_sub = comm.reduce_scatter_bf16(
-                        self.sp_ag_buf[:rows_pad], output=self.sp_rs_buf[:local_rows]
+                        self.attn_partial_buf[:rows_pad], output=self.sp_rs_buf[:local_rows]
                     )
                 else:
                     attn_sub = comm.reduce_scatter_bf16(

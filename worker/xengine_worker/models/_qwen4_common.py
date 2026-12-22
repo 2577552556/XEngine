@@ -866,3 +866,20 @@ def should_use_ascend_async_taskq(
     `torch.npu.current_stream().npu_stream` TaskQueue drains.
     """
     return bool(has_symbol) and bool(native_ready) and not bool(no_aclnn)
+
+
+def align_qwen4_hc_down_rows(rows: int, *, has_inject: bool, capacity: int) -> int:
+    """Return 16-aligned GEMM M for `hc.w_down` when `transB=True` NZ avoids a non-aligned cliff.
+
+    On Ascend 910B4-1 CANN 9.2.1, `[N=352, K=10240]` FRACTAL_NZ (`transB=True`) is 0-ULP
+    bit-exact and faster than `[K, N]` NZ across M<=16 (-0.32..-0.47ms/96L) and M>=128
+    (-0.21..-2.40ms/96L), but hits a tiling cliff at non-16-aligned 16 < M < 64 (e.g. B=6
+    verify M=24: 3.28ms vs 1.94ms at M=32). Padding M up to the next multiple of 16 within
+    the pre-allocated workspace avoids the cliff while keeping output rows `0..rows-1` exact.
+    """
+    r = int(rows)
+    if has_inject and 16 < r < 64 and (r & 15) != 0:
+        aligned = (r + 15) & ~15
+        if aligned <= int(capacity):
+            return aligned
+    return r

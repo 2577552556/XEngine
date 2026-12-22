@@ -3192,12 +3192,12 @@ def dense_bf16_gemm(
 
     if a.dim() == 3:
         res = torch.bmm(a, b, out=out) if (out is not None and not out_f32) else torch.bmm(a, b)
-    elif out is not None and not out_f32 and b.is_contiguous():
-        res = torch.mm(a, b, out=out)
+    elif a.dim() == 2 and b.dim() == 2:
+        res = torch.mm(a, b, out=out) if (out is not None and not out_f32) else torch.mm(a, b)
     elif out is not None and not out_f32:
         res = torch.matmul(a, b, out=out)
     else:
-        res = torch.mm(a, b) if b.is_contiguous() else torch.matmul(a, b)
+        res = torch.matmul(a, b)
     if out_f32 and res.dtype != torch.float32:
         res = res.float()
     if out is not None and res is not out:

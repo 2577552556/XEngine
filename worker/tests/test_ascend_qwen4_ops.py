@@ -2733,3 +2733,43 @@ def test_qwen4_atlas_a2_sp_hc_collective_contracts() -> None:
     assert "max_mc_rs_chunk_bytes=" not in runner_src
     assert "pipe.InitBuffer(ub, 136 * 1024);" in dsv_src
     assert "auto inAll1 = ub.Get<bfloat16_t>()[20480];" in dsv_src
+
+
+def test_qwen4_dense_gemm_transb_nz_and_static_out_contracts() -> None:
+    from xengine_worker.models._qwen4_common import align_qwen4_hc_down_rows
+
+    # M<=16 (decode/verify B=1..4) and already-16-aligned M (32, 48, 64, 128, 256, 352, 512)
+    # stay untouched; non-16-aligned 16<M<64 (e.g. B=6 verify M=24) rounds up to avoid the
+    # Atlas A2 transB-NZ tiling cliff while respecting workspace capacity.
+    for m in (1, 4, 8, 12, 16, 32, 48, 64, 128, 256, 352, 512):
+        assert align_qwen4_hc_down_rows(m, has_inject=True, capacity=4096) == m
+    assert align_qwen4_hc_down_rows(24, has_inject=True, capacity=4096) == 32
+    assert align_qwen4_hc_down_rows(20, has_inject=True, capacity=4096) == 32
+    assert align_qwen4_hc_down_rows(36, has_inject=True, capacity=4096) == 48
+    assert align_qwen4_hc_down_rows(24, has_inject=False, capacity=4096) == 24
+    assert align_qwen4_hc_down_rows(24, has_inject=True, capacity=24) == 24
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    dsv_ops_src = (worker_root / "kernels_ascend" / "dsv41_ascend_ops.py").read_text(
+        encoding="utf-8"
+    )
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
+
+    # Ratchet: 2D dense_bf16_gemm dispatches directly via torch.mm (including transB views),
+    # thin-N/large-K weights use native [N, K] FRACTAL_NZ .t(), and hot dense GEMMs write into
+    # pre-allocated static out= workspaces.
+    assert "elif a.dim() == 2 and b.dim() == 2:" in dsv_ops_src
+    assert "cast_weight_nz(w_down.contiguous(), enable=nz).t()" in runner_src
+    assert "cast_weight_nz(w_rs, enable=nz).t()" in runner_src
+    assert "align_qwen4_hc_down_rows(" in runner_src
+    assert "self.hc_down_buf =" in runner_src
+    assert "self.hc_up_buf =" in runner_src
+    assert "qkv_proj_max_dim =" in runner_src
+    assert "self.qkv_proj_buf =" in runner_src
+    assert "int(gdn.w_qkvzba_t.shape[1])" in runner_src
+    assert "self.attn_partial_buf =" in runner_src
+    assert "self.moe_rs_buf =" in runner_src
+    assert 'rd.get("mtp.fc_hidden.weight", dev).contiguous(), enable=nz' in mtp_src
+    assert "out=qkv_idx_out" in mtp_src
+    assert "out=attn_partial_out" in mtp_src
