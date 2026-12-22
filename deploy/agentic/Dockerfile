@@ -1,4 +1,4 @@
-ARG NEBULA_IMAGE=crpi-gypmpeezce9cnlw4.cn-hangzhou.personal.cr.aliyuncs.com/xengine/nebula@sha256:efc7ba95d0edeb99a6bd73649c74d275cdf4753d18934e3c49b5a7cb5f0fdcf1
+ARG NEBULA_IMAGE=crpi-gypmpeezce9cnlw4.cn-hangzhou.personal.cr.aliyuncs.com/xengine/nebula@sha256:3b691fa88957132e0a4984ce4bbe991087a5c95a4e1f15c477105938e4ecb6e9
 ARG XENGINE_IMAGE=crpi-gypmpeezce9cnlw4.cn-hangzhou.personal.cr.aliyuncs.com/xengine/xengine@sha256:314ac475b14dfc7093c4a2df225167e07895aae6cc5e02ba69c5c7d1b2c80baf
 FROM ${NEBULA_IMAGE} AS gateway
 FROM ${XENGINE_IMAGE}
