@@ -1280,7 +1280,7 @@ class Qwen35MoeDcuStepRunner:
                     )
                     if err != 0:
                         raise RuntimeError(f"conv1d_decode failed: hipError_t={err}")
-                    if num_active_rows * self.n_v_heads_local < 80:
+                    if num_active_rows * self.n_v_heads_local < 32:
                         err = int(
                             raw.xengine_dcu_qwen35_gdn_decode_splitv_bf16(
                                 ctypes.c_void_p(int(self.qkv_conv_buf.data_ptr())),
@@ -1555,16 +1555,33 @@ class Qwen35MoeDcuStepRunner:
                         out=self.sub_out_buf[:rows],
                     )
 
-            sub_out = self._all_reduce(sub_out, skip_collectives=skip_collectives)
-            dcu_rmsnorm(
-                sub_out,
-                layer.post_attn_norm_w,
-                eps=self.cfg.rms_norm_eps,
-                residual=hidden,
-                out=normed,
-                zero_centered=True,
-                dcu_config=self.dcu_config,
+            use_fused_ar_rms = (
+                self.world_size > 1
+                and not skip_collectives
+                and self.collectives.p2p_available
+                and rows >= self.dcu_config.ar_fuse_rmsnorm_min_rows
+                and (rows * self.cfg.hidden_size * 2) <= self.dcu_config.ar_oneshot_max_bytes
             )
+            if use_fused_ar_rms:
+                self.collectives.allreduce_residual_rmsnorm(
+                    sub_out,
+                    hidden,
+                    layer.post_attn_norm_w,
+                    normed,
+                    eps=self.cfg.rms_norm_eps,
+                    zero_centered=True,
+                )
+            else:
+                sub_out = self._all_reduce(sub_out, skip_collectives=skip_collectives)
+                dcu_rmsnorm(
+                    sub_out,
+                    layer.post_attn_norm_w,
+                    eps=self.cfg.rms_norm_eps,
+                    residual=hidden,
+                    out=normed,
+                    zero_centered=True,
+                    dcu_config=self.dcu_config,
+                )
 
             moe_out = self._run_moe_forward(
                 normed,
@@ -1573,22 +1590,32 @@ class Qwen35MoeDcuStepRunner:
                 num_active_rows=num_active_rows,
                 stream_ptr=stream_ptr,
             )
-            moe_out = self._all_reduce(moe_out, skip_collectives=skip_collectives)
 
             next_norm_w = (
                 self.layers[idx + 1].input_norm_w
                 if idx + 1 < len(self.layers)
                 else self.final_norm_w
             )
-            dcu_rmsnorm(
-                moe_out,
-                next_norm_w,
-                eps=self.cfg.rms_norm_eps,
-                residual=hidden,
-                out=normed,
-                zero_centered=True,
-                dcu_config=self.dcu_config,
-            )
+            if use_fused_ar_rms:
+                self.collectives.allreduce_residual_rmsnorm(
+                    moe_out,
+                    hidden,
+                    next_norm_w,
+                    normed,
+                    eps=self.cfg.rms_norm_eps,
+                    zero_centered=True,
+                )
+            else:
+                moe_out = self._all_reduce(moe_out, skip_collectives=skip_collectives)
+                dcu_rmsnorm(
+                    moe_out,
+                    next_norm_w,
+                    eps=self.cfg.rms_norm_eps,
+                    residual=hidden,
+                    out=normed,
+                    zero_centered=True,
+                    dcu_config=self.dcu_config,
+                )
 
         return normed
 
