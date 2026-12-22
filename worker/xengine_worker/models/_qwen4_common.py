@@ -516,7 +516,7 @@ def compute_qwen4_d2h_pack_len(
 
 QWEN4_HC_PREFILL_MIN_ROWS: int = 64
 QWEN4_APC_GDN_NODE_TOKENS: int = 128
-QWEN4_APC_GDN_GRAPH_SEG_COUNTS: tuple[int, ...] = (16, 8, 4, 1)
+QWEN4_APC_GDN_GRAPH_SEG_COUNTS: tuple[int, ...] = (24, 16, 8, 4, 2, 1)
 QWEN4_SHORT_KV_GQA_MAX_LEN: int = 512
 QWEN4_LONGCTX_PREFILL_TILE_M: int = 128
 
@@ -693,6 +693,61 @@ def plan_qwen4_apc_gdn_segment_chunks(
                     rem -= 1
         else:
             plan.append(("eager", i, 1))
+            i += 1
+    return plan
+
+
+def plan_qwen4_apc_gdn_wy_padded_chunks(
+    seg_lens: Sequence[int],
+    seg_ckpt_ids: Sequence[int],
+    *,
+    node_tokens: int = QWEN4_APC_GDN_NODE_TOKENS,
+    graph_ks: Sequence[int] = QWEN4_APC_GDN_GRAPH_SEG_COUNTS,
+) -> list[tuple[str, int, int, int]]:
+    """Partition APC GDN segments into Parallel-Scan WY-128 NPUGraph replays with tail padding.
+
+    Returns a list of `(mode, start_seg_idx, seg_count, graph_k)` tuples where:
+      - `mode == "wy"`: replay `graphs[graph_k]` across `seg_count <= graph_k` consecutive
+        segments (full `node_tokens` checkpoint segments plus an optional trailing partial
+        non-checkpoint segment `1 <= tail_len <= node_tokens`, zero-padded in-kernel to an
+        exact state identity).
+      - `mode == "eager"`: run a single eager `npu_chunk_gated_delta_rule` segment (`graph_k == 0`).
+    """
+    n = len(seg_lens)
+    if n != len(seg_ckpt_ids):
+        raise ValueError("seg_lens and seg_ckpt_ids must have the same length")
+    ks_desc = sorted((int(k) for k in graph_ks if int(k) > 0), reverse=True)
+    if not ks_desc:
+        return [("eager", i, 1, 0) for i in range(n)]
+    ks_asc = list(reversed(ks_desc))
+    max_k = ks_desc[0]
+    plan: list[tuple[str, int, int, int]] = []
+    i = 0
+    while i < n:
+        run_end = i
+        while (
+            run_end < n
+            and int(seg_lens[run_end]) == int(node_tokens)
+            and int(seg_ckpt_ids[run_end]) >= 0
+        ):
+            run_end += 1
+        if (
+            run_end < n
+            and 0 < int(seg_lens[run_end]) <= int(node_tokens)
+            and int(seg_ckpt_ids[run_end]) < 0
+        ):
+            run_end += 1
+        if run_end > i:
+            rem = run_end - i
+            while rem > max_k:
+                plan.append(("wy", i, max_k, max_k))
+                i += max_k
+                rem -= max_k
+            chosen_k = next(k for k in ks_asc if k >= rem)
+            plan.append(("wy", i, rem, chosen_k))
+            i = run_end
+        else:
+            plan.append(("eager", i, 1, 0))
             i += 1
     return plan
 

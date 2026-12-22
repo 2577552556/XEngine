@@ -89,6 +89,7 @@ from xengine_worker.models._qwen4_common import (
     compute_qwen4_sample_capacity,
     is_qwen4_verify_graph_eligible,
     plan_qwen4_apc_gdn_segment_chunks,
+    plan_qwen4_apc_gdn_wy_padded_chunks,
     plan_qwen4_longctx_prefill_tiles,
     resolve_qwen4_effective_mtp_k,
     select_qwen4_decode_bucket,
@@ -406,7 +407,8 @@ class _ApcStepPlan:
     gdn_conv_src_i64: torch.Tensor | None
     seq_entries: list[tuple[int, int, int, int, list[int], list[int]]]
     gdn_segments: list[tuple[int, int, list[tuple[int, int, int, torch.Tensor]]]]
-    gdn_chunk_plans: list[list[tuple[str, int, int, int, torch.Tensor | None]]] | None = None
+    gdn_chunk_plans: list[list[tuple[str, int, int, int, int, int, torch.Tensor | None]]] | None = None
+    gdn_all_wy: bool = False
 
 
 class Qwen4AscendStepRunner:
@@ -2031,37 +2033,85 @@ class Qwen4AscendStepRunner:
             beg = end
 
         ckpt_dst_i64 = torch.tensor(dst_list, dtype=torch.int64, device=self.device)
-        gdn_chunk_plans: list[list[tuple[str, int, int, int, torch.Tensor | None]]] | None = None
+        gdn_chunk_plans: list[list[tuple[str, int, int, int, int, int, torch.Tensor | None]]] | None = None
+        gdn_all_wy = False
         if self._apc_gdn_graph_cache is not None and self._apc_gdn_graph_cache.graphs:
             cache = self._apc_gdn_graph_cache
             graph_ks = tuple(cache.graphs.keys())
             gdn_chunk_plans = []
-            for _slot, _spos, segs in gdn_segments:
-                raw_plan = plan_qwen4_apc_gdn_segment_chunks(
-                    [seg_end - seg_beg for seg_beg, seg_end, _, _ in segs],
-                    [cid for _, _, cid, _ in segs],
-                    node_tokens=cache.node_tokens,
-                    graph_ks=graph_ks,
-                )
-                seq_plan: list[tuple[str, int, int, int, torch.Tensor | None]] = []
-                for mode, seg_idx, count in raw_plan:
-                    if mode == "graph":
-                        cids = [segs[seg_idx + j][2] for j in range(count)]
-                        if count == 1 or all(cids[j] == cids[0] + j for j in range(1, count)):
-                            seq_plan.append((mode, seg_idx, count, cids[0], None))
-                        else:
-                            seq_plan.append(
-                                (
-                                    mode,
-                                    seg_idx,
-                                    count,
-                                    -1,
-                                    torch.tensor(cids, dtype=torch.int64, device=self.device),
+            if cache.use_wy_fused_io:
+                gdn_all_wy = True
+                for _slot, _spos, segs in gdn_segments:
+                    raw_plan = plan_qwen4_apc_gdn_wy_padded_chunks(
+                        [seg_end - seg_beg for seg_beg, seg_end, _, _ in segs],
+                        [cid for _, _, cid, _ in segs],
+                        node_tokens=cache.node_tokens,
+                        graph_ks=graph_ks,
+                    )
+                    seq_plan: list[tuple[str, int, int, int, int, int, torch.Tensor | None]] = []
+                    for mode, seg_idx, seg_count, graph_k in raw_plan:
+                        if mode == "wy":
+                            cids = [
+                                segs[seg_idx + j][2]
+                                for j in range(seg_count)
+                                if segs[seg_idx + j][2] >= 0
+                            ]
+                            n_ckpts = len(cids)
+                            if n_ckpts == 0:
+                                seq_plan.append((mode, seg_idx, seg_count, graph_k, 0, -1, None))
+                            elif n_ckpts == 1 or all(
+                                cids[j] == cids[0] + j for j in range(1, n_ckpts)
+                            ):
+                                seq_plan.append(
+                                    (mode, seg_idx, seg_count, graph_k, n_ckpts, cids[0], None)
                                 )
-                            )
-                    else:
-                        seq_plan.append((mode, seg_idx, count, -1, None))
-                gdn_chunk_plans.append(seq_plan)
+                            else:
+                                seq_plan.append(
+                                    (
+                                        mode,
+                                        seg_idx,
+                                        seg_count,
+                                        graph_k,
+                                        n_ckpts,
+                                        -1,
+                                        torch.tensor(cids, dtype=torch.int64, device=self.device),
+                                    )
+                                )
+                        else:
+                            gdn_all_wy = False
+                            seq_plan.append((mode, seg_idx, 1, 0, 0, -1, None))
+                    gdn_chunk_plans.append(seq_plan)
+            else:
+                for _slot, _spos, segs in gdn_segments:
+                    raw_plan_legacy = plan_qwen4_apc_gdn_segment_chunks(
+                        [seg_end - seg_beg for seg_beg, seg_end, _, _ in segs],
+                        [cid for _, _, cid, _ in segs],
+                        node_tokens=cache.node_tokens,
+                        graph_ks=graph_ks,
+                    )
+                    seq_plan = []
+                    for mode, seg_idx, count in raw_plan_legacy:
+                        if mode == "graph":
+                            cids = [segs[seg_idx + j][2] for j in range(count)]
+                            if count == 1 or all(cids[j] == cids[0] + j for j in range(1, count)):
+                                seq_plan.append(
+                                    (mode, seg_idx, count, count, count, cids[0], None)
+                                )
+                            else:
+                                seq_plan.append(
+                                    (
+                                        mode,
+                                        seg_idx,
+                                        count,
+                                        count,
+                                        count,
+                                        -1,
+                                        torch.tensor(cids, dtype=torch.int64, device=self.device),
+                                    )
+                                )
+                        else:
+                            seq_plan.append((mode, seg_idx, 1, 0, 0, -1, None))
+                    gdn_chunk_plans.append(seq_plan)
         return _ApcStepPlan(
             ckpt_dst_i64=ckpt_dst_i64,
             ple_tok_fast=ple_tok_fast,
@@ -2085,6 +2135,7 @@ class Qwen4AscendStepRunner:
             seq_entries=seq_entries,
             gdn_segments=gdn_segments,
             gdn_chunk_plans=gdn_chunk_plans,
+            gdn_all_wy=gdn_all_wy,
         )
 
     def _forward_backbone(
@@ -3034,6 +3085,7 @@ class Qwen4AscendStepRunner:
                         apc_gdn_chunk_plans=(
                             apc_plan.gdn_chunk_plans if apc_plan is not None else None
                         ),
+                        apc_gdn_all_wy=(apc_plan.gdn_all_wy if apc_plan is not None else False),
                     )
                 else:
                     gdn_out = ops.gdn_delta_recurrence_gated_norm(

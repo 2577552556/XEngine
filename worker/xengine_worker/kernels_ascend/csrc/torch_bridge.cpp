@@ -83,9 +83,12 @@
 #include "aclrtlaunch_qwen4_gdn_delta_recurrence_splitv_gated_norm.h"
 #include "aclrtlaunch_qwen4_gdn_prefill_prep.h"
 #include "aclrtlaunch_qwen4_gdn_wy_pack.h"
+#include "aclrtlaunch_qwen4_gdn_wy_pack_from_conv.h"
+#include "aclrtlaunch_qwen4_gdn_wy_neg_add_diag.h"
 #include "aclrtlaunch_qwen4_gdn_wy128_prep_schur.h"
 #include "aclrtlaunch_qwen4_gdn_wy_pack_2x2_tril.h"
 #include "aclrtlaunch_qwen4_gdn_wy_unpack_add.h"
+#include "aclrtlaunch_qwen4_gdn_wy_unpack_add_rmsnorm_gated.h"
 #include "aclrtlaunch_qwen4_gdn_rmsnorm_gated.h"
 #include "aclrtlaunch_qwen4_qsa_qkv_norm_rope_scatter.h"
 #include "aclrtlaunch_qwen4_qsa_idx_k_compress.h"
@@ -2232,6 +2235,52 @@ void xengine_launch_qwen4_gdn_wy_pack(
         n_chunks, n_k, n_v, scale);
 }
 
+void xengine_launch_qwen4_gdn_wy_pack_from_conv(
+    void* qkv_conv,
+    void* qkvzba,
+    void* a_log,
+    void* dt_bias,
+    void* q_nk_out,
+    void* k_nk_out,
+    void* k_beta_out,
+    void* v_beta_out,
+    void* k_decay_out,
+    void* q_decay_out,
+    void* g_cum_out,
+    void* beta_out,
+    void* g_last_exp_out,
+    int32_t valid_tokens,
+    int32_t n_chunks,
+    int32_t n_k,
+    int32_t n_v,
+    int32_t conv_dim,
+    int32_t proj_dim,
+    float scale,
+    void* stream)
+{
+    if (n_chunks <= 0 || n_k <= 0 || n_v <= 0) return;
+    uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(n_chunks) * n_v);
+    ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_pack_from_conv)(
+        block_dim, reinterpret_cast<aclrtStream>(stream),
+        qkv_conv, qkvzba, a_log, dt_bias,
+        q_nk_out, k_nk_out, k_beta_out, v_beta_out, k_decay_out, q_decay_out,
+        g_cum_out, beta_out, g_last_exp_out,
+        valid_tokens, n_chunks, n_k, n_v, conv_dim, proj_dim, scale);
+}
+
+void xengine_launch_qwen4_gdn_wy_neg_add_diag(
+    void* m,
+    void* g_last_exp,
+    int32_t num_mats,
+    void* stream)
+{
+    if (num_mats <= 0) return;
+    uint32_t block_dim = xengine_clamp_block_dim(num_mats);
+    ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_neg_add_diag)(
+        block_dim, reinterpret_cast<aclrtStream>(stream),
+        m, g_last_exp, num_mats);
+}
+
 void xengine_launch_qwen4_gdn_wy128_prep_schur(
     void* kk_in,
     void* qk_in,
@@ -2288,6 +2337,31 @@ void xengine_launch_qwen4_gdn_wy_unpack_add(
     ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_unpack_add)(
         block_dim, reinterpret_cast<aclrtStream>(stream),
         y1, y2, y_out, n_chunks, n_v);
+}
+
+void xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated(
+    void* y1,
+    void* y2,
+    void* qkvzba,
+    void* norm_w,
+    void* out,
+    int32_t valid_tokens,
+    int32_t n_chunks,
+    int32_t n_v,
+    int32_t conv_dim,
+    int32_t proj_dim,
+    float eps,
+    int32_t gate_is_sigmoid,
+    void* stream)
+{
+    if (valid_tokens <= 0 || n_chunks <= 0 || n_v <= 0) return;
+    int32_t active_chunks = (valid_tokens + 127) / 128;
+    if (active_chunks > n_chunks) active_chunks = n_chunks;
+    uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(active_chunks) * n_v);
+    ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_unpack_add_rmsnorm_gated)(
+        block_dim, reinterpret_cast<aclrtStream>(stream),
+        y1, y2, qkvzba, norm_w, out,
+        valid_tokens, n_chunks, n_v, conv_dim, proj_dim, eps, gate_is_sigmoid);
 }
 
 void xengine_launch_qwen4_gdn_rmsnorm_gated(

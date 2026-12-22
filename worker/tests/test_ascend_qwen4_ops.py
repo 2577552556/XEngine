@@ -2145,7 +2145,7 @@ def test_qwen4_ascend_prefill_hc_and_apc_gdn_graph_contract() -> None:
     with pytest.raises(ValueError):
         plan_qwen4_apc_gdn_segment_chunks([128], [0, 1])
 
-    assert QWEN4_APC_GDN_GRAPH_SEG_COUNTS == (16, 8, 4, 1)
+    assert QWEN4_APC_GDN_GRAPH_SEG_COUNTS == (24, 16, 8, 4, 2, 1)
 
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
     bridge_src = (worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
@@ -2439,3 +2439,114 @@ def test_qwen4_ascend_hybrid_dense_sparse_qsa_prefill_and_sync_runahead_contract
     assert "build_qwen4_qsa_sparse_prefill_plan" in runner_src
     assert "ops.qsa_sort_int32_rows(sparse_blks, sparse_blks)" in runner_src
     assert "need_runahead_guard" in loop_src
+
+
+def test_qwen4_ascend_fused_parallel_scan_wy_apc_gdn_contract() -> None:
+    """Ratchet: single-pass padded Parallel-Scan WY-128 APC GDN planner and fused kernels."""
+    from pathlib import Path
+
+    import numpy as np
+
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_APC_GDN_GRAPH_SEG_COUNTS,
+        QWEN4_APC_GDN_NODE_TOKENS,
+        plan_qwen4_apc_gdn_wy_padded_chunks,
+    )
+
+    # 1. Cold T=2810 prompt (21x128 ckpts + 122-tok tail) -> single K=24 WY replay
+    seg_lens = [QWEN4_APC_GDN_NODE_TOKENS] * 21 + [122]
+    seg_cids = list(range(21)) + [-1]
+    assert plan_qwen4_apc_gdn_wy_padded_chunks(seg_lens, seg_cids) == [("wy", 0, 22, 24)]
+
+    # 2. Warm-suffix crossing 1 APC boundary (128 + 9) -> single K=2 WY replay
+    assert plan_qwen4_apc_gdn_wy_padded_chunks([128, 9], [42, -1]) == [("wy", 0, 2, 2)]
+
+    # 3. Exact 256-tok multiple -> single K=2 WY replay
+    assert plan_qwen4_apc_gdn_wy_padded_chunks([128, 128], [0, 1]) == [("wy", 0, 2, 2)]
+
+    # 4. Long prompt > 3072 tokens (31x128 + 32 tail = 32 chunks) -> 24 + 8
+    assert plan_qwen4_apc_gdn_wy_padded_chunks([128] * 31 + [32], list(range(31)) + [-1]) == [
+        ("wy", 0, 24, 24),
+        ("wy", 24, 8, 8),
+    ]
+
+    # 5. Short non-checkpoint segment in mixed batch -> single K=1 WY replay
+    assert plan_qwen4_apc_gdn_wy_padded_chunks([64], [-1]) == [("wy", 0, 1, 1)]
+
+    # 6. Non-128-aligned checkpoint falls back to eager; trailing run still uses WY
+    assert plan_qwen4_apc_gdn_wy_padded_chunks([64, 128, 128, 17], [0, 1, 2, -1]) == [
+        ("eager", 0, 1, 0),
+        ("wy", 1, 3, 4),
+    ]
+
+    # 7. Empty graph_ks falls back cleanly to eager
+    assert plan_qwen4_apc_gdn_wy_padded_chunks([128, 9], [0, -1], graph_ks=()) == [
+        ("eager", 0, 1, 0),
+        ("eager", 1, 1, 0),
+    ]
+    assert plan_qwen4_apc_gdn_wy_padded_chunks([], []) == []
+    with pytest.raises(ValueError, match="same length"):
+        plan_qwen4_apc_gdn_wy_padded_chunks([128], [0, 1])
+
+    # 8. Mathematical invariance: Hillis-Steele parallel prefix scan with trailing zero-padded
+    # identity chunks matches sequential affine state recurrence bit-closely (non-zero S0).
+    rng = np.random.default_rng(28)
+    d = 16
+    n_valid = 5
+    n_pad = 3
+    nc = n_valid + n_pad
+    s0 = rng.standard_normal((d, d), dtype=np.float32) * 0.2
+    m_list = []
+    b_list = []
+    for c in range(nc):
+        if c < n_valid:
+            a = rng.standard_normal((d, d), dtype=np.float32) * 0.1
+            m_list.append(0.9 * np.eye(d, dtype=np.float32) - a @ a.T)
+            b_list.append(rng.standard_normal((d, d), dtype=np.float32) * 0.1)
+        else:
+            m_list.append(np.eye(d, dtype=np.float32))
+            b_list.append(np.zeros((d, d), dtype=np.float32))
+    # Sequential recurrence
+    seq_states = []
+    s_cur = s0.copy()
+    for c in range(nc):
+        s_cur = s_cur @ m_list[c] + b_list[c]
+        seq_states.append(s_cur.copy())
+    # Hillis-Steele parallel prefix scan
+    cur_m = np.stack(m_list, axis=0)
+    cur_b = np.stack(b_list, axis=0)
+    step = 1
+    while step < nc:
+        nxt_m = cur_m.copy()
+        nxt_b = cur_b.copy()
+        nxt_b[step:] = np.matmul(cur_b[:-step], cur_m[step:]) + cur_b[step:]
+        nxt_m[step:] = np.matmul(cur_m[:-step], cur_m[step:])
+        cur_m, cur_b = nxt_m, nxt_b
+        step *= 2
+    par_states = np.matmul(np.broadcast_to(s0, (nc, d, d)), cur_m) + cur_b
+    assert np.max(np.abs(par_states - np.stack(seq_states, axis=0))) < 1.0e-5
+    # Trailing zero-padded identity chunks preserve final state exactly
+    assert np.max(np.abs(par_states[nc - 1] - par_states[n_valid - 1])) < 1.0e-6
+
+    assert QWEN4_APC_GDN_GRAPH_SEG_COUNTS == (24, 16, 8, 4, 2, 1)
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    k_src = (worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp").read_text(
+        encoding="utf-8"
+    )
+    bridge_src = (worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
+        encoding="utf-8"
+    )
+    ops_src = (worker_root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    assert "qwen4_gdn_wy_pack_from_conv" in k_src
+    assert "qwen4_gdn_wy_neg_add_diag" in k_src
+    assert "qwen4_gdn_wy_unpack_add_rmsnorm_gated" in k_src
+    assert "xengine_launch_qwen4_gdn_wy_pack_from_conv" in bridge_src
+    assert "xengine_launch_qwen4_gdn_wy_neg_add_diag" in bridge_src
+    assert "xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated" in bridge_src
+    assert "has_gdn_wy_fused_kernels" in ops_src
+    assert "gdn_wy_pack_from_conv" in ops_src
+    assert "gdn_wy_unpack_add_rmsnorm_gated" in ops_src
+    assert "plan_qwen4_apc_gdn_wy_padded_chunks" in runner_src
+    assert "apc_gdn_all_wy" in runner_src
