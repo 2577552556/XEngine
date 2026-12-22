@@ -35,6 +35,7 @@ from xengine_worker.models._qwen4_common import (
     QWEN4_LONGCTX_PREFILL_TILE_M,
     plan_qwen4_qsa_prefill_sparse_split,
     should_use_ascend_async_taskq,
+    should_use_qwen4_qsa_cube_idx_score,
 )
 
 _QWEN4_OPS_BRIDGE: Qwen4AscendOps | None = None
@@ -426,6 +427,30 @@ class Qwen4AscendOps:
             ]
             lib.xengine_launch_qwen4_gdn_conv1d_prefill.restype = None
 
+        self.has_gdn_conv1d_prefill_apc: bool = hasattr(
+            lib, "xengine_launch_qwen4_gdn_conv1d_prefill_apc"
+        )
+        if self.has_gdn_conv1d_prefill_apc:
+            lib.xengine_launch_qwen4_gdn_conv1d_prefill_apc.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qwen4_gdn_conv1d_prefill_apc.restype = None
+
         lib.xengine_launch_qwen4_gdn_delta_recurrence_gated_norm.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -483,6 +508,41 @@ class Qwen4AscendOps:
             ]
             lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm.restype = None
 
+        self.has_gdn_delta_recurrence_splitv_apc = hasattr(
+            lib, "xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm"
+        )
+        if self.has_gdn_delta_recurrence_splitv_apc:
+            lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm.restype = None
+
         lib.xengine_launch_qwen4_gdn_prefill_prep.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -513,6 +573,16 @@ class Qwen4AscendOps:
             and hasattr(lib, "xengine_launch_qwen4_gdn_wy_pack_from_conv")
             and hasattr(lib, "xengine_launch_qwen4_gdn_wy_neg_add_diag")
             and hasattr(lib, "xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated")
+        )
+        self.has_gdn_wy_cube_schur_wu = (
+            self.has_gdn_wy_fused_kernels
+            and hasattr(lib, "xengine_launch_qwen4_gdn_wy128_schur_wu_cube")
+        )
+        self.has_gdn_wy_cube_scan = (
+            self.has_gdn_wy_cube_schur_wu
+            and hasattr(lib, "xengine_launch_qwen4_gdn_wy128_mb_blk_reduce_cube")
+            and hasattr(lib, "xengine_launch_qwen4_gdn_wy128_blk_scan_cube")
+            and hasattr(lib, "xengine_launch_qwen4_gdn_wy128_prop_vny_cube")
         )
         if self.has_gdn_wy_kernels:
             lib.xengine_launch_qwen4_gdn_wy_pack.argtypes = [
@@ -553,6 +623,7 @@ class Qwen4AscendOps:
                 ctypes.c_int32,
                 ctypes.c_int32,
                 ctypes.c_float,
+                ctypes.c_int32,
                 ctypes.c_void_p,
             ]
             lib.xengine_launch_qwen4_gdn_wy128_prep_schur.restype = None
@@ -581,9 +652,9 @@ class Qwen4AscendOps:
 
         if self.has_gdn_wy_fused_kernels:
             lib.xengine_launch_qwen4_gdn_wy_pack_from_conv.argtypes = (
-                [ctypes.c_void_p] * 13
+                [ctypes.c_void_p] * 14
                 + [ctypes.c_int32] * 6
-                + [ctypes.c_float, ctypes.c_void_p]
+                + [ctypes.c_float, ctypes.c_int32, ctypes.c_void_p]
             )
             lib.xengine_launch_qwen4_gdn_wy_pack_from_conv.restype = None
 
@@ -601,6 +672,35 @@ class Qwen4AscendOps:
                 + [ctypes.c_float, ctypes.c_int32, ctypes.c_void_p]
             )
             lib.xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated.restype = None
+
+        if self.has_gdn_wy_cube_schur_wu:
+            lib.xengine_launch_qwen4_gdn_wy128_schur_wu_cube.argtypes = (
+                [ctypes.c_void_p] * 10
+                + [ctypes.c_int32, ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_gdn_wy128_schur_wu_cube.restype = None
+
+        if self.has_gdn_wy_cube_scan:
+            lib.xengine_launch_qwen4_gdn_wy128_mb_blk_reduce_cube.argtypes = (
+                [ctypes.c_void_p] * 9
+                + [ctypes.c_int32] * 3
+                + [ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_gdn_wy128_mb_blk_reduce_cube.restype = None
+
+            lib.xengine_launch_qwen4_gdn_wy128_blk_scan_cube.argtypes = (
+                [ctypes.c_void_p] * 4
+                + [ctypes.c_int32] * 3
+                + [ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_gdn_wy128_blk_scan_cube.restype = None
+
+            lib.xengine_launch_qwen4_gdn_wy128_prop_vny_cube.argtypes = (
+                [ctypes.c_void_p] * 8
+                + [ctypes.c_int32] * 3
+                + [ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_gdn_wy128_prop_vny_cube.restype = None
 
         lib.xengine_launch_qwen4_gdn_rmsnorm_gated.argtypes = [
             ctypes.c_void_p,
@@ -686,6 +786,22 @@ class Qwen4AscendOps:
                 ctypes.c_void_p,
             ]
             lib.xengine_launch_qwen4_qsa_sort_int32_rows.restype = None
+
+        self.has_qsa_cube_idx_score_epilogue = hasattr(
+            lib, "xengine_launch_qwen4_qsa_cube_idx_score_epilogue"
+        )
+        if self.has_qsa_cube_idx_score_epilogue:
+            lib.xengine_launch_qwen4_qsa_cube_idx_score_epilogue.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qwen4_qsa_cube_idx_score_epilogue.restype = None
 
         lib.xengine_launch_qwen4_qsa_gather_sparse_kv.argtypes = [
             ctypes.c_void_p,
@@ -847,6 +963,15 @@ class Qwen4AscendOps:
             )
             lib.xengine_launch_qwen4_mix_w8a8_moe.restype = None
 
+        self.has_mix_w8a8_moe_prefill = hasattr(
+            lib, "xengine_launch_qwen4_mix_w8a8_moe_prefill"
+        )
+        if self.has_mix_w8a8_moe_prefill:
+            lib.xengine_launch_qwen4_mix_w8a8_moe_prefill.argtypes = (
+                [ctypes.c_void_p] * 23 + [ctypes.c_int32] * 8 + [ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_mix_w8a8_moe_prefill.restype = None
+
         self.has_p2p_ar_hc_combine_rmsnorm = hasattr(
             lib, "xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm"
         )
@@ -857,6 +982,17 @@ class Qwen4AscendOps:
                 + [ctypes.c_float, ctypes.c_void_p]
             )
             lib.xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm.restype = None
+
+        self.has_p2p_rs_hc_combine_rmsnorm_mc = hasattr(
+            lib, "xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc"
+        )
+        if self.has_p2p_rs_hc_combine_rmsnorm_mc:
+            lib.xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc.argtypes = (
+                [ctypes.c_void_p] * 7
+                + [ctypes.c_int32] * 4
+                + [ctypes.c_float, ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc.restype = None
 
         has_tq_sym = hasattr(lib, "xengine_has_torch_npu_async_taskq")
         tq_ready = False
@@ -1125,6 +1261,9 @@ class Qwen4AscendOps:
         conv_dim: int,
         is_decode: bool,
         save_states: torch.Tensor | None = None,
+        apc_conv_states: torch.Tensor | None = None,
+        apc_src_rows: torch.Tensor | None = None,
+        apc_dst_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_rows = int(qkvzba.shape[0])
         if (
@@ -1132,23 +1271,49 @@ class Qwen4AscendOps:
             and save_states is None
             and num_rows >= 32
             and num_seqs <= 512
-            and hasattr(self._lib, "xengine_launch_qwen4_gdn_conv1d_prefill")
         ):
-            self._lib.xengine_launch_qwen4_gdn_conv1d_prefill(
-                qkvzba.data_ptr(),
-                conv_w.data_ptr(),
-                conv_states.data_ptr(),
-                out.data_ptr(),
-                qsl.data_ptr(),
-                req_slots.data_ptr(),
-                positions.data_ptr(),
-                int(num_seqs),
-                num_rows,
-                int(conv_dim),
-                int(qkvzba.shape[1]),
-                self._stream_ptr(qkvzba.device),
-            )
-            return out
+            if (
+                apc_conv_states is not None
+                and apc_src_rows is not None
+                and apc_dst_ids is not None
+                and self.has_gdn_conv1d_prefill_apc
+            ):
+                num_apc_ckpts = int(apc_dst_ids.numel())
+                self._lib.xengine_launch_qwen4_gdn_conv1d_prefill_apc(
+                    qkvzba.data_ptr(),
+                    conv_w.data_ptr(),
+                    conv_states.data_ptr(),
+                    out.data_ptr(),
+                    qsl.data_ptr(),
+                    req_slots.data_ptr(),
+                    positions.data_ptr(),
+                    apc_conv_states.data_ptr(),
+                    apc_src_rows.data_ptr(),
+                    apc_dst_ids.data_ptr(),
+                    int(num_seqs),
+                    num_rows,
+                    num_apc_ckpts,
+                    int(conv_dim),
+                    int(qkvzba.shape[1]),
+                    self._stream_ptr(qkvzba.device),
+                )
+                return out
+            if hasattr(self._lib, "xengine_launch_qwen4_gdn_conv1d_prefill"):
+                self._lib.xengine_launch_qwen4_gdn_conv1d_prefill(
+                    qkvzba.data_ptr(),
+                    conv_w.data_ptr(),
+                    conv_states.data_ptr(),
+                    out.data_ptr(),
+                    qsl.data_ptr(),
+                    req_slots.data_ptr(),
+                    positions.data_ptr(),
+                    int(num_seqs),
+                    num_rows,
+                    int(conv_dim),
+                    int(qkvzba.shape[1]),
+                    self._stream_ptr(qkvzba.device),
+                )
+                return out
         self._lib.xengine_launch_qwen4_gdn_conv1d(
             qkvzba.data_ptr(),
             conv_w.data_ptr(),
@@ -1188,9 +1353,51 @@ class Qwen4AscendOps:
         gate_is_sigmoid: bool = True,
         is_decode: bool = True,
         save_ssm_states: torch.Tensor | None = None,
+        apc_ssm_states: torch.Tensor | None = None,
+        apc_save_row: torch.Tensor | None = None,
+        apc_save_dst: torch.Tensor | None = None,
         y_raw: torch.Tensor | None = None,
         v_splits: int = 1,
     ) -> torch.Tensor:
+        if (
+            apc_ssm_states is not None
+            and apc_save_row is not None
+            and apc_save_dst is not None
+            and self.has_gdn_delta_recurrence_splitv_apc
+            and y_raw is not None
+            and v_splits in (2, 4, 8)
+            and n_v <= 32
+        ):
+            self._lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm(
+                qkv_conv.data_ptr(),
+                qkvzba.data_ptr(),
+                ssm_states.data_ptr(),
+                0 if save_ssm_states is None else save_ssm_states.data_ptr(),
+                apc_ssm_states.data_ptr(),
+                apc_save_row.data_ptr(),
+                apc_save_dst.data_ptr(),
+                a_log.data_ptr(),
+                dt_bias.data_ptr(),
+                norm_w.data_ptr(),
+                y_raw.data_ptr(),
+                out.data_ptr(),
+                qsl.data_ptr(),
+                req_slots.data_ptr(),
+                positions.data_ptr(),
+                int(qkv_conv.shape[0]),
+                int(num_seqs),
+                int(n_k),
+                int(n_v),
+                int(conv_dim),
+                int(qkvzba.shape[1]),
+                float(eps),
+                1 if gate_is_sigmoid else 0,
+                1 if is_decode else 0,
+                1 if save_ssm_states is not None else 0,
+                int(v_splits),
+                self._stream_ptr(qkv_conv.device),
+            )
+            return out
         if (
             self.has_gdn_delta_recurrence_splitv
             and y_raw is not None
@@ -1360,7 +1567,122 @@ class Qwen4AscendOps:
             int(n_k),
             int(n_v),
             float(scale),
+            int(kk_in.stride(0)),
             self._stream_ptr(kk_in.device),
+        )
+
+    def gdn_wy128_schur_wu_cube(
+        self,
+        zero128: torch.Tensor,
+        t16_even: torch.Tensor,
+        t16_odd: torch.Tensor,
+        neg_b16: torch.Tensor,
+        neg_b32: torch.Tensor,
+        neg_b64: torch.Tensor,
+        k_beta: torch.Tensor,
+        v_beta: torch.Tensor,
+        w_out: torch.Tensor,
+        u_out: torch.Tensor,
+        *,
+        num_mats: int,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_gdn_wy128_schur_wu_cube(
+            zero128.data_ptr(),
+            t16_even.data_ptr(),
+            t16_odd.data_ptr(),
+            neg_b16.data_ptr(),
+            neg_b32.data_ptr(),
+            neg_b64.data_ptr(),
+            k_beta.data_ptr(),
+            v_beta.data_ptr(),
+            w_out.data_ptr(),
+            u_out.data_ptr(),
+            int(num_mats),
+            self._stream_ptr(t16_even.device),
+        )
+
+    def gdn_wy128_mb_blk_reduce_cube(
+        self,
+        zero128: torch.Tensor,
+        eye64: torch.Tensor,
+        g_diag16: torch.Tensor,
+        w_neg: torch.Tensor,
+        u: torch.Tensor,
+        k_decay: torch.Tensor,
+        s_in: torch.Tensor,
+        s_all: torch.Tensor,
+        p_loc: torch.Tensor,
+        *,
+        n_chunks: int,
+        n_v: int,
+        blk_sz: int,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_gdn_wy128_mb_blk_reduce_cube(
+            zero128.data_ptr(),
+            eye64.data_ptr(),
+            g_diag16.data_ptr(),
+            w_neg.data_ptr(),
+            u.data_ptr(),
+            k_decay.data_ptr(),
+            s_in.data_ptr(),
+            s_all.data_ptr(),
+            p_loc.data_ptr(),
+            int(n_chunks),
+            int(n_v),
+            int(blk_sz),
+            self._stream_ptr(w_neg.device),
+        )
+
+    def gdn_wy128_blk_scan_cube(
+        self,
+        eye64: torch.Tensor,
+        p_loc: torch.Tensor,
+        s_all: torch.Tensor,
+        s_in: torch.Tensor,
+        *,
+        n_chunks: int,
+        n_v: int,
+        blk_sz: int,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_gdn_wy128_blk_scan_cube(
+            eye64.data_ptr(),
+            p_loc.data_ptr(),
+            s_all.data_ptr(),
+            s_in.data_ptr(),
+            int(n_chunks),
+            int(n_v),
+            int(blk_sz),
+            self._stream_ptr(s_all.device),
+        )
+
+    def gdn_wy128_prop_vny_cube(
+        self,
+        eye64: torch.Tensor,
+        w_neg: torch.Tensor,
+        u: torch.Tensor,
+        q_decay: torch.Tensor,
+        qkc: torch.Tensor,
+        p_loc: torch.Tensor,
+        s_all: torch.Tensor,
+        y_out: torch.Tensor,
+        *,
+        n_chunks: int,
+        n_v: int,
+        blk_sz: int,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_gdn_wy128_prop_vny_cube(
+            eye64.data_ptr(),
+            w_neg.data_ptr(),
+            u.data_ptr(),
+            q_decay.data_ptr(),
+            qkc.data_ptr(),
+            p_loc.data_ptr(),
+            s_all.data_ptr(),
+            y_out.data_ptr(),
+            int(n_chunks),
+            int(n_v),
+            int(blk_sz),
+            self._stream_ptr(w_neg.device),
         )
 
     def gdn_wy_pack_2x2_tril(
@@ -1419,6 +1741,7 @@ class Qwen4AscendOps:
         beta_out: torch.Tensor,
         g_last_exp_out: torch.Tensor,
         *,
+        g_diag16_out: torch.Tensor | None = None,
         valid_tokens: int,
         n_chunks: int,
         n_k: int,
@@ -1440,6 +1763,7 @@ class Qwen4AscendOps:
             g_cum_out.data_ptr(),
             beta_out.data_ptr(),
             g_last_exp_out.data_ptr(),
+            0 if g_diag16_out is None else g_diag16_out.data_ptr(),
             int(valid_tokens),
             int(n_chunks),
             int(n_k),
@@ -1447,6 +1771,7 @@ class Qwen4AscendOps:
             int(conv_dim),
             int(qkvzba.shape[1]),
             float(scale),
+            int(q_nk_out.stride(0)),
             self._stream_ptr(qkv_conv.device),
         )
 
@@ -1467,7 +1792,7 @@ class Qwen4AscendOps:
     def gdn_wy_unpack_add_rmsnorm_gated(
         self,
         y1: torch.Tensor,
-        y2: torch.Tensor,
+        y2: torch.Tensor | None,
         qkvzba: torch.Tensor,
         norm_w: torch.Tensor,
         out: torch.Tensor,
@@ -1481,7 +1806,7 @@ class Qwen4AscendOps:
     ) -> None:
         self._lib.xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated(
             y1.data_ptr(),
-            y2.data_ptr(),
+            0 if y2 is None else y2.data_ptr(),
             qkvzba.data_ptr(),
             norm_w.data_ptr(),
             out.data_ptr(),
@@ -1624,6 +1949,26 @@ class Qwen4AscendOps:
             self._stream_ptr(idx_q.device),
         )
         return out
+
+    def qsa_cube_idx_score_epilogue(
+        self,
+        dots: torch.Tensor,
+        max_pos: torch.Tensor,
+        scores_out: torch.Tensor,
+        *,
+        min_pos: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        self._lib.xengine_launch_qwen4_qsa_cube_idx_score_epilogue(
+            dots.data_ptr(),
+            max_pos.data_ptr(),
+            0 if min_pos is None else min_pos.data_ptr(),
+            scores_out.data_ptr(),
+            int(scores_out.shape[0]),
+            int(scores_out.shape[1]),
+            0 if min_pos is None else 1,
+            self._stream_ptr(dots.device),
+        )
+        return scores_out
 
     def qsa_sort_int32_rows(
         self,
@@ -2150,6 +2495,36 @@ class Qwen4AscendOps:
             self._stream_ptr(local_in.device),
         )
 
+    def p2p_rs_hc_combine_rmsnorm_mc(
+        self,
+        local_in: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        hyper: torch.Tensor,
+        inj: torch.Tensor,
+        *,
+        next_w: torch.Tensor | None = None,
+        next_h_norm: torch.Tensor | None = None,
+        rank: int,
+        world_size: int,
+        eps: float = 1.0e-6,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc(
+            local_in.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            hyper.data_ptr(),
+            inj.data_ptr(),
+            0 if next_w is None else next_w.data_ptr(),
+            0 if next_h_norm is None else next_h_norm.data_ptr(),
+            int(hyper.shape[0]),
+            int(local_in.shape[1]),
+            int(rank),
+            int(world_size),
+            float(eps),
+            self._stream_ptr(local_in.device),
+        )
+
     def has_mix_w8a8_moe(self) -> bool:
         return hasattr(self._lib, "xengine_launch_qwen4_mix_w8a8_moe")
 
@@ -2194,6 +2569,53 @@ class Qwen4AscendOps:
             else 0
         )
         fuse_hc = do_p2p and hyper is not None and inj is not None
+        rows_t = int(x.shape[0])
+        hidden_h = int(x.shape[1])
+        inter_i = int(w2_nz.shape[2]) * int(w2_nz.shape[5]) * 32
+        from xengine_worker.models._qwen4_common import should_use_qwen4_mix_moe_prefill
+
+        if should_use_qwen4_mix_moe_prefill(
+            rows=rows_t,
+            hidden_size=hidden_h,
+            inter_size=inter_i,
+            do_p2p_ar=bool(do_p2p),
+            has_prefill_kernel=self.has_mix_w8a8_moe_prefill,
+        ):
+            self._lib.xengine_launch_qwen4_mix_w8a8_moe_prefill(
+                x.data_ptr(),
+                topk_ids.data_ptr(),
+                topk_w.data_ptr(),
+                shared_partial.data_ptr() if has_shared and shared_partial is not None else 0,
+                shared_gate.data_ptr() if has_shared and shared_gate is not None else 0,
+                w13_nz.data_ptr(),
+                w13_sc.data_ptr(),
+                w2_nz.data_ptr(),
+                w2_sc.data_ptr(),
+                ws.x_i8.data_ptr(),
+                ws.x_sc.data_ptr(),
+                ws.slot_eid.data_ptr(),
+                ws.slot_cnt.data_ptr(),
+                ws.slot_xsc.data_ptr(),
+                ws.tok_map.data_ptr(),
+                ws.num_act.data_ptr(),
+                ws.route_ws.data_ptr(),
+                ws.a13_zz.data_ptr(),
+                ws.c13_i32.data_ptr(),
+                ws.a2_zz.data_ptr(),
+                ws.a2_sc.data_ptr(),
+                ws.c2_i32.data_ptr(),
+                out.data_ptr(),
+                rows_t,
+                hidden_h,
+                inter_i,
+                int(e_lo),
+                int(e_loc),
+                int(top_k),
+                int(ws.max_slots),
+                has_shared,
+                self._stream_ptr(x.device),
+            )
+            return out
         self._lib.xengine_launch_qwen4_mix_w8a8_moe(
             x.data_ptr(),
             topk_ids.data_ptr(),
@@ -2487,6 +2909,16 @@ def qwen4_moe_bf16_grouped_matmul(
     return torch_npu.npu_moe_token_unpermute(dn_pad, safe_idx, probs=topk_w.to(torch.bfloat16))
 
 
+def select_qwen4_wy_cube_scan_blk_sz(n_chunks: int) -> int:
+    """Choose super-block size for 2-level Pure-AIC Cube WY-128 prefix scan."""
+    nc = int(n_chunks)
+    if nc >= 4 and (nc % 4) == 0:
+        return 4
+    if nc >= 2 and (nc % 2) == 0:
+        return 2
+    return 1
+
+
 class Qwen4ApcGdnGraphCache:
     """Stateless multi-segment NPUGraph cache for APC chunked GDN prefill.
 
@@ -2527,6 +2959,16 @@ class Qwen4ApcGdnGraphCache:
             and ops is not None
             and getattr(ops, "has_gdn_wy_fused_kernels", False)
         )
+        self.use_wy_cube_schur_wu = bool(
+            self.use_wy_fused_io
+            and ops is not None
+            and getattr(ops, "has_gdn_wy_cube_schur_wu", False)
+        )
+        self.use_wy_cube_scan = bool(
+            self.use_wy_cube_schur_wu
+            and ops is not None
+            and getattr(ops, "has_gdn_wy_cube_scan", False)
+        )
         max_k = self.seg_counts[0] if self.seg_counts else 1
         max_tok = max_k * self.node_tokens
         self.s_in_buf = torch.zeros((1, self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
@@ -2536,36 +2978,63 @@ class Qwen4ApcGdnGraphCache:
             max_chunks = max_k
             bnk_max = max_chunks * self.n_k
             bnv_max = max_chunks * self.n_v
-            self.wy_q_nk = torch.empty((bnk_max, 128, 128), dtype=torch.bfloat16, device=device)
-            self.wy_k_nk = torch.empty((bnk_max, 128, 128), dtype=torch.bfloat16, device=device)
+            # Keep every BMM input 100% contiguous (CANN aclnnBmm inserts hidden contiguous
+            # copies on strided batch views, adding +0.56..0.88 ms/36L).
+            self.wy_zero128 = torch.zeros((128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_eye64 = (
+                torch.eye(64, dtype=torch.bfloat16, device=device)
+                if self.use_wy_cube_scan
+                else None
+            )
+            self.wy_g_diag16 = (
+                torch.zeros((bnv_max, 16, 16), dtype=torch.bfloat16, device=device)
+                if self.use_wy_cube_scan
+                else None
+            )
+            if self.use_wy_cube_schur_wu:
+                # Contiguous wy_k_nk + contiguous stacked [k_nk; q_nk] fuses kk+qk into 1 BMM
+                # (0.321 ms vs 0.860 ms) with zero strided BMM inputs.
+                self.wy_kq_nk = torch.empty((bnk_max, 256, 128), dtype=torch.bfloat16, device=device)
+                self.wy_q_nk = self.wy_kq_nk[:, 128:, :]
+                self.wy_k_nk = torch.empty((bnk_max, 128, 128), dtype=torch.bfloat16, device=device)
+                self.wy_kkqk = torch.empty((bnk_max, 256, 128), dtype=torch.bfloat16, device=device)
+                self.wy_kk = self.wy_kkqk[:, :128, :]
+                self.wy_qk = self.wy_kkqk[:, 128:, :]
+            else:
+                self.wy_kq_nk = None
+                self.wy_kkqk = None
+                self.wy_q_nk = torch.empty((bnk_max, 128, 128), dtype=torch.bfloat16, device=device)
+                self.wy_k_nk = torch.empty((bnk_max, 128, 128), dtype=torch.bfloat16, device=device)
+                self.wy_kk = torch.empty((bnk_max, 128, 128), dtype=torch.bfloat16, device=device)
+                self.wy_qk = torch.empty((bnk_max, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_q_decay = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_w = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
+            self.wy_y1 = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
             self.wy_k_beta = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
             self.wy_v_beta = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
             self.wy_k_decay = torch.empty((max_chunks, self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
-            self.wy_q_decay = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
             self.wy_g_cum = torch.empty((max_chunks, self.n_v, 128), dtype=torch.float32, device=device)
             self.wy_beta = torch.empty((max_chunks, self.n_v, 128), dtype=torch.float32, device=device)
             self.wy_g_last_exp = torch.empty((max_chunks, self.n_v, 1, 1), dtype=torch.bfloat16, device=device)
-            self.wy_kk = torch.empty((bnk_max, 128, 128), dtype=torch.bfloat16, device=device)
-            self.wy_qk = torch.empty((bnk_max, 128, 128), dtype=torch.bfloat16, device=device)
             self.wy_qkc = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
             # Block-16 -> 32 -> 64 -> 128 Schur complement buffers
             self.wy_t16_even = torch.empty((bnv_max * 4, 16, 16), dtype=torch.bfloat16, device=device)
             self.wy_t16_odd = torch.empty((bnv_max * 4, 16, 16), dtype=torch.bfloat16, device=device)
             self.wy_nb16 = torch.empty((bnv_max * 4, 16, 16), dtype=torch.bfloat16, device=device)
-            self.wy_tmp16 = torch.empty((bnv_max * 4, 16, 16), dtype=torch.bfloat16, device=device)
-            self.wy_off16 = torch.empty((bnv_max * 4, 16, 16), dtype=torch.bfloat16, device=device)
-            self.wy_t32_even = torch.empty((bnv_max * 2, 32, 32), dtype=torch.bfloat16, device=device)
-            self.wy_t32_odd = torch.empty((bnv_max * 2, 32, 32), dtype=torch.bfloat16, device=device)
             self.wy_nb32 = torch.empty((bnv_max * 2, 32, 32), dtype=torch.bfloat16, device=device)
-            self.wy_tmp32 = torch.empty((bnv_max * 2, 32, 32), dtype=torch.bfloat16, device=device)
-            self.wy_off32 = torch.empty((bnv_max * 2, 32, 32), dtype=torch.bfloat16, device=device)
-            self.wy_t64_even = torch.empty((bnv_max, 64, 64), dtype=torch.bfloat16, device=device)
-            self.wy_t64_odd = torch.empty((bnv_max, 64, 64), dtype=torch.bfloat16, device=device)
             self.wy_nb64 = torch.empty((bnv_max, 64, 64), dtype=torch.bfloat16, device=device)
-            self.wy_tmp64 = torch.empty((bnv_max, 64, 64), dtype=torch.bfloat16, device=device)
-            self.wy_off64 = torch.empty((bnv_max, 64, 64), dtype=torch.bfloat16, device=device)
+            if not self.use_wy_cube_schur_wu:
+                self.wy_tmp16 = torch.empty((bnv_max * 4, 16, 16), dtype=torch.bfloat16, device=device)
+                self.wy_off16 = torch.empty((bnv_max * 4, 16, 16), dtype=torch.bfloat16, device=device)
+                self.wy_t32_even = torch.empty((bnv_max * 2, 32, 32), dtype=torch.bfloat16, device=device)
+                self.wy_t32_odd = torch.empty((bnv_max * 2, 32, 32), dtype=torch.bfloat16, device=device)
+                self.wy_tmp32 = torch.empty((bnv_max * 2, 32, 32), dtype=torch.bfloat16, device=device)
+                self.wy_off32 = torch.empty((bnv_max * 2, 32, 32), dtype=torch.bfloat16, device=device)
+                self.wy_t64_even = torch.empty((bnv_max, 64, 64), dtype=torch.bfloat16, device=device)
+                self.wy_t64_odd = torch.empty((bnv_max, 64, 64), dtype=torch.bfloat16, device=device)
+                self.wy_tmp64 = torch.empty((bnv_max, 64, 64), dtype=torch.bfloat16, device=device)
+                self.wy_off64 = torch.empty((bnv_max, 64, 64), dtype=torch.bfloat16, device=device)
             self.wy_t128 = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
-            self.wy_w = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
             self.wy_u = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
             # Single contiguous state buffer [S_0, S_1, ..., S_{max_chunks}] so
             # wy_s_chunks = [S_0..S_{nc-1}] and wy_s_out_bf16 = [S_1..S_{nc}] alias zero-copy.
@@ -2575,11 +3044,16 @@ class Qwen4ApcGdnGraphCache:
             self.wy_s_chunks = self.wy_s_all[:max_chunks]
             self.wy_s_out_bf16 = self.wy_s_all[1:]
             self.s_out_buf = self.wy_s_out_bf16
-            self.wy_vn = torch.empty((max_chunks, self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
-            self.wy_tmp_vn = torch.empty((self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
-            self.wy_tmp_ds = torch.empty((self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
-            self.wy_y1 = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
-            self.wy_y2 = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
+            if not self.use_wy_cube_scan:
+                self.wy_vn = torch.empty((max_chunks, self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
+                self.wy_tmp_vn = torch.empty((self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
+                self.wy_tmp_ds = torch.empty((self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
+                self.wy_y2 = torch.empty((bnv_max, 128, 128), dtype=torch.bfloat16, device=device)
+            else:
+                self.wy_vn = None
+                self.wy_tmp_vn = None
+                self.wy_tmp_ds = None
+                self.wy_y2 = None
             self.wy_eye = (
                 torch.eye(128, dtype=torch.bfloat16, device=device)
                 .view(1, 1, 128, 128)
@@ -2622,7 +3096,10 @@ class Qwen4ApcGdnGraphCache:
         if self.use_wy_graphs:
             assert self._ops is not None
             wy_ops = self._ops
-            self.wy_q_nk.zero_()
+            if self.wy_kq_nk is not None:
+                self.wy_kq_nk.zero_()
+            else:
+                self.wy_q_nk.zero_()
             self.wy_k_nk.zero_()
             self.wy_k_beta.zero_()
             self.wy_v_beta.zero_()
@@ -2631,6 +3108,12 @@ class Qwen4ApcGdnGraphCache:
             self.wy_g_cum.zero_()
             self.wy_beta.zero_()
             self.wy_g_last_exp.fill_(1.0)
+            if self.wy_g_diag16 is not None:
+                self.wy_g_diag16.copy_(
+                    torch.eye(16, dtype=torch.bfloat16, device=self.device)
+                    .unsqueeze(0)
+                    .expand_as(self.wy_g_diag16)
+                )
         else:
             self.q_buf.zero_()
             self.k_buf.zero_()
@@ -2650,8 +3133,16 @@ class Qwen4ApcGdnGraphCache:
                     k_nk = self.wy_k_nk[:bnk]
                     kk = self.wy_kk[:bnk]
                     qk = self.wy_qk[:bnk]
-                    torch.bmm(k_nk, k_nk.transpose(1, 2), out=kk)
-                    torch.bmm(q_nk, k_nk.transpose(1, 2), out=qk)
+                    if self.use_wy_cube_schur_wu:
+                        assert self.wy_kq_nk is not None and self.wy_kkqk is not None
+                        torch.bmm(
+                            self.wy_kq_nk[:bnk],
+                            k_nk.transpose(1, 2),
+                            out=self.wy_kkqk[:bnk],
+                        )
+                    else:
+                        torch.bmm(k_nk, k_nk.transpose(1, 2), out=kk)
+                        torch.bmm(q_nk, k_nk.transpose(1, 2), out=qk)
                     _ops.gdn_wy128_prep_schur(
                         kk,
                         qk,
@@ -2668,55 +3159,113 @@ class Qwen4ApcGdnGraphCache:
                         n_v=self.n_v,
                         scale=scale,
                     )
-                    # Schur merge 16 -> 32 -> 64 -> 128
-                    m16 = bnv * 4
-                    torch.bmm(
-                        self.wy_nb16[:m16], self.wy_t16_even[:m16], out=self.wy_tmp16[:m16]
-                    )
-                    torch.bmm(
-                        self.wy_t16_odd[:m16], self.wy_tmp16[:m16], out=self.wy_off16[:m16]
-                    )
-                    m32 = bnv * 2
-                    _ops.gdn_wy_pack_2x2_tril(
-                        self.wy_t16_even[:m16],
-                        self.wy_t16_odd[:m16],
-                        self.wy_off16[:m16],
-                        self.wy_t32_even[:m32],
-                        dst_odd=self.wy_t32_odd[:m32],
-                        num_mats=m16,
-                        s=16,
-                    )
-                    torch.bmm(
-                        self.wy_nb32[:m32], self.wy_t32_even[:m32], out=self.wy_tmp32[:m32]
-                    )
-                    torch.bmm(
-                        self.wy_t32_odd[:m32], self.wy_tmp32[:m32], out=self.wy_off32[:m32]
-                    )
-                    _ops.gdn_wy_pack_2x2_tril(
-                        self.wy_t32_even[:m32],
-                        self.wy_t32_odd[:m32],
-                        self.wy_off32[:m32],
-                        self.wy_t64_even[:bnv],
-                        dst_odd=self.wy_t64_odd[:bnv],
-                        num_mats=m32,
-                        s=32,
-                    )
-                    torch.bmm(
-                        self.wy_nb64[:bnv], self.wy_t64_even[:bnv], out=self.wy_tmp64[:bnv]
-                    )
-                    torch.bmm(
-                        self.wy_t64_odd[:bnv], self.wy_tmp64[:bnv], out=self.wy_off64[:bnv]
-                    )
-                    _ops.gdn_wy_pack_2x2_tril(
-                        self.wy_t64_even[:bnv],
-                        self.wy_t64_odd[:bnv],
-                        self.wy_off64[:bnv],
-                        self.wy_t128[:bnv],
-                        num_mats=bnv,
-                        s=64,
-                    )
-                    torch.bmm(self.wy_t128[:bnv], self.wy_k_beta[:bnv], out=self.wy_w[:bnv])
-                    torch.bmm(self.wy_t128[:bnv], self.wy_v_beta[:bnv], out=self.wy_u[:bnv])
+                    if self.use_wy_cube_schur_wu:
+                        # Single pure-AIC Cube kernel fuses Schur 16->32->64->128 + W & U
+                        # in L1 FRACTAL_NZ (11 launches -> 1 launch, zero GM intermediates).
+                        _ops.gdn_wy128_schur_wu_cube(
+                            self.wy_zero128,
+                            self.wy_t16_even[: bnv * 4],
+                            self.wy_t16_odd[: bnv * 4],
+                            self.wy_nb16[: bnv * 4],
+                            self.wy_nb32[: bnv * 2],
+                            self.wy_nb64[:bnv],
+                            self.wy_k_beta[:bnv],
+                            self.wy_v_beta[:bnv],
+                            self.wy_w[:bnv],
+                            self.wy_u[:bnv],
+                            num_mats=bnv,
+                        )
+                    else:
+                        # Schur merge 16 -> 32 -> 64 -> 128
+                        m16 = bnv * 4
+                        torch.bmm(
+                            self.wy_nb16[:m16], self.wy_t16_even[:m16], out=self.wy_tmp16[:m16]
+                        )
+                        torch.bmm(
+                            self.wy_t16_odd[:m16], self.wy_tmp16[:m16], out=self.wy_off16[:m16]
+                        )
+                        m32 = bnv * 2
+                        _ops.gdn_wy_pack_2x2_tril(
+                            self.wy_t16_even[:m16],
+                            self.wy_t16_odd[:m16],
+                            self.wy_off16[:m16],
+                            self.wy_t32_even[:m32],
+                            dst_odd=self.wy_t32_odd[:m32],
+                            num_mats=m16,
+                            s=16,
+                        )
+                        torch.bmm(
+                            self.wy_nb32[:m32], self.wy_t32_even[:m32], out=self.wy_tmp32[:m32]
+                        )
+                        torch.bmm(
+                            self.wy_t32_odd[:m32], self.wy_tmp32[:m32], out=self.wy_off32[:m32]
+                        )
+                        _ops.gdn_wy_pack_2x2_tril(
+                            self.wy_t32_even[:m32],
+                            self.wy_t32_odd[:m32],
+                            self.wy_off32[:m32],
+                            self.wy_t64_even[:bnv],
+                            dst_odd=self.wy_t64_odd[:bnv],
+                            num_mats=m32,
+                            s=32,
+                        )
+                        torch.bmm(
+                            self.wy_nb64[:bnv], self.wy_t64_even[:bnv], out=self.wy_tmp64[:bnv]
+                        )
+                        torch.bmm(
+                            self.wy_t64_odd[:bnv], self.wy_tmp64[:bnv], out=self.wy_off64[:bnv]
+                        )
+                        _ops.gdn_wy_pack_2x2_tril(
+                            self.wy_t64_even[:bnv],
+                            self.wy_t64_odd[:bnv],
+                            self.wy_off64[:bnv],
+                            self.wy_t128[:bnv],
+                            num_mats=bnv,
+                            s=64,
+                        )
+                        torch.bmm(self.wy_t128[:bnv], self.wy_k_beta[:bnv], out=self.wy_w[:bnv])
+                        torch.bmm(self.wy_t128[:bnv], self.wy_v_beta[:bnv], out=self.wy_u[:bnv])
+                    if self.use_wy_cube_scan:
+                        assert self.wy_eye64 is not None and self.wy_g_diag16 is not None
+                        blk_sz = select_qwen4_wy_cube_scan_blk_sz(nc)
+                        _ops.gdn_wy128_mb_blk_reduce_cube(
+                            self.wy_zero128,
+                            self.wy_eye64,
+                            self.wy_g_diag16[:bnv],
+                            self.wy_w[:bnv],
+                            self.wy_u[:bnv],
+                            self.wy_k_decay[:nc].view(bnv, 128, 128),
+                            self.s_in_buf[0],
+                            self.wy_s_all[: nc + 1].view((nc + 1) * self.n_v, 128, 128),
+                            self.wy_t128[:bnv],
+                            n_chunks=nc,
+                            n_v=self.n_v,
+                            blk_sz=blk_sz,
+                        )
+                        if nc // blk_sz > 1:
+                            _ops.gdn_wy128_blk_scan_cube(
+                                self.wy_eye64,
+                                self.wy_t128[:bnv],
+                                self.wy_s_all[: nc + 1].view((nc + 1) * self.n_v, 128, 128),
+                                self.s_in_buf[0],
+                                n_chunks=nc,
+                                n_v=self.n_v,
+                                blk_sz=blk_sz,
+                            )
+                        _ops.gdn_wy128_prop_vny_cube(
+                            self.wy_eye64,
+                            self.wy_w[:bnv],
+                            self.wy_u[:bnv],
+                            self.wy_q_decay[:bnv],
+                            self.wy_qkc[:bnv],
+                            self.wy_t128[:bnv],
+                            self.wy_s_all[: nc + 1].view((nc + 1) * self.n_v, 128, 128),
+                            self.wy_y1[:bnv],
+                            n_chunks=nc,
+                            n_v=self.n_v,
+                            blk_sz=blk_sz,
+                        )
+                        return
                     if nc == 1:
                         s_cur = self.s_in_buf[0]
                         self.wy_s_chunks[0].copy_(s_cur)
@@ -2730,14 +3279,13 @@ class Qwen4ApcGdnGraphCache:
                         s_cur.mul_(self.wy_g_last_exp[0]).add_(self.wy_tmp_ds)
                         self.wy_s_out_bf16[0].copy_(s_cur)
                     else:
-                        # Absorbed-S0 + Pruned-M Hillis-Steele O(log nc) Parallel Prefix Scan
-                        # on affine chunk maps S_{c+1} = S_c @ M_c + B_c using aliased dead
-                        # Schur/input buffers and zero-copy wy_s_all = [S_0, S_1, ..., S_nc].
+                        # Absorbed-S0 + Pruned-M In-Place Zero-Copy Hillis-Steele Parallel Prefix
+                        # Scan: writes B directly into wy_s_out_bf16[:nc] and updates [step:nc]
+                        # in-place after each BMM, eliminating all O(log nc) prefix copy_ calls.
                         m_a = self.wy_t128[:bnv].view(nc, self.n_v, 128, 128)
-                        b_a = self.wy_k_beta[:bnv].view(nc, self.n_v, 128, 128)
                         m_b = self.wy_v_beta[:bnv].view(nc, self.n_v, 128, 128)
-                        b_b = self.wy_y1[:bnv].view(nc, self.n_v, 128, 128)
                         tmp_b = self.wy_y2[:bnv].view(nc, self.n_v, 128, 128)
+                        s_scan = self.wy_s_out_bf16[:nc]
                         kd_flat = self.wy_k_decay[:nc].view(bnv, 128, 128)
                         torch.bmm(
                             self.wy_w[:bnv].transpose(1, 2), kd_flat, out=m_a.view(bnv, 128, 128)
@@ -2750,42 +3298,37 @@ class Qwen4ApcGdnGraphCache:
                             assert self.wy_eye is not None
                             m_a.neg_().add_(self.wy_eye[:nc] * self.wy_g_last_exp[:nc])
                         torch.bmm(
-                            self.wy_u[:bnv].transpose(1, 2), kd_flat, out=b_a.view(bnv, 128, 128)
+                            self.wy_u[:bnv].transpose(1, 2),
+                            kd_flat,
+                            out=s_scan.view(bnv, 128, 128),
                         )
                         self.wy_s_all[0].copy_(self.s_in_buf[0])
-                        # Absorb S_0 into chunk 0 (B_0 <- S_0 @ M_0 + B_0 = S_1) so prefix states
-                        # drop dead M[:2*step], skip the final-step M matmul, and write S_1..S_nc
-                        # directly into wy_s_out_bf16 with zero post-scan s0@M pass.
+                        # Absorb S_0 into chunk 0 (s_scan[0] <- S_0 @ M_0 + B_0 = S_1).
                         torch.bmm(self.s_in_buf[0], m_a[0], out=self.wy_tmp_ds)
-                        b_a[0].add_(self.wy_tmp_ds)
-                        cur_m, cur_b = m_a, b_a
-                        nxt_m, nxt_b = m_b, b_b
+                        s_scan[0].add_(self.wy_tmp_ds)
+                        cur_m, nxt_m = m_a, m_b
                         step = 1
                         while step < nc:
                             n_rem = nc - step
                             rem_bnv = n_rem * self.n_v
-                            is_last = step * 2 >= nc
-                            dst_b = self.wy_s_out_bf16[:nc] if is_last else nxt_b
-                            dst_b[:step].copy_(cur_b[:step])
                             torch.bmm(
-                                cur_b[:n_rem].reshape(rem_bnv, 128, 128),
-                                cur_m[step:].reshape(rem_bnv, 128, 128),
+                                s_scan[:n_rem].view(rem_bnv, 128, 128),
+                                cur_m[step:].view(rem_bnv, 128, 128),
                                 out=tmp_b[:n_rem].view(rem_bnv, 128, 128),
                             )
-                            torch.add(tmp_b[:n_rem], cur_b[step:], out=dst_b[step:])
-                            if not is_last:
+                            s_scan[step:].add_(tmp_b[:n_rem])
+                            if step * 2 < nc:
                                 m_start = step * 2
                                 m_rem = nc - m_start
                                 m_bnv = m_rem * self.n_v
                                 torch.bmm(
-                                    cur_m[step : nc - step].reshape(m_bnv, 128, 128),
-                                    cur_m[m_start:].reshape(m_bnv, 128, 128),
+                                    cur_m[step : nc - step].view(m_bnv, 128, 128),
+                                    cur_m[m_start:].view(m_bnv, 128, 128),
                                     out=nxt_m[m_start:].view(m_bnv, 128, 128),
                                 )
-                            cur_m, nxt_m = nxt_m, cur_m
-                            cur_b, nxt_b = nxt_b, cur_b
+                                cur_m, nxt_m = nxt_m, cur_m
                             step *= 2
-                        self.s_in_buf[0].copy_(self.wy_s_out_bf16[nc - 1])
+                        self.s_in_buf[0].copy_(s_scan[nc - 1])
                         torch.bmm(
                             self.wy_w[:bnv],
                             self.wy_s_chunks[:nc].view(bnv, 128, 128).transpose(1, 2),
@@ -2949,6 +3492,7 @@ def qwen4_gdn_chunk_prefill_npu(
                     cache.wy_g_cum,
                     cache.wy_beta,
                     cache.wy_g_last_exp,
+                    g_diag16_out=cache.wy_g_diag16 if cache.use_wy_cube_scan else None,
                     valid_tokens=n_tok,
                     n_chunks=graph_k,
                     n_k=n_k,
@@ -2959,7 +3503,7 @@ def qwen4_gdn_chunk_prefill_npu(
                 cache.graphs[graph_k].replay()
                 ops.gdn_wy_unpack_add_rmsnorm_gated(
                     cache.wy_y1,
-                    cache.wy_y2,
+                    None if cache.use_wy_cube_scan else cache.wy_y2,
                     qkvzba[b0:b1],
                     norm_w,
                     out[b0:b1],
@@ -3071,6 +3615,9 @@ def qwen4_gdn_chunk_prefill_npu(
                                     cache.wy_g_cum,
                                     cache.wy_beta,
                                     cache.wy_g_last_exp,
+                                    g_diag16_out=(
+                                        cache.wy_g_diag16 if cache.use_wy_cube_scan else None
+                                    ),
                                     valid_tokens=n_tok,
                                     n_chunks=graph_k,
                                     n_k=n_k,
@@ -3100,7 +3647,17 @@ def qwen4_gdn_chunk_prefill_npu(
                                     scale=scale,
                                 )
                             cache.graphs[graph_k].replay()
-                            if n_tok == graph_k * cache.node_tokens:
+                            if cache.use_wy_cube_scan:
+                                bnv_k = graph_k * n_v
+                                y_fused = (
+                                    cache.wy_y1[:bnv_k]
+                                    .view(graph_k, n_v, 128, 128)
+                                    .permute(0, 2, 1, 3)
+                                    .reshape(graph_k * 128, n_v, 128)
+                                )
+                                y_chunk[b0:b1].copy_(y_fused[:n_tok])
+                            elif n_tok == graph_k * cache.node_tokens:
+                                assert cache.wy_y2 is not None
                                 ops.gdn_wy_unpack_add(
                                     cache.wy_y1,
                                     cache.wy_y2,
@@ -3109,6 +3666,7 @@ def qwen4_gdn_chunk_prefill_npu(
                                     n_v=n_v,
                                 )
                             else:
+                                assert cache.wy_y2 is not None
                                 y_tmp = torch.empty(
                                     (graph_k * cache.node_tokens, n_v, 128),
                                     dtype=torch.bfloat16,
@@ -3366,6 +3924,11 @@ class QsaSparsePrefillPlan:
     st_q_buf: torch.Tensor | None = None
     sc_buf: torch.Tensor | None = None
     q_pad_buf: torch.Tensor | None = None
+    cube_bt_flat: torch.Tensor | None = None
+    cube_future_mask: torch.Tensor | None = None
+    cube_local_mask: torch.Tensor | None = None
+    cube_k_flat_buf: torch.Tensor | None = None
+    cube_dots_buf: torch.Tensor | None = None
 
 
 def build_qwen4_qsa_sparse_prefill_plan(
@@ -3376,6 +3939,8 @@ def build_qwen4_qsa_sparse_prefill_plan(
     device: torch.device,
     topk_blocks: int = 512,
     tile_m: int = QWEN4_LONGCTX_PREFILL_TILE_M,
+    block_table: torch.Tensor | None = None,
+    use_fused_cube_epilogue: bool = False,
 ) -> QsaSparsePrefillPlan:
     """Precompute dense/sparse QSA split and device metadata once per prefill step."""
     dense_spans, sparse_tiles = plan_qwen4_qsa_prefill_sparse_split(
@@ -3431,6 +3996,38 @@ def build_qwen4_qsa_sparse_prefill_plan(
         sc_buf = torch.empty(
             (len(sparse_tiles), sparse_max_blks), dtype=torch.float32, device=device
         )
+        cube_bt_flat: torch.Tensor | None = None
+        cube_future_mask: torch.Tensor | None = None
+        cube_local_mask: torch.Tensor | None = None
+        cube_k_flat_buf: torch.Tensor | None = None
+        cube_dots_buf: torch.Tensor | None = None
+        unique_sparse_seqs = sorted(set(tile_seq_list))
+        cube_pages = sparse_max_blks // 4
+        if (
+            block_table is not None
+            and sparse_max_blks == cube_pages * 4
+            and cube_pages <= int(max_pages_bt)
+            and should_use_qwen4_qsa_cube_idx_score(
+                num_sparse_seqs=len(unique_sparse_seqs),
+                sparse_max_blks=sparse_max_blks,
+            )
+        ):
+            seq_i = unique_sparse_seqs[0]
+            cube_bt_flat = block_table[seq_i, :cube_pages].to(torch.int64).contiguous()
+            cube_k_flat_buf = torch.empty(
+                (cube_pages, 4, 128), dtype=torch.bfloat16, device=device
+            )
+            cube_dots_buf = torch.empty(
+                (len(sparse_tiles) * 4, sparse_max_blks), dtype=torch.bfloat16, device=device
+            )
+            if not use_fused_cube_epilogue:
+                blk_ids = torch.arange(
+                    sparse_max_blks, dtype=torch.int32, device=device
+                ).unsqueeze(0)
+                vis_blks = ((tile_max_pos_npu + 1) // 4).unsqueeze(1)
+                local_start = (tile_min_pos_npu.clamp_min(0) // 4).unsqueeze(1)
+                cube_future_mask = blk_ids >= vis_blks
+                cube_local_mask = (blk_ids >= local_start) & (blk_ids < vis_blks)
     else:
         sparse_spans = []
         sparse_kv_lens = []
@@ -3442,6 +4039,11 @@ def build_qwen4_qsa_sparse_prefill_plan(
         tile_seq_npu = None
         st_q_buf = None
         sc_buf = None
+        cube_bt_flat = None
+        cube_future_mask = None
+        cube_local_mask = None
+        cube_k_flat_buf = None
+        cube_dots_buf = None
 
     return QsaSparsePrefillPlan(
         dense_spans=dense_spans,
@@ -3461,6 +4063,11 @@ def build_qwen4_qsa_sparse_prefill_plan(
         topk_blocks=int(topk_blocks),
         st_q_buf=st_q_buf,
         sc_buf=sc_buf,
+        cube_bt_flat=cube_bt_flat,
+        cube_future_mask=cube_future_mask,
+        cube_local_mask=cube_local_mask,
+        cube_k_flat_buf=cube_k_flat_buf,
+        cube_dots_buf=cube_dots_buf,
     )
 
 
@@ -3538,6 +4145,8 @@ def qwen4_qsa_prefill_sparse_fia(
             device=device,
             topk_blocks=topk_blocks,
             tile_m=tile_m,
+            block_table=block_table,
+            use_fused_cube_epilogue=ops.has_qsa_cube_idx_score_epilogue,
         )
     )
     out = out_buf if out_buf is not None else torch.empty_like(q)
@@ -3617,19 +4226,51 @@ def qwen4_qsa_prefill_sparse_fia(
                 ],
                 dim=0,
             )
-        sc = ops.qsa_idx_score(
-            st_q,
-            idx_k_comp_cache,
-            block_table,
-            plan.tile_max_pos_npu,
-            plan.tile_seq_npu,
-            plan.sc_buf,
-            min_pos=plan.tile_min_pos_npu,
-        )
+        if plan.cube_bt_flat is not None and (
+            ops.has_qsa_cube_idx_score_epilogue
+            or (plan.cube_future_mask is not None and plan.cube_local_mask is not None)
+        ):
+            k_flat = (
+                torch.index_select(
+                    idx_k_comp_cache, 0, plan.cube_bt_flat, out=plan.cube_k_flat_buf
+                )
+                if plan.cube_k_flat_buf is not None
+                else torch.index_select(idx_k_comp_cache, 0, plan.cube_bt_flat)
+            ).view(plan.sparse_max_blks, 128)
+            if plan.cube_dots_buf is not None:
+                dots = torch.mm(
+                    st_q.reshape(num_tiles * 4, 128),
+                    k_flat.transpose(0, 1),
+                    out=plan.cube_dots_buf,
+                )
+            else:
+                dots = torch.mm(st_q.reshape(num_tiles * 4, 128), k_flat.transpose(0, 1))
+            if ops.has_qsa_cube_idx_score_epilogue:
+                sc = ops.qsa_cube_idx_score_epilogue(
+                    dots,
+                    plan.tile_max_pos_npu,
+                    plan.sc_buf,
+                    min_pos=plan.tile_min_pos_npu,
+                )
+            else:
+                assert plan.cube_future_mask is not None and plan.cube_local_mask is not None
+                sc = torch.relu(dots.float()).view(num_tiles, 4, plan.sparse_max_blks).sum(dim=1)
+                sc.masked_fill_(plan.cube_future_mask, -1.0e30)
+                sc.masked_fill_(plan.cube_local_mask, 1.0e20)
+        else:
+            sc = ops.qsa_idx_score(
+                st_q,
+                idx_k_comp_cache,
+                block_table,
+                plan.tile_max_pos_npu,
+                plan.tile_seq_npu,
+                plan.sc_buf,
+                min_pos=plan.tile_min_pos_npu,
+            )
         k_sel = min(plan.topk_blocks, plan.sparse_max_blks)
         _, topk_s = torch.topk(sc, k=k_sel, dim=-1, largest=True, sorted=False)
         tile_topk = topk_s.to(torch.int32)
-        if ops.has_qsa_tile_mean_and_sort and num_tiles >= 2 and k_sel <= 1024:
+        if ops.has_qsa_tile_mean_and_sort and k_sel <= 1024:
             ops.qsa_sort_int32_rows(tile_topk, tile_topk)
         else:
             tile_topk, _ = torch.sort(tile_topk, dim=-1)

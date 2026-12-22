@@ -437,6 +437,73 @@ def select_qwen4_p2p_ar_mode(
     return "p2p" if total_bytes <= cap else "hccl"
 
 
+QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES: int = 1536 * 1024  # 1.5 MiB/rank (12 MiB @ TP8)
+
+
+def select_qwen4_p2p_ag_mode(
+    chunk_bytes: int,
+    world_size: int,
+    *,
+    p2p_mc_enabled: bool,
+    is_atlas_a2: bool = False,
+    has_hccl_group: bool = True,
+) -> str:
+    """Select SP-HC AllGather transport: `"p2p_mc"` or `"hccl"` (0-ULP bit-exact copy).
+
+    Measured on 8x Ascend 910B4-1 (Atlas A2): 32-core MC-P2P beats HCCL up through
+    1.5 MiB/rank (T<=2048 at TP8/H=2560), while pre-warmed HCCL AllGather (0-ULP exact)
+    beats MC-P2P for T>=2816 (-3.35 ms @ T=2816, -2.52 ms @ T=4096). ReduceScatter stays
+    on FP32-accumulated MC-P2P to avoid CANN HCCL BF16 ring-hop rounding (0.125 max_diff).
+    """
+    if chunk_bytes <= 0 or world_size <= 1 or not p2p_mc_enabled:
+        return "hccl"
+    if not has_hccl_group:
+        return "p2p_mc"
+    if is_atlas_a2:
+        return "p2p_mc" if int(chunk_bytes) <= QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES else "hccl"
+    return "p2p_mc" if int(world_size) * int(chunk_bytes) <= 32 * 1024 * 1024 else "hccl"
+
+
+QWEN4_P2P_RS_HC_MC_MAX_HIDDEN: int = 2560
+QWEN4_P2P_RS_HC_MC_MIN_SLICE_ELEMS: int = 32768
+QWEN4_P2P_RS_HC_MC_SYM_SLOT_BYTES: int = 32 * 1024 * 1024
+
+
+def should_use_qwen4_p2p_rs_hc_mc(
+    local_rows: int,
+    hidden_size: int,
+    world_size: int,
+    *,
+    p2p_mc_enabled: bool,
+    rs_chunk_cap_bytes: int | None = None,
+    has_hccl_group: bool = True,
+) -> bool:
+    """Return True when SP-HC ReduceScatter + HC combine + RMSNorm can run in fused MC-P2P.
+
+    Matches `AscendHcclCollectives.reduce_scatter_bf16` MC-P2P bounds (world_size in {4, 8},
+    slice_elems > 32768, 64-aligned H <= 2560 fitting the 164 KB UB arena, total payload
+    <= 32 MiB symmetric ring slot) with 0-ULP ascending FP32 reduction parity.
+    """
+    if (
+        not p2p_mc_enabled
+        or world_size not in (4, 8)
+        or local_rows <= 0
+        or hidden_size <= 0
+        or hidden_size > QWEN4_P2P_RS_HC_MC_MAX_HIDDEN
+        or (hidden_size & 63) != 0
+    ):
+        return False
+    slice_elems = int(local_rows) * int(hidden_size)
+    if slice_elems <= QWEN4_P2P_RS_HC_MC_MIN_SLICE_ELEMS:
+        return False
+    slice_bytes = slice_elems * 2
+    if int(world_size) * slice_bytes > QWEN4_P2P_RS_HC_MC_SYM_SLOT_BYTES:
+        return False
+    if has_hccl_group and rs_chunk_cap_bytes is not None and slice_bytes > rs_chunk_cap_bytes:
+        return False
+    return True
+
+
 def has_nvfp4_experts(weight_map: Mapping[str, str], mlp_prefix: str) -> bool:
     """ModelOpt mixed-precision exports may omit config_groups entirely."""
     return f"{mlp_prefix}experts.0.gate_proj.weight_scale_2" in weight_map
@@ -808,6 +875,24 @@ def plan_qwen4_qsa_prefill_sparse_split(
     return dense_spans, sparse_tiles
 
 
+QWEN4_QSA_CUBE_IDX_SCORE_MIN_BLKS: int = 2048
+
+
+def should_use_qwen4_qsa_cube_idx_score(
+    *,
+    num_sparse_seqs: int,
+    sparse_max_blks: int,
+) -> bool:
+    """Return True when single-sequence sparse QSA indexer scoring should use Cube matmul.
+
+    On Ascend 910B4-1 (20 AIC / 40 AIV), with the fused Ascend C `qsa_cube_idx_score_epilogue`
+    and pre-allocated `index_select`/`torch.mm` output buffers, Cube BF16 matmul overtakes the
+    pure-AIV paged `qsa_idx_score` kernel starting at 2048 blocks (8K context: ~0.9ms vs 1.53ms
+    AIV across 12 QSA layers; 12K: ~0.85ms vs 2.27ms; 28K: ~1.0ms vs 5.38ms).
+    """
+    return int(num_sparse_seqs) == 1 and int(sparse_max_blks) >= QWEN4_QSA_CUBE_IDX_SCORE_MIN_BLKS
+
+
 def should_use_ascend_async_taskq(
     *,
     has_symbol: bool,
@@ -822,3 +907,117 @@ def should_use_ascend_async_taskq(
     `torch.npu.current_stream().npu_stream` TaskQueue drains.
     """
     return bool(has_symbol) and bool(native_ready) and not bool(no_aclnn)
+
+
+def align_qwen4_hc_down_rows(rows: int, *, has_inject: bool, capacity: int) -> int:
+    """Return 16-aligned GEMM M for `hc.w_down` when `transB=True` NZ avoids a non-aligned cliff.
+
+    On Ascend 910B4-1 CANN 9.2.1, `[N=352, K=10240]` FRACTAL_NZ (`transB=True`) is 0-ULP
+    bit-exact and faster than `[K, N]` NZ across M<=16 (-0.32..-0.47ms/96L) and M>=128
+    (-0.21..-2.40ms/96L), but hits a tiling cliff at non-16-aligned 16 < M < 64 (e.g. B=6
+    verify M=24: 3.28ms vs 1.94ms at M=32). Padding M up to the next multiple of 16 within
+    the pre-allocated workspace avoids the cliff while keeping output rows `0..rows-1` exact.
+    """
+    r = int(rows)
+    if has_inject and 16 < r < 64 and (r & 15) != 0:
+        aligned = (r + 15) & ~15
+        if aligned <= int(capacity):
+            return aligned
+    return r
+
+
+QWEN4_MIX_MOE_PREFILL_MIN_TOKENS: int = 513
+
+
+def should_use_qwen4_mix_moe_prefill(
+    *,
+    rows: int,
+    hidden_size: int,
+    inter_size: int,
+    do_p2p_ar: bool,
+    has_prefill_kernel: bool,
+) -> bool:
+    """Return True when MoE should dispatch to the dedicated prefill-only MIX W8A8 kernel.
+
+    Strictly gates on `rows >= 513` and `not do_p2p_ar` so decode/verify (`T <= 32`) and
+    captured short/warm prefill graphs (`T <= 512`) continue running the untouched
+    `qwen4_mix_w8a8_moe` binary with zero perturbation, while long prefills (`T=2810`, `T=4096`)
+    benefit from wide-group NT=128 MAX_SUB=8 2-deep L0C Cube GMMs and 40-core slot-parallel
+    routing/gather/SwiGLU stages.
+    """
+    return (
+        bool(has_prefill_kernel)
+        and not bool(do_p2p_ar)
+        and int(rows) >= QWEN4_MIX_MOE_PREFILL_MIN_TOKENS
+        and int(hidden_size) % 256 == 0
+        and int(inter_size) % 128 == 0
+    )
+
+
+def should_use_qwen4_fused_apc_gdn_conv_save(
+    *,
+    gdn_conv_fast: bool,
+    has_kernel: bool,
+    is_decode: bool,
+    is_verify: bool,
+    rows: int,
+    num_seqs: int,
+    num_ckpts: int,
+) -> bool:
+    """Return True when GDN APC conv checkpoint saves fuse into `qwen4_gdn_conv1d_prefill_state`.
+
+    Eliminates 36L per-layer strided `index_select` + `index_copy_` (~4.2-4.5 ms/chunk across
+    T=128..4096) by copying each checkpoint's 3 contiguous rows directly inside the 40-core
+    wide-chunk state kernel whenever every checkpoint has `rel >= 2` (`gdn_conv_fast`).
+    """
+    return (
+        bool(gdn_conv_fast)
+        and bool(has_kernel)
+        and not bool(is_decode)
+        and not bool(is_verify)
+        and int(rows) >= 32
+        and 0 < int(num_seqs) <= 512
+        and int(num_ckpts) > 0
+    )
+
+
+def select_qwen4_lcp_single_apc_save(
+    apc_save_ids: Sequence[int],
+    *,
+    num_seqs: int,
+    total_tokens: int,
+    num_recurrent_checkpoints: int,
+    positions: Sequence[int] | None = None,
+    compress_ratio: int = 4,
+    min_rel_row: int = 8,
+) -> tuple[int, int] | None:
+    """Return `(rel_row, ckpt_id)` when a single-sequence warm-suffix prefill saves
+    exactly one APC recurrent checkpoint whose PLE/GDN history windows (`rel_row >= 8`)
+    lie strictly inside the current step and whose boundary aligns with the QSA Block-4
+    indexer compression cadence (`(pos + 1) % compress_ratio == 0`), enabling single-replay
+    captured long-context prefill NPUGraphs with in-graph APC checkpoint capture.
+    """
+    if num_seqs != 1 or total_tokens <= min_rel_row or num_recurrent_checkpoints <= 0:
+        return None
+    limit = min(int(total_tokens), len(apc_save_ids))
+    found_rel = -1
+    found_cid = -1
+    for rel in range(limit):
+        cid = int(apc_save_ids[rel])
+        if cid >= 0:
+            if found_rel >= 0:
+                return None
+            found_rel = rel
+            found_cid = cid
+    if (
+        found_rel < int(min_rel_row)
+        or found_cid < 0
+        or found_cid >= int(num_recurrent_checkpoints)
+    ):
+        return None
+    if positions is not None and compress_ratio > 1:
+        if found_rel >= len(positions):
+            return None
+        if (int(positions[found_rel]) + 1) % int(compress_ratio) != 0:
+            return None
+    return (found_rel, found_cid)

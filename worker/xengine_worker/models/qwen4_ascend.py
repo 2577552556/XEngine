@@ -68,6 +68,7 @@ from xengine_worker.models._qwen4_common import (
     DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE,
     QWEN4_APC_GDN_GRAPH_SEG_COUNTS,
     QWEN4_APC_GDN_NODE_TOKENS,
+    QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES,
     QWEN4_DECODE_GRAPH_BUCKETS,
     QWEN4_FUSED_VERIFY_MAX_MTP_K,
     QWEN4_LONGCTX_PREFILL_GRAPH_BUCKETS,
@@ -79,6 +80,7 @@ from xengine_worker.models._qwen4_common import (
     QWEN4_PREFILL_GRAPH_BUCKETS,
     QWEN4_SHORT_KV_GQA_MAX_LEN,
     QWEN4_VERIFY_GRAPH_BUCKETS,
+    align_qwen4_hc_down_rows,
     build_qwen4_fused_spec_results,
     choose_qwen4_gdn_v_splits,
     classify_qwen4_fused_prefill_mtp_regime,
@@ -93,12 +95,15 @@ from xengine_worker.models._qwen4_common import (
     plan_qwen4_longctx_prefill_tiles,
     resolve_qwen4_effective_mtp_k,
     select_qwen4_decode_bucket,
+    select_qwen4_lcp_single_apc_save,
     select_qwen4_longctx_prefill_bucket,
     select_qwen4_mtp_full_bucket,
     select_qwen4_p2p_ar_mode,
     select_qwen4_prefill_bucket,
     select_qwen4_verify_graph_plan,
     select_qwen4_verify_short_kv_gqa_splits,
+    should_use_qwen4_fused_apc_gdn_conv_save,
+    should_use_qwen4_p2p_rs_hc_mc,
 )
 from xengine_worker.models.qwen4_mtp_ascend import Qwen4MtpAscendDrafter
 from xengine_worker.multimodal import (
@@ -405,6 +410,8 @@ class _ApcStepPlan:
     ple_conv_src_i64: torch.Tensor | None
     gdn_conv_fast: bool
     gdn_conv_src_i64: torch.Tensor | None
+    gdn_conv_end_rows_i32: torch.Tensor | None
+    ckpt_dst_i32: torch.Tensor | None
     seq_entries: list[tuple[int, int, int, int, list[int], list[int]]]
     gdn_segments: list[tuple[int, int, list[tuple[int, int, int, torch.Tensor]]]]
     gdn_chunk_plans: list[list[tuple[str, int, int, int, int, int, torch.Tensor | None]]] | None = None
@@ -652,6 +659,9 @@ class Qwen4AscendStepRunner:
             max_top2_rows=self.sample_capacity,
             enable_mc_p2p=True,
             p2p_bootstrap=p2p_boot,
+            max_mc_ag_chunk_bytes=(
+                QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES if self._is_atlas_a2 else None
+            ),
         )
 
         t0 = time.perf_counter()
@@ -835,6 +845,8 @@ class Qwen4AscendStepRunner:
             tuple[int, int, int],
             list[tuple[Any, Any, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
         ] = {}
+        self._lcp_apc_enabled_keys: set[tuple[int, int, int]] = set()
+        self._lcp_apc_staged: tuple[int, int] = (-1, -1)
         self._apc_gdn_graph_cache: Qwen4ApcGdnGraphCache | None = None
         if self.enable_npugraph:
             self._capture_decode_graphs()
@@ -852,6 +864,27 @@ class Qwen4AscendStepRunner:
             if self.mtp_drafter is not None:
                 self._capture_verify_graphs()
                 self.mtp_drafter.capture_graphs()
+
+        if (
+            self._is_atlas_a2
+            and self.world_size > 1
+            and self.hccl_group is not None
+            and self.sp_ag_buf.shape[0] >= 4096
+            and self.sp_rs_buf.shape[0] >= (4096 // self.world_size)
+        ):
+            # Pre-warm CANN HCCL AIV AllGather at 2.8K and 4K SP-HC chunk shapes so cold
+            # long-context prefills avoid one-time ~15-20ms HCCL communicator/tiling setup.
+            # ReduceScatter stays on FP32-accumulated MC-P2P (0-ULP exact, no BF16 ring-hop drift).
+            self.sp_ag_buf[:4096].zero_()
+            self.sp_rs_buf[: 4096 // self.world_size].zero_()
+            for warm_rows in (2816, 4096):
+                if warm_rows % self.world_size != 0:
+                    continue
+                warm_loc = warm_rows // self.world_size
+                self.comm.all_gather_bf16(
+                    self.sp_rs_buf[:warm_loc], output=self.sp_ag_buf[:warm_rows]
+                )
+            torch.npu.synchronize()
 
         if dist.is_initialized():
             dist.barrier()
@@ -893,7 +926,7 @@ class Qwen4AscendStepRunner:
         if has_inject:
             w_inj = rd.get(f"{prefix}block_inject_weight.weight", dev)
             w_down = _pad_rows_align(torch.cat([w_down, w_inj], dim=0), 32)
-        w_down_t = cast_weight_nz(w_down.transpose(0, 1).contiguous(), enable=nz)
+        w_down_t = cast_weight_nz(w_down.contiguous(), enable=nz).t()
         w_up_t = cast_weight_nz(
             rd.get(f"{prefix}input_mix_weight_up.weight", dev).transpose(0, 1).contiguous(),
             enable=nz,
@@ -921,7 +954,7 @@ class Qwen4AscendStepRunner:
         w_rs = _pad_rows_align(
             torch.cat([w_gate, w_sgate, w_sh_g, w_sh_u], dim=0), 32
         ).to(dev).contiguous()
-        w_router_shared_t = cast_weight_nz(w_rs.transpose(0, 1).contiguous(), enable=nz)
+        w_router_shared_t = cast_weight_nz(w_rs, enable=nz).t()
 
         w_sh_dn = (
             rd.get_cpu(f"{prefix}shared_expert.down_proj.weight")[:, sh_lo:sh_hi]
@@ -1485,6 +1518,10 @@ class Qwen4AscendStepRunner:
         self._apc_restore_src_npu: torch.Tensor | None = None
         self._apc_restore_dst_cpu: torch.Tensor | None = None
         self._apc_restore_dst_npu: torch.Tensor | None = None
+        self._lcp_apc_meta_cpu: torch.Tensor | None = None
+        self._lcp_apc_meta_npu: torch.Tensor | None = None
+        self._lcp_apc_row_npu: torch.Tensor | None = None
+        self._lcp_apc_dst_npu: torch.Tensor | None = None
         if self.num_recurrent_checkpoints > 0:
             n_ckpt = self.num_recurrent_checkpoints
             self._apc_gdn_ssm_states = torch.zeros(
@@ -1512,6 +1549,10 @@ class Qwen4AscendStepRunner:
             self._apc_restore_src_npu = torch.zeros(max_b, dtype=torch.int32, device=dev)
             self._apc_restore_dst_cpu = torch.zeros(max_b, dtype=torch.int32, pin_memory=True)
             self._apc_restore_dst_npu = torch.zeros(max_b, dtype=torch.int32, device=dev)
+            self._lcp_apc_meta_cpu = torch.full((2, 2), -1, dtype=torch.int32, pin_memory=True)
+            self._lcp_apc_meta_npu = torch.full((2,), -1, dtype=torch.int32, device=dev)
+            self._lcp_apc_row_npu = self._lcp_apc_meta_npu[0:1]
+            self._lcp_apc_dst_npu = self._lcp_apc_meta_npu[1:2]
 
         # Staging buffers (pinned host + NPU)
         self.token_ids_cpu = torch.zeros(mt, dtype=torch.int64, pin_memory=True)
@@ -1569,10 +1610,27 @@ class Qwen4AscendStepRunner:
         # Forward activation workspaces (reused across layers & NPUGraph captures)
         mt_pad = ((mt + self.world_size - 1) // self.world_size) * self.world_size
         self.hyper_buf = torch.empty((mt_pad, hc_h), dtype=torch.bfloat16, device=dev)
-        self.hc_norm_buf = torch.empty((mt_pad, hc_h), dtype=torch.bfloat16, device=dev)
+        self.hc_norm_buf = torch.zeros((mt_pad, hc_h), dtype=torch.bfloat16, device=dev)
+        self._hc_down_out_dim = ((self.cfg.hc_lowrank + self.cfg.hc_count + 31) // 32) * 32
+        self.hc_down_buf = torch.empty((mt_pad, self._hc_down_out_dim), dtype=torch.bfloat16, device=dev)
+        self.hc_up_buf = torch.empty(
+            (max(512, mt_pad // max(1, self.world_size)), hc_h),
+            dtype=torch.bfloat16,
+            device=dev,
+        )
         self.hc_low_buf = torch.empty((mt_pad, self.cfg.hc_lowrank), dtype=torch.bfloat16, device=dev)
         self.hc_inj_buf = torch.empty((mt_pad, self.cfg.hc_count), dtype=torch.bfloat16, device=dev)
         self.hc_mixed_buf = torch.empty((mt_pad, h), dtype=torch.bfloat16, device=dev)
+        qkv_proj_max_dim = max(
+            ((self.gdn_proj_dim + 31) // 32) * 32,
+            ((self.qkv_idx_dim + 31) // 32) * 32,
+        )
+        self.qkv_proj_buf = torch.empty(
+            (mt, qkv_proj_max_dim), dtype=torch.bfloat16, device=dev
+        )
+        self.attn_partial_buf = torch.empty((mt_pad, h), dtype=torch.bfloat16, device=dev)
+        self._moe_rs_dim = ((self.cfg.num_experts + 1 + 2 * self.sh_inter_local + 31) // 32) * 32
+        self.moe_rs_buf = torch.empty((mt, self._moe_rs_dim), dtype=torch.bfloat16, device=dev)
         self.ar_out_buf = torch.empty((mt_pad, h), dtype=torch.bfloat16, device=dev)
         self.sp_ag_buf = torch.empty((mt_pad, h), dtype=torch.bfloat16, device=dev)
         self.sp_rs_buf = torch.empty((mt_pad // self.world_size, h), dtype=torch.bfloat16, device=dev)
@@ -1746,6 +1804,25 @@ class Qwen4AscendStepRunner:
             return comm._p2p_peer_ptrs, comm._p2p_epoch
         return None, None
 
+    def _resolve_p2p_rs_hc_mc_handles(
+        self, local_rows: int
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        comm = self.comm
+        if self.ops.has_p2p_rs_hc_combine_rmsnorm_mc and should_use_qwen4_p2p_rs_hc_mc(
+            local_rows,
+            self.cfg.hidden_size,
+            self.world_size,
+            p2p_mc_enabled=bool(
+                comm._p2p_mc_enabled
+                and comm._p2p_mc_peer_ptrs is not None
+                and comm._p2p_mc_epoch is not None
+            ),
+            rs_chunk_cap_bytes=comm._max_mc_rs_chunk_bytes,
+            has_hccl_group=comm.hccl_group is not None,
+        ):
+            return comm._p2p_mc_peer_ptrs, comm._p2p_mc_epoch
+        return None, None
+
     def _run_moe_sublayer(
         self,
         mx: torch.Tensor,
@@ -1762,7 +1839,41 @@ class Qwen4AscendStepRunner:
     ) -> torch.Tensor | None:
         ops = self.ops
         comm = self.comm
-        rs = dense_bf16_gemm(mx, moe.w_router_shared_t)
+
+        def _finish_sp_moe(rs_in: torch.Tensor) -> torch.Tensor | None:
+            if (
+                fuse_hyper is not None
+                and fuse_inj is not None
+                and rs_in.is_contiguous()
+                and fuse_hyper.is_contiguous()
+                and fuse_inj.is_contiguous()
+                and (fuse_next_h_norm is None or fuse_next_h_norm.is_contiguous())
+            ):
+                rs_ptrs, rs_ep = self._resolve_p2p_rs_hc_mc_handles(local_rows)
+                if rs_ptrs is not None and rs_ep is not None:
+                    ops.p2p_rs_hc_combine_rmsnorm_mc(
+                        rs_in,
+                        rs_ptrs,
+                        rs_ep,
+                        fuse_hyper,
+                        fuse_inj,
+                        next_w=fuse_next_w,
+                        next_h_norm=fuse_next_h_norm,
+                        rank=self.rank,
+                        world_size=self.world_size,
+                        eps=self.eps,
+                    )
+                    return None
+            return comm.reduce_scatter_bf16(rs_in, output=self.sp_rs_buf[:local_rows])
+
+        rs_dim = int(moe.w_router_shared_t.shape[1])
+        rs_need = rows * rs_dim
+        rs_out = (
+            self.moe_rs_buf.view(-1)[:rs_need].view(rows, rs_dim)
+            if rs_need <= self.moe_rs_buf.numel()
+            else None
+        )
+        rs = dense_bf16_gemm(mx, moe.w_router_shared_t, out=rs_out)
         tw = self.moe_topk_w[:rows]
         tid = self.moe_topk_ids[:rows]
         sg = self.moe_shared_gate[:rows]
@@ -1776,7 +1887,8 @@ class Qwen4AscendStepRunner:
             num_experts=self.cfg.num_experts,
             top_k=self.cfg.num_experts_per_tok,
         )
-        shared_partial = dense_bf16_gemm(sa, moe.w_shared_down_t)
+        sh_out = self.attn_partial_buf[:rows] if rows <= self.attn_partial_buf.shape[0] else None
+        shared_partial = dense_bf16_gemm(sa, moe.w_shared_down_t, out=sh_out)
 
         if (
             self.use_mix_w8a8_moe
@@ -1870,10 +1982,8 @@ class Qwen4AscendStepRunner:
                     if rows_pad > rows:
                         self.sp_ag_buf[:rows].copy_(moe_partial)
                         self.sp_ag_buf[rows:rows_pad].zero_()
-                        return comm.reduce_scatter_bf16(
-                            self.sp_ag_buf[:rows_pad], output=self.sp_rs_buf[:local_rows]
-                        )
-                    return comm.reduce_scatter_bf16(moe_partial, output=self.sp_rs_buf[:local_rows])
+                        return _finish_sp_moe(self.sp_ag_buf[:rows_pad])
+                    return _finish_sp_moe(moe_partial)
                 return comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
 
             # Chunked MIX W8A8 MoE fallback (SP-HC with rows <= 256, TP=2, or no_aclnn=True)
@@ -1901,7 +2011,7 @@ class Qwen4AscendStepRunner:
             if in_sp:
                 if rows_pad > rows:
                     dst_full[rows:rows_pad].zero_()
-                return comm.reduce_scatter_bf16(dst_full, output=self.sp_rs_buf[:local_rows])
+                return _finish_sp_moe(dst_full)
             return comm.all_reduce_bf16(dst_full, output=self.ar_out_buf[:rows])
 
         if (
@@ -1931,10 +2041,8 @@ class Qwen4AscendStepRunner:
                 if rows_pad > rows:
                     self.sp_ag_buf[:rows].copy_(moe_partial)
                     self.sp_ag_buf[rows:rows_pad].zero_()
-                    return comm.reduce_scatter_bf16(
-                        self.sp_ag_buf[:rows_pad], output=self.sp_rs_buf[:local_rows]
-                    )
-                return comm.reduce_scatter_bf16(moe_partial, output=self.sp_rs_buf[:local_rows])
+                    return _finish_sp_moe(self.sp_ag_buf[:rows_pad])
+                return _finish_sp_moe(moe_partial)
             return comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
 
         assert moe.w_experts_gu_t is not None and moe.w_experts_down_t is not None
@@ -1954,21 +2062,39 @@ class Qwen4AscendStepRunner:
             if rows_pad > rows:
                 self.sp_ag_buf[:rows].copy_(moe_partial)
                 self.sp_ag_buf[rows:rows_pad].zero_()
-                return comm.reduce_scatter_bf16(
-                    self.sp_ag_buf[:rows_pad], output=self.sp_rs_buf[:local_rows]
-                )
-            return comm.reduce_scatter_bf16(moe_partial, output=self.sp_rs_buf[:local_rows])
+                return _finish_sp_moe(self.sp_ag_buf[:rows_pad])
+            return _finish_sp_moe(moe_partial)
         return comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
 
     def _hc_pre_mix(
         self, h_norm: torch.Tensor, hc: _HcWeights
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         rows = int(h_norm.shape[0])
-        down_inj = dense_bf16_gemm(h_norm, hc.w_down_t)
+        down_dim = int(hc.w_down_t.shape[1])
+        rows_gemm = rows
+        h_in = h_norm
+        if h_norm.data_ptr() == self.hc_norm_buf.data_ptr():
+            rows_gemm = align_qwen4_hc_down_rows(
+                rows,
+                has_inject=hc.has_inject,
+                capacity=min(self.hc_norm_buf.shape[0], self.hc_down_buf.shape[0]),
+            )
+            if rows_gemm > rows:
+                h_in = self.hc_norm_buf[:rows_gemm]
+        down_need = rows_gemm * down_dim
+        down_out = (
+            self.hc_down_buf.view(-1)[:down_need].view(rows_gemm, down_dim)
+            if down_need <= self.hc_down_buf.numel()
+            else None
+        )
+        down_inj = dense_bf16_gemm(h_in, hc.w_down_t, out=down_out)
+        if rows_gemm > rows:
+            down_inj = down_inj[:rows]
         low = self.hc_low_buf[:rows]
         inj = self.hc_inj_buf[:rows] if hc.has_inject else None
         self.ops.hc_down_act(down_inj, low, inj)
-        up = dense_bf16_gemm(low, hc.w_up_t)
+        up_out = self.hc_up_buf[:rows] if rows <= self.hc_up_buf.shape[0] else None
+        up = dense_bf16_gemm(low, hc.w_up_t, out=up_out)
         mixed = self.ops.hc_up_mix_mean(up, h_norm, self.hc_mixed_buf[:rows])
         return mixed, inj
 
@@ -1984,6 +2110,7 @@ class Qwen4AscendStepRunner:
         ple_tok_src: list[int] = []
         ple_conv_src: list[int] = []
         gdn_conv_src: list[int] = []
+        gdn_conv_end_rows: list[int] = []
         ple_tok_fast = True
         ple_conv_fast = True
         gdn_conv_fast = True
@@ -2019,6 +2146,7 @@ class Qwen4AscendStepRunner:
                     ple_tok_fast = False
                 if rel >= 2:
                     gdn_conv_src.extend((abs_row - 2, abs_row - 1, abs_row))
+                    gdn_conv_end_rows.append(abs_row)
                 else:
                     gdn_conv_fast = False
                 if rel >= 8:
@@ -2132,6 +2260,16 @@ class Qwen4AscendStepRunner:
                 if gdn_conv_fast
                 else None
             ),
+            gdn_conv_end_rows_i32=(
+                torch.tensor(gdn_conv_end_rows, dtype=torch.int32, device=self.device)
+                if gdn_conv_fast and gdn_conv_end_rows
+                else None
+            ),
+            ckpt_dst_i32=(
+                torch.tensor(dst_list, dtype=torch.int32, device=self.device)
+                if dst_list
+                else None
+            ),
             seq_entries=seq_entries,
             gdn_segments=gdn_segments,
             gdn_chunk_plans=gdn_chunk_plans,
@@ -2174,6 +2312,8 @@ class Qwen4AscendStepRunner:
         sample_last_row_npu: torch.Tensor | None = None,
         qsa_num_splits_override: int = 0,
         apc_save_ids_np: np.ndarray | None = None,
+        lcp_apc_save_row_npu: torch.Tensor | None = None,
+        lcp_apc_save_dst_npu: torch.Tensor | None = None,
         q_start_np: np.ndarray | None = None,
         slot_np: np.ndarray | None = None,
         pos_np: np.ndarray | None = None,
@@ -2290,10 +2430,12 @@ class Qwen4AscendStepRunner:
         lc_tile_n = 0
         lc_tile_row_mask: torch.Tensor | None = None
         lc_tile_denom: torch.Tensor | None = None
+        lc_tile_min_pos: torch.Tensor | None = None
         lc_tile_max_pos: torch.Tensor | None = None
         lc_tile_future_mask: torch.Tensor | None = None
         lc_tile_local_mask: torch.Tensor | None = None
         lc_tile_tts: torch.Tensor | None = None
+        use_fused_cube_epi = ops.has_qsa_cube_idx_score_epilogue
         if (
             is_longctx
             and not self.no_aclnn
@@ -2334,16 +2476,17 @@ class Qwen4AscendStepRunner:
                     _t_ends = _t_starts + (_tm - 1)
                     _t_min_idx = torch.minimum(_t_starts, _last_i64)
                     _t_max_idx = torch.minimum(_t_ends, _last_i64)
-                    _t_min_pos = torch.index_select(positions_npu, 0, _t_min_idx).unsqueeze(1)
+                    lc_tile_min_pos = torch.index_select(positions_npu, 0, _t_min_idx)
                     lc_tile_max_pos = torch.index_select(positions_npu, 0, _t_max_idx)
-                    _t_vis_blks = (lc_tile_max_pos.unsqueeze(1) + 1) >> 2
-                    _blk_ids = self.idx_blk_arange[:_mb].unsqueeze(0)
-                    lc_tile_future_mask = _blk_ids >= _t_vis_blks
-                    lc_tile_local_mask = (_blk_ids * 4 + 3 >= _t_min_pos) & (
-                        _blk_ids < _t_vis_blks
-                    )
+                    if not use_fused_cube_epi:
+                        _t_vis_blks = (lc_tile_max_pos.unsqueeze(1) + 1) >> 2
+                        _blk_ids = self.idx_blk_arange[:_mb].unsqueeze(0)
+                        lc_tile_future_mask = _blk_ids >= _t_vis_blks
+                        lc_tile_local_mask = (_blk_ids * 4 + 3 >= lc_tile_min_pos.unsqueeze(1)) & (
+                            _blk_ids < _t_vis_blks
+                        )
                     lc_tile_tts = tok_to_seq_npu[:lc_tile_n]
-                else:
+                elif not use_fused_cube_epi:
                     _vis_blks = torch.clamp(positions_npu + 1, min=0) >> 2
                     lc_idx_mask = self.idx_blk_arange[:_mb].unsqueeze(0) >= _vis_blks.unsqueeze(1)
 
@@ -2366,6 +2509,8 @@ class Qwen4AscendStepRunner:
                 device=self.device,
                 topk_blocks=self.topk_blocks,
                 tile_m=QWEN4_LONGCTX_PREFILL_TILE_M,
+                block_table=block_table_npu,
+                use_fused_cube_epilogue=use_fused_cube_epi,
             )
 
         # Initial GroupedGemmaRMSNorm for Layer 0 attn_hc
@@ -2495,7 +2640,14 @@ class Qwen4AscendStepRunner:
                 assert lyr.qsa is not None
                 qsa = lyr.qsa
                 ql = qsa.qsa_idx
-                qkv_idx = dense_bf16_gemm(ax, qsa.w_qkv_idx_t)
+                qkv_dim = int(qsa.w_qkv_idx_t.shape[1])
+                qkv_need = rows * qkv_dim
+                qkv_idx_out = (
+                    self.qkv_proj_buf.view(-1)[:qkv_need].view(rows, qkv_dim)
+                    if qkv_need <= self.qkv_proj_buf.numel()
+                    else None
+                )
+                qkv_idx = dense_bf16_gemm(ax, qsa.w_qkv_idx_t, out=qkv_idx_out)
                 q_b = self.q_buf[:rows]
                 g_b = self.gate_buf[:rows]
                 iq_b = self.idx_q_buf[:rows]
@@ -2721,9 +2873,12 @@ class Qwen4AscendStepRunner:
                     and lc_bt_flat is not None
                     and lc_tile_row_mask is not None
                     and lc_tile_denom is not None
+                    and lc_tile_min_pos is not None
                     and lc_tile_max_pos is not None
-                    and lc_tile_future_mask is not None
-                    and lc_tile_local_mask is not None
+                    and (
+                        use_fused_cube_epi
+                        or (lc_tile_future_mask is not None and lc_tile_local_mask is not None)
+                    )
                     and lc_tile_tts is not None
                     and lc_tile_n <= self.sparse_k_buf.shape[0]
                 ):
@@ -2743,22 +2898,42 @@ class Qwen4AscendStepRunner:
                     k_flat = torch.index_select(
                         self.idx_k_comp_caches[ql], 0, lc_bt_flat
                     ).view(lc_cube_max_blks, self.cfg.indexer_head_dim)
-                    dots = torch.matmul(
-                        st_q.reshape(lc_tile_n * self.cfg.indexer_n_heads, self.cfg.indexer_head_dim),
+                    dots = torch.mm(
+                        st_q.reshape(
+                            lc_tile_n * self.cfg.indexer_n_heads, self.cfg.indexer_head_dim
+                        ),
                         k_flat.transpose(0, 1),
                     )
-                    sc_buf = (
-                        torch.relu(dots.float())
-                        .view(lc_tile_n, self.cfg.indexer_n_heads, lc_cube_max_blks)
-                        .sum(dim=1)
-                    )
-                    sc_buf.masked_fill_(lc_tile_future_mask, -1.0e30)
-                    sc_buf.masked_fill_(lc_tile_local_mask, 1.0e20)
+                    if use_fused_cube_epi:
+                        sc_need = lc_tile_n * lc_cube_max_blks
+                        sc_buf = (
+                            self.idx_scores_buf.view(-1)[:sc_need].view(
+                                lc_tile_n, lc_cube_max_blks
+                            )
+                            if sc_need <= self.idx_scores_buf.numel()
+                            else torch.empty(
+                                (lc_tile_n, lc_cube_max_blks),
+                                dtype=torch.float32,
+                                device=self.device,
+                            )
+                        )
+                        ops.qsa_cube_idx_score_epilogue(
+                            dots, lc_tile_max_pos, sc_buf, min_pos=lc_tile_min_pos
+                        )
+                    else:
+                        assert lc_tile_future_mask is not None and lc_tile_local_mask is not None
+                        sc_buf = (
+                            torch.relu(dots.float())
+                            .view(lc_tile_n, self.cfg.indexer_n_heads, lc_cube_max_blks)
+                            .sum(dim=1)
+                        )
+                        sc_buf.masked_fill_(lc_tile_future_mask, -1.0e30)
+                        sc_buf.masked_fill_(lc_tile_local_mask, 1.0e20)
                     _, topk_b = torch.topk(
                         sc_buf, k=self.topk_blocks, dim=-1, largest=True, sorted=False
                     )
                     sparse_blks = topk_b.to(torch.int32)
-                    if ops.has_qsa_tile_mean_and_sort and lc_tile_n >= 2 and self.topk_blocks <= 1024:
+                    if ops.has_qsa_tile_mean_and_sort and self.topk_blocks <= 1024:
                         ops.qsa_sort_int32_rows(sparse_blks, sparse_blks)
                     else:
                         sparse_blks, _ = torch.sort(sparse_blks, dim=-1)
@@ -2869,22 +3044,52 @@ class Qwen4AscendStepRunner:
                 else:
                     sparse_blks: torch.Tensor | None = None
                     if is_longctx:
-                        if lc_bt_flat is not None and lc_idx_mask is not None:
-                            k_flat = torch.index_select(
-                                self.idx_k_comp_caches[ql], 0, lc_bt_flat
-                            ).view(num_seqs, lc_cube_max_blks, self.cfg.indexer_head_dim)
-                            iq_grp = iq_b.view(
-                                num_seqs,
-                                (rows // num_seqs) * self.cfg.indexer_n_heads,
-                                self.cfg.indexer_head_dim,
-                            )
-                            dots = torch.bmm(iq_grp, k_flat.transpose(1, 2))
-                            sc_buf = (
-                                torch.relu(dots.float())
-                                .view(rows, self.cfg.indexer_n_heads, lc_cube_max_blks)
-                                .sum(dim=1)
-                            )
-                            sc_buf.masked_fill_(lc_idx_mask, -1.0e30)
+                        if lc_bt_flat is not None and (
+                            use_fused_cube_epi or lc_idx_mask is not None
+                        ):
+                            if num_seqs == 1:
+                                k_flat = torch.index_select(
+                                    self.idx_k_comp_caches[ql], 0, lc_bt_flat
+                                ).view(lc_cube_max_blks, self.cfg.indexer_head_dim)
+                                dots = torch.mm(
+                                    iq_b.view(
+                                        rows * self.cfg.indexer_n_heads,
+                                        self.cfg.indexer_head_dim,
+                                    ),
+                                    k_flat.transpose(0, 1),
+                                )
+                            else:
+                                k_flat = torch.index_select(
+                                    self.idx_k_comp_caches[ql], 0, lc_bt_flat
+                                ).view(num_seqs, lc_cube_max_blks, self.cfg.indexer_head_dim)
+                                iq_grp = iq_b.view(
+                                    num_seqs,
+                                    (rows // num_seqs) * self.cfg.indexer_n_heads,
+                                    self.cfg.indexer_head_dim,
+                                )
+                                dots = torch.bmm(iq_grp, k_flat.transpose(1, 2))
+                            if use_fused_cube_epi:
+                                sc_need = rows * lc_cube_max_blks
+                                sc_buf = (
+                                    self.idx_scores_buf.view(-1)[:sc_need].view(
+                                        rows, lc_cube_max_blks
+                                    )
+                                    if sc_need <= self.idx_scores_buf.numel()
+                                    else torch.empty(
+                                        (rows, lc_cube_max_blks),
+                                        dtype=torch.float32,
+                                        device=self.device,
+                                    )
+                                )
+                                ops.qsa_cube_idx_score_epilogue(dots, positions_npu, sc_buf)
+                            else:
+                                assert lc_idx_mask is not None
+                                sc_buf = (
+                                    torch.relu(dots.float())
+                                    .view(rows, self.cfg.indexer_n_heads, lc_cube_max_blks)
+                                    .sum(dim=1)
+                                )
+                                sc_buf.masked_fill_(lc_idx_mask, -1.0e30)
                             _, topk_b = torch.topk(
                                 sc_buf, k=self.topk_blocks, dim=-1, largest=True, sorted=False
                             )
@@ -3003,14 +3208,42 @@ class Qwen4AscendStepRunner:
                             sm_scale=self.sm_scale,
                         )
                 attn_partial = dense_bf16_gemm(
-                    attn_heads.reshape(rows, self.q_out_local_dim), qsa.w_o_t
+                    attn_heads.reshape(rows, self.q_out_local_dim),
+                    qsa.w_o_t,
+                    out=self.attn_partial_buf[:rows],
                 )
             else:
                 assert lyr.gdn is not None
                 gdn = lyr.gdn
                 gl = gdn.gdn_idx
-                qkvzba = dense_bf16_gemm(ax, gdn.w_qkvzba_t)
-                if apc_plan is not None and self._apc_gdn_conv_states is not None:
+                gdn_dim = int(gdn.w_qkvzba_t.shape[1])
+                gdn_need = rows * gdn_dim
+                qkvzba_out = (
+                    self.qkv_proj_buf.view(-1)[:gdn_need].view(rows, gdn_dim)
+                    if gdn_need <= self.qkv_proj_buf.numel()
+                    else None
+                )
+                qkvzba = dense_bf16_gemm(ax, gdn.w_qkvzba_t, out=qkvzba_out)
+                fused_apc_conv = (
+                    apc_plan is not None
+                    and self._apc_gdn_conv_states is not None
+                    and apc_plan.gdn_conv_end_rows_i32 is not None
+                    and apc_plan.ckpt_dst_i32 is not None
+                    and should_use_qwen4_fused_apc_gdn_conv_save(
+                        gdn_conv_fast=apc_plan.gdn_conv_fast,
+                        has_kernel=ops.has_gdn_conv1d_prefill_apc,
+                        is_decode=is_decode,
+                        is_verify=is_verify,
+                        rows=rows,
+                        num_seqs=num_seqs,
+                        num_ckpts=int(apc_plan.ckpt_dst_i32.numel()),
+                    )
+                )
+                if (
+                    apc_plan is not None
+                    and self._apc_gdn_conv_states is not None
+                    and not fused_apc_conv
+                ):
                     if apc_plan.gdn_conv_fast and apc_plan.gdn_conv_src_i64 is not None:
                         gdn_snaps = (
                             qkvzba[:, : self.gdn_conv_dim]
@@ -3031,6 +3264,12 @@ class Qwen4AscendStepRunner:
                             )
                             for rel, cid in zip(rel_rows, ckpt_ids, strict=True):
                                 self._apc_gdn_conv_states[gl, cid].copy_(full_qkv[rel + 1 : rel + 4])
+                use_lcp_apc = (
+                    lcp_apc_save_row_npu is not None
+                    and lcp_apc_save_dst_npu is not None
+                    and self._apc_gdn_conv_states is not None
+                    and self._apc_gdn_ssm_states is not None
+                )
                 qkv_conv = ops.gdn_conv1d(
                     qkvzba,
                     gdn.conv_w,
@@ -3043,6 +3282,21 @@ class Qwen4AscendStepRunner:
                     conv_dim=self.gdn_conv_dim,
                     is_decode=is_decode,
                     save_states=self.save_gdn_conv_states[gl] if is_verify else None,
+                    apc_conv_states=(
+                        self._apc_gdn_conv_states[gl]
+                        if ((fused_apc_conv or use_lcp_apc) and self._apc_gdn_conv_states is not None)
+                        else None
+                    ),
+                    apc_src_rows=(
+                        apc_plan.gdn_conv_end_rows_i32
+                        if (fused_apc_conv and apc_plan is not None)
+                        else (lcp_apc_save_row_npu if use_lcp_apc else None)
+                    ),
+                    apc_dst_ids=(
+                        apc_plan.ckpt_dst_i32
+                        if (fused_apc_conv and apc_plan is not None)
+                        else (lcp_apc_save_dst_npu if use_lcp_apc else None)
+                    ),
                 )
                 if use_chunk_gdn:
                     assert (
@@ -3107,25 +3361,55 @@ class Qwen4AscendStepRunner:
                         gate_is_sigmoid=self.gate_is_sigmoid,
                         is_decode=is_decode,
                         save_ssm_states=self.save_gdn_ssm_states[gl] if is_verify else None,
+                        apc_ssm_states=(
+                            self._apc_gdn_ssm_states[gl]
+                            if (use_lcp_apc and self._apc_gdn_ssm_states is not None)
+                            else None
+                        ),
+                        apc_save_row=lcp_apc_save_row_npu if use_lcp_apc else None,
+                        apc_save_dst=lcp_apc_save_dst_npu if use_lcp_apc else None,
                         y_raw=self.gdn_y_chunk_buf[:rows],
                         v_splits=choose_qwen4_gdn_v_splits(
                             num_seqs, self.n_v_local, ops._aiv_cores, rows=rows
                         ),
                     )
                     gdn_out_2d = gdn_out.view(rows, self.n_v_local * self.cfg.linear_value_head_dim)
-                attn_partial = dense_bf16_gemm(gdn_out_2d, gdn.w_out_t)
+                attn_partial = dense_bf16_gemm(
+                    gdn_out_2d, gdn.w_out_t, out=self.attn_partial_buf[:rows]
+                )
 
             attn_fused_hc = False
             if in_sp:
                 if rows_pad > rows:
-                    self.sp_ag_buf[:rows].copy_(attn_partial)
-                    self.sp_ag_buf[rows:rows_pad].zero_()
-                    attn_sub = comm.reduce_scatter_bf16(
-                        self.sp_ag_buf[:rows_pad], output=self.sp_rs_buf[:local_rows]
+                    self.attn_partial_buf[rows:rows_pad].zero_()
+                    attn_rs_in = self.attn_partial_buf[:rows_pad]
+                else:
+                    attn_rs_in = attn_partial
+                rs_ptrs, rs_ep = self._resolve_p2p_rs_hc_mc_handles(local_rows)
+                if (
+                    rs_ptrs is not None
+                    and rs_ep is not None
+                    and attn_rs_in.is_contiguous()
+                    and hyper_cur.is_contiguous()
+                    and attn_inj.is_contiguous()
+                    and hc_n.is_contiguous()
+                ):
+                    ops.p2p_rs_hc_combine_rmsnorm_mc(
+                        attn_rs_in,
+                        rs_ptrs,
+                        rs_ep,
+                        hyper_cur,
+                        attn_inj,
+                        next_w=lyr.mlp_hc.norm_w,
+                        next_h_norm=hc_n,
+                        rank=self.rank,
+                        world_size=self.world_size,
+                        eps=self.eps,
                     )
+                    attn_fused_hc = True
                 else:
                     attn_sub = comm.reduce_scatter_bf16(
-                        attn_partial, output=self.sp_rs_buf[:local_rows]
+                        attn_rs_in, output=self.sp_rs_buf[:local_rows]
                     )
             else:
                 p2p_ptrs, p2p_ep = (
@@ -3182,7 +3466,7 @@ class Qwen4AscendStepRunner:
                 mx = mx_local
 
             has_deepstack_add = deepstack_buf is not None and i < deepstack_buf.shape[0]
-            can_fuse_moe_hc = not in_sp and not has_deepstack_add
+            can_fuse_moe_hc = not has_deepstack_add
             if can_fuse_moe_hc:
                 if i + 1 == self.cfg.ple_layer_idx and self.ple is not None:
                     fuse_next_w: torch.Tensor | None = None
@@ -3947,6 +4231,30 @@ class Qwen4AscendStepRunner:
                     )
                 )
             ws_lcp = self.longctx_prefill_fia_ws[n_tiles]
+            can_lcp_apc = (
+                self._lcp_apc_meta_npu is not None
+                and self._lcp_apc_row_npu is not None
+                and self._lcp_apc_dst_npu is not None
+                and self._apc_gdn_ssm_states is not None
+                and self._apc_gdn_conv_states is not None
+                and (
+                    self.ple is None
+                    or (
+                        self._apc_ple_conv_state is not None
+                        and self._apc_ple_tok_hist is not None
+                    )
+                )
+                and self.ops.has_gdn_conv1d_prefill_apc
+                and self.ops.has_gdn_delta_recurrence_splitv_apc
+                and choose_qwen4_gdn_v_splits(
+                    1, self.n_v_local, self.ops._aiv_cores, rows=rows_b
+                )
+                in (2, 4, 8)
+                and self.n_v_local <= 32
+            )
+            if can_lcp_apc and self._lcp_apc_meta_npu is not None:
+                self._lcp_apc_meta_npu.fill_(-1)
+                self._lcp_apc_staged = (-1, -1)
             for tier in self.longctx_tiers:
                 self.token_ids_npu[:rows_b].zero_()
                 self.positions_npu[:rows_b].copy_(
@@ -3971,6 +4279,12 @@ class Qwen4AscendStepRunner:
                     _tier: int = tier,
                     _ws: torch.Tensor = ws_lcp,
                     _tasks: list[Any] | None = None,
+                    _apc_row: torch.Tensor | None = (
+                        self._lcp_apc_row_npu if can_lcp_apc else None
+                    ),
+                    _apc_dst: torch.Tensor | None = (
+                        self._lcp_apc_dst_npu if can_lcp_apc else None
+                    ),
                 ) -> None:
                     h_out = self._forward_backbone(
                         tokens_npu=self.token_ids_npu[:_rows],
@@ -3990,6 +4304,8 @@ class Qwen4AscendStepRunner:
                         fia_sparse_tiled_ws=_ws,
                         fia_sparse_tiled_tasks=_tasks,
                         sample_last_row_npu=self.sample_rows_npu[:1],
+                        lcp_apc_save_row_npu=_apc_row,
+                        lcp_apc_save_dst_npu=_apc_dst,
                     )
                     h_sample = torch.index_select(h_out, 0, self.sample_rows_npu[:1])
                     dense_bf16_gemm(h_sample, self.lm_head_w_t, out=self.local_logits_buf[:1])
@@ -4018,6 +4334,8 @@ class Qwen4AscendStepRunner:
                 torch.npu.synchronize()
                 self._fia_has_prev = False
                 self.longctx_prefill_graphs[(tier, rows_b, 1)] = g_lcp
+                if can_lcp_apc:
+                    self._lcp_apc_enabled_keys.add((tier, rows_b, 1))
                 if lcp_tasks:
                     self.longctx_prefill_fia_tasks[(tier, rows_b, 1)] = lcp_tasks
         self._zero_dummy_states()
@@ -4687,6 +5005,7 @@ class Qwen4AscendStepRunner:
             p_lc_key: tuple[int, int, int] | None = None
             p_rows_b = 0
             p_seq_b = 0
+            lcp_apc_save: tuple[int, int] | None = None
             if (
                 not use_verify_graph
                 and not is_spec_verify
@@ -4695,12 +5014,11 @@ class Qwen4AscendStepRunner:
                 and not has_mrope_delta
                 and not is_multimodal
                 and not need_stochastic_path
-                and apc_save_ids_np is None
                 and num_sample == num_seqs
                 and num_sample > 0
             ):
                 if not is_longctx:
-                    if max_kv_len <= self._fia_decode_max_kv:
+                    if apc_save_ids_np is None and max_kv_len <= self._fia_decode_max_kv:
                         p_short_key = select_qwen4_prefill_bucket(
                             total_tokens, num_seqs, self.prefill_graphs
                         )
@@ -4708,12 +5026,27 @@ class Qwen4AscendStepRunner:
                             p_rows_b, p_seq_b = p_short_key
                             prefill_graph = self.prefill_graphs[p_short_key]
                 elif lc_tier > 0 and int(pos_np.min()) >= self.cfg.indexer_budget + 4:
-                    p_lc_key = select_qwen4_longctx_prefill_bucket(
+                    cand_lc_key = select_qwen4_longctx_prefill_bucket(
                         total_tokens, num_seqs, lc_tier, self.longctx_prefill_graphs
                     )
-                    if p_lc_key is not None:
-                        _, p_rows_b, p_seq_b = p_lc_key
-                        prefill_graph = self.longctx_prefill_graphs[p_lc_key]
+                    if cand_lc_key is not None:
+                        if apc_save_ids_np is None:
+                            p_lc_key = cand_lc_key
+                            _, p_rows_b, p_seq_b = p_lc_key
+                            prefill_graph = self.longctx_prefill_graphs[p_lc_key]
+                        elif cand_lc_key in self._lcp_apc_enabled_keys:
+                            lcp_apc_save = select_qwen4_lcp_single_apc_save(
+                                apc_save_ids_np,
+                                num_seqs=num_seqs,
+                                total_tokens=total_tokens,
+                                num_recurrent_checkpoints=self.num_recurrent_checkpoints,
+                                positions=pos_np,
+                                compress_ratio=self.cfg.indexer_compress_ratio,
+                            )
+                            if lcp_apc_save is not None:
+                                p_lc_key = cand_lc_key
+                                _, p_rows_b, p_seq_b = p_lc_key
+                                prefill_graph = self.longctx_prefill_graphs[p_lc_key]
             use_prefill_graph = prefill_graph is not None
             copy_seqs = v_bucket if use_verify_graph else (p_seq_b if use_prefill_graph else num_seqs)
             copy_rows = (
@@ -5297,6 +5630,20 @@ class Qwen4AscendStepRunner:
                 plc_fia_tasks = (
                     self.longctx_prefill_fia_tasks.get(p_lc_key) if p_lc_key is not None else None
                 )
+                if p_lc_key is not None and p_lc_key in self._lcp_apc_enabled_keys:
+                    target_apc = lcp_apc_save if lcp_apc_save is not None else (-1, -1)
+                    if target_apc != self._lcp_apc_staged:
+                        assert (
+                            self._lcp_apc_meta_cpu is not None
+                            and self._lcp_apc_meta_npu is not None
+                        )
+                        meta_c = self._lcp_apc_meta_cpu[parity].numpy()
+                        meta_c[0] = target_apc[0]
+                        meta_c[1] = target_apc[1]
+                        self._lcp_apc_meta_npu.copy_(
+                            self._lcp_apc_meta_cpu[parity], non_blocking=True
+                        )
+                        self._lcp_apc_staged = target_apc
                 prefill_graph.replay()
                 cu_fia: list[int] | None = None
                 kv_fia: list[int] | None = None
@@ -5344,6 +5691,16 @@ class Qwen4AscendStepRunner:
                             )
                             for r in range(total_tokens)
                         ] + [1] * (copy_rows - total_tokens)
+                if lcp_apc_save is not None and self.ple is not None:
+                    apc_rel, apc_cid = lcp_apc_save
+                    if self._apc_ple_tok_hist is not None:
+                        self._apc_ple_tok_hist[apc_cid].copy_(
+                            self.token_ids_npu[apc_rel - 1 : apc_rel + 1]
+                        )
+                    if self._apc_ple_conv_state is not None:
+                        self._apc_ple_conv_state[apc_cid].copy_(
+                            self.ple_gvn_buf[apc_rel - 8 : apc_rel + 1]
+                        )
                 if self.exec_auditor.enabled:
                     self.exec_auditor.record_graph_step(
                         phase="prefill", num_tokens=total_tokens, bucket=p_rows_b, used_graph=True
@@ -5916,6 +6273,10 @@ class Qwen4AscendStepRunner:
         self.longctx_verify_fia_tasks.clear()
         self.longctx_verify_fia_tasks_high_batch.clear()
         self.longctx_prefill_fia_tasks.clear()
+        self._lcp_apc_enabled_keys.clear()
+        self._lcp_apc_staged = (-1, -1)
+        if self._lcp_apc_meta_npu is not None:
+            self._lcp_apc_meta_npu.fill_(-1)
         if self._apc_gdn_graph_cache is not None:
             self._apc_gdn_graph_cache.clear()
         if self.mtp_drafter is not None:

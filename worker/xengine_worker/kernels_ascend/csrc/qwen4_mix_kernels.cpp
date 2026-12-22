@@ -2070,11 +2070,15 @@ __aicore__ inline void Q4MixVecSilu(
 // Dv-Split Multi-Core GatedDeltaNet Recurrence + Parallel Gated RMSNorm
 // (KERNEL_TYPE_MIX_AIC_1_2 in MIX translation unit for hardware FFTS SyncAll<true>())
 // ============================================================================
-extern "C" __global__ __aicore__ void qwen4_gdn_delta_recurrence_splitv_gated_norm(
+template <bool HAS_APC_SAVE>
+__aicore__ inline void qwen4_gdn_delta_recurrence_splitv_gated_norm_impl(
     GM_ADDR qkv_conv_gm,
     GM_ADDR qkvzba_gm,
     GM_ADDR ssm_states_gm,
     GM_ADDR save_ssm_states_gm,
+    GM_ADDR apc_ssm_states_gm,
+    GM_ADDR apc_save_row_gm,
+    GM_ADDR apc_save_dst_gm,
     GM_ADDR a_log_gm,
     GM_ADDR dt_bias_gm,
     GM_ADDR norm_w_gm,
@@ -2094,7 +2098,6 @@ extern "C" __global__ __aicore__ void qwen4_gdn_delta_recurrence_splitv_gated_no
     int32_t has_save,
     int32_t v_splits)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     if ASCEND_IS_AIC {
         return;
     }
@@ -2114,7 +2117,7 @@ extern "C" __global__ __aicore__ void qwen4_gdn_delta_recurrence_splitv_gated_no
         pipe.InitBuffer(ub, 116 * 1024);
 
         AscendC::GlobalTensor<bfloat16_t> qkvG, qkvzbaG, yRawG, outG;
-        AscendC::GlobalTensor<float> ssmG, saveSsmG, aLogG, dtG, nwG;
+        AscendC::GlobalTensor<float> ssmG, saveSsmG, apcSsmG, aLogG, dtG, nwG;
         AscendC::GlobalTensor<int32_t> qslG, slotG, posG;
         qkvG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(qkv_conv_gm));
         qkvzbaG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(qkvzba_gm));
@@ -2129,6 +2132,11 @@ extern "C" __global__ __aicore__ void qwen4_gdn_delta_recurrence_splitv_gated_no
         posG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(positions_gm));
         if (has_save && save_ssm_states_gm != nullptr) {
             saveSsmG.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(save_ssm_states_gm));
+        }
+        if constexpr (HAS_APC_SAVE) {
+            if (apc_ssm_states_gm != nullptr) {
+                apcSsmG.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(apc_ssm_states_gm));
+            }
         }
 
         AscendC::DataCopyExtParams cp1i32{1, 4u, 0, 0, 0};
@@ -2217,6 +2225,25 @@ extern "C" __global__ __aicore__ void qwen4_gdn_delta_recurrence_splitv_gated_no
                 float beta_arr[CHUNK_T];
                 float decay_arr[CHUNK_T];
                 int32_t pos_arr[CHUNK_T];
+
+                int32_t apc_row = -1;
+                int32_t apc_dst = -1;
+                if constexpr (HAS_APC_SAVE) {
+                    if (apc_ssm_states_gm != nullptr && apc_save_row_gm != nullptr &&
+                        apc_save_dst_gm != nullptr) {
+                        AscendC::GlobalTensor<int32_t> apcRowG, apcDstG;
+                        apcRowG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(apc_save_row_gm));
+                        apcDstG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(apc_save_dst_gm));
+                        AscendC::DataCopyPad(i32Buf, apcRowG[0], cp1i32, pad32);
+                        AscendC::DataCopyPad(i32Buf[8], apcDstG[0], cp1i32, pad32);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+                        apc_row = i32Buf.GetValue(0);
+                        apc_dst = i32Buf.GetValue(8);
+                        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+                        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+                    }
+                }
 
                 for (int32_t task = bid; task < total; task += nblocks) {
                     int32_t head_task = task / v_splits;
@@ -2445,6 +2472,20 @@ extern "C" __global__ __aicore__ void qwen4_gdn_delta_recurrence_splitv_gated_no
                                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
                                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
                             }
+                            if constexpr (HAS_APC_SAVE) {
+                                if (apc_dst >= 0 && (q0 + rel) == apc_row &&
+                                    apc_ssm_states_gm != nullptr) {
+                                    int64_t apc_off =
+                                        (static_cast<int64_t>(apc_dst) * n_v + vh)
+                                            * (Q4_MIX_GDN_D * Q4_MIX_GDN_D)
+                                        + static_cast<int64_t>(dv0) * Q4_MIX_GDN_D;
+                                    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1);
+                                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1);
+                                    AscendC::DataCopy(apcSsmG[apc_off], S, s_elems);
+                                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
+                                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
+                                }
+                            }
                         }
 
                         // Burst-write all c_len output slices to yRawG in ONE 2D DataCopy!
@@ -2559,4 +2600,75 @@ extern "C" __global__ __aicore__ void qwen4_gdn_delta_recurrence_splitv_gated_no
             }
         }
     }
+}
+
+extern "C" __global__ __aicore__ void qwen4_gdn_delta_recurrence_splitv_gated_norm(
+    GM_ADDR qkv_conv_gm,
+    GM_ADDR qkvzba_gm,
+    GM_ADDR ssm_states_gm,
+    GM_ADDR save_ssm_states_gm,
+    GM_ADDR a_log_gm,
+    GM_ADDR dt_bias_gm,
+    GM_ADDR norm_w_gm,
+    GM_ADDR y_raw_gm,
+    GM_ADDR out_gm,
+    GM_ADDR qsl_gm,
+    GM_ADDR req_slots_gm,
+    GM_ADDR positions_gm,
+    int32_t num_seqs,
+    int32_t n_k,
+    int32_t n_v,
+    int32_t conv_dim,
+    int32_t proj_dim,
+    float eps,
+    int32_t gate_is_sigmoid,
+    int32_t is_decode,
+    int32_t has_save,
+    int32_t v_splits)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    qwen4_gdn_delta_recurrence_splitv_gated_norm_impl<false>(
+        qkv_conv_gm, qkvzba_gm, ssm_states_gm, save_ssm_states_gm,
+        nullptr, nullptr, nullptr,
+        a_log_gm, dt_bias_gm, norm_w_gm, y_raw_gm, out_gm,
+        qsl_gm, req_slots_gm, positions_gm,
+        num_seqs, n_k, n_v, conv_dim, proj_dim, eps,
+        gate_is_sigmoid, is_decode, has_save, v_splits);
+}
+
+extern "C" __global__ __aicore__ void qwen4_gdn_delta_recurrence_splitv_apc_gated_norm(
+    GM_ADDR qkv_conv_gm,
+    GM_ADDR qkvzba_gm,
+    GM_ADDR ssm_states_gm,
+    GM_ADDR save_ssm_states_gm,
+    GM_ADDR apc_ssm_states_gm,
+    GM_ADDR apc_save_row_gm,
+    GM_ADDR apc_save_dst_gm,
+    GM_ADDR a_log_gm,
+    GM_ADDR dt_bias_gm,
+    GM_ADDR norm_w_gm,
+    GM_ADDR y_raw_gm,
+    GM_ADDR out_gm,
+    GM_ADDR qsl_gm,
+    GM_ADDR req_slots_gm,
+    GM_ADDR positions_gm,
+    int32_t num_seqs,
+    int32_t n_k,
+    int32_t n_v,
+    int32_t conv_dim,
+    int32_t proj_dim,
+    float eps,
+    int32_t gate_is_sigmoid,
+    int32_t is_decode,
+    int32_t has_save,
+    int32_t v_splits)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    qwen4_gdn_delta_recurrence_splitv_gated_norm_impl<true>(
+        qkv_conv_gm, qkvzba_gm, ssm_states_gm, save_ssm_states_gm,
+        apc_ssm_states_gm, apc_save_row_gm, apc_save_dst_gm,
+        a_log_gm, dt_bias_gm, norm_w_gm, y_raw_gm, out_gm,
+        qsl_gm, req_slots_gm, positions_gm,
+        num_seqs, n_k, n_v, conv_dim, proj_dim, eps,
+        gate_is_sigmoid, is_decode, has_save, v_splits);
 }

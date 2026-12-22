@@ -238,8 +238,8 @@ class Qwen4MtpAscendDrafter:
             rd.get("mtp.fc_embedding.weight", dev).transpose(0, 1).contiguous(), enable=nz
         )
         self.fc_hid_w_t = cast_weight_nz(
-            rd.get("mtp.fc_hidden.weight", dev).transpose(0, 1).contiguous(), enable=nz
-        )
+            rd.get("mtp.fc_hidden.weight", dev).contiguous(), enable=nz
+        ).t()
         self.layer = r._load_qsa_moe_layer("mtp.layers.0.", qsa_idx=0)
         self.final_hc = r._load_hc_weights("mtp.hyper_connection_mixer.", has_inject=False)
 
@@ -339,7 +339,14 @@ class Qwen4MtpAscendDrafter:
         ax, attn_inj = r._hc_pre_mix(hc_n, lyr.attn_hc)
 
         # 3. QSA forward (own KV + idx_k_comp_cache + idx_k_tails)
-        qkv_idx = dense_bf16_gemm(ax, lyr.qsa.w_qkv_idx_t)
+        qkv_dim = int(lyr.qsa.w_qkv_idx_t.shape[1])
+        qkv_idx_need = rows * qkv_dim
+        qkv_idx_out = (
+            r.qkv_proj_buf.view(-1)[:qkv_idx_need].view(rows, qkv_dim)
+            if qkv_idx_need <= r.qkv_proj_buf.numel()
+            else None
+        )
+        qkv_idx = dense_bf16_gemm(ax, lyr.qsa.w_qkv_idx_t, out=qkv_idx_out)
         q_buf = r.q_buf[:rows]
         g_buf = r.gate_buf[:rows]
         iq_buf = r.idx_q_buf[:rows]
@@ -550,23 +557,44 @@ class Qwen4MtpAscendDrafter:
                         .reshape(-1)
                         .clamp(0, r.dummy_kv_page)
                     )
-                    _vis_blks = torch.clamp(positions_npu + 1, min=0) >> 2
-                    lc_idx_mask = r.idx_blk_arange[:_mb].unsqueeze(0) >= _vis_blks.unsqueeze(1)
-                    k_flat = torch.index_select(
-                        self.idx_k_comp_cache, 0, lc_bt_flat
-                    ).view(num_seqs, _mb, self.cfg.indexer_head_dim)
-                    iq_grp = iq_buf.view(
-                        num_seqs,
-                        (out_rows // num_seqs) * self.cfg.indexer_n_heads,
-                        self.cfg.indexer_head_dim,
-                    )
-                    dots = torch.bmm(iq_grp, k_flat.transpose(1, 2))
-                    sc_buf = (
-                        torch.relu(dots.float())
-                        .view(out_rows, self.cfg.indexer_n_heads, _mb)
-                        .sum(dim=1)
-                    )
-                    sc_buf.masked_fill_(lc_idx_mask, -1.0e30)
+                    if num_seqs == 1:
+                        k_flat = torch.index_select(
+                            self.idx_k_comp_cache, 0, lc_bt_flat
+                        ).view(_mb, self.cfg.indexer_head_dim)
+                        dots = torch.mm(
+                            iq_buf.view(
+                                out_rows * self.cfg.indexer_n_heads,
+                                self.cfg.indexer_head_dim,
+                            ),
+                            k_flat.transpose(0, 1),
+                        )
+                    else:
+                        k_flat = torch.index_select(
+                            self.idx_k_comp_cache, 0, lc_bt_flat
+                        ).view(num_seqs, _mb, self.cfg.indexer_head_dim)
+                        iq_grp = iq_buf.view(
+                            num_seqs,
+                            (out_rows // num_seqs) * self.cfg.indexer_n_heads,
+                            self.cfg.indexer_head_dim,
+                        )
+                        dots = torch.bmm(iq_grp, k_flat.transpose(1, 2))
+                    if ops.has_qsa_cube_idx_score_epilogue:
+                        sc_need = out_rows * _mb
+                        sc_buf = (
+                            r.idx_scores_buf.view(-1)[:sc_need].view(out_rows, _mb)
+                            if sc_need <= r.idx_scores_buf.numel()
+                            else torch.empty((out_rows, _mb), dtype=torch.float32, device=r.device)
+                        )
+                        ops.qsa_cube_idx_score_epilogue(dots, positions_npu, sc_buf)
+                    else:
+                        _vis_blks = torch.clamp(positions_npu + 1, min=0) >> 2
+                        lc_idx_mask = r.idx_blk_arange[:_mb].unsqueeze(0) >= _vis_blks.unsqueeze(1)
+                        sc_buf = (
+                            torch.relu(dots.float())
+                            .view(out_rows, self.cfg.indexer_n_heads, _mb)
+                            .sum(dim=1)
+                        )
+                        sc_buf.masked_fill_(lc_idx_mask, -1.0e30)
                     _, topk_b = torch.topk(
                         sc_buf, k=r.topk_blocks, dim=-1, largest=True, sorted=False
                     )
@@ -674,8 +702,13 @@ class Qwen4MtpAscendDrafter:
                     sm_scale=self.sm_scale,
                 )
 
+        attn_partial_out = (
+            r.attn_partial_buf[:out_rows] if out_rows <= r.attn_partial_buf.shape[0] else None
+        )
         attn_partial = dense_bf16_gemm(
-            attn_out_heads.reshape(out_rows, r.q_out_local_dim), lyr.qsa.w_o_t
+            attn_out_heads.reshape(out_rows, r.q_out_local_dim),
+            lyr.qsa.w_o_t,
+            out=attn_partial_out,
         )
         p2p_ptrs, p2p_ep = (
             r._resolve_p2p_ar_handles(out_rows, is_moe=False)

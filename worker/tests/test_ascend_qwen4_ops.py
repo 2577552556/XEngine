@@ -2559,6 +2559,39 @@ def test_qwen4_ascend_fused_parallel_scan_wy_apc_gdn_contract() -> None:
     assert "gdn_wy_unpack_add_rmsnorm_gated" in ops_src
     assert "plan_qwen4_apc_gdn_wy_padded_chunks" in runner_src
     assert "apc_gdn_all_wy" in runner_src
+    assert "s_scan[step:].add_(tmp_b[:n_rem])" in ops_src
+
+    # 9. Mathematical invariance: In-place zero-copy wy_s_out_bf16 Hillis-Steele scan
+    # matches sequential affine recurrence across every non-trivial nc in (2, 4, 8, 16, 24, 32).
+    for nc_t in (2, 4, 8, 16, 24, 32):
+        d_t = 8
+        s0_t = rng.standard_normal((d_t, d_t), dtype=np.float32) * 0.2
+        ms = [
+            0.9 * np.eye(d_t, dtype=np.float32)
+            - (rng.standard_normal((d_t, d_t), dtype=np.float32) * 0.08) ** 2
+            for _ in range(nc_t)
+        ]
+        bs = [rng.standard_normal((d_t, d_t), dtype=np.float32) * 0.1 for _ in range(nc_t)]
+        seq_t = []
+        sc_t = s0_t.copy()
+        for c in range(nc_t):
+            sc_t = sc_t @ ms[c] + bs[c]
+            seq_t.append(sc_t.copy())
+        m_cur = np.stack(ms, axis=0)
+        s_scan = np.stack(bs, axis=0)
+        s_scan[0] = s_scan[0] + s0_t @ m_cur[0]
+        step_t = 1
+        while step_t < nc_t:
+            n_rem_t = nc_t - step_t
+            tmp_t = np.matmul(s_scan[:n_rem_t], m_cur[step_t:])
+            s_scan[step_t:] = s_scan[step_t:] + tmp_t
+            if step_t * 2 < nc_t:
+                m_start_t = step_t * 2
+                m_nxt = m_cur.copy()
+                m_nxt[m_start_t:] = np.matmul(m_cur[step_t : nc_t - step_t], m_cur[m_start_t:])
+                m_cur = m_nxt
+            step_t *= 2
+        assert np.max(np.abs(s_scan - np.stack(seq_t, axis=0))) < 1.0e-5, f"nc={nc_t} mismatch"
 
 
 def test_qwen4_async_taskq_dispatch_policy_and_contracts() -> None:
@@ -2619,3 +2652,686 @@ def test_qwen4_async_taskq_dispatch_policy_and_contracts() -> None:
         assert "XENGINE_DISPATCH_STREAM(" in body, f"{fn_name} missing XENGINE_DISPATCH_STREAM"
         assert "[=](aclrtStream" in body, f"{fn_name} must capture by value ([=]) for async TaskQueue"
         assert "[&](" not in body, f"{fn_name} must not capture stack arguments by reference"
+
+
+def test_qwen4_sort32_prefill_router_and_cube_idx_score_contracts() -> None:
+    import struct
+
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_QSA_CUBE_IDX_SCORE_MIN_BLKS,
+        should_use_qwen4_qsa_cube_idx_score,
+    )
+
+    assert QWEN4_QSA_CUBE_IDX_SCORE_MIN_BLKS == 2048
+    assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=1, sparse_max_blks=1024) is False
+    assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=1, sparse_max_blks=2047) is False
+    assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=1, sparse_max_blks=2048) is True
+    assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=1, sparse_max_blks=4096) is True
+    assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=1, sparse_max_blks=7168) is True
+    assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=2, sparse_max_blks=7168) is False
+    assert should_use_qwen4_qsa_cube_idx_score(num_sparse_seqs=0, sparse_max_blks=7168) is False
+
+    # Mathematical verification of the tie-free monotonic 31-bit FP32 key encoding used in
+    # qwen4_router_softmax_topk8_shared_prefill across all finite BF16 regimes + +-0.0 + +-inf.
+    def encode_tie_free_key(bf16_u16: int, idx: int) -> float:
+        f32 = struct.unpack("<f", struct.pack("<I", bf16_u16 << 16))[0]
+        mag16 = bf16_u16 & 0x7FFF
+        base = 0x41000000 + (511 - idx)
+        key_u32 = (base - mag16 * 512) if (f32 < 0.0) else (base + mag16 * 512)
+        key_f32 = struct.unpack("<f", struct.pack("<I", key_u32))[0]
+        assert key_f32 > 0.0 and key_f32 < 32.0
+        return key_f32
+
+    # +0.0 and -0.0 must encode identically and break ties strictly by smallest expert index.
+    assert encode_tie_free_key(0x0000, 7) == encode_tie_free_key(0x8000, 7)
+    assert encode_tie_free_key(0x8000, 3) > encode_tie_free_key(0x0000, 4)
+
+    # Strict monotonicity across boundary BF16 encodings from -inf through +inf even at worst indices.
+    ordered_bf16 = [
+        0xFF80,  # -inf
+        0xFF7F,  # -max_finite
+        0xC000,  # -2.0
+        0xBF80,  # -1.0
+        0x8002,  # -2 * min_subnormal
+        0x8001,  # -min_subnormal
+        0x0000,  # +0.0 (equivalent to 0x8000)
+        0x0001,  # +min_subnormal
+        0x0002,  # +2 * min_subnormal
+        0x3F80,  # +1.0
+        0x4000,  # +2.0
+        0x7F7F,  # +max_finite
+        0x7F80,  # +inf
+    ]
+    for lo, hi in zip(ordered_bf16, ordered_bf16[1:], strict=False):
+        assert encode_tie_free_key(hi, 511) > encode_tie_free_key(lo, 0)
+        assert encode_tie_free_key(hi, 0) > encode_tie_free_key(hi, 511)
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    k_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    bridge_src = (worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
+        encoding="utf-8"
+    )
+    ops_src = (worker_root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    assert "qwen4_router_softmax_topk8_shared_prefill" in k_src
+    assert "AscendC::Sort32(" in k_src
+    assert "AscendC::MrgSort<float>(" in k_src
+    assert "AscendC::Extract(" in k_src
+    assert "aclrtlaunch_qwen4_router_softmax_topk8_shared_prefill.h" in bridge_src
+    assert "num_rows > 512 && num_experts == 512" in bridge_src
+    assert "should_use_qwen4_qsa_cube_idx_score(" in ops_src
+    assert "plan.cube_bt_flat" in ops_src
+    assert "qwen4_qsa_cube_idx_score_epilogue" in k_src
+    assert "aclrtlaunch_qwen4_qsa_cube_idx_score_epilogue.h" in bridge_src
+    assert "xengine_launch_qwen4_qsa_cube_idx_score_epilogue" in bridge_src
+    assert 'XENGINE_DISPATCH_STREAM(stream, "xe_q4_idx_epi", [=](aclrtStream _xe_s)' in bridge_src
+    assert "qsa_cube_idx_score_epilogue(" in ops_src
+    assert "cube_k_flat_buf" in ops_src
+    assert "cube_dots_buf" in ops_src
+    assert "ops.qsa_cube_idx_score_epilogue(" in runner_src
+    mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
+    assert "ops.qsa_cube_idx_score_epilogue(" in mtp_src
+    assert "lc_tile_n >= 2" not in runner_src
+    assert "num_tiles >= 2" not in ops_src
+
+
+def test_qwen4_atlas_a2_sp_hc_collective_contracts() -> None:
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES,
+        select_qwen4_p2p_ag_mode,
+    )
+
+    assert QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES == 1536 * 1024
+    # TP8, H=2560 BF16: T=2048 (1280 KiB/r) uses MC-P2P AG; T=2816 (1760 KiB/r) and T=4096
+    # (2560 KiB/r) use pre-warmed 0-ULP HCCL AG. ReduceScatter stays on FP32 MC-P2P.
+    assert (
+        select_qwen4_p2p_ag_mode(1280 * 1024, 8, p2p_mc_enabled=True, is_atlas_a2=True) == "p2p_mc"
+    )
+    assert select_qwen4_p2p_ag_mode(1760 * 1024, 8, p2p_mc_enabled=True, is_atlas_a2=True) == "hccl"
+    assert select_qwen4_p2p_ag_mode(2560 * 1024, 8, p2p_mc_enabled=True, is_atlas_a2=True) == "hccl"
+    # Atlas A3 (910C) preserves MC-P2P up to 32 MiB total; file-P2P-only mode never drops to HCCL.
+    assert (
+        select_qwen4_p2p_ag_mode(2560 * 1024, 8, p2p_mc_enabled=True, is_atlas_a2=False) == "p2p_mc"
+    )
+    assert (
+        select_qwen4_p2p_ag_mode(
+            2560 * 1024, 8, p2p_mc_enabled=True, is_atlas_a2=True, has_hccl_group=False
+        )
+        == "p2p_mc"
+    )
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    dsv_src = (worker_root / "kernels_ascend" / "csrc" / "dsv41_ascend_kernels.cpp").read_text(
+        encoding="utf-8"
+    )
+    comm_src = (worker_root / "kernels_ascend" / "hccl_collectives.py").read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    # Ratchet: ReduceScatter stays on FP32-accumulated MC-P2P (never capped to BF16 ring HCCL)
+    # and uses 2-slot ping-pong MTE2/V/MTE3 double-buffering in 136 KB UB.
+    assert "max_mc_ag_chunk_bytes" in comm_src
+    assert "QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES" in runner_src
+    assert "max_mc_rs_chunk_bytes=" not in runner_src
+    assert "pipe.InitBuffer(ub, 136 * 1024);" in dsv_src
+    assert "auto inAll1 = ub.Get<bfloat16_t>()[20480];" in dsv_src
+
+
+def test_qwen4_dense_gemm_transb_nz_and_static_out_contracts() -> None:
+    from xengine_worker.models._qwen4_common import align_qwen4_hc_down_rows
+
+    # M<=16 (decode/verify B=1..4) and already-16-aligned M (32, 48, 64, 128, 256, 352, 512)
+    # stay untouched; non-16-aligned 16<M<64 (e.g. B=6 verify M=24) rounds up to avoid the
+    # Atlas A2 transB-NZ tiling cliff while respecting workspace capacity.
+    for m in (1, 4, 8, 12, 16, 32, 48, 64, 128, 256, 352, 512):
+        assert align_qwen4_hc_down_rows(m, has_inject=True, capacity=4096) == m
+    assert align_qwen4_hc_down_rows(24, has_inject=True, capacity=4096) == 32
+    assert align_qwen4_hc_down_rows(20, has_inject=True, capacity=4096) == 32
+    assert align_qwen4_hc_down_rows(36, has_inject=True, capacity=4096) == 48
+    assert align_qwen4_hc_down_rows(24, has_inject=False, capacity=4096) == 24
+    assert align_qwen4_hc_down_rows(24, has_inject=True, capacity=24) == 24
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    dsv_ops_src = (worker_root / "kernels_ascend" / "dsv41_ascend_ops.py").read_text(
+        encoding="utf-8"
+    )
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
+
+    # Ratchet: 2D dense_bf16_gemm dispatches directly via torch.mm (including transB views),
+    # thin-N/large-K weights use native [N, K] FRACTAL_NZ .t(), and hot dense GEMMs write into
+    # pre-allocated static out= workspaces.
+    assert "elif a.dim() == 2 and b.dim() == 2:" in dsv_ops_src
+    assert "cast_weight_nz(w_down.contiguous(), enable=nz).t()" in runner_src
+    assert "cast_weight_nz(w_rs, enable=nz).t()" in runner_src
+    assert "align_qwen4_hc_down_rows(" in runner_src
+    assert "self.hc_down_buf =" in runner_src
+    assert "self.hc_up_buf =" in runner_src
+    assert "qkv_proj_max_dim =" in runner_src
+    assert "self.qkv_proj_buf =" in runner_src
+    assert "int(gdn.w_qkvzba_t.shape[1])" in runner_src
+    assert "self.attn_partial_buf =" in runner_src
+    assert "self.moe_rs_buf =" in runner_src
+    assert 'rd.get("mtp.fc_hidden.weight", dev).contiguous(), enable=nz' in mtp_src
+    assert "out=qkv_idx_out" in mtp_src
+    assert "out=attn_partial_out" in mtp_src
+
+
+def test_qwen4_p2p_rs_hc_mc_fusion_policy_and_contracts() -> None:
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_P2P_RS_HC_MC_MAX_HIDDEN,
+        QWEN4_P2P_RS_HC_MC_MIN_SLICE_ELEMS,
+        should_use_qwen4_p2p_rs_hc_mc,
+    )
+
+    assert QWEN4_P2P_RS_HC_MC_MAX_HIDDEN == 2560
+    assert QWEN4_P2P_RS_HC_MC_MIN_SLICE_ELEMS == 32768
+
+    # TP8, H=2560: SP-HC chunks local_rows=16..512 (T=128..4096) all qualify.
+    for local_rows in (16, 18, 23, 32, 128, 352, 512):
+        assert should_use_qwen4_p2p_rs_hc_mc(local_rows, 2560, 8, p2p_mc_enabled=True) is True
+    # TP4, H=2048 also qualifies for large SP-HC chunks.
+    assert should_use_qwen4_p2p_rs_hc_mc(64, 2048, 4, p2p_mc_enabled=True) is True
+    # Boundary rejections: too small slice_elems, >32MiB total, H>2560, non-64-aligned, TP2/1, disabled.
+    assert should_use_qwen4_p2p_rs_hc_mc(12, 2560, 8, p2p_mc_enabled=True) is False
+    assert should_use_qwen4_p2p_rs_hc_mc(820, 2560, 8, p2p_mc_enabled=True) is False
+    assert should_use_qwen4_p2p_rs_hc_mc(64, 3072, 8, p2p_mc_enabled=True) is False
+    assert should_use_qwen4_p2p_rs_hc_mc(64, 2500, 8, p2p_mc_enabled=True) is False
+    assert should_use_qwen4_p2p_rs_hc_mc(64, 2560, 2, p2p_mc_enabled=True) is False
+    assert should_use_qwen4_p2p_rs_hc_mc(64, 2560, 8, p2p_mc_enabled=False) is False
+    assert (
+        should_use_qwen4_p2p_rs_hc_mc(
+            512, 2560, 8, p2p_mc_enabled=True, rs_chunk_cap_bytes=1024 * 1024
+        )
+        is False
+    )
+    assert (
+        should_use_qwen4_p2p_rs_hc_mc(
+            512,
+            2560,
+            8,
+            p2p_mc_enabled=True,
+            rs_chunk_cap_bytes=1024 * 1024,
+            has_hccl_group=False,
+        )
+        is True
+    )
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    q4_k_src = (worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp").read_text(
+        encoding="utf-8"
+    )
+    bridge_src = (worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
+        encoding="utf-8"
+    )
+    ops_src = (worker_root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    assert "void qwen4_p2p_rs_hc_combine_rmsnorm_mc(" in q4_k_src
+    assert "pipe.InitBuffer(ub, 168 * 1024);" in q4_k_src
+    assert "aclrtlaunch_qwen4_p2p_rs_hc_combine_rmsnorm_mc.h" in bridge_src
+    assert "xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc" in bridge_src
+    assert "def p2p_rs_hc_combine_rmsnorm_mc(" in ops_src
+    assert "ops.p2p_rs_hc_combine_rmsnorm_mc(" in runner_src
+    assert "can_fuse_moe_hc = not has_deepstack_add" in runner_src
+
+
+def test_qwen4_mix_moe_prefill_policy_and_contracts() -> None:
+    """Ratchet prefill-only MIX W8A8 MoE isolation, dispatch gate, and C-ABI contracts."""
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_MIX_MOE_PREFILL_MIN_TOKENS,
+        should_use_qwen4_mix_moe_prefill,
+    )
+
+    assert QWEN4_MIX_MOE_PREFILL_MIN_TOKENS == 513
+    # Decode/verify and captured short/warm prefill graphs (T <= 512) must NEVER hit prefill kernel
+    for rows in (1, 4, 16, 32, 64, 128, 256, 512):
+        assert not should_use_qwen4_mix_moe_prefill(
+            rows=rows, hidden_size=2560, inter_size=640, do_p2p_ar=False, has_prefill_kernel=True
+        )
+    # Long prefill chunks without in-kernel P2P AR hit prefill kernel
+    for rows in (513, 1024, 2810, 4096):
+        assert should_use_qwen4_mix_moe_prefill(
+            rows=rows, hidden_size=2560, inter_size=640, do_p2p_ar=False, has_prefill_kernel=True
+        )
+        assert should_use_qwen4_mix_moe_prefill(
+            rows=rows, hidden_size=2048, inter_size=512, do_p2p_ar=False, has_prefill_kernel=True
+        )
+    # P2P AR path or missing symbol falls back cleanly
+    assert not should_use_qwen4_mix_moe_prefill(
+        rows=4096, hidden_size=2560, inter_size=640, do_p2p_ar=True, has_prefill_kernel=True
+    )
+    assert not should_use_qwen4_mix_moe_prefill(
+        rows=4096, hidden_size=2560, inter_size=640, do_p2p_ar=False, has_prefill_kernel=False
+    )
+
+    csrc_dir = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "kernels_ascend"
+        / "csrc"
+    )
+    pf_src = (csrc_dir / "qwen4_mix_prefill_kernels.cpp").read_text(encoding="utf-8")
+    cmake_src = (csrc_dir / "CMakeLists.txt").read_text(encoding="utf-8")
+    bridge_src = (csrc_dir / "torch_bridge.cpp").read_text(encoding="utf-8")
+    ops_src = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "kernels_ascend"
+        / "qwen4_ascend_ops.py"
+    ).read_text(encoding="utf-8")
+
+    assert "qwen4_mix_prefill_kernels.cpp" in cmake_src
+    assert "void qwen4_mix_w8a8_moe_prefill(" in pf_src
+    assert "constexpr int32_t Q4_PF_MAX_SUB     = 8;" in pf_src
+    assert "constexpr int32_t NT = 128;" in pf_src
+    assert "pipe.InitBuffer(outQCO1, 2, Q4_PF_MAX_SUB * C_TILE * sizeof(int32_t));" in pf_src
+    assert "aclrtlaunch_qwen4_mix_w8a8_moe_prefill.h" in bridge_src
+    assert "xengine_launch_qwen4_mix_w8a8_moe_prefill" in bridge_src
+    assert 'XENGINE_DISPATCH_STREAM(stream, "xe_q4_moe_pf", [=](aclrtStream _xe_s)' in bridge_src
+    assert "should_use_qwen4_mix_moe_prefill(" in ops_src
+    assert "xengine_launch_qwen4_mix_w8a8_moe_prefill" in ops_src
+
+
+def test_qwen4_prefill_gdn_conv_apc_and_qsa_prologue_contracts() -> None:
+    from xengine_worker.models._qwen4_common import should_use_qwen4_fused_apc_gdn_conv_save
+
+    assert (
+        should_use_qwen4_fused_apc_gdn_conv_save(
+            gdn_conv_fast=True,
+            has_kernel=True,
+            is_decode=False,
+            is_verify=False,
+            rows=128,
+            num_seqs=1,
+            num_ckpts=1,
+        )
+        is True
+    )
+    assert (
+        should_use_qwen4_fused_apc_gdn_conv_save(
+            gdn_conv_fast=False,
+            has_kernel=True,
+            is_decode=False,
+            is_verify=False,
+            rows=128,
+            num_seqs=1,
+            num_ckpts=1,
+        )
+        is False
+    )
+    assert (
+        should_use_qwen4_fused_apc_gdn_conv_save(
+            gdn_conv_fast=True,
+            has_kernel=True,
+            is_decode=False,
+            is_verify=False,
+            rows=31,
+            num_seqs=1,
+            num_ckpts=1,
+        )
+        is False
+    )
+    assert (
+        should_use_qwen4_fused_apc_gdn_conv_save(
+            gdn_conv_fast=True,
+            has_kernel=True,
+            is_decode=False,
+            is_verify=True,
+            rows=128,
+            num_seqs=1,
+            num_ckpts=1,
+        )
+        is False
+    )
+    assert (
+        should_use_qwen4_fused_apc_gdn_conv_save(
+            gdn_conv_fast=True,
+            has_kernel=True,
+            is_decode=False,
+            is_verify=False,
+            rows=4096,
+            num_seqs=1,
+            num_ckpts=0,
+        )
+        is False
+    )
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    k_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    bridge_src = (worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
+        encoding="utf-8"
+    )
+    ops_src = (worker_root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    assert "qwen4_qsa_qkv_norm_rope_scatter_prefill" in k_src
+    assert "aclrtlaunch_qwen4_qsa_qkv_norm_rope_scatter_prefill.h" in bridge_src
+    assert "xengine_launch_qwen4_gdn_conv1d_prefill_apc" in bridge_src
+    assert "has_gdn_conv1d_prefill_apc" in ops_src
+    assert "should_use_qwen4_fused_apc_gdn_conv_save(" in runner_src
+
+
+def test_qwen4_lcp_single_apc_save_policy_and_contracts() -> None:
+    from xengine_worker.models._qwen4_common import select_qwen4_lcp_single_apc_save
+
+    # Agentic-8k turn-2 shape: 182 suffix tokens starting at pos=8320, 1 ckpt at rel=127 (pos=8447)
+    save_ids = [-1] * 182
+    save_ids[127] = 66
+    pos_8k = list(range(8320, 8320 + 182))
+    assert (
+        select_qwen4_lcp_single_apc_save(
+            save_ids,
+            num_seqs=1,
+            total_tokens=182,
+            num_recurrent_checkpoints=255,
+            positions=pos_8k,
+        )
+        == (127, 66)
+    )
+    # Boundary case: exact 128-token suffix with checkpoint on the final token (rel=127)
+    save_128 = [-1] * 127 + [21]
+    assert (
+        select_qwen4_lcp_single_apc_save(
+            save_128,
+            num_seqs=1,
+            total_tokens=128,
+            num_recurrent_checkpoints=255,
+            positions=list(range(2688, 2688 + 128)),
+        )
+        == (127, 21)
+    )
+    # Rejects 0 checkpoints, >=2 checkpoints, multi-seq, rel < 8, out-of-range cid, misaligned pos
+    assert (
+        select_qwen4_lcp_single_apc_save(
+            [-1] * 182, num_seqs=1, total_tokens=182, num_recurrent_checkpoints=255
+        )
+        is None
+    )
+    save_two = [-1] * 256
+    save_two[127] = 10
+    save_two[255] = 11
+    assert (
+        select_qwen4_lcp_single_apc_save(
+            save_two, num_seqs=1, total_tokens=256, num_recurrent_checkpoints=255
+        )
+        is None
+    )
+    assert (
+        select_qwen4_lcp_single_apc_save(
+            save_ids, num_seqs=2, total_tokens=182, num_recurrent_checkpoints=255
+        )
+        is None
+    )
+    save_early = [-1] * 32
+    save_early[7] = 3
+    assert (
+        select_qwen4_lcp_single_apc_save(
+            save_early, num_seqs=1, total_tokens=32, num_recurrent_checkpoints=255
+        )
+        is None
+    )
+    save_oob = [-1] * 182
+    save_oob[127] = 255
+    assert (
+        select_qwen4_lcp_single_apc_save(
+            save_oob, num_seqs=1, total_tokens=182, num_recurrent_checkpoints=255
+        )
+        is None
+    )
+    assert (
+        select_qwen4_lcp_single_apc_save(
+            save_ids,
+            num_seqs=1,
+            total_tokens=182,
+            num_recurrent_checkpoints=255,
+            positions=list(range(8321, 8321 + 182)),
+        )
+        is None
+    )
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    k_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    mix_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_mix_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    bridge_src = (worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
+        encoding="utf-8"
+    )
+    ops_src = (worker_root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    assert "if (abs_row < 2 || cid < 0)" in k_src
+    assert "qwen4_gdn_delta_recurrence_splitv_apc_gated_norm" in mix_src
+    assert "template <bool HAS_APC_SAVE>" in mix_src
+    assert "aclrtlaunch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm.h" in bridge_src
+    assert "xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm" in bridge_src
+    assert 'XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_sva", [=](aclrtStream _xe_s)' in bridge_src
+    assert "has_gdn_delta_recurrence_splitv_apc" in ops_src
+    assert "select_qwen4_lcp_single_apc_save(" in runner_src
+    assert "_lcp_apc_enabled_keys" in runner_src
+
+
+def test_qwen4_gdn_wy128_cube_schur_wu_and_contig_kq_contracts() -> None:
+    """Ratchet pure-AIC WY-128 Schur+W/U Cube kernel, contiguous kk+qk layout, and math."""
+    import numpy as np
+
+    rng = np.random.default_rng(44)
+    # Verify exact 4-level block Schur complement (16->32->64->128) + top-64 K=64 / bot-64 K=128
+    # W/U formulation matches full inverse (I + strict_tril(A))^{-1} @ {K_beta, V_beta}.
+    raw = rng.standard_normal((128, 128), dtype=np.float32) * 0.05
+    a_low = np.tril(raw, k=-1)
+    m_full = np.eye(128, dtype=np.float32) + a_low
+    t_ref = np.linalg.inv(m_full)
+    kb = rng.standard_normal((128, 128), dtype=np.float32) * 0.2
+    vb = rng.standard_normal((128, 128), dtype=np.float32) * 0.2
+
+    t_l1 = np.zeros((128, 128), dtype=np.float32)
+    for b in range(8):
+        r0 = b * 16
+        t_l1[r0 : r0 + 16, r0 : r0 + 16] = np.linalg.inv(m_full[r0 : r0 + 16, r0 : r0 + 16])
+    # Level 1 (16 -> 32)
+    for p in range(4):
+        e0, o0 = (2 * p) * 16, (2 * p + 1) * 16
+        neg_b16 = -a_low[o0 : o0 + 16, e0 : e0 + 16]
+        t_l1[o0 : o0 + 16, e0 : e0 + 16] = (
+            t_l1[o0 : o0 + 16, o0 : o0 + 16] @ (neg_b16 @ t_l1[e0 : e0 + 16, e0 : e0 + 16])
+        )
+    # Level 2 (32 -> 64)
+    for q in range(2):
+        e0, o0 = (4 * q) * 16, (4 * q + 2) * 16
+        neg_b32 = -a_low[o0 : o0 + 32, e0 : e0 + 32]
+        t_l1[o0 : o0 + 32, e0 : e0 + 32] = (
+            t_l1[o0 : o0 + 32, o0 : o0 + 32] @ (neg_b32 @ t_l1[e0 : e0 + 32, e0 : e0 + 32])
+        )
+    # Level 3 (64 -> 128)
+    neg_b64 = -a_low[64:128, 0:64]
+    t_l1[64:128, 0:64] = t_l1[64:128, 64:128] @ (neg_b64 @ t_l1[0:64, 0:64])
+    assert np.max(np.abs(t_l1 - t_ref)) < 1.0e-5
+
+    # Level 4: top half skips upper-right zero quadrant (K=64), bottom half uses full K=128
+    w_out = np.concatenate([t_l1[:64, :64] @ kb[:64, :], t_l1[64:, :] @ kb], axis=0)
+    u_out = np.concatenate([t_l1[:64, :64] @ vb[:64, :], t_l1[64:, :] @ vb], axis=0)
+    assert np.max(np.abs(w_out - t_ref @ kb)) < 1.0e-5
+    assert np.max(np.abs(u_out - t_ref @ vb)) < 1.0e-5
+
+    csrc_dir = (
+        Path(__file__).resolve().parents[1] / "xengine_worker" / "kernels_ascend" / "csrc"
+    )
+    cube_src = (csrc_dir / "qwen4_cube_wy_kernels.cpp").read_text(encoding="utf-8")
+    cmake_src = (csrc_dir / "CMakeLists.txt").read_text(encoding="utf-8")
+    k_src = (csrc_dir / "qwen4_ascend_kernels.cpp").read_text(encoding="utf-8")
+    bridge_src = (csrc_dir / "torch_bridge.cpp").read_text(encoding="utf-8")
+    ops_src = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "kernels_ascend"
+        / "qwen4_ascend_ops.py"
+    ).read_text(encoding="utf-8")
+
+    assert "#define ASCENDC_CUBE_ONLY" in cube_src
+    assert "KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);" in cube_src
+    assert "void qwen4_gdn_wy128_schur_wu_cube(" in cube_src
+    assert "AscendC::Fixpipe<bfloat16_t, float, AscendC::CFG_NZ>(" in cube_src
+    assert "QuantMode_t::F322BF16" in cube_src
+    assert "qwen4_cube_wy_kernels.cpp" in cmake_src
+    assert "aclrtlaunch_qwen4_gdn_wy128_schur_wu_cube.h" in bridge_src
+    assert "xengine_launch_qwen4_gdn_wy128_schur_wu_cube" in bridge_src
+    assert 'XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_cwu", [=](aclrtStream _xe_s)' in bridge_src
+    assert "const bool write_kq_stack = (nk_mat_stride >= 2 * C * Q4_GDN_D);" in k_src
+    assert "self.has_gdn_wy_cube_schur_wu" in ops_src
+    assert "self.use_wy_cube_schur_wu" in ops_src
+    assert "self.wy_zero128" in ops_src
+    assert "self.wy_kq_nk = torch.empty((bnk_max, 256, 128)" in ops_src
+    assert "self.wy_kq_nk.zero_()" in ops_src
+    assert "if not self.use_wy_cube_schur_wu:" in ops_src
+    assert "_ops.gdn_wy128_schur_wu_cube(" in ops_src
+
+
+def test_qwen4_gdn_wy128_cube_block_scan_vny_and_prep_schur_contracts() -> None:
+    """Ratchet Pure-AIC 2-level Cube WY-128 block scan, fused VNY, and 8-block prep_schur."""
+    import numpy as np
+
+    ops_path = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "kernels_ascend"
+        / "qwen4_ascend_ops.py"
+    )
+    cube_path = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "kernels_ascend"
+        / "csrc"
+        / "qwen4_cube_wy_kernels.cpp"
+    )
+    k_path = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "kernels_ascend"
+        / "csrc"
+        / "qwen4_ascend_kernels.cpp"
+    )
+    bridge_path = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "kernels_ascend"
+        / "csrc"
+        / "torch_bridge.cpp"
+    )
+
+    ops_src = ops_path.read_text(encoding="utf-8")
+    cube_src = cube_path.read_text(encoding="utf-8")
+    k_src = k_path.read_text(encoding="utf-8")
+    bridge_src = bridge_path.read_text(encoding="utf-8")
+
+    # Pure-math invariance of 2-level Block-4 affine scan + fused VNY across K in (1,2,4,8,16,24,32)
+    rng = np.random.default_rng(20261223)
+    d = 8
+    for nc in (1, 2, 4, 8, 16, 24, 32):
+        blk_sz = 4 if (nc >= 4 and nc % 4 == 0) else (2 if (nc >= 2 and nc % 2 == 0) else 1)
+        n_blks = nc // blk_sz
+        s0 = rng.standard_normal((d, d), dtype=np.float32) * 0.2
+        w_pos = rng.standard_normal((nc, d, d), dtype=np.float32) * 0.1
+        w_neg = -w_pos
+        u = rng.standard_normal((nc, d, d), dtype=np.float32) * 0.2
+        k_dec = rng.standard_normal((nc, d, d), dtype=np.float32) * 0.2
+        q_dec = rng.standard_normal((nc, d, d), dtype=np.float32) * 0.2
+        qkc = rng.standard_normal((nc, d, d), dtype=np.float32) * 0.2
+        g_exp = rng.uniform(0.3, 0.9, size=(nc,)).astype(np.float32)
+
+        # Sequential ground truth
+        s_ref = np.zeros((nc + 1, d, d), dtype=np.float32)
+        s_ref[0] = s0
+        y_ref = np.zeros((nc, d, d), dtype=np.float32)
+        for c in range(nc):
+            m_c = g_exp[c] * np.eye(d, dtype=np.float32) - w_pos[c].T @ k_dec[c]
+            b_c = u[c].T @ k_dec[c]
+            vn_c = u[c] - w_pos[c] @ s_ref[c].T
+            y_ref[c] = q_dec[c] @ s_ref[c].T + qkc[c] @ vn_c
+            s_ref[c + 1] = s_ref[c] @ m_c + b_c
+
+        # 3-phase Block-4 scan + fused VNY with negated W_neg
+        s_all = np.zeros((nc + 1, d, d), dtype=np.float32)
+        p_loc = np.zeros((nc, d, d), dtype=np.float32)
+        s_in = s0.copy()
+        # Phase 1: super-block local reduce
+        for b in range(n_blks):
+            c0 = b * blk_sz
+            if b == 0:
+                s_all[0] = s_in
+                s_run = s_in.copy()
+            for i in range(blk_sz):
+                c = c0 + i
+                m_c = w_neg[c].T @ k_dec[c] + g_exp[c] * np.eye(d, dtype=np.float32)
+                b_c = u[c].T @ k_dec[c]
+                if b > 0 and i == 0:
+                    p_run = m_c
+                    s_run = b_c
+                else:
+                    s_run = s_run @ m_c + b_c
+                    if b > 0:
+                        p_run = p_run @ m_c
+                s_all[c + 1] = s_run
+                if b > 0:
+                    p_loc[c] = p_run
+                if n_blks == 1 and i == blk_sz - 1:
+                    s_in = s_run.copy()
+        # Phase 2: super-block scan
+        if n_blks > 1:
+            s_blk = s_all[blk_sz].copy()
+            for b in range(1, n_blks):
+                c_end = (b + 1) * blk_sz - 1
+                s_blk = s_blk @ p_loc[c_end] + s_all[c_end + 1]
+                s_all[c_end + 1] = s_blk
+                if b == n_blks - 1:
+                    s_in = s_blk.copy()
+        # Phase 3: propagate + in-L1 vn + fused y
+        y_blk = np.zeros((nc, d, d), dtype=np.float32)
+        for b in range(n_blks):
+            c0 = b * blk_sz
+            s_blk_prev = s_all[c0].copy()
+            s_cur = s_blk_prev.copy()
+            for i in range(blk_sz):
+                c = c0 + i
+                vn = u[c] + w_neg[c] @ s_cur.T
+                y_blk[c] = q_dec[c] @ s_cur.T + qkc[c] @ vn
+                if i + 1 < blk_sz:
+                    if b == 0:
+                        s_cur = s_all[c + 1].copy()
+                    else:
+                        s_cur = s_blk_prev @ p_loc[c] + s_all[c + 1]
+                        s_all[c + 1] = s_cur
+
+        assert np.allclose(s_all, s_ref, atol=1e-4, rtol=1e-4)
+        assert np.allclose(s_in, s_ref[nc], atol=1e-4, rtol=1e-4)
+        assert np.allclose(y_blk, y_ref, atol=1e-4, rtol=1e-4)
+
+    # C++/Python/XENGINE_DISPATCH_STREAM contracts
+    assert "void qwen4_gdn_wy128_mb_blk_reduce_cube(" in cube_src
+    assert "void qwen4_gdn_wy128_blk_scan_cube(" in cube_src
+    assert "void qwen4_gdn_wy128_prop_vny_cube(" in cube_src
+    assert "Q4WyLoadATrans(" in cube_src
+    assert "Q4WyLoadBTrans(" in cube_src
+    assert "Q4WyMmadFusedY128(" in cube_src
+    assert "aclrtlaunch_qwen4_gdn_wy128_mb_blk_reduce_cube.h" in bridge_src
+    assert "aclrtlaunch_qwen4_gdn_wy128_blk_scan_cube.h" in bridge_src
+    assert "aclrtlaunch_qwen4_gdn_wy128_prop_vny_cube.h" in bridge_src
+    assert 'XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_mbr", [=](aclrtStream _xe_s)' in bridge_src
+    assert 'XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_bsc", [=](aclrtStream _xe_s)' in bridge_src
+    assert 'XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_vny", [=](aclrtStream _xe_s)' in bridge_src
+    assert "const bool emit_cube_scan_io = (g_diag16_out_gm != nullptr);" in k_src
+    assert "const bool has_y2 = (y2_gm != nullptr);" in k_src
+    assert "Causal half-width (16x64)" in k_src
+    assert "self.has_gdn_wy_cube_scan" in ops_src
+    assert "self.use_wy_cube_scan" in ops_src
+    assert "def select_qwen4_wy_cube_scan_blk_sz(" in ops_src
+    assert "_ops.gdn_wy128_mb_blk_reduce_cube(" in ops_src
+    assert "_ops.gdn_wy128_blk_scan_cube(" in ops_src
+    assert "_ops.gdn_wy128_prop_vny_cube(" in ops_src
