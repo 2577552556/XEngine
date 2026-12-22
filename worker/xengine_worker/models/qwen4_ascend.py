@@ -46,9 +46,11 @@ from xengine_worker.kernels_ascend.hccl_collectives import (
     init_hccl_group,
 )
 from xengine_worker.kernels_ascend.qwen4_ascend_ops import (
+    QsaSparsePrefillPlan,
     Qwen4ApcGdnGraphCache,
     Qwen4MixMoeWorkspace,
     build_qwen4_neox_cos_sin_table,
+    build_qwen4_qsa_sparse_prefill_plan,
     cast_weight_nz,
     choose_qsa_splitk,
     get_qwen4_ascend_ops,
@@ -2294,6 +2296,27 @@ class Qwen4AscendStepRunner:
                     _vis_blks = torch.clamp(positions_npu + 1, min=0) >> 2
                     lc_idx_mask = self.idx_blk_arange[:_mb].unsqueeze(0) >= _vis_blks.unsqueeze(1)
 
+        # Precompute hybrid dense-prefix + sparse-tail QSA metadata ONCE before 48L loop
+        qsa_sparse_prefill_plan: QsaSparsePrefillPlan | None = None
+        if (
+            self.has_fia_op
+            and is_longctx
+            and not is_graph_step
+            and not is_decode
+            and not is_verify
+            and q_lens_list is not None
+            and start_pos_list is not None
+            and rows >= 64
+        ):
+            qsa_sparse_prefill_plan = build_qwen4_qsa_sparse_prefill_plan(
+                q_lens_list,
+                start_pos_list,
+                max_pages_bt=int(block_table_npu.shape[1]),
+                device=self.device,
+                topk_blocks=self.topk_blocks,
+                tile_m=QWEN4_LONGCTX_PREFILL_TILE_M,
+            )
+
         # Initial GroupedGemmaRMSNorm for Layer 0 attn_hc
         hyper_cur = hyper_full[:rows]
         hc_n = ops.grouped_gemma_rmsnorm(
@@ -2683,7 +2706,11 @@ class Qwen4AscendStepRunner:
                     _, topk_b = torch.topk(
                         sc_buf, k=self.topk_blocks, dim=-1, largest=True, sorted=False
                     )
-                    sparse_blks, _ = torch.sort(topk_b.to(torch.int32), dim=-1)
+                    sparse_blks = topk_b.to(torch.int32)
+                    if ops.has_qsa_tile_mean_and_sort and lc_tile_n >= 2 and self.topk_blocks <= 1024:
+                        ops.qsa_sort_int32_rows(sparse_blks, sparse_blks)
+                    else:
+                        sparse_blks, _ = torch.sort(sparse_blks, dim=-1)
                     k_sp = self.sparse_k_buf[:lc_tile_n]
                     v_sp = self.sparse_v_buf[:lc_tile_n]
                     q_cap = [_tm] * lc_tile_n
@@ -2785,6 +2812,8 @@ class Qwen4AscendStepRunner:
                         num_heads=self.n_q_local,
                         sm_scale=self.sm_scale,
                         topk_blocks=self.topk_blocks,
+                        sparse_plan=qsa_sparse_prefill_plan,
+                        out_buf=attn_heads,
                     )
                 else:
                     sparse_blks: torch.Tensor | None = None

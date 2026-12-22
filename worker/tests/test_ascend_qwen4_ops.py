@@ -2380,3 +2380,62 @@ def test_qwen4_ascend_longctx_prefill_tiled_sparse_contract() -> None:
     assert "def _update_tiled_sparse_fia_tasks" in runner_src
     assert "plan_qwen4_longctx_prefill_tiles" in runner_src
     assert "fia_sparse_tiled_ws" in runner_src
+
+
+def test_qwen4_ascend_hybrid_dense_sparse_qsa_prefill_and_sync_runahead_contract() -> None:
+    """Ratchet: dense-prefix + fused Ascend C sparse-tail QSA prefill & sync runahead bypass."""
+    from pathlib import Path
+
+    import pytest
+
+    from xengine_worker.models._qwen4_common import plan_qwen4_qsa_prefill_sparse_split
+
+    # 1. Cold T=2810 prefill from pos=0: prefix [0..2047] dense, tail [2048..2809] = 6 sparse tiles
+    dense_spans, sparse_tiles = plan_qwen4_qsa_prefill_sparse_split([2810], [0])
+    assert dense_spans == [(0, 0, 2048, 2048)]
+    assert len(sparse_tiles) == 6
+    assert sparse_tiles[0] == (0, 2048, 128, 2048, 2175, 2048)
+    assert sparse_tiles[-1] == (0, 2688, 122, 2688, 2809, 2050)
+
+    # 2. Warm APC suffix starting past budget (spos=2688, ql=137): zero dense, 2 sparse tiles
+    dense_w, sparse_w = plan_qwen4_qsa_prefill_sparse_split([137], [2688])
+    assert dense_w == []
+    assert sparse_w == [
+        (0, 0, 128, 2688, 2815, 2048),
+        (0, 128, 9, 2816, 2824, 2049),
+    ]
+
+    # 3. Cached prefix crossing budget (spos=1024, ql=1786): 1024 dense + 6 sparse tiles
+    dense_c, sparse_c = plan_qwen4_qsa_prefill_sparse_split([1786], [1024])
+    assert dense_c == [(0, 0, 1024, 2048)]
+    assert len(sparse_c) == 6
+    assert sparse_c[0] == (0, 1024, 128, 2048, 2175, 2048)
+    assert sparse_c[-1] == (0, 1664, 122, 2688, 2809, 2050)
+
+    # 4. Multi-sequence mixed batch (seq 0 long, seq 1 short dense-only)
+    dense_m, sparse_m = plan_qwen4_qsa_prefill_sparse_split([2200, 300], [0, 0])
+    assert dense_m == [(0, 0, 2048, 2048), (1, 2200, 300, 300)]
+    assert sparse_m == [
+        (0, 2048, 128, 2048, 2175, 2048),
+        (0, 2176, 24, 2176, 2199, 2048),
+    ]
+
+    with pytest.raises(ValueError, match="same length"):
+        plan_qwen4_qsa_prefill_sparse_split([2810], [0, 0])
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    k_src = (worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp").read_text(
+        encoding="utf-8"
+    )
+    ops_src = (worker_root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    loop_src = (worker_root / "runtime_loop.py").read_text(encoding="utf-8")
+
+    assert "qwen4_qsa_tile_mean_idx_q" in k_src
+    assert "qwen4_qsa_sort_int32_rows" in k_src
+    assert "int32_t has_min_pos" in k_src
+    assert "class QsaSparsePrefillPlan" in ops_src
+    assert "def build_qwen4_qsa_sparse_prefill_plan" in ops_src
+    assert "build_qwen4_qsa_sparse_prefill_plan" in runner_src
+    assert "ops.qsa_sort_int32_rows(sparse_blks, sparse_blks)" in runner_src
+    assert "need_runahead_guard" in loop_src

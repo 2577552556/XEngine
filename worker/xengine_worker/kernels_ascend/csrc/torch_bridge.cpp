@@ -92,6 +92,8 @@
 #include "aclrtlaunch_qwen4_qsa_idx_k_compress_prefill_fwd.h"
 #include "aclrtlaunch_qwen4_qsa_idx_k_compress_prefill_tail.h"
 #include "aclrtlaunch_qwen4_qsa_idx_score.h"
+#include "aclrtlaunch_qwen4_qsa_tile_mean_idx_q.h"
+#include "aclrtlaunch_qwen4_qsa_sort_int32_rows.h"
 #include "aclrtlaunch_qwen4_qsa_gather_sparse_kv.h"
 #include "aclrtlaunch_qwen4_qsa_paged_gqa_fwd.h"
 #include "aclrtlaunch_qwen4_qsa_paged_gqa_splitk.h"
@@ -2372,10 +2374,12 @@ void xengine_launch_qwen4_qsa_idx_score(
     void* block_table,
     void* positions,
     void* tok_to_seq,
+    void* min_pos,
     void* scores_out,
     int32_t num_rows,
     int32_t max_pages,
     int32_t max_blks,
+    int32_t has_min_pos,
     void* stream)
 {
     if (num_rows <= 0 || max_blks <= 0) return;
@@ -2383,8 +2387,37 @@ void xengine_launch_qwen4_qsa_idx_score(
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * n_tiles);
     ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_score)(
         block_dim, reinterpret_cast<aclrtStream>(stream),
-        idx_q, idx_k_comp, block_table, positions, tok_to_seq, scores_out,
-        num_rows, max_pages, max_blks);
+        idx_q, idx_k_comp, block_table, positions, tok_to_seq, min_pos, scores_out,
+        num_rows, max_pages, max_blks, has_min_pos);
+}
+
+void xengine_launch_qwen4_qsa_tile_mean_idx_q(
+    void* idx_q,
+    void* tile_begs,
+    void* tile_lens,
+    void* out,
+    int32_t num_tiles,
+    void* stream)
+{
+    if (num_tiles <= 0) return;
+    uint32_t block_dim = xengine_clamp_block_dim(num_tiles);
+    ACLRT_LAUNCH_KERNEL(qwen4_qsa_tile_mean_idx_q)(
+        block_dim, reinterpret_cast<aclrtStream>(stream),
+        idx_q, tile_begs, tile_lens, out, num_tiles);
+}
+
+void xengine_launch_qwen4_qsa_sort_int32_rows(
+    void* inp,
+    void* out,
+    int32_t num_rows,
+    int32_t k_len,
+    void* stream)
+{
+    if (num_rows <= 0 || k_len <= 0 || k_len > 1024) return;
+    uint32_t block_dim = xengine_clamp_block_dim(num_rows);
+    ACLRT_LAUNCH_KERNEL(qwen4_qsa_sort_int32_rows)(
+        block_dim, reinterpret_cast<aclrtStream>(stream),
+        inp, out, num_rows, k_len);
 }
 
 void xengine_launch_qwen4_qsa_gather_sparse_kv(

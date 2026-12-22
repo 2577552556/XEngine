@@ -18,6 +18,7 @@ provides dedicated Ascend C kernels for:
 from __future__ import annotations
 
 import ctypes
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -26,6 +27,10 @@ from xengine_worker.kernels_ascend.dsv41_ascend_ops import (
     cast_weight_nz,
     get_ascend_ops_extension,
     get_npu_vector_core_num,
+)
+from xengine_worker.models._qwen4_common import (
+    QWEN4_LONGCTX_PREFILL_TILE_M,
+    plan_qwen4_qsa_prefill_sparse_split,
 )
 
 _QWEN4_OPS_BRIDGE: Qwen4AscendOps | None = None
@@ -618,12 +623,36 @@ class Qwen4AscendOps:
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
             ctypes.c_int32,
             ctypes.c_int32,
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
         lib.xengine_launch_qwen4_qsa_idx_score.restype = None
+
+        self.has_qsa_tile_mean_and_sort = hasattr(
+            lib, "xengine_launch_qwen4_qsa_tile_mean_idx_q"
+        ) and hasattr(lib, "xengine_launch_qwen4_qsa_sort_int32_rows")
+        if self.has_qsa_tile_mean_and_sort:
+            lib.xengine_launch_qwen4_qsa_tile_mean_idx_q.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qwen4_qsa_tile_mean_idx_q.restype = None
+            lib.xengine_launch_qwen4_qsa_sort_int32_rows.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qwen4_qsa_sort_int32_rows.restype = None
 
         lib.xengine_launch_qwen4_qsa_gather_sparse_kv.argtypes = [
             ctypes.c_void_p,
@@ -1397,6 +1426,8 @@ class Qwen4AscendOps:
         positions: torch.Tensor,
         tok_to_seq: torch.Tensor,
         scores_out: torch.Tensor,
+        *,
+        min_pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
         self._lib.xengine_launch_qwen4_qsa_idx_score(
             idx_q.data_ptr(),
@@ -1404,13 +1435,46 @@ class Qwen4AscendOps:
             block_table.data_ptr(),
             positions.data_ptr(),
             tok_to_seq.data_ptr(),
+            0 if min_pos is None else min_pos.data_ptr(),
             scores_out.data_ptr(),
             int(idx_q.shape[0]),
             int(block_table.shape[1]),
             int(scores_out.shape[1]),
+            0 if min_pos is None else 1,
             self._stream_ptr(idx_q.device),
         )
         return scores_out
+
+    def qsa_tile_mean_idx_q(
+        self,
+        idx_q: torch.Tensor,
+        tile_begs: torch.Tensor,
+        tile_lens: torch.Tensor,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        self._lib.xengine_launch_qwen4_qsa_tile_mean_idx_q(
+            idx_q.data_ptr(),
+            tile_begs.data_ptr(),
+            tile_lens.data_ptr(),
+            out.data_ptr(),
+            int(out.shape[0]),
+            self._stream_ptr(idx_q.device),
+        )
+        return out
+
+    def qsa_sort_int32_rows(
+        self,
+        inp: torch.Tensor,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        self._lib.xengine_launch_qwen4_qsa_sort_int32_rows(
+            inp.data_ptr(),
+            out.data_ptr(),
+            int(inp.shape[0]),
+            int(inp.shape[1]),
+            self._stream_ptr(inp.device),
+        )
+        return out
 
     def qsa_gather_sparse_kv(
         self,
@@ -2906,6 +2970,130 @@ def qwen4_qsa_prefill_dense_fia(
     return out
 
 
+@dataclass(slots=True)
+class QsaSparsePrefillPlan:
+    """Step-hoisted metadata for hybrid dense-prefix + sparse-tail QSA prefill.
+
+    Built once before the 48-layer loop so all 12 QSA layers share device metadata
+    tensors with zero per-layer `torch.tensor(..., device=device)` host transfers.
+    """
+
+    dense_spans: list[tuple[int, int, int, int]]
+    dense_cu_q: list[int]
+    dense_kv_lens: list[int]
+    dense_seq_idx_npu: torch.Tensor | None
+    dense_is_single_prefix: bool
+    sparse_spans: list[tuple[int, int]]
+    sparse_kv_lens: list[int]
+    sparse_max_blks: int
+    tile_begs_npu: torch.Tensor | None
+    tile_lens_npu: torch.Tensor | None
+    tile_min_pos_npu: torch.Tensor | None
+    tile_max_pos_npu: torch.Tensor | None
+    tile_seq_npu: torch.Tensor | None
+    tile_m: int
+    topk_blocks: int
+    st_q_buf: torch.Tensor | None = None
+    sc_buf: torch.Tensor | None = None
+    q_pad_buf: torch.Tensor | None = None
+
+
+def build_qwen4_qsa_sparse_prefill_plan(
+    q_lens_list: list[int],
+    start_pos_list: list[int],
+    *,
+    max_pages_bt: int,
+    device: torch.device,
+    topk_blocks: int = 512,
+    tile_m: int = QWEN4_LONGCTX_PREFILL_TILE_M,
+) -> QsaSparsePrefillPlan:
+    """Precompute dense/sparse QSA split and device metadata once per prefill step."""
+    dense_spans, sparse_tiles = plan_qwen4_qsa_prefill_sparse_split(
+        q_lens_list,
+        start_pos_list,
+        topk_blocks=topk_blocks,
+        tile_m=tile_m,
+    )
+    dense_cu_q: list[int] = []
+    dense_kv_lens: list[int] = []
+    cu = 0
+    for _seq_i, _tb, cnt, kv_len in dense_spans:
+        cu += cnt
+        dense_cu_q.append(cu)
+        dense_kv_lens.append(kv_len)
+    dense_is_single_prefix = (
+        len(dense_spans) == 1 and dense_spans[0][0] == 0 and dense_spans[0][1] == 0
+    )
+    dense_seq_idx_npu = (
+        torch.tensor([s[0] for s in dense_spans], dtype=torch.int64, device=device)
+        if dense_spans and not dense_is_single_prefix
+        else None
+    )
+
+    if sparse_tiles:
+        tile_seq_list = [t[0] for t in sparse_tiles]
+        tile_begs_list = [t[1] for t in sparse_tiles]
+        tile_lens_list = [t[2] for t in sparse_tiles]
+        tile_min_pos_list = [t[3] for t in sparse_tiles]
+        tile_max_pos_list = [t[4] for t in sparse_tiles]
+        sparse_kv_lens = [t[5] for t in sparse_tiles]
+        sparse_spans = [(t[1], t[2]) for t in sparse_tiles]
+        max_vis = max(tile_max_pos_list) + 1
+        max_pages = max(1, min(int(max_pages_bt), (max_vis + 15) // 16))
+        sparse_max_blks = max(int(topk_blocks), max_pages * 4)
+        meta_npu = torch.tensor(
+            [
+                tile_begs_list,
+                tile_lens_list,
+                tile_min_pos_list,
+                tile_max_pos_list,
+                tile_seq_list,
+            ],
+            dtype=torch.int32,
+            device=device,
+        )
+        tile_begs_npu = meta_npu[0]
+        tile_lens_npu = meta_npu[1]
+        tile_min_pos_npu = meta_npu[2]
+        tile_max_pos_npu = meta_npu[3]
+        tile_seq_npu = meta_npu[4]
+        st_q_buf = torch.empty((len(sparse_tiles), 4, 128), dtype=torch.bfloat16, device=device)
+        sc_buf = torch.empty(
+            (len(sparse_tiles), sparse_max_blks), dtype=torch.float32, device=device
+        )
+    else:
+        sparse_spans = []
+        sparse_kv_lens = []
+        sparse_max_blks = 0
+        tile_begs_npu = None
+        tile_lens_npu = None
+        tile_min_pos_npu = None
+        tile_max_pos_npu = None
+        tile_seq_npu = None
+        st_q_buf = None
+        sc_buf = None
+
+    return QsaSparsePrefillPlan(
+        dense_spans=dense_spans,
+        dense_cu_q=dense_cu_q,
+        dense_kv_lens=dense_kv_lens,
+        dense_seq_idx_npu=dense_seq_idx_npu,
+        dense_is_single_prefix=dense_is_single_prefix,
+        sparse_spans=sparse_spans,
+        sparse_kv_lens=sparse_kv_lens,
+        sparse_max_blks=sparse_max_blks,
+        tile_begs_npu=tile_begs_npu,
+        tile_lens_npu=tile_lens_npu,
+        tile_min_pos_npu=tile_min_pos_npu,
+        tile_max_pos_npu=tile_max_pos_npu,
+        tile_seq_npu=tile_seq_npu,
+        tile_m=int(tile_m),
+        topk_blocks=int(topk_blocks),
+        st_q_buf=st_q_buf,
+        sc_buf=sc_buf,
+    )
+
+
 def qwen4_qsa_prefill_sparse_fia(
     ops: Qwen4AscendOps,
     q: torch.Tensor,
@@ -2925,21 +3113,22 @@ def qwen4_qsa_prefill_sparse_fia(
     sm_scale: float = 0.0625,
     topk_blocks: int = 512,
     tile_m: int = 128,
+    sparse_plan: QsaSparsePrefillPlan | None = None,
+    out_buf: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Long-context QSA sparse prefill (`max_kv > 2051`) via vectorized tile gather + Cube FIA.
+    """Long-context QSA sparse prefill (`max_kv > 2051`) via dense prefix + fused sparse tail.
 
-    Groups each sequence into `tile_m=128` token tiles using a single batched tensor mean,
-    scores Block-4 compressed keys once per sequence on Cube cores (`torch.matmul`), forces
-    each tile's causal local blocks (`1e20`), sorts the Top-512 block IDs ascending so all
-    local tokens sit contiguously at the end of each gathered KV buffer, and runs CANN Cube
-    FIA (`BSND`, `sparse_mode=3` right-down causal) in a single batched launch for 4k chunks.
+    Prefix tokens with `pos < topk_blocks * 4` (`2048`) execute exact causal paged TND FIA
+    directly on `k_cache`/`v_cache` (zero indexer/sort/gather). Tail tokens with `pos >= 2048`
+    use hoisted step metadata + pure-AIV `qsa_tile_mean_idx_q`, `qsa_idx_score(..., min_pos=)`,
+    `qsa_sort_int32_rows`, `qsa_gather_sparse_kv`, and batched Cube BSND FIA (`sparse_mode=3`).
     """
     import torch_npu
 
     if k_cache.ndim == 4:
         n_kv = int(k_cache.shape[0])
         g_q = int(num_heads) // n_kv
-        out = torch.empty_like(q)
+        out = out_buf if out_buf is not None else torch.empty_like(q)
         for kh in range(n_kv):
             q_sub = q[:, kh * g_q : (kh + 1) * g_q].contiguous()
             g_sub = gate[:, kh * g_q : (kh + 1) * g_q].contiguous()
@@ -2962,189 +3151,236 @@ def qwen4_qsa_prefill_sparse_fia(
                     sm_scale=sm_scale,
                     topk_blocks=topk_blocks,
                     tile_m=tile_m,
+                    sparse_plan=sparse_plan,
                 )
             )
         return out
 
     device = q.device
-    num_pages_cap = int(idx_k_comp_cache.shape[0]) - 1
     max_pages_bt = int(block_table.shape[1])
-    budget_toks = topk_blocks * 4
-
-    tile_topk_parts: list[torch.Tensor] = []
-    tile_max_pos_list: list[int] = []
-    tile_seq_list: list[int] = []
-    tile_spans: list[tuple[int, int]] = []
-    tile_kv_lens: list[int] = []
-
-    tok_off = 0
-    for seq_i, (ql_raw, spos_raw) in enumerate(zip(q_lens_list, start_pos_list, strict=True)):
-        ql = int(ql_raw)
-        spos = int(spos_raw)
-        if ql <= 0:
-            continue
-        n_full = ql // tile_m
-        rem = ql - n_full * tile_m
-        if n_full > 0:
-            full_mean = (
-                idx_q[tok_off : tok_off + n_full * tile_m]
-                .view(n_full, tile_m, 4, 128)
-                .float()
-                .mean(dim=1)
-                .to(torch.bfloat16)
-            )
-            if rem > 0:
-                tail_mean = (
-                    idx_q[tok_off + n_full * tile_m : tok_off + ql]
-                    .float()
-                    .mean(dim=0, keepdim=True)
-                    .to(torch.bfloat16)
-                )
-                st_q = torch.cat([full_mean, tail_mean], dim=0)
-            else:
-                st_q = full_mean
-        else:
-            st_q = idx_q[tok_off : tok_off + ql].float().mean(dim=0, keepdim=True).to(torch.bfloat16)
-
-        seq_min_pos: list[int] = []
-        seq_max_pos: list[int] = []
-        for rel in range(0, ql, tile_m):
-            cnt = min(tile_m, ql - rel)
-            t_beg = tok_off + rel
-            min_p = spos + rel
-            max_p = min_p + cnt - 1
-            vis_max = max_p + 1
-            seq_min_pos.append(min_p)
-            seq_max_pos.append(max_p)
-            tile_max_pos_list.append(max_p)
-            tile_seq_list.append(seq_i)
-            tile_spans.append((t_beg, cnt))
-            tile_kv_lens.append(
-                budget_toks + (vis_max & 3) if vis_max >= budget_toks + 4 else max(1, vis_max)
-            )
-        tok_off += ql
-
-        n_st = len(seq_min_pos)
-        seq_max_vis = spos + ql
-        seq_pages = max(1, min(max_pages_bt, (seq_max_vis + 15) // 16))
-        seq_blks = seq_pages * 4
-        bt_seq = block_table[seq_i, :seq_pages].clamp(0, num_pages_cap)
-        k_flat = torch.index_select(idx_k_comp_cache, 0, bt_seq).view(seq_blks, 128)
-        dots = torch.matmul(st_q.reshape(-1, 128), k_flat.transpose(0, 1))
-        sc = torch.relu(dots.float()).view(n_st, 4, seq_blks).sum(dim=1)
-
-        blk_ids = torch.arange(seq_blks, dtype=torch.int32, device=device).unsqueeze(0)
-        min_pos_t = torch.tensor(seq_min_pos, dtype=torch.int32, device=device).unsqueeze(1)
-        vis_blks_t = (torch.tensor(seq_max_pos, dtype=torch.int32, device=device) + 1).unsqueeze(1) >> 2
-        sc = torch.where(blk_ids >= vis_blks_t, torch.full_like(sc, -1.0e30), sc)
-        local_mask = (blk_ids * 4 + 3 >= min_pos_t) & (blk_ids < vis_blks_t)
-        sc = torch.where(local_mask, torch.full_like(sc, 1.0e20), sc)
-
-        k_sel = min(topk_blocks, seq_blks)
-        _, topk_s = torch.topk(sc, k=k_sel, dim=-1, largest=True, sorted=False)
-        topk_s, _ = torch.sort(topk_s.to(torch.int32), dim=-1)
-        if k_sel < topk_blocks:
-            pad = torch.zeros((n_st, topk_blocks - k_sel), dtype=torch.int32, device=device)
-            topk_s = torch.cat([topk_s, pad], dim=1)
-        tile_topk_parts.append(topk_s)
-
-    num_tiles = len(tile_spans)
-    tile_topk = torch.cat(tile_topk_parts, dim=0).contiguous()
-    tile_max_pos = torch.tensor(tile_max_pos_list, dtype=torch.int32, device=device)
-    tile_seq = torch.tensor(tile_seq_list, dtype=torch.int32, device=device)
-
-    out = torch.empty_like(q)
-    max_batch = int(sparse_k_buf.shape[0])
-    for t0 in range(0, num_tiles, max_batch):
-        t1 = min(num_tiles, t0 + max_batch)
-        b_c = t1 - t0
-        k_sp = sparse_k_buf[:b_c]
-        v_sp = sparse_v_buf[:b_c]
-        ops.qsa_gather_sparse_kv(
-            k_cache,
-            v_cache,
-            block_table,
-            tile_max_pos[t0:t1],
-            tile_seq[t0:t1],
-            tile_topk[t0:t1],
-            k_sp,
-            v_sp,
+    plan = (
+        sparse_plan
+        if sparse_plan is not None
+        else build_qwen4_qsa_sparse_prefill_plan(
+            q_lens_list,
+            start_pos_list,
+            max_pages_bt=max_pages_bt,
+            device=device,
+            topk_blocks=topk_blocks,
+            tile_m=tile_m,
         )
-        spans_c = tile_spans[t0:t1]
-        q_lens_c = [cnt for _, cnt in spans_c]
-        kv_lens_c = tile_kv_lens[t0:t1]
-        all_full = all(cnt == tile_m for cnt in q_lens_c)
-        if all_full:
-            r_beg = spans_c[0][0]
-            r_end = spans_c[-1][0] + tile_m
-            q_4d = q[r_beg:r_end].view(b_c, tile_m, num_heads, 256)
-            attn_c, _ = torch_npu.npu_fused_infer_attention_score(
-                q_4d,
-                k_sp,
-                v_sp,
+    )
+    out = out_buf if out_buf is not None else torch.empty_like(q)
+
+    # 1. Exact dense causal FIA TND for all prefix tokens with pos < topk_blocks * 4
+    if plan.dense_spans:
+        block_size = int(k_cache.shape[1])
+        k_3d = k_cache.view(k_cache.shape[0], block_size, 256)
+        v_3d = v_cache.view(v_cache.shape[0], block_size, 256)
+        if plan.dense_is_single_prefix:
+            dense_cnt = plan.dense_spans[0][2]
+            attn_d, _ = torch_npu.npu_fused_infer_attention_score(
+                q[:dense_cnt],
+                k_3d,
+                v_3d,
                 num_heads=num_heads,
                 num_key_value_heads=1,
-                input_layout="BSND",
+                input_layout="TND",
                 scale=sm_scale,
-                actual_seq_lengths=q_lens_c,
-                actual_seq_lengths_kv=kv_lens_c,
+                block_table=block_table[:1],
+                block_size=block_size,
+                actual_seq_lengths=plan.dense_cu_q,
+                actual_seq_lengths_kv=plan.dense_kv_lens,
                 atten_mask=atten_mask,
                 sparse_mode=3,
             )
-            out[r_beg:r_end].copy_(attn_c.view(-1, num_heads, 256))
+            ops.qsa_sigmoid_gate_mul(attn_d, gate[:dense_cnt], out[:dense_cnt])
         else:
-            # Fast split for mixed prefill+decode steps: run contiguous full-tile prefix
-            # with zero-copy `.view()` and pad only the few tail/decode tiles.
-            n_lead_full = 0
-            for j, (tb, cnt) in enumerate(spans_c):
-                if cnt == tile_m and (j == 0 or tb == spans_c[j - 1][0] + tile_m):
-                    n_lead_full += 1
-                else:
-                    break
-            if n_lead_full > 0:
-                r_beg = spans_c[0][0]
-                r_end = r_beg + n_lead_full * tile_m
-                q_full = q[r_beg:r_end].view(n_lead_full, tile_m, num_heads, 256)
-                attn_full, _ = torch_npu.npu_fused_infer_attention_score(
-                    q_full,
-                    k_sp[:n_lead_full],
-                    v_sp[:n_lead_full],
-                    num_heads=num_heads,
-                    num_key_value_heads=1,
-                    input_layout="BSND",
-                    scale=sm_scale,
-                    actual_seq_lengths=q_lens_c[:n_lead_full],
-                    actual_seq_lengths_kv=kv_lens_c[:n_lead_full],
-                    atten_mask=atten_mask,
-                    sparse_mode=3,
+            assert plan.dense_seq_idx_npu is not None
+            q_dense = torch.cat(
+                [q[tb : tb + cnt] for _si, tb, cnt, _kv in plan.dense_spans], dim=0
+            )
+            bt_dense = torch.index_select(block_table, 0, plan.dense_seq_idx_npu)
+            attn_d, _ = torch_npu.npu_fused_infer_attention_score(
+                q_dense,
+                k_3d,
+                v_3d,
+                num_heads=num_heads,
+                num_key_value_heads=1,
+                input_layout="TND",
+                scale=sm_scale,
+                block_table=bt_dense,
+                block_size=block_size,
+                actual_seq_lengths=plan.dense_cu_q,
+                actual_seq_lengths_kv=plan.dense_kv_lens,
+                atten_mask=atten_mask,
+                sparse_mode=3,
+            )
+            d_off = 0
+            for _si, tb, cnt, _kv in plan.dense_spans:
+                ops.qsa_sigmoid_gate_mul(
+                    attn_d[d_off : d_off + cnt], gate[tb : tb + cnt], out[tb : tb + cnt]
                 )
-                out[r_beg:r_end].copy_(attn_full.view(-1, num_heads, 256))
-            rem_spans = spans_c[n_lead_full:]
-            if rem_spans:
-                rem_q = q_lens_c[n_lead_full:]
-                rem_kv = kv_lens_c[n_lead_full:]
-                b_rem = len(rem_spans)
-                max_cnt = max(rem_q)
-                q_4d = torch.zeros((b_rem, max_cnt, num_heads, 256), dtype=q.dtype, device=device)
-                for j, (tb, cnt) in enumerate(rem_spans):
-                    q_4d[j, :cnt].copy_(q[tb : tb + cnt])
-                attn_rem, _ = torch_npu.npu_fused_infer_attention_score(
-                    q_4d,
-                    k_sp[n_lead_full:b_c],
-                    v_sp[n_lead_full:b_c],
-                    num_heads=num_heads,
-                    num_key_value_heads=1,
-                    input_layout="BSND",
-                    scale=sm_scale,
-                    actual_seq_lengths=rem_q,
-                    actual_seq_lengths_kv=rem_kv,
-                    atten_mask=atten_mask,
-                    sparse_mode=3,
-                )
-                for j, (tb, cnt) in enumerate(rem_spans):
-                    out[tb : tb + cnt].copy_(attn_rem[j, :cnt])
+                d_off += cnt
 
-    ops.qsa_sigmoid_gate_mul(out, gate, out)
+    # 2. Fused Ascend C sparse tail for tokens with pos >= topk_blocks * 4
+    num_tiles = len(plan.sparse_spans)
+    if num_tiles > 0:
+        assert (
+            plan.tile_begs_npu is not None
+            and plan.tile_lens_npu is not None
+            and plan.tile_min_pos_npu is not None
+            and plan.tile_max_pos_npu is not None
+            and plan.tile_seq_npu is not None
+            and plan.st_q_buf is not None
+            and plan.sc_buf is not None
+        )
+        if ops.has_qsa_tile_mean_and_sort:
+            st_q = ops.qsa_tile_mean_idx_q(
+                idx_q, plan.tile_begs_npu, plan.tile_lens_npu, plan.st_q_buf
+            )
+        else:
+            st_q = torch.cat(
+                [
+                    idx_q[tb : tb + cnt].float().mean(dim=0, keepdim=True).to(torch.bfloat16)
+                    for tb, cnt in plan.sparse_spans
+                ],
+                dim=0,
+            )
+        sc = ops.qsa_idx_score(
+            st_q,
+            idx_k_comp_cache,
+            block_table,
+            plan.tile_max_pos_npu,
+            plan.tile_seq_npu,
+            plan.sc_buf,
+            min_pos=plan.tile_min_pos_npu,
+        )
+        k_sel = min(plan.topk_blocks, plan.sparse_max_blks)
+        _, topk_s = torch.topk(sc, k=k_sel, dim=-1, largest=True, sorted=False)
+        tile_topk = topk_s.to(torch.int32)
+        if ops.has_qsa_tile_mean_and_sort and num_tiles >= 2 and k_sel <= 1024:
+            ops.qsa_sort_int32_rows(tile_topk, tile_topk)
+        else:
+            tile_topk, _ = torch.sort(tile_topk, dim=-1)
+        if k_sel < plan.topk_blocks:
+            pad = torch.zeros(
+                (num_tiles, plan.topk_blocks - k_sel), dtype=torch.int32, device=device
+            )
+            tile_topk = torch.cat([tile_topk, pad], dim=1)
+
+        tm = plan.tile_m
+        max_batch = int(sparse_k_buf.shape[0])
+        for t0 in range(0, num_tiles, max_batch):
+            t1 = min(num_tiles, t0 + max_batch)
+            b_c = t1 - t0
+            k_sp = sparse_k_buf[:b_c]
+            v_sp = sparse_v_buf[:b_c]
+            ops.qsa_gather_sparse_kv(
+                k_cache,
+                v_cache,
+                block_table,
+                plan.tile_max_pos_npu[t0:t1],
+                plan.tile_seq_npu[t0:t1],
+                tile_topk[t0:t1],
+                k_sp,
+                v_sp,
+            )
+            spans_c = plan.sparse_spans[t0:t1]
+            q_lens_c = [cnt for _, cnt in spans_c]
+            kv_lens_c = plan.sparse_kv_lens[t0:t1]
+            r_beg = spans_c[0][0]
+            all_contiguous_full_prefix = all(
+                spans_c[j][0] == r_beg + j * tm and (j == b_c - 1 or spans_c[j][1] == tm)
+                for j in range(b_c)
+            )
+            if all_contiguous_full_prefix and q_lens_c[-1] == tm:
+                r_end = r_beg + b_c * tm
+                q_4d = q[r_beg:r_end].view(b_c, tm, num_heads, 256)
+                attn_c, _ = torch_npu.npu_fused_infer_attention_score(
+                    q_4d,
+                    k_sp,
+                    v_sp,
+                    num_heads=num_heads,
+                    num_key_value_heads=1,
+                    input_layout="BSND",
+                    scale=sm_scale,
+                    actual_seq_lengths=q_lens_c,
+                    actual_seq_lengths_kv=kv_lens_c,
+                    atten_mask=atten_mask,
+                    sparse_mode=3,
+                )
+                ops.qsa_sigmoid_gate_mul(
+                    attn_c.view(-1, num_heads, 256), gate[r_beg:r_end], out[r_beg:r_end]
+                )
+            elif all_contiguous_full_prefix and b_c > 1:
+                total_c = (b_c - 1) * tm + q_lens_c[-1]
+                r_end = r_beg + total_c
+                if (
+                    plan.q_pad_buf is None
+                    or plan.q_pad_buf.shape[0] < b_c
+                    or plan.q_pad_buf.shape[2] != num_heads
+                ):
+                    plan.q_pad_buf = torch.zeros(
+                        (b_c, tm, num_heads, 256), dtype=q.dtype, device=device
+                    )
+                q_4d = plan.q_pad_buf[:b_c]
+                q_4d.view(-1, num_heads, 256)[:total_c].copy_(q[r_beg:r_end])
+                attn_c, _ = torch_npu.npu_fused_infer_attention_score(
+                    q_4d,
+                    k_sp,
+                    v_sp,
+                    num_heads=num_heads,
+                    num_key_value_heads=1,
+                    input_layout="BSND",
+                    scale=sm_scale,
+                    actual_seq_lengths=q_lens_c,
+                    actual_seq_lengths_kv=kv_lens_c,
+                    atten_mask=atten_mask,
+                    sparse_mode=3,
+                )
+                ops.qsa_sigmoid_gate_mul(
+                    attn_c.view(-1, num_heads, 256)[:total_c], gate[r_beg:r_end], out[r_beg:r_end]
+                )
+            elif b_c == 1:
+                tb, cnt = spans_c[0]
+                attn_c, _ = torch_npu.npu_fused_infer_attention_score(
+                    q[tb : tb + cnt].unsqueeze(0),
+                    k_sp,
+                    v_sp,
+                    num_heads=num_heads,
+                    num_key_value_heads=1,
+                    input_layout="BSND",
+                    scale=sm_scale,
+                    actual_seq_lengths=q_lens_c,
+                    actual_seq_lengths_kv=kv_lens_c,
+                    atten_mask=atten_mask,
+                    sparse_mode=3,
+                )
+                ops.qsa_sigmoid_gate_mul(attn_c[0], gate[tb : tb + cnt], out[tb : tb + cnt])
+            else:
+                max_cnt = max(q_lens_c)
+                q_4d = torch.zeros((b_c, max_cnt, num_heads, 256), dtype=q.dtype, device=device)
+                for j, (tb, cnt) in enumerate(spans_c):
+                    q_4d[j, :cnt].copy_(q[tb : tb + cnt])
+                attn_c, _ = torch_npu.npu_fused_infer_attention_score(
+                    q_4d,
+                    k_sp,
+                    v_sp,
+                    num_heads=num_heads,
+                    num_key_value_heads=1,
+                    input_layout="BSND",
+                    scale=sm_scale,
+                    actual_seq_lengths=q_lens_c,
+                    actual_seq_lengths_kv=kv_lens_c,
+                    atten_mask=atten_mask,
+                    sparse_mode=3,
+                )
+                for j, (tb, cnt) in enumerate(spans_c):
+                    ops.qsa_sigmoid_gate_mul(
+                        attn_c[j, :cnt], gate[tb : tb + cnt], out[tb : tb + cnt]
+                    )
+
     return out
 
 
@@ -3158,9 +3394,11 @@ def choose_qsa_splitk(num_rows: int, max_kv_len: int, aiv_cores: int) -> int:
 
 
 __all__ = [
+    "QsaSparsePrefillPlan",
     "Qwen4AscendOps",
     "Qwen4MixMoeWorkspace",
     "build_qwen4_neox_cos_sin_table",
+    "build_qwen4_qsa_sparse_prefill_plan",
     "cast_weight_nz",
     "choose_qsa_splitk",
     "get_qwen4_ascend_ops",

@@ -695,3 +695,59 @@ def plan_qwen4_apc_gdn_segment_chunks(
             plan.append(("eager", i, 1))
             i += 1
     return plan
+
+
+def plan_qwen4_qsa_prefill_sparse_split(
+    q_lens: Sequence[int],
+    start_pos: Sequence[int],
+    *,
+    topk_blocks: int = 512,
+    tile_m: int = QWEN4_LONGCTX_PREFILL_TILE_M,
+) -> tuple[
+    list[tuple[int, int, int, int]],
+    list[tuple[int, int, int, int, int, int]],
+]:
+    """Partition eager long-context QSA prefill tokens into dense prefix spans and sparse tiles.
+
+    Tokens with `pos < topk_blocks * 4` (`budget_toks = 2048`) see at most `budget_toks`
+    causal KV positions, so sparse attention equals exact dense causal attention and runs
+    directly via paged TND FIA without indexer scoring, sorting, or KV gathering.
+    Only tokens with `pos >= budget_toks` are grouped into `tile_m`-token sparse tiles.
+
+    Returns `(dense_spans, sparse_tiles)` where:
+      - `dense_spans`: list of `(seq_idx, tok_beg, dense_cnt, dense_kv_len)`
+      - `sparse_tiles`: list of `(seq_idx, tok_beg, cnt, min_pos, max_pos, kv_len)`
+    """
+    if len(q_lens) != len(start_pos):
+        raise ValueError("q_lens and start_pos must have the same length")
+    if topk_blocks <= 0 or tile_m <= 0:
+        raise ValueError("topk_blocks and tile_m must be positive")
+
+    budget_toks = int(topk_blocks) * 4
+    dense_spans: list[tuple[int, int, int, int]] = []
+    sparse_tiles: list[tuple[int, int, int, int, int, int]] = []
+    tok_off = 0
+    for seq_i, (ql_raw, spos_raw) in enumerate(zip(q_lens, start_pos, strict=True)):
+        ql = int(ql_raw)
+        spos = int(spos_raw)
+        if ql <= 0:
+            continue
+        dense_cnt = max(0, min(ql, budget_toks - spos))
+        if dense_cnt > 0:
+            dense_spans.append((seq_i, tok_off, dense_cnt, spos + dense_cnt))
+        sparse_rel = dense_cnt
+        while sparse_rel < ql:
+            cnt = min(int(tile_m), ql - sparse_rel)
+            t_beg = tok_off + sparse_rel
+            min_p = spos + sparse_rel
+            max_p = min_p + cnt - 1
+            vis_max = max_p + 1
+            kv_len = (
+                budget_toks + (vis_max & 3)
+                if vis_max >= budget_toks + 4
+                else max(1, vis_max)
+            )
+            sparse_tiles.append((seq_i, t_beg, cnt, min_p, max_p, kv_len))
+            sparse_rel += cnt
+        tok_off += ql
+    return dense_spans, sparse_tiles
