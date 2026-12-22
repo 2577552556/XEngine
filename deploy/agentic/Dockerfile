@@ -5,7 +5,7 @@ FROM ${XENGINE_IMAGE}
 ARG XENGINE_GIT_REV
 ARG NEBULA_IMAGE
 LABEL org.opencontainers.image.title="XEngine" \
-      org.opencontainers.image.version="1.7.3" \
+      org.opencontainers.image.version="1.7.4" \
       org.opencontainers.image.revision="${XENGINE_GIT_REV}" \
       xengine.nebula_image="${NEBULA_IMAGE}"
 COPY --from=gateway /usr/local/bin/nebula /usr/local/bin/nebula
@@ -15,7 +15,7 @@ COPY worker /opt/xengine/worker
 RUN cd /opt/xengine/worker/third_party && sha256sum -c evokernels.sha256 && \
     python3 -m pip install --no-index --no-deps --force-reinstall evokernels-0.2.4-py3-none-any.whl && \
     python3 -m pip install --no-index --no-deps --force-reinstall --no-build-isolation /opt/xengine/worker
-RUN python3 -c "from importlib.metadata import version; assert version('xengine-worker') == '1.7.3'; assert version('evokernels') == '0.2.4'" && \
+RUN python3 -c "from importlib.metadata import version; assert version('xengine-worker') == '1.7.4'; assert version('evokernels') == '0.2.4'" && \
     nebula up --help >/dev/null && xe-server serve --help >/dev/null
 EXPOSE 8081
 STOPSIGNAL SIGTERM

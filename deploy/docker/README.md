@@ -74,9 +74,9 @@ docker buildx build --platform linux/arm64 \
    docker build -f deploy/docker/Dockerfile.sm120 \
      --build-arg BASE_IMAGE=vllm/vllm-openai:v0.35.0 \
      --build-arg XENGINE_GIT_REV=$(git rev-parse HEAD) \
-     -t registry.<region>.aliyuncs.com/<namespace>/xengine:v1.7.3-sm120 .
+     -t registry.<region>.aliyuncs.com/<namespace>/xengine:v1.7.4-sm120 .
 
-   docker push registry.<region>.aliyuncs.com/<namespace>/xengine:v1.7.3-sm120
+   docker push registry.<region>.aliyuncs.com/<namespace>/xengine:v1.7.4-sm120
    ```
 
 ### Option B: Fail-Closed Release Publisher (`scripts/publish_release_image.py`)
@@ -92,7 +92,7 @@ For reproducible release builds (enforces clean git tree, privacy scan, and `@sh
    ```bash
    python3 scripts/publish_release_image.py \
      --backend sm120 \
-     --tag v1.7.3 \
+     --tag v1.7.4 \
      --registry registry.<region>.aliyuncs.com/<namespace> \
      --base-image vllm/vllm-openai@sha256:<digest> \
      --push \
@@ -108,7 +108,7 @@ For reproducible release builds (enforces clean git tree, privacy scan, and `@sh
   ```bash
   docker run --gpus all --ipc=host -p 8000:8000 \
     -v /path/to/models:/model \
-    registry.<region>.aliyuncs.com/<namespace>/xengine:v1.7.3-sm120 \
+    registry.<region>.aliyuncs.com/<namespace>/xengine:v1.7.4-sm120 \
     serve --model /model/<model-dir> --tp 8 --host 0.0.0.0 --port 8000
   ```
 - **Nebula Cluster Deployment**: See [`deploy/nebula/README.md`](../nebula/README.md) for exporting validated Nebula bundles and `--xengine-docker-image` flags.
