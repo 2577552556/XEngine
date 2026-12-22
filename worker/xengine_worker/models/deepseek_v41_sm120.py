@@ -629,7 +629,16 @@ class DeepSeekV41Sm120StepRunner:
         self.prefill_ar: HostMappedShmAllReduce | None = None
         if self.runtime_config.kv_budget_fraction:
             self._calibrate_kv()
-        self._capture_decode_graphs()
+        if self.runtime_config.dsv41_decode_clusters:
+            from flashinfer.experimental.b12x.moe.fused_moe import _impl
+            from xengine_worker.dsv41_capture import decode_cluster_limit
+
+            with decode_cluster_limit(
+                _impl._MAC_CACHE, torch.cuda.current_device(), self.runtime_config.dsv41_decode_clusters
+            ):
+                self._capture_decode_graphs()
+        else:
+            self._capture_decode_graphs()
         self._register_static_audit_routes()
         if self.runtime_config.dsv41_pxb_prefill:
             if not (
@@ -2012,7 +2021,8 @@ class DeepSeekV41Sm120StepRunner:
             return None if idx.is_candidate_source else candidates_mask
 
         # Preserve the indexer K write above for subsequent long-context steps.
-        if not self.dspark_enabled and max_seq_len_bound <= self.all_keys_bound and candidates_mask is None:
+        stable_order = self.runtime_config.dsv41_stable_prefill and qsl_np is not None
+        if (not self.dspark_enabled or stable_order) and max_seq_len_bound <= self.all_keys_bound and candidates_mask is None:
             all_causal_slots_sm120(
                 self.mla_bt_gpu, self.row_seq_ids_gpu[:rows], pos_i32,
                 self.shared_full_topk_buf[:rows], compress_ratio=cr,
@@ -2126,6 +2136,17 @@ class DeepSeekV41Sm120StepRunner:
         pos_np: np.ndarray | None = None,
         is_multimodal: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        moe_spans = ()
+        if (
+            self.runtime_config.dsv41_stable_prefill and self.ep_plan is not None
+            and qsl_np is not None and num_seqs > 1 and uniform_width == 0
+            and max_seq_len_bound <= self.all_keys_bound
+        ):
+            # Packed prompts can select a different b12x plan than standalone prompts.
+            moe_spans = tuple(
+                slice(int(qsl_np[i]), int(qsl_np[i + 1])) for i in range(num_seqs)
+                if qsl_np[i + 1] > qsl_np[i]
+            )
         raw_toks = self.token_ids_gpu[:rows]
         toks_i64 = raw_toks.to(torch.int64).clamp(min=0, max=self.vocab_size - 1)
         emb = F.embedding(toks_i64, self.embed_weight)
@@ -2378,7 +2399,13 @@ class DeepSeekV41Sm120StepRunner:
                 ):
                     stage_local_experts(ep_ti, self.active_slots, self.mapped_pairs[lid], self.stage_pair)
                     weights = self.staged_weights[lid]
-                self.moe_executor.run(x_norm, weights, ep_tw, ep_ti, routed_out)
+                if moe_spans:
+                    for span in moe_spans:
+                        self.moe_executor.run(
+                            x_norm[span], weights, ep_tw[span], ep_ti[span], routed_out[span]
+                        )
+                else:
+                    self.moe_executor.run(x_norm, weights, ep_tw, ep_ti, routed_out)
             else:
                 self.moe_executor.run(x_norm, lw.moe_weights, tw, ti, routed_out)
 
@@ -3445,7 +3472,16 @@ class DeepSeekV41Sm120StepRunner:
             self.dspark_drafter.close()
         gc.collect()
         torch.cuda.empty_cache()
-        self._capture_decode_graphs()
+        if self.runtime_config.dsv41_decode_clusters:
+            from flashinfer.experimental.b12x.moe.fused_moe import _impl
+            from xengine_worker.dsv41_capture import decode_cluster_limit
+
+            with decode_cluster_limit(
+                _impl._MAC_CACHE, torch.cuda.current_device(), self.runtime_config.dsv41_decode_clusters
+            ):
+                self._capture_decode_graphs()
+        else:
+            self._capture_decode_graphs()
         stages: list[str] = []
         if self.decode_graphs:
             stages.append("decode")

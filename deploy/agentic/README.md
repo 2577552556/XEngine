@@ -121,3 +121,79 @@ shared-prefix generation batches. Short retrievals can finish between metric
 samples. Open-ended output hashes support comparisons but do not measure
 answer quality. The verifier expects XEngine metrics. Keep stdout as JSONL
 and save failed runs separately.
+
+### Cross-batch repeat check
+
+Use a build from this checkout with `PROFILE=deepseek-v41-5090-repeat`. The
+published v1.7.3 launcher predates this profile. The check uses the 1214
+checkpoint on eight RTX 5090 GPUs, greedy decoding, DSpark K=5 and automatic
+KV sizing. It disables prefix caching, enables ordered MoE accumulation,
+and keeps attention and MoE reductions on host shared memory across packed
+prefill and decode. This can increase memory use and latency. Existing serving
+profiles keep their original settings.
+
+For a direct v1.7.3 engine run, use the same 128K settings with
+`--max-step-tokens 2048 --max-prefill-chunk 2048 --no-enable-prefix-caching`
+and set these variables before starting the worker.
+
+```sh
+export B12X_DYNAMIC_DETERMINISTIC_OUTPUT=1
+export XENGINE_SHM_ENABLE_PXB_P2P=0 XENGINE_SHM_ENABLE_PXB_BFP=0
+export XENGINE_DSV41_PXB_PREFILL=0
+export XENGINE_SHM_MAX_AR_NUMEL=$((2048 * 5120))
+```
+
+Run the following inside the offline container against the idle engine. Set
+`--model` to the served ID and `--tokenizer` to the mounted tokenizer file.
+
+```sh
+python3 scripts/dsv41_regression.py --repeat --model ds41 --tokenizer /weights/tokenizer.json > repeat.jsonl
+python3 scripts/dsv41_regression.py --repeat --verify repeat.jsonl
+```
+
+The probe sends one identical approximately 1K prompt at concurrency
+1, 1, 2, 4, 8, 8, 4, 2 and 1. Each of the 31 responses must contain 96
+completion tokens. Verification checks observed concurrency, zero cache hits,
+preemptions and speculative counters. It compares output hashes as multisets
+within each concurrency before checking equality with the single-request
+response. Use `--no-dspark` during verification for a target-only server.
+The hash covers concatenated streamed reasoning and content. A pass only
+establishes text equality for this workload and hardware. Token IDs, answer
+quality and other prompt lengths require separate checks.
+
+When the server exports DSpark verification counters, each active batch
+also records `verify_steps` and `accepted_per_verify`. For a single request,
+`wall_ms_per_verify` divides elapsed time from first streamed text through
+stream completion by the reported verification count. It includes transport
+and any final decode work. Concurrent requests overlap, so their verification
+counts cannot be used to estimate latency this way. Compare identical prompts,
+output hashes and verification counts before attributing a throughput change
+to faster execution.
+
+For an experimental SM120 decode-only limit, add
+`XENGINE_DSV41_DECODE_CLUSTERS=64` to the repeat profile and leave
+`B12X_DYNAMIC_MAX_ACTIVE_CLUSTERS` unset. Zero disables the override.
+Positive limits require `B12X_DYNAMIC_DETERMINISTIC_OUTPUT=1` and are
+clamped to the warmed resident grid. The worker temporarily changes the
+pinned b12x per-device dynamic grid cache during decode, verification and
+draft graph capture. It restores the previous value before serving.
+Prefill and eager fallbacks use the original grid. This depends on b12x
+internals and single-threaded graph capture in a dedicated worker process.
+Revalidate the cache behavior after overlay upgrades. Measure the limit
+on the target GPUs before use.
+
+The repeat profile also sets `XENGINE_DSV41_STABLE_PREFILL=1`. Set this
+explicitly for direct launches with the updated worker. When all compressed
+keys fit, short prefills use logical key order and run the node EP routed
+experts separately for each packed prompt. This may cost extra launches.
+Use the mixed prompt check to catch batch-dependent changes missed by the
+identical prompt check.
+
+```sh
+python3 scripts/dsv41_regression.py --short --model ds41 --tokenizer /weights/tokenizer.json > short.jsonl
+python3 scripts/dsv41_regression.py --short --verify short.jsonl
+```
+
+Each of eight Chinese and English prompts runs at concurrency 1, 2, 4 and 8.
+The check compares the same prompt across runs, with 192 output tokens.
+Mixed batches spanning the full-key cutoff remain outside this coverage.

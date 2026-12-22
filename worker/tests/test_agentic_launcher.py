@@ -106,3 +106,29 @@ def test_5090_128k_profile(monkeypatch):
     safe_pages = cfg.swa_kv_pages - 3 * seqs
     branch_pages = (131 + 512 + 127) // 128
     assert safe_pages >= 1 + seqs * branch_pages
+
+
+def test_5090_repeat_profile_isolates_deterministic_settings(monkeypatch):
+    from xengine_worker.env_config import WorkerRuntimeConfig
+
+    monkeypatch.setenv("PROFILE", "deepseek-v41-5090-repeat")
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    monkeypatch.delenv("MAX_MODEL_LEN", raising=False)
+    monkeypatch.setenv("B12X_DYNAMIC_DETERMINISTIC_OUTPUT", "0")
+    monkeypatch.setenv("XENGINE_SHM_MAX_AR_NUMEL", "1024")
+    monkeypatch.setenv("XENGINE_DSV41_PXB_PREFILL", "1")
+    (args, env), _ = LAUNCHER["commands"]("a" * 64, "ds41")
+    cfg = WorkerRuntimeConfig.from_env(env)
+    assert env["B12X_DYNAMIC_DETERMINISTIC_OUTPUT"] == "1"
+    assert not cfg.shm_enable_pxb_p2p and not cfg.shm_pxb_bfp_mode
+    assert not cfg.dsv41_pxb_prefill
+    assert cfg.dsv41_stable_prefill
+    assert cfg.shm_max_ar_numel == int(args[args.index("--max-step-tokens") + 1]) * 5120
+    assert "--no-enable-prefix-caching" in args and "--enable-prefix-caching" not in args
+    assert args[args.index("--speculative-method") + 1] == "dspark"
+    assert "--num-kv-pages" not in args
+    monkeypatch.setenv("PROFILE", "deepseek-v41-5090-128k")
+    (args, env), _ = LAUNCHER["commands"]("a" * 64, "ds41")
+    assert env["B12X_DYNAMIC_DETERMINISTIC_OUTPUT"] == "0"
+    assert env["XENGINE_SHM_MAX_AR_NUMEL"] == "1024"
+    assert "--enable-prefix-caching" in args
