@@ -951,3 +951,30 @@ def should_use_qwen4_mix_moe_prefill(
         and int(hidden_size) % 256 == 0
         and int(inter_size) % 128 == 0
     )
+
+
+def should_use_qwen4_fused_apc_gdn_conv_save(
+    *,
+    gdn_conv_fast: bool,
+    has_kernel: bool,
+    is_decode: bool,
+    is_verify: bool,
+    rows: int,
+    num_seqs: int,
+    num_ckpts: int,
+) -> bool:
+    """Return True when GDN APC conv checkpoint saves fuse into `qwen4_gdn_conv1d_prefill_state`.
+
+    Eliminates 36L per-layer strided `index_select` + `index_copy_` (~4.2-4.5 ms/chunk across
+    T=128..4096) by copying each checkpoint's 3 contiguous rows directly inside the 40-core
+    wide-chunk state kernel whenever every checkpoint has `rel >= 2` (`gdn_conv_fast`).
+    """
+    return (
+        bool(gdn_conv_fast)
+        and bool(has_kernel)
+        and not bool(is_decode)
+        and not bool(is_verify)
+        and int(rows) >= 32
+        and 0 < int(num_seqs) <= 512
+        and int(num_ckpts) > 0
+    )

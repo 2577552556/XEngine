@@ -2889,3 +2889,84 @@ def test_qwen4_mix_moe_prefill_policy_and_contracts() -> None:
     assert 'XENGINE_DISPATCH_STREAM(stream, "xe_q4_moe_pf", [=](aclrtStream _xe_s)' in bridge_src
     assert "should_use_qwen4_mix_moe_prefill(" in ops_src
     assert "xengine_launch_qwen4_mix_w8a8_moe_prefill" in ops_src
+
+
+def test_qwen4_prefill_gdn_conv_apc_and_qsa_prologue_contracts() -> None:
+    from xengine_worker.models._qwen4_common import should_use_qwen4_fused_apc_gdn_conv_save
+
+    assert (
+        should_use_qwen4_fused_apc_gdn_conv_save(
+            gdn_conv_fast=True,
+            has_kernel=True,
+            is_decode=False,
+            is_verify=False,
+            rows=128,
+            num_seqs=1,
+            num_ckpts=1,
+        )
+        is True
+    )
+    assert (
+        should_use_qwen4_fused_apc_gdn_conv_save(
+            gdn_conv_fast=False,
+            has_kernel=True,
+            is_decode=False,
+            is_verify=False,
+            rows=128,
+            num_seqs=1,
+            num_ckpts=1,
+        )
+        is False
+    )
+    assert (
+        should_use_qwen4_fused_apc_gdn_conv_save(
+            gdn_conv_fast=True,
+            has_kernel=True,
+            is_decode=False,
+            is_verify=False,
+            rows=31,
+            num_seqs=1,
+            num_ckpts=1,
+        )
+        is False
+    )
+    assert (
+        should_use_qwen4_fused_apc_gdn_conv_save(
+            gdn_conv_fast=True,
+            has_kernel=True,
+            is_decode=False,
+            is_verify=True,
+            rows=128,
+            num_seqs=1,
+            num_ckpts=1,
+        )
+        is False
+    )
+    assert (
+        should_use_qwen4_fused_apc_gdn_conv_save(
+            gdn_conv_fast=True,
+            has_kernel=True,
+            is_decode=False,
+            is_verify=False,
+            rows=4096,
+            num_seqs=1,
+            num_ckpts=0,
+        )
+        is False
+    )
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    k_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    bridge_src = (worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
+        encoding="utf-8"
+    )
+    ops_src = (worker_root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    assert "qwen4_qsa_qkv_norm_rope_scatter_prefill" in k_src
+    assert "aclrtlaunch_qwen4_qsa_qkv_norm_rope_scatter_prefill.h" in bridge_src
+    assert "xengine_launch_qwen4_gdn_conv1d_prefill_apc" in bridge_src
+    assert "has_gdn_conv1d_prefill_apc" in ops_src
+    assert "should_use_qwen4_fused_apc_gdn_conv_save(" in runner_src

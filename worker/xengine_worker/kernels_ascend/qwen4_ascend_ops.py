@@ -427,6 +427,30 @@ class Qwen4AscendOps:
             ]
             lib.xengine_launch_qwen4_gdn_conv1d_prefill.restype = None
 
+        self.has_gdn_conv1d_prefill_apc: bool = hasattr(
+            lib, "xengine_launch_qwen4_gdn_conv1d_prefill_apc"
+        )
+        if self.has_gdn_conv1d_prefill_apc:
+            lib.xengine_launch_qwen4_gdn_conv1d_prefill_apc.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qwen4_gdn_conv1d_prefill_apc.restype = None
+
         lib.xengine_launch_qwen4_gdn_delta_recurrence_gated_norm.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -1146,6 +1170,9 @@ class Qwen4AscendOps:
         conv_dim: int,
         is_decode: bool,
         save_states: torch.Tensor | None = None,
+        apc_conv_states: torch.Tensor | None = None,
+        apc_src_rows: torch.Tensor | None = None,
+        apc_dst_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_rows = int(qkvzba.shape[0])
         if (
@@ -1153,23 +1180,49 @@ class Qwen4AscendOps:
             and save_states is None
             and num_rows >= 32
             and num_seqs <= 512
-            and hasattr(self._lib, "xengine_launch_qwen4_gdn_conv1d_prefill")
         ):
-            self._lib.xengine_launch_qwen4_gdn_conv1d_prefill(
-                qkvzba.data_ptr(),
-                conv_w.data_ptr(),
-                conv_states.data_ptr(),
-                out.data_ptr(),
-                qsl.data_ptr(),
-                req_slots.data_ptr(),
-                positions.data_ptr(),
-                int(num_seqs),
-                num_rows,
-                int(conv_dim),
-                int(qkvzba.shape[1]),
-                self._stream_ptr(qkvzba.device),
-            )
-            return out
+            if (
+                apc_conv_states is not None
+                and apc_src_rows is not None
+                and apc_dst_ids is not None
+                and self.has_gdn_conv1d_prefill_apc
+            ):
+                num_apc_ckpts = int(apc_dst_ids.numel())
+                self._lib.xengine_launch_qwen4_gdn_conv1d_prefill_apc(
+                    qkvzba.data_ptr(),
+                    conv_w.data_ptr(),
+                    conv_states.data_ptr(),
+                    out.data_ptr(),
+                    qsl.data_ptr(),
+                    req_slots.data_ptr(),
+                    positions.data_ptr(),
+                    apc_conv_states.data_ptr(),
+                    apc_src_rows.data_ptr(),
+                    apc_dst_ids.data_ptr(),
+                    int(num_seqs),
+                    num_rows,
+                    num_apc_ckpts,
+                    int(conv_dim),
+                    int(qkvzba.shape[1]),
+                    self._stream_ptr(qkvzba.device),
+                )
+                return out
+            if hasattr(self._lib, "xengine_launch_qwen4_gdn_conv1d_prefill"):
+                self._lib.xengine_launch_qwen4_gdn_conv1d_prefill(
+                    qkvzba.data_ptr(),
+                    conv_w.data_ptr(),
+                    conv_states.data_ptr(),
+                    out.data_ptr(),
+                    qsl.data_ptr(),
+                    req_slots.data_ptr(),
+                    positions.data_ptr(),
+                    int(num_seqs),
+                    num_rows,
+                    int(conv_dim),
+                    int(qkvzba.shape[1]),
+                    self._stream_ptr(qkvzba.device),
+                )
+                return out
         self._lib.xengine_launch_qwen4_gdn_conv1d(
             qkvzba.data_ptr(),
             conv_w.data_ptr(),

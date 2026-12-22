@@ -101,6 +101,7 @@ from xengine_worker.models._qwen4_common import (
     select_qwen4_prefill_bucket,
     select_qwen4_verify_graph_plan,
     select_qwen4_verify_short_kv_gqa_splits,
+    should_use_qwen4_fused_apc_gdn_conv_save,
     should_use_qwen4_p2p_rs_hc_mc,
 )
 from xengine_worker.models.qwen4_mtp_ascend import Qwen4MtpAscendDrafter
@@ -408,6 +409,8 @@ class _ApcStepPlan:
     ple_conv_src_i64: torch.Tensor | None
     gdn_conv_fast: bool
     gdn_conv_src_i64: torch.Tensor | None
+    gdn_conv_end_rows_i32: torch.Tensor | None
+    ckpt_dst_i32: torch.Tensor | None
     seq_entries: list[tuple[int, int, int, int, list[int], list[int]]]
     gdn_segments: list[tuple[int, int, list[tuple[int, int, int, torch.Tensor]]]]
     gdn_chunk_plans: list[list[tuple[str, int, int, int, int, int, torch.Tensor | None]]] | None = None
@@ -2096,6 +2099,7 @@ class Qwen4AscendStepRunner:
         ple_tok_src: list[int] = []
         ple_conv_src: list[int] = []
         gdn_conv_src: list[int] = []
+        gdn_conv_end_rows: list[int] = []
         ple_tok_fast = True
         ple_conv_fast = True
         gdn_conv_fast = True
@@ -2131,6 +2135,7 @@ class Qwen4AscendStepRunner:
                     ple_tok_fast = False
                 if rel >= 2:
                     gdn_conv_src.extend((abs_row - 2, abs_row - 1, abs_row))
+                    gdn_conv_end_rows.append(abs_row)
                 else:
                     gdn_conv_fast = False
                 if rel >= 8:
@@ -2242,6 +2247,16 @@ class Qwen4AscendStepRunner:
             gdn_conv_src_i64=(
                 torch.tensor(gdn_conv_src, dtype=torch.int64, device=self.device)
                 if gdn_conv_fast
+                else None
+            ),
+            gdn_conv_end_rows_i32=(
+                torch.tensor(gdn_conv_end_rows, dtype=torch.int32, device=self.device)
+                if gdn_conv_fast and gdn_conv_end_rows
+                else None
+            ),
+            ckpt_dst_i32=(
+                torch.tensor(dst_list, dtype=torch.int32, device=self.device)
+                if dst_list
                 else None
             ),
             seq_entries=seq_entries,
@@ -3139,7 +3154,26 @@ class Qwen4AscendStepRunner:
                     else None
                 )
                 qkvzba = dense_bf16_gemm(ax, gdn.w_qkvzba_t, out=qkvzba_out)
-                if apc_plan is not None and self._apc_gdn_conv_states is not None:
+                fused_apc_conv = (
+                    apc_plan is not None
+                    and self._apc_gdn_conv_states is not None
+                    and apc_plan.gdn_conv_end_rows_i32 is not None
+                    and apc_plan.ckpt_dst_i32 is not None
+                    and should_use_qwen4_fused_apc_gdn_conv_save(
+                        gdn_conv_fast=apc_plan.gdn_conv_fast,
+                        has_kernel=ops.has_gdn_conv1d_prefill_apc,
+                        is_decode=is_decode,
+                        is_verify=is_verify,
+                        rows=rows,
+                        num_seqs=num_seqs,
+                        num_ckpts=int(apc_plan.ckpt_dst_i32.numel()),
+                    )
+                )
+                if (
+                    apc_plan is not None
+                    and self._apc_gdn_conv_states is not None
+                    and not fused_apc_conv
+                ):
                     if apc_plan.gdn_conv_fast and apc_plan.gdn_conv_src_i64 is not None:
                         gdn_snaps = (
                             qkvzba[:, : self.gdn_conv_dim]
@@ -3172,6 +3206,21 @@ class Qwen4AscendStepRunner:
                     conv_dim=self.gdn_conv_dim,
                     is_decode=is_decode,
                     save_states=self.save_gdn_conv_states[gl] if is_verify else None,
+                    apc_conv_states=(
+                        self._apc_gdn_conv_states[gl]
+                        if (fused_apc_conv and self._apc_gdn_conv_states is not None)
+                        else None
+                    ),
+                    apc_src_rows=(
+                        apc_plan.gdn_conv_end_rows_i32
+                        if (fused_apc_conv and apc_plan is not None)
+                        else None
+                    ),
+                    apc_dst_ids=(
+                        apc_plan.ckpt_dst_i32
+                        if (fused_apc_conv and apc_plan is not None)
+                        else None
+                    ),
                 )
                 if use_chunk_gdn:
                     assert (
