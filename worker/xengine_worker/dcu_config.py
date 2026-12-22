@@ -102,6 +102,7 @@ class DcuRuntimeConfig:
     skinny_gemv_max_m: int = 8
     fp8_dequant_mode: str = "lds_lut_dequant"
     moe_backend: str = "auto"
+    moe_w8a16: bool = False
     attn_backend: str = "auto"
     enable_hip_graph: bool = True
     enable_tilelang: bool = False
@@ -238,6 +239,7 @@ class DcuRuntimeConfig:
             skinny_gemv_max_m=skinny_gemv_max_m,
             fp8_dequant_mode=fp8_dequant_mode,
             moe_backend=moe_backend,
+            moe_w8a16=_parse_flag("XENGINE_DCU_MOE_W8A16", False, environ=effective),
             attn_backend=attn_backend,
             enable_hip_graph=_parse_flag("XENGINE_DCU_ENABLE_HIP_GRAPH", True, environ=effective),
             enable_tilelang=_parse_flag("XENGINE_DCU_ENABLE_TILELANG", False, environ=effective),
