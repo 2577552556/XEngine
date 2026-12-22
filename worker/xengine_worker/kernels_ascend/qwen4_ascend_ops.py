@@ -688,6 +688,24 @@ class Qwen4AscendOps:
             )
             lib.xengine_launch_qwen4_stage_verify_rollback_mtp.restype = None
 
+        if hasattr(lib, "xengine_launch_qwen4_unpack_step_inputs"):
+            lib.xengine_launch_qwen4_unpack_step_inputs.argtypes = (
+                [ctypes.c_void_p] * 11 + [ctypes.c_int32] * 19 + [ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_unpack_step_inputs.restype = None
+
+        if hasattr(lib, "xengine_launch_qwen4_stage_prefill_mtp"):
+            lib.xengine_launch_qwen4_stage_prefill_mtp.argtypes = (
+                [ctypes.c_void_p] * 20 + [ctypes.c_int32] * 11 + [ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_stage_prefill_mtp.restype = None
+
+        if hasattr(lib, "xengine_launch_qwen4_pack_step_outputs"):
+            lib.xengine_launch_qwen4_pack_step_outputs.argtypes = (
+                [ctypes.c_void_p] * 5 + [ctypes.c_int32] * 4 + [ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_pack_step_outputs.restype = None
+
         if hasattr(lib, "xengine_launch_qwen4_mix_w8a8_moe"):
             lib.xengine_launch_qwen4_mix_w8a8_moe.argtypes = (
                 [ctypes.c_void_p] * 31
@@ -1422,6 +1440,183 @@ class Qwen4AscendOps:
     @property
     def has_stage_verify_rollback_mtp(self) -> bool:
         return hasattr(self._lib, "xengine_launch_qwen4_stage_verify_rollback_mtp")
+
+    @property
+    def has_packed_step_io(self) -> bool:
+        return (
+            hasattr(self._lib, "xengine_launch_qwen4_unpack_step_inputs")
+            and hasattr(self._lib, "xengine_launch_qwen4_stage_prefill_mtp")
+            and hasattr(self._lib, "xengine_launch_qwen4_pack_step_outputs")
+        )
+
+    def unpack_step_inputs(
+        self,
+        *,
+        packed_i32: torch.Tensor,
+        token_ids: torch.Tensor,
+        positions: torch.Tensor,
+        req_slots: torch.Tensor,
+        slots_i64: torch.Tensor,
+        qsl: torch.Tensor,
+        tok_to_seq: torch.Tensor,
+        block_table: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        sample_rows: torch.Tensor,
+        total_tokens: int,
+        copy_rows: int,
+        num_seqs: int,
+        copy_seqs: int,
+        active_pages: int,
+        bt_pack_stride: int,
+        page_block_tokens: int,
+        dummy_slot: int,
+        dummy_kv_page: int,
+        off_pos: int,
+        off_rs: int,
+        off_qsl: int,
+        off_sr: int,
+        off_bt: int,
+        num_sample_pack: int = 0,
+        sample_pad_len: int = 0,
+        use_dev_tok: bool = False,
+        write_qsl_tts: bool = True,
+        write_slots_i64: bool = False,
+        host_packed_i32: torch.Tensor | None = None,
+        host_pack_bytes: int = 0,
+        stream_ptr: int = 0,
+    ) -> None:
+        flags = (
+            (1 if use_dev_tok else 0)
+            | (2 if write_qsl_tts else 0)
+            | (4 if write_slots_i64 else 0)
+        )
+        s_ptr = stream_ptr if stream_ptr != 0 else self._stream_ptr(packed_i32.device)
+        self._lib.xengine_launch_qwen4_unpack_step_inputs(
+            host_packed_i32.data_ptr() if host_packed_i32 is not None else 0,
+            packed_i32.data_ptr(),
+            token_ids.data_ptr(),
+            positions.data_ptr(),
+            req_slots.data_ptr(),
+            slots_i64.data_ptr(),
+            qsl.data_ptr(),
+            tok_to_seq.data_ptr(),
+            block_table.data_ptr(),
+            slot_mapping.data_ptr(),
+            sample_rows.data_ptr(),
+            int(host_pack_bytes),
+            int(total_tokens),
+            int(copy_rows),
+            int(num_seqs),
+            int(copy_seqs),
+            int(active_pages),
+            int(block_table.shape[1]),
+            int(bt_pack_stride),
+            int(page_block_tokens),
+            int(dummy_slot),
+            int(dummy_kv_page),
+            int(off_pos),
+            int(off_rs),
+            int(off_qsl),
+            int(off_sr),
+            int(off_bt),
+            int(num_sample_pack),
+            int(sample_pad_len),
+            int(flags),
+            s_ptr,
+        )
+
+    def stage_prefill_mtp(
+        self,
+        *,
+        out_tokens: torch.Tensor,
+        runner_tokens: torch.Tensor,
+        runner_positions: torch.Tensor,
+        runner_req_slots: torch.Tensor,
+        runner_slot_mapping: torch.Tensor,
+        runner_tok_to_seq: torch.Tensor,
+        runner_qsl: torch.Tensor,
+        runner_bt: torch.Tensor,
+        slot_last_tok: torch.Tensor,
+        mtp_tokens: torch.Tensor,
+        mtp_positions: torch.Tensor,
+        mtp_req_slots: torch.Tensor,
+        mtp_slot_mapping: torch.Tensor,
+        mtp_row_seq_ids: torch.Tensor,
+        mtp_qsl: torch.Tensor,
+        mtp_bt: torch.Tensor,
+        mtp_batch_last_rows: torch.Tensor,
+        mtp_tail_req_slots: torch.Tensor,
+        mtp_tail_positions: torch.Tensor,
+        mtp_tail_slot_mapping: torch.Tensor,
+        num_seqs: int,
+        p_seq_b: int,
+        total_tokens: int,
+        p_rows_b: int,
+        k_draft: int,
+        active_pages: int,
+        page_block_tokens: int,
+        dummy_slot: int,
+        dummy_kv_page: int,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_stage_prefill_mtp(
+            out_tokens.data_ptr(),
+            runner_tokens.data_ptr(),
+            runner_positions.data_ptr(),
+            runner_req_slots.data_ptr(),
+            runner_slot_mapping.data_ptr(),
+            runner_tok_to_seq.data_ptr(),
+            runner_qsl.data_ptr(),
+            runner_bt.data_ptr(),
+            slot_last_tok.data_ptr(),
+            mtp_tokens.data_ptr(),
+            mtp_positions.data_ptr(),
+            mtp_req_slots.data_ptr(),
+            mtp_slot_mapping.data_ptr(),
+            mtp_row_seq_ids.data_ptr(),
+            mtp_qsl.data_ptr(),
+            mtp_bt.data_ptr(),
+            mtp_batch_last_rows.data_ptr(),
+            mtp_tail_req_slots.data_ptr(),
+            mtp_tail_positions.data_ptr(),
+            mtp_tail_slot_mapping.data_ptr(),
+            int(num_seqs),
+            int(p_seq_b),
+            int(total_tokens),
+            int(p_rows_b),
+            int(k_draft),
+            int(runner_bt.shape[1]),
+            int(active_pages),
+            int(page_block_tokens),
+            int(dummy_slot),
+            int(dummy_kv_page),
+            int(mtp_tail_positions.shape[1]),
+            self._stream_ptr(out_tokens.device),
+        )
+
+    def pack_step_outputs(
+        self,
+        *,
+        out_tokens: torch.Tensor,
+        out_logprobs: torch.Tensor,
+        draft_tokens: torch.Tensor,
+        packed_out: torch.Tensor,
+        num_out: int,
+        num_seqs: int,
+        k_draft: int,
+        host_packed_out: torch.Tensor | None = None,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_pack_step_outputs(
+            out_tokens.data_ptr(),
+            out_logprobs.data_ptr(),
+            draft_tokens.data_ptr(),
+            packed_out.data_ptr(),
+            host_packed_out.data_ptr() if host_packed_out is not None else 0,
+            int(num_out),
+            int(num_seqs),
+            int(k_draft),
+            int(draft_tokens.shape[1]),
+            self._stream_ptr(out_tokens.device),
+        )
 
     def stage_verify_rollback_mtp(
         self,

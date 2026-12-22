@@ -66,12 +66,18 @@ from xengine_worker.models._qwen4_common import (
     QWEN4_DECODE_GRAPH_BUCKETS,
     QWEN4_FUSED_VERIFY_MAX_MTP_K,
     QWEN4_LONGCTX_PREFILL_GRAPH_BUCKETS,
+    QWEN4_PACKED_D2H_MAX_K,
+    QWEN4_PACKED_H2D_MAX_PAGES,
+    QWEN4_PACKED_H2D_MAX_ROWS,
+    QWEN4_PACKED_H2D_MAX_SEQS,
     QWEN4_PREFILL_GRAPH_BUCKETS,
     QWEN4_VERIFY_GRAPH_BUCKETS,
     choose_qwen4_gdn_v_splits,
     classify_qwen4_fused_prefill_mtp_regime,
     classify_qwen4_fused_verify_mtp_regime,
     compute_qwen4_active_pages,
+    compute_qwen4_d2h_pack_len,
+    compute_qwen4_h2d_pack_layout,
     compute_qwen4_sample_capacity,
     is_qwen4_verify_graph_eligible,
     resolve_qwen4_effective_mtp_k,
@@ -373,6 +379,8 @@ class _Qwen4AscendLaunchedStep:
     fused_verify_mtp_num_seqs: int = 0
     fused_verify_mtp_k: int = 0
     fused_seq_slots_np: np.ndarray | None = None
+    launch_ns: int = 0
+    packed_d2h_len: int = 0
 
 
 @dataclass
@@ -673,12 +681,19 @@ class Qwen4AscendStepRunner:
         gc.collect()
         torch.npu.empty_cache()
 
-        # Pre-allocate double-buffered events + MTP telemetry counters
-        self.start_events = [torch.npu.Event(enable_timing=True) for _ in range(2)]
-        self.end_events = [torch.npu.Event(enable_timing=True) for _ in range(2)]
+        # Pre-allocate double-buffered events + MTP telemetry counters.
+        # Non-timing ACL events cut ~92us/step of hardware timestamp overhead; opt into
+        # hardware timing events automatically when XENGINE_STEP_TRACE_PATH is enabled.
+        self._use_event_timing = bool(self.runtime_config.step_trace_path)
+        self.start_events = [
+            torch.npu.Event(enable_timing=self._use_event_timing) for _ in range(2)
+        ]
+        self.end_events = [
+            torch.npu.Event(enable_timing=self._use_event_timing) for _ in range(2)
+        ]
         self._mm_start_event = torch.npu.Event(enable_timing=True)
         self._mm_end_event = torch.npu.Event(enable_timing=True)
-        self.mtp_done_event = torch.npu.Event(enable_timing=True)
+        self.mtp_done_event = torch.npu.Event(enable_timing=self._use_event_timing)
         self._penalty_state: SlotPenaltyState | None = None
         self._mtp_verify_steps = 0
         self._mtp_verify_seq_steps = 0
@@ -1499,6 +1514,26 @@ class Qwen4AscendStepRunner:
         self.rb_dst_npu = torch.zeros(max_b, dtype=torch.int32, device=dev)
         self.rb_src_npu = torch.zeros(max_b, dtype=torch.int32, device=dev)
         self.slot_last_tok_npu = torch.zeros(state_slots, dtype=torch.int64, device=dev)
+
+        # Single-copy contiguous packed H2D/D2H buffers (double-buffered on host by step parity)
+        h2d_pack_seqs = min(max_b, QWEN4_PACKED_H2D_MAX_SEQS)
+        h2d_pack_pages = ((min(self.max_pages_per_seq, QWEN4_PACKED_H2D_MAX_PAGES) + 7) & ~7)
+        h2d_pack_cap = (
+            2 * QWEN4_PACKED_H2D_MAX_ROWS
+            + 3 * QWEN4_PACKED_H2D_MAX_SEQS
+            + 32
+            + h2d_pack_seqs * h2d_pack_pages
+        )
+        self._h2d_pack_cpu = torch.zeros((2, h2d_pack_cap), dtype=torch.int32, pin_memory=True)
+        self._h2d_pack_np = [self._h2d_pack_cpu[0].numpy(), self._h2d_pack_cpu[1].numpy()]
+        self._h2d_pack_npu = torch.zeros(h2d_pack_cap, dtype=torch.int32, device=dev)
+
+        d2h_pack_cap = 2 * max(self.sample_capacity, 1) + QWEN4_PACKED_D2H_MAX_K * max_b + 32
+        self._d2h_pack_cpu = torch.zeros((2, d2h_pack_cap), dtype=torch.int32, pin_memory=True)
+        self._d2h_pack_np = [self._d2h_pack_cpu[0].numpy(), self._d2h_pack_cpu[1].numpy()]
+        self._d2h_pack_npu = torch.zeros(d2h_pack_cap, dtype=torch.int32, device=dev)
+        self._default_stream_ptr = int(torch.npu.default_stream(dev).npu_stream)
+        self._queue_drained = False
 
         # Forward activation workspaces (reused across layers & NPUGraph captures)
         mt_pad = ((mt + self.world_size - 1) // self.world_size) * self.world_size
@@ -3743,6 +3778,7 @@ class Qwen4AscendStepRunner:
         self.v_caches[..., self.dummy_kv_page, :, :].zero_()
         self.idx_k_comp_caches[:, self.dummy_kv_page].zero_()
         torch.npu.synchronize()
+        self._queue_drained = True
 
     def _apply_stochastic_sampling(
         self,
@@ -3838,7 +3874,11 @@ class Qwen4AscendStepRunner:
             return None
 
         parity = int(header.step_id) & 1
-        self.start_events[parity].record()
+        was_drained = self._queue_drained
+        self._queue_drained = False
+        launch_ns = time.perf_counter_ns()
+        if self._use_event_timing:
+            self.start_events[parity].record()
 
         flags = int(header.flags)
         is_decode = bool(flags & STEP_FLAG_DECODE_ONLY) and total_tokens == num_seqs
@@ -3955,60 +3995,157 @@ class Qwen4AscendStepRunner:
         fused_verify_mtp_num_seqs = 0
         fused_verify_mtp_k = 0
         fused_seq_slots_np: np.ndarray | None = None
+        packed_d2h_len = 0
 
         if use_decode_graph:
-            self.slots_i64_cpu[:num_seqs].numpy()[:] = slot_np.astype(np.int64)
-            self.slots_i64_npu[:num_seqs].copy_(self.slots_i64_cpu[:num_seqs], non_blocking=True)
-
-            if not use_dev_tok:
-                t_c = self.token_ids_cpu[:bucket].numpy()
-                t_c[:num_seqs] = tok_np
-                if bucket > num_seqs:
-                    t_c[num_seqs:bucket] = 0
-                self.token_ids_npu[:bucket].copy_(self.token_ids_cpu[:bucket], non_blocking=True)
-            else:
-                torch.index_select(
-                    self.slot_last_tok_npu,
-                    0,
-                    self.slots_i64_npu[:num_seqs],
-                    out=self.token_ids_npu[:num_seqs],
-                )
-                if bucket > num_seqs:
-                    self.token_ids_npu[num_seqs:bucket].zero_()
-
-            p_c = self.positions_cpu[:bucket].numpy()
-            p_c[:num_seqs] = pos_np
-            if bucket > num_seqs:
-                p_c[num_seqs:bucket] = 1
-            self.positions_npu[:bucket].copy_(self.positions_cpu[:bucket], non_blocking=True)
-
-            rs_c = self.req_slots_cpu[:bucket].numpy()
-            rs_c[:num_seqs] = slot_np
-            if bucket > num_seqs:
-                rs_c[num_seqs:bucket] = self.dummy_slot
-            self.req_slots_npu[:bucket].copy_(self.req_slots_cpu[:bucket], non_blocking=True)
-
             active_pages = compute_qwen4_active_pages(
                 max_kv_len, 0, self.max_pages_per_seq, page_block_tokens=self.page_block_tokens
             )
-            bt_c = self.block_table_cpu[:bucket, :active_pages].numpy()
-            bt_c[:num_seqs] = pt_np[slot_np, :active_pages]
-            if bucket > num_seqs:
-                bt_c[num_seqs:bucket] = self.dummy_kv_page
-            self.block_table_npu[:bucket, :active_pages].copy_(
-                self.block_table_cpu[:bucket, :active_pages], non_blocking=True
+            max_pos_dec = int(pos_np.max()) if num_seqs > 0 else 0
+            active_pages = max(
+                active_pages,
+                min(self.max_pages_per_seq, max_pos_dec // self.page_block_tokens + 1),
             )
+            dec_h2d_layout = (
+                compute_qwen4_h2d_pack_layout(
+                    total_tokens=num_seqs,
+                    copy_rows=bucket,
+                    num_seqs=num_seqs,
+                    copy_seqs=bucket,
+                    active_pages=active_pages,
+                    num_sample_pack=0,
+                    use_dev_tok=use_dev_tok,
+                    has_qsl=False,
+                )
+                if self.ops.has_packed_step_io
+                else None
+            )
+            if dec_h2d_layout is not None and dec_h2d_layout[7] <= self._h2d_pack_npu.shape[0]:
+                (
+                    _off_tok,
+                    off_pos,
+                    off_rs,
+                    off_qsl,
+                    off_sr,
+                    off_bt,
+                    bt_pack_stride,
+                    total_pack_i32,
+                ) = dec_h2d_layout
+                pack_np = self._h2d_pack_np[parity]
+                if not use_dev_tok:
+                    pack_np[:num_seqs] = tok_np
+                pack_np[off_pos : off_pos + num_seqs] = pos_np
+                pack_np[off_rs : off_rs + num_seqs] = slot_np
+                bt_view = pack_np[off_bt : off_bt + num_seqs * bt_pack_stride].reshape(
+                    num_seqs, bt_pack_stride
+                )
+                bt_view[:, :active_pages] = pt_np[slot_np, :active_pages]
+                # Entry to launch() has an empty torch_npu TaskQueue whenever no timing
+                # event or APC restore ran, so pass cached default_stream_ptr directly.
+                entry_s_ptr = (
+                    self._default_stream_ptr
+                    if (was_drained and not self._use_event_timing and not restored_seq_indices)
+                    else 0
+                )
+                self.ops.unpack_step_inputs(
+                    packed_i32=self._h2d_pack_npu,
+                    token_ids=self.token_ids_npu,
+                    positions=self.positions_npu,
+                    req_slots=self.req_slots_npu,
+                    slots_i64=self.slots_i64_npu,
+                    qsl=self.qsl_npu,
+                    tok_to_seq=self.tok_to_seq_npu,
+                    block_table=self.block_table_npu,
+                    slot_mapping=self.slot_mapping_npu,
+                    sample_rows=self.sample_rows_npu,
+                    total_tokens=num_seqs,
+                    copy_rows=bucket,
+                    num_seqs=num_seqs,
+                    copy_seqs=bucket,
+                    active_pages=active_pages,
+                    bt_pack_stride=bt_pack_stride,
+                    page_block_tokens=self.page_block_tokens,
+                    dummy_slot=self.dummy_slot,
+                    dummy_kv_page=self.dummy_kv_page,
+                    off_pos=off_pos,
+                    off_rs=off_rs,
+                    off_qsl=off_qsl,
+                    off_sr=off_sr,
+                    off_bt=off_bt,
+                    num_sample_pack=0,
+                    sample_pad_len=0,
+                    use_dev_tok=use_dev_tok,
+                    write_qsl_tts=False,
+                    write_slots_i64=True,
+                    host_packed_i32=self._h2d_pack_cpu[parity],
+                    host_pack_bytes=total_pack_i32 * 4,
+                    stream_ptr=entry_s_ptr,
+                )
+                if use_dev_tok:
+                    torch.index_select(
+                        self.slot_last_tok_npu,
+                        0,
+                        self.slots_i64_npu[:num_seqs],
+                        out=self.token_ids_npu[:num_seqs],
+                    )
+                    if bucket > num_seqs:
+                        self.token_ids_npu[num_seqs:bucket].zero_()
+            else:
+                self.slots_i64_cpu[:num_seqs].numpy()[:] = slot_np.astype(np.int64)
+                self.slots_i64_npu[:num_seqs].copy_(
+                    self.slots_i64_cpu[:num_seqs], non_blocking=True
+                )
 
-            pos_i64 = pos_np.astype(np.int64)
-            p_col = np.clip(pos_i64 // self.page_block_tokens, 0, self.max_pages_per_seq - 1)
-            phys_p = pt_np[slot_np, p_col].astype(np.int64)
-            sm_c = self.slot_mapping_cpu[:bucket].numpy()
-            sm_c[:num_seqs] = phys_p * self.page_block_tokens + (pos_i64 % self.page_block_tokens)
-            if bucket > num_seqs:
-                sm_c[num_seqs:bucket] = -1
-            self.slot_mapping_npu[:bucket].copy_(
-                self.slot_mapping_cpu[:bucket], non_blocking=True
-            )
+                if not use_dev_tok:
+                    t_c = self.token_ids_cpu[:bucket].numpy()
+                    t_c[:num_seqs] = tok_np
+                    if bucket > num_seqs:
+                        t_c[num_seqs:bucket] = 0
+                    self.token_ids_npu[:bucket].copy_(
+                        self.token_ids_cpu[:bucket], non_blocking=True
+                    )
+                else:
+                    torch.index_select(
+                        self.slot_last_tok_npu,
+                        0,
+                        self.slots_i64_npu[:num_seqs],
+                        out=self.token_ids_npu[:num_seqs],
+                    )
+                    if bucket > num_seqs:
+                        self.token_ids_npu[num_seqs:bucket].zero_()
+
+                p_c = self.positions_cpu[:bucket].numpy()
+                p_c[:num_seqs] = pos_np
+                if bucket > num_seqs:
+                    p_c[num_seqs:bucket] = 1
+                self.positions_npu[:bucket].copy_(self.positions_cpu[:bucket], non_blocking=True)
+
+                rs_c = self.req_slots_cpu[:bucket].numpy()
+                rs_c[:num_seqs] = slot_np
+                if bucket > num_seqs:
+                    rs_c[num_seqs:bucket] = self.dummy_slot
+                self.req_slots_npu[:bucket].copy_(self.req_slots_cpu[:bucket], non_blocking=True)
+
+                bt_c = self.block_table_cpu[:bucket, :active_pages].numpy()
+                bt_c[:num_seqs] = pt_np[slot_np, :active_pages]
+                if bucket > num_seqs:
+                    bt_c[num_seqs:bucket] = self.dummy_kv_page
+                self.block_table_npu[:bucket, :active_pages].copy_(
+                    self.block_table_cpu[:bucket, :active_pages], non_blocking=True
+                )
+
+                pos_i64 = pos_np.astype(np.int64)
+                p_col = np.clip(pos_i64 // self.page_block_tokens, 0, self.max_pages_per_seq - 1)
+                phys_p = pt_np[slot_np, p_col].astype(np.int64)
+                sm_c = self.slot_mapping_cpu[:bucket].numpy()
+                sm_c[:num_seqs] = phys_p * self.page_block_tokens + (
+                    pos_i64 % self.page_block_tokens
+                )
+                if bucket > num_seqs:
+                    sm_c[num_seqs:bucket] = -1
+                self.slot_mapping_npu[:bucket].copy_(
+                    self.slot_mapping_cpu[:bucket], non_blocking=True
+                )
 
             assert decode_graph is not None
             fia_tasks = None if is_longctx else self.decode_fia_tasks.get(bucket)
@@ -4266,95 +4403,312 @@ class Qwen4AscendStepRunner:
                         fused_active_pages = cand_pages
             use_fused_verify_mtp = mtp_full_graph is not None
 
+            # Resolve fused post-prefill MTP before H2D staging so active_pages and
+            # sample_rows pack into the single contiguous H2D transfer.
+            mtp_pf_graph: torch.npu.NPUGraph | None = None
+            mtp_pf_fia_tasks: list[Any] | None = None
+            mtp_pf_lcp_fia_tasks: list[Any] | None = None
+            mtp_pf_k = 0
+            mtp_pf_active_pages = 0
+            if (
+                use_prefill_graph
+                and is_speculative
+                and not use_dev_tok
+                and self.mtp_drafter is not None
+                and self.mtp_drafter.num_draft_tokens > 0
+                and num_seqs <= self.mtp_drafter.max_batch_size
+                and p_rows_b <= int(self.mtp_drafter.tokens_cpu.shape[0])
+                and bool(
+                    np.array_equal(
+                        sample_rows_np,
+                        (q_start_np[1:] - 1).astype(sample_rows_np.dtype),
+                    )
+                )
+            ):
+                mtp = self.mtp_drafter
+                for s_i in range(num_seqs):
+                    if int(pos_np[int(q_start_np[s_i])]) == 0 or s_i in restored_seq_indices:
+                        mtp._bypassed_slots.discard(int(seq_slots_np[s_i]))
+                if all(
+                    int(s) not in mtp._bypassed_slots and int(s) not in mtp._pending_chunk_tail
+                    for s in seq_slots_np
+                ):
+                    cand_k = resolve_qwen4_effective_mtp_k(
+                        num_seqs,
+                        mtp.num_draft_tokens,
+                        self.spec_high_batch_threshold,
+                        self.high_batch_spec_tokens,
+                    )
+                    use_hb_pf_mtp = (
+                        self.high_batch_spec_tokens > 0 and cand_k == self.high_batch_spec_tokens
+                    )
+                    max_ctx = min(
+                        int(self.max_model_len),
+                        int(self.max_pages_per_seq * self.page_block_tokens),
+                    )
+                    pf_regime = classify_qwen4_fused_prefill_mtp_regime(
+                        min_pos=int(pos_np.min()),
+                        max_last_pos=int(pos_np[q_start_np[1:] - 1].max()),
+                        num_draft_tokens=cand_k,
+                        max_ctx=max_ctx,
+                        is_longctx=is_longctx,
+                        lc_tier=lc_tier,
+                        indexer_budget=self.cfg.indexer_budget,
+                        disable_sparse_indexer=self.disable_sparse_indexer,
+                    )
+                    if pf_regime is not None:
+                        pf_is_lc, _ = pf_regime
+                        if pf_is_lc and p_lc_key is not None:
+                            g_map = (
+                                mtp.longctx_mtp_prefill_full_graphs_high_batch
+                                if use_hb_pf_mtp
+                                else mtp.longctx_mtp_prefill_full_graphs
+                            )
+                            t_map = (
+                                mtp.longctx_mtp_prefill_fia_tasks_high_batch
+                                if use_hb_pf_mtp
+                                else mtp.longctx_mtp_prefill_fia_tasks
+                            )
+                            cand_g = g_map.get(p_lc_key)
+                            if cand_g is not None:
+                                mtp_pf_graph = cand_g
+                                mtp_pf_lcp_fia_tasks = t_map.get(p_lc_key)
+                                mtp_pf_k = cand_k
+                        elif not pf_is_lc and p_short_key is not None:
+                            g_map = (
+                                mtp.mtp_prefill_full_graphs_high_batch
+                                if use_hb_pf_mtp
+                                else mtp.mtp_prefill_full_graphs
+                            )
+                            t_map = (
+                                mtp.mtp_prefill_fia_tasks_high_batch
+                                if use_hb_pf_mtp
+                                else mtp.mtp_prefill_fia_tasks
+                            )
+                            cand_g = g_map.get(p_short_key)
+                            if cand_g is not None:
+                                mtp_pf_graph = cand_g
+                                mtp_pf_fia_tasks = t_map.get(p_short_key)
+                                mtp_pf_k = cand_k
+                        if mtp_pf_graph is not None:
+                            mtp_pf_active_pages = compute_qwen4_active_pages(
+                                int(pos_np[q_start_np[1:] - 1].max()),
+                                mtp_pf_k + 1,
+                                self.max_pages_per_seq,
+                                page_block_tokens=self.page_block_tokens,
+                            )
+            use_fused_prefill_mtp = mtp_pf_graph is not None
+
             # Stage tokens, positions, req_slots, qsl, tok_to_seq, block_table, slot_mapping
-            if use_dev_tok:
-                self.slots_i64_cpu[:num_seqs].numpy()[:] = slot_np.astype(np.int64)
-                self.slots_i64_npu[:num_seqs].copy_(
-                    self.slots_i64_cpu[:num_seqs], non_blocking=True
-                )
-                torch.index_select(
-                    self.slot_last_tok_npu,
-                    0,
-                    self.slots_i64_npu[:num_seqs],
-                    out=self.token_ids_npu[:num_seqs],
-                )
-                if copy_rows > total_tokens:
-                    self.token_ids_npu[total_tokens:copy_rows].zero_()
-            else:
-                t_c = self.token_ids_cpu[:copy_rows].numpy()
-                t_c[:total_tokens] = tok_np
-                if copy_rows > total_tokens:
-                    t_c[total_tokens:copy_rows] = 0
-                self.token_ids_npu[:copy_rows].copy_(
-                    self.token_ids_cpu[:copy_rows], non_blocking=True
-                )
-
-            p_c = self.positions_cpu[:copy_rows].numpy()
-            p_c[:total_tokens] = pos_np
-            if copy_rows > total_tokens:
-                p_c[total_tokens:copy_rows] = 1
-            self.positions_npu[:copy_rows].copy_(self.positions_cpu[:copy_rows], non_blocking=True)
-            rope_pos_arg: torch.Tensor | None = None
-            if has_mrope_delta and not use_verify_graph:
-                rp_c = self.rope_positions_cpu[:total_tokens].numpy()
-                rp_c[:] = np.maximum(0, pos_np + self._slot_mrope_deltas_np[slot_np])
-                self.rope_positions_npu[:total_tokens].copy_(
-                    self.rope_positions_cpu[:total_tokens], non_blocking=True
-                )
-                rope_pos_arg = self.rope_positions_npu[:total_tokens]
-
-            rs_c = self.req_slots_cpu[:copy_seqs].numpy()
-            rs_c[:num_seqs] = seq_slots_np
-            if copy_seqs > num_seqs:
-                rs_c[num_seqs:copy_seqs] = self.dummy_slot
-            self.req_slots_npu[:copy_seqs].copy_(self.req_slots_cpu[:copy_seqs], non_blocking=True)
-
-            qsl_c = self.qsl_cpu[: copy_seqs + 1].numpy()
-            qsl_c[: num_seqs + 1] = q_start_np
-            if copy_seqs > num_seqs:
-                qsl_c[num_seqs + 1 : copy_seqs + 1] = total_tokens
-            self.qsl_npu[: copy_seqs + 1].copy_(
-                self.qsl_cpu[: copy_seqs + 1], non_blocking=True
-            )
-
-            tts_c = self.tok_to_seq_cpu[:copy_rows].numpy()
-            tts_c[:total_tokens] = np.repeat(np.arange(num_seqs, dtype=np.int32), q_lens)
-            if copy_rows > total_tokens:
-                tts_c[total_tokens:copy_rows] = copy_seqs - 1
-            self.tok_to_seq_npu[:copy_rows].copy_(
-                self.tok_to_seq_cpu[:copy_rows], non_blocking=True
-            )
-
             active_pages = (
                 fused_active_pages
                 if use_fused_verify_mtp
-                else compute_qwen4_active_pages(
-                    max_kv_len,
-                    0,
-                    self.max_pages_per_seq,
-                    page_block_tokens=self.page_block_tokens,
+                else max(
+                    compute_qwen4_active_pages(
+                        max_kv_len,
+                        0,
+                        self.max_pages_per_seq,
+                        page_block_tokens=self.page_block_tokens,
+                    ),
+                    mtp_pf_active_pages,
                 )
             )
-            bt_c = self.block_table_cpu[:copy_seqs, :active_pages].numpy()
-            bt_c[:num_seqs] = pt_np[seq_slots_np, :active_pages]
-            if copy_seqs > num_seqs:
-                bt_c[num_seqs:copy_seqs] = self.dummy_kv_page
-            self.block_table_npu[:copy_seqs, :active_pages].copy_(
-                self.block_table_cpu[:copy_seqs, :active_pages], non_blocking=True
+            max_pos_step = int(pos_np.max()) if total_tokens > 0 else 0
+            active_pages = max(
+                active_pages,
+                min(self.max_pages_per_seq, max_pos_step // self.page_block_tokens + 1),
             )
+            can_stage_pf_mtp_npu = (
+                use_fused_prefill_mtp
+                and self.ops.has_packed_step_io
+                and p_rows_b <= QWEN4_PACKED_H2D_MAX_ROWS
+                and p_seq_b <= QWEN4_PACKED_H2D_MAX_SEQS
+                and mtp_pf_k <= QWEN4_PACKED_D2H_MAX_K
+                and active_pages <= QWEN4_PACKED_H2D_MAX_PAGES
+            )
+            pack_sample_rows = use_prefill_graph
+            h2d_layout = (
+                compute_qwen4_h2d_pack_layout(
+                    total_tokens=total_tokens,
+                    copy_rows=copy_rows,
+                    num_seqs=num_seqs,
+                    copy_seqs=copy_seqs,
+                    active_pages=active_pages,
+                    num_sample_pack=num_sample if pack_sample_rows else 0,
+                    use_dev_tok=use_dev_tok,
+                    has_qsl=True,
+                )
+                if (
+                    self.ops.has_packed_step_io
+                    and not (use_fused_prefill_mtp and not can_stage_pf_mtp_npu)
+                )
+                else None
+            )
+            use_packed_h2d = (
+                h2d_layout is not None and h2d_layout[7] <= self._h2d_pack_npu.shape[0]
+            )
+            rope_pos_arg: torch.Tensor | None = None
+            if use_packed_h2d:
+                assert h2d_layout is not None
+                (
+                    _off_tok,
+                    off_pos,
+                    off_rs,
+                    off_qsl,
+                    off_sr,
+                    off_bt,
+                    bt_pack_stride,
+                    total_pack_i32,
+                ) = h2d_layout
+                pack_np = self._h2d_pack_np[parity]
+                if not use_dev_tok:
+                    pack_np[:total_tokens] = tok_np
+                pack_np[off_pos : off_pos + total_tokens] = pos_np
+                pack_np[off_rs : off_rs + num_seqs] = seq_slots_np
+                pack_np[off_qsl : off_qsl + num_seqs + 1] = q_start_np
+                if pack_sample_rows:
+                    pack_np[off_sr : off_sr + num_sample] = sample_rows_np
+                bt_view = pack_np[off_bt : off_bt + num_seqs * bt_pack_stride].reshape(
+                    num_seqs, bt_pack_stride
+                )
+                bt_view[:, :active_pages] = pt_np[seq_slots_np, :active_pages]
+                entry_s_ptr = (
+                    self._default_stream_ptr
+                    if (was_drained and not self._use_event_timing and not restored_seq_indices)
+                    else 0
+                )
+                self.ops.unpack_step_inputs(
+                    packed_i32=self._h2d_pack_npu,
+                    token_ids=self.token_ids_npu,
+                    positions=self.positions_npu,
+                    req_slots=self.req_slots_npu,
+                    slots_i64=self.slots_i64_npu,
+                    qsl=self.qsl_npu,
+                    tok_to_seq=self.tok_to_seq_npu,
+                    block_table=self.block_table_npu,
+                    slot_mapping=self.slot_mapping_npu,
+                    sample_rows=self.sample_rows_npu,
+                    total_tokens=total_tokens,
+                    copy_rows=copy_rows,
+                    num_seqs=num_seqs,
+                    copy_seqs=copy_seqs,
+                    active_pages=active_pages,
+                    bt_pack_stride=bt_pack_stride,
+                    page_block_tokens=self.page_block_tokens,
+                    dummy_slot=self.dummy_slot,
+                    dummy_kv_page=self.dummy_kv_page,
+                    off_pos=off_pos,
+                    off_rs=off_rs,
+                    off_qsl=off_qsl,
+                    off_sr=off_sr,
+                    off_bt=off_bt,
+                    num_sample_pack=num_sample if pack_sample_rows else 0,
+                    sample_pad_len=p_seq_b if pack_sample_rows else 0,
+                    use_dev_tok=use_dev_tok,
+                    write_qsl_tts=True,
+                    write_slots_i64=use_dev_tok,
+                    host_packed_i32=self._h2d_pack_cpu[parity],
+                    host_pack_bytes=total_pack_i32 * 4,
+                    stream_ptr=entry_s_ptr,
+                )
+                if use_dev_tok:
+                    torch.index_select(
+                        self.slot_last_tok_npu,
+                        0,
+                        self.slots_i64_npu[:num_seqs],
+                        out=self.token_ids_npu[:num_seqs],
+                    )
+                    if copy_rows > total_tokens:
+                        self.token_ids_npu[total_tokens:copy_rows].zero_()
+                if has_mrope_delta and not use_verify_graph:
+                    rp_c = self.rope_positions_cpu[:total_tokens].numpy()
+                    rp_c[:] = np.maximum(0, pos_np + self._slot_mrope_deltas_np[slot_np])
+                    self.rope_positions_npu[:total_tokens].copy_(
+                        self.rope_positions_cpu[:total_tokens], non_blocking=True
+                    )
+                    rope_pos_arg = self.rope_positions_npu[:total_tokens]
+            else:
+                if use_dev_tok:
+                    self.slots_i64_cpu[:num_seqs].numpy()[:] = slot_np.astype(np.int64)
+                    self.slots_i64_npu[:num_seqs].copy_(
+                        self.slots_i64_cpu[:num_seqs], non_blocking=True
+                    )
+                    torch.index_select(
+                        self.slot_last_tok_npu,
+                        0,
+                        self.slots_i64_npu[:num_seqs],
+                        out=self.token_ids_npu[:num_seqs],
+                    )
+                    if copy_rows > total_tokens:
+                        self.token_ids_npu[total_tokens:copy_rows].zero_()
+                else:
+                    t_c = self.token_ids_cpu[:copy_rows].numpy()
+                    t_c[:total_tokens] = tok_np
+                    if copy_rows > total_tokens:
+                        t_c[total_tokens:copy_rows] = 0
+                    self.token_ids_npu[:copy_rows].copy_(
+                        self.token_ids_cpu[:copy_rows], non_blocking=True
+                    )
 
-            pos_i64 = pos_np.astype(np.int64)
-            p_col = np.clip(pos_i64 // self.page_block_tokens, 0, self.max_pages_per_seq - 1)
-            phys_p = pt_np[slot_np, p_col].astype(np.int64)
-            sm_c = self.slot_mapping_cpu[:copy_rows].numpy()
-            sm_c[:total_tokens] = phys_p * self.page_block_tokens + (
-                pos_i64 % self.page_block_tokens
-            )
-            if copy_rows > total_tokens:
-                sm_c[total_tokens:copy_rows] = -1
-            self.slot_mapping_npu[:copy_rows].copy_(
-                self.slot_mapping_cpu[:copy_rows], non_blocking=True
-            )
+                p_c = self.positions_cpu[:copy_rows].numpy()
+                p_c[:total_tokens] = pos_np
+                if copy_rows > total_tokens:
+                    p_c[total_tokens:copy_rows] = 1
+                self.positions_npu[:copy_rows].copy_(
+                    self.positions_cpu[:copy_rows], non_blocking=True
+                )
+                if has_mrope_delta and not use_verify_graph:
+                    rp_c = self.rope_positions_cpu[:total_tokens].numpy()
+                    rp_c[:] = np.maximum(0, pos_np + self._slot_mrope_deltas_np[slot_np])
+                    self.rope_positions_npu[:total_tokens].copy_(
+                        self.rope_positions_cpu[:total_tokens], non_blocking=True
+                    )
+                    rope_pos_arg = self.rope_positions_npu[:total_tokens]
+
+                rs_c = self.req_slots_cpu[:copy_seqs].numpy()
+                rs_c[:num_seqs] = seq_slots_np
+                if copy_seqs > num_seqs:
+                    rs_c[num_seqs:copy_seqs] = self.dummy_slot
+                self.req_slots_npu[:copy_seqs].copy_(
+                    self.req_slots_cpu[:copy_seqs], non_blocking=True
+                )
+
+                qsl_c = self.qsl_cpu[: copy_seqs + 1].numpy()
+                qsl_c[: num_seqs + 1] = q_start_np
+                if copy_seqs > num_seqs:
+                    qsl_c[num_seqs + 1 : copy_seqs + 1] = total_tokens
+                self.qsl_npu[: copy_seqs + 1].copy_(
+                    self.qsl_cpu[: copy_seqs + 1], non_blocking=True
+                )
+
+                tts_c = self.tok_to_seq_cpu[:copy_rows].numpy()
+                tts_c[:total_tokens] = np.repeat(np.arange(num_seqs, dtype=np.int32), q_lens)
+                if copy_rows > total_tokens:
+                    tts_c[total_tokens:copy_rows] = copy_seqs - 1
+                self.tok_to_seq_npu[:copy_rows].copy_(
+                    self.tok_to_seq_cpu[:copy_rows], non_blocking=True
+                )
+
+                bt_c = self.block_table_cpu[:copy_seqs, :active_pages].numpy()
+                bt_c[:num_seqs] = pt_np[seq_slots_np, :active_pages]
+                if copy_seqs > num_seqs:
+                    bt_c[num_seqs:copy_seqs] = self.dummy_kv_page
+                self.block_table_npu[:copy_seqs, :active_pages].copy_(
+                    self.block_table_cpu[:copy_seqs, :active_pages], non_blocking=True
+                )
+
+                pos_i64 = pos_np.astype(np.int64)
+                p_col = np.clip(pos_i64 // self.page_block_tokens, 0, self.max_pages_per_seq - 1)
+                phys_p = pt_np[slot_np, p_col].astype(np.int64)
+                sm_c = self.slot_mapping_cpu[:copy_rows].numpy()
+                sm_c[:total_tokens] = phys_p * self.page_block_tokens + (
+                    pos_i64 % self.page_block_tokens
+                )
+                if copy_rows > total_tokens:
+                    sm_c[total_tokens:copy_rows] = -1
+                self.slot_mapping_npu[:copy_rows].copy_(
+                    self.slot_mapping_cpu[:copy_rows], non_blocking=True
+                )
 
             if use_verify_graph:
                 assert verify_graph is not None
@@ -4455,15 +4809,35 @@ class Qwen4AscendStepRunner:
                     )
                     mtp_full_graph.replay()
                     if self.is_result_rank:
-                        self.out_tokens_cpu[parity, :num_out].copy_(
-                            self.out_tokens_npu[:num_out], non_blocking=True
+                        d2h_len = (
+                            compute_qwen4_d2h_pack_len(
+                                num_out=num_out, num_seqs=num_seqs, k_draft=mtp_k
+                            )
+                            if self.ops.has_packed_step_io
+                            else None
                         )
-                        self.out_logprobs_cpu[parity, :num_out].copy_(
-                            self.out_logprobs_npu[:num_out], non_blocking=True
-                        )
-                        mtp.draft_out_tokens_cpu[:mtp_k, :num_seqs].copy_(
-                            mtp.draft_out_tokens_npu[:mtp_k, :num_seqs], non_blocking=True
-                        )
+                        if d2h_len is not None and d2h_len <= self._d2h_pack_npu.shape[0]:
+                            self.ops.pack_step_outputs(
+                                out_tokens=self.out_tokens_npu,
+                                out_logprobs=self.out_logprobs_npu,
+                                draft_tokens=mtp.draft_out_tokens_npu,
+                                packed_out=self._d2h_pack_npu,
+                                num_out=num_out,
+                                num_seqs=num_seqs,
+                                k_draft=mtp_k,
+                                host_packed_out=self._d2h_pack_cpu[parity],
+                            )
+                            packed_d2h_len = d2h_len
+                        else:
+                            self.out_tokens_cpu[parity, :num_out].copy_(
+                                self.out_tokens_npu[:num_out], non_blocking=True
+                            )
+                            self.out_logprobs_cpu[parity, :num_out].copy_(
+                                self.out_logprobs_npu[:num_out], non_blocking=True
+                            )
+                            mtp.draft_out_tokens_cpu[:mtp_k, :num_seqs].copy_(
+                                mtp.draft_out_tokens_npu[:mtp_k, :num_seqs], non_blocking=True
+                            )
                     fused_verify_mtp_num_seqs = num_seqs
                     fused_verify_mtp_k = mtp_k
                     if self.is_result_rank:
@@ -4477,107 +4851,14 @@ class Qwen4AscendStepRunner:
                     )
             elif use_prefill_graph:
                 assert prefill_graph is not None
-                mtp_pf_graph: torch.npu.NPUGraph | None = None
-                mtp_pf_fia_tasks: list[Any] | None = None
-                mtp_pf_lcp_fia_tasks: list[Any] | None = None
-                mtp_pf_k = 0
-                mtp_pf_active_pages = 0
-                if (
-                    is_speculative
-                    and not use_dev_tok
-                    and self.mtp_drafter is not None
-                    and self.mtp_drafter.num_draft_tokens > 0
-                    and num_seqs <= self.mtp_drafter.max_batch_size
-                    and p_rows_b <= int(self.mtp_drafter.tokens_cpu.shape[0])
-                    and bool(
-                        np.array_equal(
-                            sample_rows_np,
-                            (q_start_np[1:] - 1).astype(sample_rows_np.dtype),
-                        )
+                if not use_packed_h2d:
+                    sr_c = self.sample_rows_cpu[:p_seq_b].numpy()
+                    sr_c[:num_sample] = sample_rows_np.astype(np.int64)
+                    if p_seq_b > num_sample:
+                        sr_c[num_sample:p_seq_b] = 0
+                    self.sample_rows_npu[:p_seq_b].copy_(
+                        self.sample_rows_cpu[:p_seq_b], non_blocking=True
                     )
-                ):
-                    mtp = self.mtp_drafter
-                    for s_i in range(num_seqs):
-                        if int(pos_np[int(q_start_np[s_i])]) == 0 or s_i in restored_seq_indices:
-                            mtp._bypassed_slots.discard(int(seq_slots_np[s_i]))
-                    if all(
-                        int(s) not in mtp._bypassed_slots and int(s) not in mtp._pending_chunk_tail
-                        for s in seq_slots_np
-                    ):
-                        cand_k = resolve_qwen4_effective_mtp_k(
-                            num_seqs,
-                            mtp.num_draft_tokens,
-                            self.spec_high_batch_threshold,
-                            self.high_batch_spec_tokens,
-                        )
-                        use_hb_pf_mtp = (
-                            self.high_batch_spec_tokens > 0
-                            and cand_k == self.high_batch_spec_tokens
-                        )
-                        max_ctx = min(
-                            int(self.max_model_len),
-                            int(self.max_pages_per_seq * self.page_block_tokens),
-                        )
-                        pf_regime = classify_qwen4_fused_prefill_mtp_regime(
-                            min_pos=int(pos_np.min()),
-                            max_last_pos=int(pos_np[q_start_np[1:] - 1].max()),
-                            num_draft_tokens=cand_k,
-                            max_ctx=max_ctx,
-                            is_longctx=is_longctx,
-                            lc_tier=lc_tier,
-                            indexer_budget=self.cfg.indexer_budget,
-                            disable_sparse_indexer=self.disable_sparse_indexer,
-                        )
-                        if pf_regime is not None:
-                            pf_is_lc, _ = pf_regime
-                            if pf_is_lc and p_lc_key is not None:
-                                g_map = (
-                                    mtp.longctx_mtp_prefill_full_graphs_high_batch
-                                    if use_hb_pf_mtp
-                                    else mtp.longctx_mtp_prefill_full_graphs
-                                )
-                                t_map = (
-                                    mtp.longctx_mtp_prefill_fia_tasks_high_batch
-                                    if use_hb_pf_mtp
-                                    else mtp.longctx_mtp_prefill_fia_tasks
-                                )
-                                cand_g = g_map.get(p_lc_key)
-                                if cand_g is not None:
-                                    mtp_pf_graph = cand_g
-                                    mtp_pf_lcp_fia_tasks = t_map.get(p_lc_key)
-                                    mtp_pf_k = cand_k
-                            elif not pf_is_lc and p_short_key is not None:
-                                g_map = (
-                                    mtp.mtp_prefill_full_graphs_high_batch
-                                    if use_hb_pf_mtp
-                                    else mtp.mtp_prefill_full_graphs
-                                )
-                                t_map = (
-                                    mtp.mtp_prefill_fia_tasks_high_batch
-                                    if use_hb_pf_mtp
-                                    else mtp.mtp_prefill_fia_tasks
-                                )
-                                cand_g = g_map.get(p_short_key)
-                                if cand_g is not None:
-                                    mtp_pf_graph = cand_g
-                                    mtp_pf_fia_tasks = t_map.get(p_short_key)
-                                    mtp_pf_k = cand_k
-                            if mtp_pf_graph is not None:
-                                mtp_pf_active_pages = compute_qwen4_active_pages(
-                                    int(pos_np[q_start_np[1:] - 1].max()),
-                                    mtp_pf_k + 1,
-                                    self.max_pages_per_seq,
-                                    page_block_tokens=self.page_block_tokens,
-                                )
-                use_fused_prefill_mtp = mtp_pf_graph is not None
-
-                sr_c = self.sample_rows_cpu[:p_seq_b].numpy()
-                sr_c[:num_sample] = sample_rows_np.astype(np.int64)
-                if p_seq_b > num_sample:
-                    sr_c[num_sample:p_seq_b] = 0
-                self.sample_rows_npu[:p_seq_b].copy_(
-                    self.sample_rows_cpu[:p_seq_b], non_blocking=True
-                )
                 pfia_tasks = (
                     self.prefill_fia_tasks.get(p_short_key) if p_short_key is not None else None
                 )
@@ -4628,112 +4909,155 @@ class Qwen4AscendStepRunner:
                 num_out = num_sample
                 sample_slots_arr = slot_np[sample_rows_np]
                 sample_slots_out = [int(x) for x in sample_slots_arr]
-                self.slots_i64_cpu[:num_out].numpy()[:] = sample_slots_arr.astype(np.int64)
-                self.slots_i64_npu[:num_out].copy_(
-                    self.slots_i64_cpu[:num_out], non_blocking=True
-                )
-                self.slot_last_tok_npu.index_copy_(
-                    0,
-                    self.slots_i64_npu[:num_out],
-                    self.out_tokens_npu[:num_out, 0].to(torch.int64),
-                )
                 if use_fused_prefill_mtp:
                     assert self.mtp_drafter is not None and mtp_pf_graph is not None
                     mtp = self.mtp_drafter
-                    blk = self.page_block_tokens
-                    max_col_m = mtp_pf_active_pages - 1
-                    mtp_tok_c = mtp.tokens_cpu[:p_rows_b].numpy()
-                    mtp_pos_c = mtp.positions_cpu[:p_rows_b].numpy()
-                    mtp_rs_c = mtp.req_slots_cpu[:p_seq_b].numpy()
-                    mtp_sm_c = mtp.slot_mapping_cpu[:p_rows_b].numpy()
-                    mtp_rseq_c = mtp.row_seq_ids_cpu[:p_rows_b].numpy()
-                    mtp_qsl_c = mtp.qsl_cpu[: p_seq_b + 1].numpy()
-                    mtp_bt_c = mtp.block_table_cpu[:p_seq_b, :mtp_pf_active_pages].numpy()
-                    mtp_last_c = mtp.batch_last_rows_cpu[:p_seq_b].numpy()
-                    mtp_rs_t = mtp.tail_req_slots_cpu[:p_seq_b].numpy()
-                    mtp_pos_t = mtp.tail_positions_cpu[: max(1, mtp_pf_k - 1), :p_seq_b].numpy()
-                    mtp_sm_t = mtp.tail_slot_mapping_cpu[: max(1, mtp_pf_k - 1), :p_seq_b].numpy()
+                    if can_stage_pf_mtp_npu:
+                        self.ops.stage_prefill_mtp(
+                            out_tokens=self.out_tokens_npu,
+                            runner_tokens=self.token_ids_npu,
+                            runner_positions=self.positions_npu,
+                            runner_req_slots=self.req_slots_npu,
+                            runner_slot_mapping=self.slot_mapping_npu,
+                            runner_tok_to_seq=self.tok_to_seq_npu,
+                            runner_qsl=self.qsl_npu,
+                            runner_bt=self.block_table_npu,
+                            slot_last_tok=self.slot_last_tok_npu,
+                            mtp_tokens=mtp.tokens_npu,
+                            mtp_positions=mtp.positions_npu,
+                            mtp_req_slots=mtp.req_slots_npu,
+                            mtp_slot_mapping=mtp.slot_mapping_npu,
+                            mtp_row_seq_ids=mtp.row_seq_ids_npu,
+                            mtp_qsl=mtp.qsl_npu,
+                            mtp_bt=mtp.block_table_npu,
+                            mtp_batch_last_rows=mtp.batch_last_rows_npu,
+                            mtp_tail_req_slots=mtp.tail_req_slots_npu,
+                            mtp_tail_positions=mtp.tail_positions_npu,
+                            mtp_tail_slot_mapping=mtp.tail_slot_mapping_npu,
+                            num_seqs=num_seqs,
+                            p_seq_b=p_seq_b,
+                            total_tokens=total_tokens,
+                            p_rows_b=p_rows_b,
+                            k_draft=mtp_pf_k,
+                            active_pages=mtp_pf_active_pages,
+                            page_block_tokens=self.page_block_tokens,
+                            dummy_slot=mtp.dummy_slot,
+                            dummy_kv_page=mtp.dummy_kv_page,
+                        )
+                    else:
+                        self.slots_i64_cpu[:num_out].numpy()[:] = sample_slots_arr.astype(np.int64)
+                        self.slots_i64_npu[:num_out].copy_(
+                            self.slots_i64_cpu[:num_out], non_blocking=True
+                        )
+                        self.slot_last_tok_npu.index_copy_(
+                            0,
+                            self.slots_i64_npu[:num_out],
+                            self.out_tokens_npu[:num_out, 0].to(torch.int64),
+                        )
+                        blk = self.page_block_tokens
+                        max_col_m = mtp_pf_active_pages - 1
+                        mtp_tok_c = mtp.tokens_cpu[:p_rows_b].numpy()
+                        mtp_pos_c = mtp.positions_cpu[:p_rows_b].numpy()
+                        mtp_rs_c = mtp.req_slots_cpu[:p_seq_b].numpy()
+                        mtp_sm_c = mtp.slot_mapping_cpu[:p_rows_b].numpy()
+                        mtp_rseq_c = mtp.row_seq_ids_cpu[:p_rows_b].numpy()
+                        mtp_qsl_c = mtp.qsl_cpu[: p_seq_b + 1].numpy()
+                        mtp_bt_c = mtp.block_table_cpu[:p_seq_b, :mtp_pf_active_pages].numpy()
+                        mtp_last_c = mtp.batch_last_rows_cpu[:p_seq_b].numpy()
+                        mtp_rs_t = mtp.tail_req_slots_cpu[:p_seq_b].numpy()
+                        mtp_pos_t = mtp.tail_positions_cpu[
+                            : max(1, mtp_pf_k - 1), :p_seq_b
+                        ].numpy()
+                        mtp_sm_t = mtp.tail_slot_mapping_cpu[
+                            : max(1, mtp_pf_k - 1), :p_seq_b
+                        ].numpy()
 
-                    mtp_pos_c[:total_tokens] = pos_np
-                    mtp_sm_c[:total_tokens] = sm_c[:total_tokens]
-                    mtp_rseq_c[:total_tokens] = tts_c[:total_tokens]
-                    mtp_rs_c[:num_seqs] = seq_slots_np
-                    mtp_rs_t[:num_seqs] = seq_slots_np
-                    mtp_qsl_c[: num_seqs + 1] = q_start_np
-                    mtp_bt_c[:num_seqs] = pt_np[seq_slots_np, :mtp_pf_active_pages]
-                    for idx_s in range(num_seqs):
-                        beg = int(q_start_np[idx_s])
-                        end = int(q_start_np[idx_s + 1])
-                        if end - beg > 1:
-                            mtp_tok_c[beg : end - 1] = tok_np[beg + 1 : end]
-                        mtp_tok_c[end - 1] = 0
-                        mtp_last_c[idx_s] = end - 1
-                        last_p = int(pos_np[end - 1])
-                        pt_row = pt_np[int(seq_slots_np[idx_s])]
-                        for step_i in range(1, mtp_pf_k):
-                            tp = last_p + step_i
-                            mtp_pos_t[step_i - 1, idx_s] = tp
-                            pc = min(tp // blk, max_col_m)
-                            mtp_sm_t[step_i - 1, idx_s] = int(pt_row[pc]) * blk + (tp % blk)
+                        mtp_pos_c[:total_tokens] = pos_np
+                        mtp_sm_c[:total_tokens] = sm_c[:total_tokens]
+                        mtp_rseq_c[:total_tokens] = tts_c[:total_tokens]
+                        mtp_rs_c[:num_seqs] = seq_slots_np
+                        mtp_rs_t[:num_seqs] = seq_slots_np
+                        mtp_qsl_c[: num_seqs + 1] = q_start_np
+                        mtp_bt_c[:num_seqs] = pt_np[seq_slots_np, :mtp_pf_active_pages]
+                        for idx_s in range(num_seqs):
+                            beg = int(q_start_np[idx_s])
+                            end = int(q_start_np[idx_s + 1])
+                            if end - beg > 1:
+                                mtp_tok_c[beg : end - 1] = tok_np[beg + 1 : end]
+                            mtp_tok_c[end - 1] = 0
+                            mtp_last_c[idx_s] = end - 1
+                            last_p = int(pos_np[end - 1])
+                            pt_row = pt_np[int(seq_slots_np[idx_s])]
+                            for step_i in range(1, mtp_pf_k):
+                                tp = last_p + step_i
+                                mtp_pos_t[step_i - 1, idx_s] = tp
+                                pc = min(tp // blk, max_col_m)
+                                mtp_sm_t[step_i - 1, idx_s] = int(pt_row[pc]) * blk + (tp % blk)
 
-                    if num_seqs < p_seq_b:
-                        mtp_rs_c[num_seqs:p_seq_b] = mtp.dummy_slot
-                        mtp_rs_t[num_seqs:p_seq_b] = mtp.dummy_slot
-                        mtp_bt_c[num_seqs:p_seq_b] = mtp.dummy_kv_page
-                        mtp_qsl_c[num_seqs + 1 : p_seq_b + 1] = total_tokens
-                        mtp_last_c[num_seqs:p_seq_b] = 0
+                        if num_seqs < p_seq_b:
+                            mtp_rs_c[num_seqs:p_seq_b] = mtp.dummy_slot
+                            mtp_rs_t[num_seqs:p_seq_b] = mtp.dummy_slot
+                            mtp_bt_c[num_seqs:p_seq_b] = mtp.dummy_kv_page
+                            mtp_qsl_c[num_seqs + 1 : p_seq_b + 1] = total_tokens
+                            mtp_last_c[num_seqs:p_seq_b] = 0
+                            if mtp_pf_k > 1:
+                                mtp_pos_t[:, num_seqs:p_seq_b] = 1
+                                mtp_sm_t[:, num_seqs:p_seq_b] = -1
+                        if total_tokens < p_rows_b:
+                            mtp_tok_c[total_tokens:p_rows_b] = 0
+                            mtp_pos_c[total_tokens:p_rows_b] = 1
+                            mtp_sm_c[total_tokens:p_rows_b] = -1
+                            mtp_rseq_c[total_tokens:p_rows_b] = p_seq_b - 1
+
+                        mtp.tokens_npu[:p_rows_b].copy_(
+                            mtp.tokens_cpu[:p_rows_b], non_blocking=True
+                        )
+                        mtp.positions_npu[:p_rows_b].copy_(
+                            mtp.positions_cpu[:p_rows_b], non_blocking=True
+                        )
+                        mtp.req_slots_npu[:p_seq_b].copy_(
+                            mtp.req_slots_cpu[:p_seq_b], non_blocking=True
+                        )
+                        mtp.slot_mapping_npu[:p_rows_b].copy_(
+                            mtp.slot_mapping_cpu[:p_rows_b], non_blocking=True
+                        )
+                        mtp.row_seq_ids_npu[:p_rows_b].copy_(
+                            mtp.row_seq_ids_cpu[:p_rows_b], non_blocking=True
+                        )
+                        mtp.qsl_npu[: p_seq_b + 1].copy_(
+                            mtp.qsl_cpu[: p_seq_b + 1], non_blocking=True
+                        )
+                        mtp.block_table_npu[:p_seq_b, :mtp_pf_active_pages].copy_(
+                            mtp.block_table_cpu[:p_seq_b, :mtp_pf_active_pages], non_blocking=True
+                        )
+                        mtp.batch_last_rows_npu[:p_seq_b].copy_(
+                            mtp.batch_last_rows_cpu[:p_seq_b], non_blocking=True
+                        )
                         if mtp_pf_k > 1:
-                            mtp_pos_t[:, num_seqs:p_seq_b] = 1
-                            mtp_sm_t[:, num_seqs:p_seq_b] = -1
-                    if total_tokens < p_rows_b:
-                        mtp_tok_c[total_tokens:p_rows_b] = 0
-                        mtp_pos_c[total_tokens:p_rows_b] = 1
-                        mtp_sm_c[total_tokens:p_rows_b] = -1
-                        mtp_rseq_c[total_tokens:p_rows_b] = p_seq_b - 1
+                            mtp.tail_req_slots_npu[:p_seq_b].copy_(
+                                mtp.tail_req_slots_cpu[:p_seq_b], non_blocking=True
+                            )
+                            mtp.tail_positions_npu[: mtp_pf_k - 1, :p_seq_b].copy_(
+                                mtp.tail_positions_cpu[: mtp_pf_k - 1, :p_seq_b], non_blocking=True
+                            )
+                            mtp.tail_slot_mapping_npu[: mtp_pf_k - 1, :p_seq_b].copy_(
+                                mtp.tail_slot_mapping_cpu[: mtp_pf_k - 1, :p_seq_b],
+                                non_blocking=True,
+                            )
 
-                    mtp.tokens_npu[:p_rows_b].copy_(
-                        mtp.tokens_cpu[:p_rows_b], non_blocking=True
-                    )
-                    mtp.positions_npu[:p_rows_b].copy_(
-                        mtp.positions_cpu[:p_rows_b], non_blocking=True
-                    )
-                    mtp.req_slots_npu[:p_seq_b].copy_(
-                        mtp.req_slots_cpu[:p_seq_b], non_blocking=True
-                    )
-                    mtp.slot_mapping_npu[:p_rows_b].copy_(
-                        mtp.slot_mapping_cpu[:p_rows_b], non_blocking=True
-                    )
-                    mtp.row_seq_ids_npu[:p_rows_b].copy_(
-                        mtp.row_seq_ids_cpu[:p_rows_b], non_blocking=True
-                    )
-                    mtp.qsl_npu[: p_seq_b + 1].copy_(
-                        mtp.qsl_cpu[: p_seq_b + 1], non_blocking=True
-                    )
-                    mtp.block_table_npu[:p_seq_b, :mtp_pf_active_pages].copy_(
-                        mtp.block_table_cpu[:p_seq_b, :mtp_pf_active_pages], non_blocking=True
-                    )
-                    mtp.batch_last_rows_npu[:p_seq_b].copy_(
-                        mtp.batch_last_rows_cpu[:p_seq_b], non_blocking=True
-                    )
-                    if mtp_pf_k > 1:
-                        mtp.tail_req_slots_npu[:p_seq_b].copy_(
-                            mtp.tail_req_slots_cpu[:p_seq_b], non_blocking=True
+                        # Plug each sequence's freshly sampled first token directly on NPU (zero sync)
+                        mtp.tokens_npu.index_copy_(
+                            0,
+                            mtp.batch_last_rows_npu[:num_seqs],
+                            self.out_tokens_npu[:num_seqs, 0].to(torch.int64),
                         )
-                        mtp.tail_positions_npu[: mtp_pf_k - 1, :p_seq_b].copy_(
-                            mtp.tail_positions_cpu[: mtp_pf_k - 1, :p_seq_b], non_blocking=True
-                        )
-                        mtp.tail_slot_mapping_npu[: mtp_pf_k - 1, :p_seq_b].copy_(
-                            mtp.tail_slot_mapping_cpu[: mtp_pf_k - 1, :p_seq_b], non_blocking=True
-                        )
-
-                    # Plug each sequence's freshly sampled first token directly on NPU (zero sync)
-                    mtp.tokens_npu.index_copy_(
-                        0,
-                        mtp.batch_last_rows_npu[:num_seqs],
-                        self.out_tokens_npu[:num_seqs, 0].to(torch.int64),
-                    )
                     mtp_pf_graph.replay()
-                    if mtp_pf_fia_tasks and p_short_key is not None and cu_fia is not None and kv_fia is not None:
+                    if (
+                        mtp_pf_fia_tasks
+                        and p_short_key is not None
+                        and cu_fia is not None
+                        and kv_fia is not None
+                    ):
                         self._update_tnd_fia_tasks(
                             mtp_pf_fia_tasks,
                             self.prefill_fia_ws[p_short_key],
@@ -4751,25 +5075,55 @@ class Qwen4AscendStepRunner:
                             record_done=True,
                         )
                     if self.is_result_rank:
+                        d2h_len = (
+                            compute_qwen4_d2h_pack_len(
+                                num_out=num_out, num_seqs=num_seqs, k_draft=mtp_pf_k
+                            )
+                            if self.ops.has_packed_step_io
+                            else None
+                        )
+                        if d2h_len is not None and d2h_len <= self._d2h_pack_npu.shape[0]:
+                            self.ops.pack_step_outputs(
+                                out_tokens=self.out_tokens_npu,
+                                out_logprobs=self.out_logprobs_npu,
+                                draft_tokens=mtp.draft_out_tokens_npu,
+                                packed_out=self._d2h_pack_npu,
+                                num_out=num_out,
+                                num_seqs=num_seqs,
+                                k_draft=mtp_pf_k,
+                                host_packed_out=self._d2h_pack_cpu[parity],
+                            )
+                            packed_d2h_len = d2h_len
+                        else:
+                            self.out_tokens_cpu[parity, :num_out].copy_(
+                                self.out_tokens_npu[:num_out], non_blocking=True
+                            )
+                            self.out_logprobs_cpu[parity, :num_out].copy_(
+                                self.out_logprobs_npu[:num_out], non_blocking=True
+                            )
+                            mtp.draft_out_tokens_cpu[:mtp_pf_k, :num_seqs].copy_(
+                                mtp.draft_out_tokens_npu[:mtp_pf_k, :num_seqs], non_blocking=True
+                            )
+                        fused_seq_slots_np = seq_slots_np.copy()
+                    fused_verify_mtp_num_seqs = num_seqs
+                    fused_verify_mtp_k = mtp_pf_k
+                else:
+                    self.slots_i64_cpu[:num_out].numpy()[:] = sample_slots_arr.astype(np.int64)
+                    self.slots_i64_npu[:num_out].copy_(
+                        self.slots_i64_cpu[:num_out], non_blocking=True
+                    )
+                    self.slot_last_tok_npu.index_copy_(
+                        0,
+                        self.slots_i64_npu[:num_out],
+                        self.out_tokens_npu[:num_out, 0].to(torch.int64),
+                    )
+                    if self.is_result_rank or is_speculative:
                         self.out_tokens_cpu[parity, :num_out].copy_(
                             self.out_tokens_npu[:num_out], non_blocking=True
                         )
                         self.out_logprobs_cpu[parity, :num_out].copy_(
                             self.out_logprobs_npu[:num_out], non_blocking=True
                         )
-                        mtp.draft_out_tokens_cpu[:mtp_pf_k, :num_seqs].copy_(
-                            mtp.draft_out_tokens_npu[:mtp_pf_k, :num_seqs], non_blocking=True
-                        )
-                        fused_seq_slots_np = seq_slots_np.copy()
-                    fused_verify_mtp_num_seqs = num_seqs
-                    fused_verify_mtp_k = mtp_pf_k
-                elif self.is_result_rank or is_speculative:
-                    self.out_tokens_cpu[parity, :num_out].copy_(
-                        self.out_tokens_npu[:num_out], non_blocking=True
-                    )
-                    self.out_logprobs_cpu[parity, :num_out].copy_(
-                        self.out_logprobs_npu[:num_out], non_blocking=True
-                    )
             else:
                 if self.exec_auditor.enabled:
                     self.exec_auditor.record_graph_step(
@@ -4892,6 +5246,8 @@ class Qwen4AscendStepRunner:
             fused_verify_mtp_num_seqs=fused_verify_mtp_num_seqs,
             fused_verify_mtp_k=fused_verify_mtp_k,
             fused_seq_slots_np=fused_seq_slots_np,
+            launch_ns=launch_ns,
+            packed_d2h_len=packed_d2h_len,
         )
 
     def _rollback_recurrent_states(self, verified: list[VerifiedSequence]) -> None:
@@ -4934,12 +5290,15 @@ class Qwen4AscendStepRunner:
             return [], 1
         p = step.parity
         self.end_events[p].synchronize()
+        self._queue_drained = True
 
         if step.is_speculative:
             if step.fused_verify_mtp_num_seqs > 0:
                 outputs_fused: list[SeqResult] = []
-                npu_exec_us = max(
-                    1, int(self.start_events[p].elapsed_time(self.end_events[p]) * 1000.0)
+                npu_exec_us = (
+                    max(1, int(self.start_events[p].elapsed_time(self.end_events[p]) * 1000.0))
+                    if self._use_event_timing
+                    else max(1, (time.perf_counter_ns() - step.launch_ns) // 1000)
                 )
                 if self.is_result_rank:
                     assert (
@@ -4950,23 +5309,31 @@ class Qwen4AscendStepRunner:
                         and step.slot_np is not None
                         and step.fused_seq_slots_np is not None
                     )
-                    toks_np = self._out_tokens_np[p]
-                    lps_np = self._out_logprobs_np[p]
-                    verified = verify_batch(
-                        predictions=toks_np[: step.num_out, 0],
-                        logprob_bits=lps_np[: step.num_out, 0],
-                        token_ids=step.tok_np,
-                        sample_rows=step.sample_rows_np,
-                        query_start_loc=step.q_start_np,
-                        req_slot_ids=step.slot_np,
-                    )
                     k = (
                         step.fused_verify_mtp_k
                         if step.fused_verify_mtp_k > 0
                         else self.mtp_drafter.num_draft_tokens
                     )
                     n_seqs = step.fused_verify_mtp_num_seqs
-                    out_np = self.mtp_drafter.draft_out_tokens_cpu[:k, :n_seqs].numpy()
+                    if step.packed_d2h_len > 0:
+                        pack_np = self._d2h_pack_np[p]
+                        preds_np = pack_np[: step.num_out]
+                        lps_np = pack_np[step.num_out : 2 * step.num_out]
+                        out_np = pack_np[
+                            2 * step.num_out : 2 * step.num_out + k * n_seqs
+                        ].reshape(k, n_seqs)
+                    else:
+                        preds_np = self._out_tokens_np[p][: step.num_out, 0]
+                        lps_np = self._out_logprobs_np[p][: step.num_out, 0]
+                        out_np = self.mtp_drafter.draft_out_tokens_cpu[:k, :n_seqs].numpy()
+                    verified = verify_batch(
+                        predictions=preds_np,
+                        logprob_bits=lps_np,
+                        token_ids=step.tok_np,
+                        sample_rows=step.sample_rows_np,
+                        query_start_loc=step.q_start_np,
+                        req_slot_ids=step.slot_np,
+                    )
                     drafts_fused: dict[int, list[int]] = {
                         int(step.fused_seq_slots_np[idx_s]): [
                             int(out_np[step_i, idx_s]) for step_i in range(k)
@@ -5023,8 +5390,10 @@ class Qwen4AscendStepRunner:
                 self.end_events[p].synchronize()
                 done_event = self.end_events[p]
             outputs = seq_results(verified, drafts) if self.is_result_rank else []
-            npu_exec_us = max(
-                1, int(self.start_events[p].elapsed_time(done_event) * 1000.0)
+            npu_exec_us = (
+                max(1, int(self.start_events[p].elapsed_time(done_event) * 1000.0))
+                if self._use_event_timing
+                else max(1, (time.perf_counter_ns() - step.launch_ns) // 1000)
             )
             if self.is_result_rank and verified:
                 verify_seqs = [s for s in verified if len(s.rows) > 1]
@@ -5049,8 +5418,10 @@ class Qwen4AscendStepRunner:
                         runner_up_logprob_bits=int(lps_np[i, 1]) & 0xFFFF_FFFF,
                     )
                 )
-        npu_exec_us = max(
-            1, int(self.start_events[p].elapsed_time(self.end_events[p]) * 1000.0)
+        npu_exec_us = (
+            max(1, int(self.start_events[p].elapsed_time(self.end_events[p]) * 1000.0))
+            if self._use_event_timing
+            else max(1, (time.perf_counter_ns() - step.launch_ns) // 1000)
         )
         return outputs, npu_exec_us
 

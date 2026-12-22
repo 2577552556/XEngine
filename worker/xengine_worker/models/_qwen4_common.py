@@ -440,3 +440,75 @@ def select_qwen4_p2p_ar_mode(
 def has_nvfp4_experts(weight_map: Mapping[str, str], mlp_prefix: str) -> bool:
     """ModelOpt mixed-precision exports may omit config_groups entirely."""
     return f"{mlp_prefix}experts.0.gate_proj.weight_scale_2" in weight_map
+
+
+QWEN4_PACKED_H2D_MAX_ROWS: int = 1024
+QWEN4_PACKED_H2D_MAX_SEQS: int = 128
+QWEN4_PACKED_H2D_MAX_PAGES: int = 2048
+QWEN4_PACKED_D2H_MAX_ROWS: int = 1024
+QWEN4_PACKED_D2H_MAX_SEQS: int = 128
+QWEN4_PACKED_D2H_MAX_K: int = 7
+
+
+def compute_qwen4_h2d_pack_layout(
+    *,
+    total_tokens: int,
+    copy_rows: int,
+    num_seqs: int,
+    copy_seqs: int,
+    active_pages: int,
+    num_sample_pack: int = 0,
+    use_dev_tok: bool = False,
+    has_qsl: bool = True,
+) -> tuple[int, int, int, int, int, int, int, int] | None:
+    """Return `(off_tok, off_pos, off_rs, off_qsl, off_sr, off_bt, bt_pack_stride, total_i32)`
+    for single-copy contiguous H2D staging into `qwen4_unpack_step_inputs`, or `None` if
+    the step exceeds kernel UB limits.
+
+    `off_bt` and `bt_pack_stride` are aligned to 8 `int32` elements (32 bytes) so every
+    GM->UB `DataCopyPad` read in `qwen4_unpack_step_inputs` is 32-byte aligned.
+    """
+    if (
+        total_tokens <= 0
+        or copy_rows < total_tokens
+        or copy_rows > QWEN4_PACKED_H2D_MAX_ROWS
+        or num_seqs <= 0
+        or copy_seqs < num_seqs
+        or copy_seqs > QWEN4_PACKED_H2D_MAX_SEQS
+        or active_pages <= 0
+        or active_pages > QWEN4_PACKED_H2D_MAX_PAGES
+        or num_sample_pack < 0
+        or num_sample_pack > copy_seqs
+    ):
+        return None
+    off_tok = 0
+    off_pos = 0 if use_dev_tok else int(total_tokens)
+    off_rs = off_pos + int(total_tokens)
+    off_qsl = off_rs + int(num_seqs)
+    qsl_len = (int(num_seqs) + 1) if has_qsl else 0
+    off_sr = off_qsl + qsl_len
+    off_bt_raw = off_sr + int(num_sample_pack)
+    off_bt = (off_bt_raw + 7) & ~7
+    bt_pack_stride = (int(active_pages) + 7) & ~7
+    total_i32 = off_bt + int(num_seqs) * bt_pack_stride
+    return (off_tok, off_pos, off_rs, off_qsl, off_sr, off_bt, bt_pack_stride, total_i32)
+
+
+def compute_qwen4_d2h_pack_len(
+    *,
+    num_out: int,
+    num_seqs: int,
+    k_draft: int,
+) -> int | None:
+    """Return flat `int32` element count for `qwen4_pack_step_outputs`, or `None` if outside
+    kernel UB limits."""
+    if (
+        num_out <= 0
+        or num_out > QWEN4_PACKED_D2H_MAX_ROWS
+        or num_seqs <= 0
+        or num_seqs > QWEN4_PACKED_D2H_MAX_SEQS
+        or k_draft <= 0
+        or k_draft > QWEN4_PACKED_D2H_MAX_K
+    ):
+        return None
+    return 2 * int(num_out) + int(k_draft) * int(num_seqs)

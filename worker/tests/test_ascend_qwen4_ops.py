@@ -1982,3 +1982,110 @@ def test_qwen4_p2p_ar_hc_fusion_policy_and_contracts() -> None:
     assert "ops.p2p_ar_hc_combine_rmsnorm(" in mtp_src
     assert "fuse_hyper=hyper," in mtp_src
     assert "xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm" in ops_src
+
+
+def test_qwen4_packed_step_io_layout_and_contracts() -> None:
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_PACKED_D2H_MAX_K,
+        QWEN4_PACKED_D2H_MAX_ROWS,
+        QWEN4_PACKED_D2H_MAX_SEQS,
+        QWEN4_PACKED_H2D_MAX_PAGES,
+        QWEN4_PACKED_H2D_MAX_ROWS,
+        QWEN4_PACKED_H2D_MAX_SEQS,
+        compute_qwen4_d2h_pack_len,
+        compute_qwen4_h2d_pack_layout,
+    )
+
+    # Verify B=1, T=4, ap=12 layout (32-byte aligned off_bt and bt_pack_stride)
+    lay = compute_qwen4_h2d_pack_layout(
+        total_tokens=4, copy_rows=4, num_seqs=1, copy_seqs=1, active_pages=12
+    )
+    assert lay is not None
+    off_tok, off_pos, off_rs, off_qsl, off_sr, off_bt, bt_stride, total_i32 = lay
+    assert (off_tok, off_pos, off_rs, off_qsl, off_sr) == (0, 4, 8, 9, 11)
+    assert off_bt == 16 and (off_bt & 7) == 0
+    assert bt_stride == 16 and (bt_stride & 7) == 0
+    assert total_i32 == 32
+
+    # Prefill with sample_rows + padding
+    lay_pf = compute_qwen4_h2d_pack_layout(
+        total_tokens=396,
+        copy_rows=416,
+        num_seqs=8,
+        copy_seqs=8,
+        active_pages=6,
+        num_sample_pack=8,
+    )
+    assert lay_pf is not None
+    assert lay_pf[4] == 396 * 2 + 8 + 9
+    assert (lay_pf[5] & 7) == 0 and (lay_pf[6] & 7) == 0 and lay_pf[6] == 8
+
+    # Decode with device tokens skips token section and qsl
+    lay_dec = compute_qwen4_h2d_pack_layout(
+        total_tokens=4,
+        copy_rows=4,
+        num_seqs=4,
+        copy_seqs=4,
+        active_pages=10,
+        use_dev_tok=True,
+        has_qsl=False,
+    )
+    assert lay_dec is not None
+    assert lay_dec[1] == 0 and lay_dec[2] == 4 and lay_dec[3] == 8 and lay_dec[5] == 8
+
+    # Exceeding kernel UB caps falls back cleanly to None
+    assert (
+        compute_qwen4_h2d_pack_layout(
+            total_tokens=QWEN4_PACKED_H2D_MAX_ROWS + 1,
+            copy_rows=QWEN4_PACKED_H2D_MAX_ROWS + 1,
+            num_seqs=1,
+            copy_seqs=1,
+            active_pages=8,
+        )
+        is None
+    )
+    assert (
+        compute_qwen4_h2d_pack_layout(
+            total_tokens=16,
+            copy_rows=16,
+            num_seqs=1,
+            copy_seqs=QWEN4_PACKED_H2D_MAX_SEQS + 1,
+            active_pages=8,
+        )
+        is None
+    )
+    assert (
+        compute_qwen4_h2d_pack_layout(
+            total_tokens=16,
+            copy_rows=16,
+            num_seqs=1,
+            copy_seqs=1,
+            active_pages=QWEN4_PACKED_H2D_MAX_PAGES + 1,
+        )
+        is None
+    )
+
+    assert compute_qwen4_d2h_pack_len(num_out=32, num_seqs=8, k_draft=3) == 88
+    assert (
+        compute_qwen4_d2h_pack_len(num_out=QWEN4_PACKED_D2H_MAX_ROWS + 1, num_seqs=1, k_draft=3)
+        is None
+    )
+    assert (
+        compute_qwen4_d2h_pack_len(num_out=4, num_seqs=QWEN4_PACKED_D2H_MAX_SEQS + 1, k_draft=3)
+        is None
+    )
+    assert (
+        compute_qwen4_d2h_pack_len(num_out=4, num_seqs=1, k_draft=QWEN4_PACKED_D2H_MAX_K + 1)
+        is None
+    )
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    ops_src = (worker_root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+    assert "self.ops.unpack_step_inputs(" in runner_src
+    assert "self.ops.stage_prefill_mtp(" in runner_src
+    assert "self.ops.pack_step_outputs(" in runner_src
+    assert "self._use_event_timing = bool(self.runtime_config.step_trace_path)" in runner_src
+    assert "xengine_launch_qwen4_unpack_step_inputs" in ops_src
+    assert "xengine_launch_qwen4_stage_prefill_mtp" in ops_src
+    assert "xengine_launch_qwen4_pack_step_outputs" in ops_src
