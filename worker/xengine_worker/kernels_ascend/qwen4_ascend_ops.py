@@ -688,11 +688,42 @@ class Qwen4AscendOps:
             )
             lib.xengine_launch_qwen4_stage_verify_rollback_mtp.restype = None
 
+        if hasattr(lib, "xengine_launch_qwen4_unpack_step_inputs"):
+            lib.xengine_launch_qwen4_unpack_step_inputs.argtypes = (
+                [ctypes.c_void_p] * 11 + [ctypes.c_int32] * 19 + [ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_unpack_step_inputs.restype = None
+
+        if hasattr(lib, "xengine_launch_qwen4_stage_prefill_mtp"):
+            lib.xengine_launch_qwen4_stage_prefill_mtp.argtypes = (
+                [ctypes.c_void_p] * 20 + [ctypes.c_int32] * 11 + [ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_stage_prefill_mtp.restype = None
+
+        if hasattr(lib, "xengine_launch_qwen4_pack_step_outputs"):
+            lib.xengine_launch_qwen4_pack_step_outputs.argtypes = (
+                [ctypes.c_void_p] * 5 + [ctypes.c_int32] * 4 + [ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_pack_step_outputs.restype = None
+
         if hasattr(lib, "xengine_launch_qwen4_mix_w8a8_moe"):
             lib.xengine_launch_qwen4_mix_w8a8_moe.argtypes = (
-                [ctypes.c_void_p] * 27 + [ctypes.c_int32] * 11 + [ctypes.c_void_p]
+                [ctypes.c_void_p] * 31
+                + [ctypes.c_int32] * 12
+                + [ctypes.c_float, ctypes.c_void_p]
             )
             lib.xengine_launch_qwen4_mix_w8a8_moe.restype = None
+
+        self.has_p2p_ar_hc_combine_rmsnorm = hasattr(
+            lib, "xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm"
+        )
+        if self.has_p2p_ar_hc_combine_rmsnorm:
+            lib.xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm.argtypes = (
+                [ctypes.c_void_p] * 7
+                + [ctypes.c_int32] * 4
+                + [ctypes.c_float, ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm.restype = None
 
     @staticmethod
     def _stream_ptr(device: torch.device) -> int:
@@ -1410,6 +1441,183 @@ class Qwen4AscendOps:
     def has_stage_verify_rollback_mtp(self) -> bool:
         return hasattr(self._lib, "xengine_launch_qwen4_stage_verify_rollback_mtp")
 
+    @property
+    def has_packed_step_io(self) -> bool:
+        return (
+            hasattr(self._lib, "xengine_launch_qwen4_unpack_step_inputs")
+            and hasattr(self._lib, "xengine_launch_qwen4_stage_prefill_mtp")
+            and hasattr(self._lib, "xengine_launch_qwen4_pack_step_outputs")
+        )
+
+    def unpack_step_inputs(
+        self,
+        *,
+        packed_i32: torch.Tensor,
+        token_ids: torch.Tensor,
+        positions: torch.Tensor,
+        req_slots: torch.Tensor,
+        slots_i64: torch.Tensor,
+        qsl: torch.Tensor,
+        tok_to_seq: torch.Tensor,
+        block_table: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        sample_rows: torch.Tensor,
+        total_tokens: int,
+        copy_rows: int,
+        num_seqs: int,
+        copy_seqs: int,
+        active_pages: int,
+        bt_pack_stride: int,
+        page_block_tokens: int,
+        dummy_slot: int,
+        dummy_kv_page: int,
+        off_pos: int,
+        off_rs: int,
+        off_qsl: int,
+        off_sr: int,
+        off_bt: int,
+        num_sample_pack: int = 0,
+        sample_pad_len: int = 0,
+        use_dev_tok: bool = False,
+        write_qsl_tts: bool = True,
+        write_slots_i64: bool = False,
+        host_packed_i32: torch.Tensor | None = None,
+        host_pack_bytes: int = 0,
+        stream_ptr: int = 0,
+    ) -> None:
+        flags = (
+            (1 if use_dev_tok else 0)
+            | (2 if write_qsl_tts else 0)
+            | (4 if write_slots_i64 else 0)
+        )
+        s_ptr = stream_ptr if stream_ptr != 0 else self._stream_ptr(packed_i32.device)
+        self._lib.xengine_launch_qwen4_unpack_step_inputs(
+            host_packed_i32.data_ptr() if host_packed_i32 is not None else 0,
+            packed_i32.data_ptr(),
+            token_ids.data_ptr(),
+            positions.data_ptr(),
+            req_slots.data_ptr(),
+            slots_i64.data_ptr(),
+            qsl.data_ptr(),
+            tok_to_seq.data_ptr(),
+            block_table.data_ptr(),
+            slot_mapping.data_ptr(),
+            sample_rows.data_ptr(),
+            int(host_pack_bytes),
+            int(total_tokens),
+            int(copy_rows),
+            int(num_seqs),
+            int(copy_seqs),
+            int(active_pages),
+            int(block_table.shape[1]),
+            int(bt_pack_stride),
+            int(page_block_tokens),
+            int(dummy_slot),
+            int(dummy_kv_page),
+            int(off_pos),
+            int(off_rs),
+            int(off_qsl),
+            int(off_sr),
+            int(off_bt),
+            int(num_sample_pack),
+            int(sample_pad_len),
+            int(flags),
+            s_ptr,
+        )
+
+    def stage_prefill_mtp(
+        self,
+        *,
+        out_tokens: torch.Tensor,
+        runner_tokens: torch.Tensor,
+        runner_positions: torch.Tensor,
+        runner_req_slots: torch.Tensor,
+        runner_slot_mapping: torch.Tensor,
+        runner_tok_to_seq: torch.Tensor,
+        runner_qsl: torch.Tensor,
+        runner_bt: torch.Tensor,
+        slot_last_tok: torch.Tensor,
+        mtp_tokens: torch.Tensor,
+        mtp_positions: torch.Tensor,
+        mtp_req_slots: torch.Tensor,
+        mtp_slot_mapping: torch.Tensor,
+        mtp_row_seq_ids: torch.Tensor,
+        mtp_qsl: torch.Tensor,
+        mtp_bt: torch.Tensor,
+        mtp_batch_last_rows: torch.Tensor,
+        mtp_tail_req_slots: torch.Tensor,
+        mtp_tail_positions: torch.Tensor,
+        mtp_tail_slot_mapping: torch.Tensor,
+        num_seqs: int,
+        p_seq_b: int,
+        total_tokens: int,
+        p_rows_b: int,
+        k_draft: int,
+        active_pages: int,
+        page_block_tokens: int,
+        dummy_slot: int,
+        dummy_kv_page: int,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_stage_prefill_mtp(
+            out_tokens.data_ptr(),
+            runner_tokens.data_ptr(),
+            runner_positions.data_ptr(),
+            runner_req_slots.data_ptr(),
+            runner_slot_mapping.data_ptr(),
+            runner_tok_to_seq.data_ptr(),
+            runner_qsl.data_ptr(),
+            runner_bt.data_ptr(),
+            slot_last_tok.data_ptr(),
+            mtp_tokens.data_ptr(),
+            mtp_positions.data_ptr(),
+            mtp_req_slots.data_ptr(),
+            mtp_slot_mapping.data_ptr(),
+            mtp_row_seq_ids.data_ptr(),
+            mtp_qsl.data_ptr(),
+            mtp_bt.data_ptr(),
+            mtp_batch_last_rows.data_ptr(),
+            mtp_tail_req_slots.data_ptr(),
+            mtp_tail_positions.data_ptr(),
+            mtp_tail_slot_mapping.data_ptr(),
+            int(num_seqs),
+            int(p_seq_b),
+            int(total_tokens),
+            int(p_rows_b),
+            int(k_draft),
+            int(runner_bt.shape[1]),
+            int(active_pages),
+            int(page_block_tokens),
+            int(dummy_slot),
+            int(dummy_kv_page),
+            int(mtp_tail_positions.shape[1]),
+            self._stream_ptr(out_tokens.device),
+        )
+
+    def pack_step_outputs(
+        self,
+        *,
+        out_tokens: torch.Tensor,
+        out_logprobs: torch.Tensor,
+        draft_tokens: torch.Tensor,
+        packed_out: torch.Tensor,
+        num_out: int,
+        num_seqs: int,
+        k_draft: int,
+        host_packed_out: torch.Tensor | None = None,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_pack_step_outputs(
+            out_tokens.data_ptr(),
+            out_logprobs.data_ptr(),
+            draft_tokens.data_ptr(),
+            packed_out.data_ptr(),
+            host_packed_out.data_ptr() if host_packed_out is not None else 0,
+            int(num_out),
+            int(num_seqs),
+            int(k_draft),
+            int(draft_tokens.shape[1]),
+            self._stream_ptr(out_tokens.device),
+        )
+
     def stage_verify_rollback_mtp(
         self,
         *,
@@ -1494,6 +1702,36 @@ class Qwen4AscendOps:
             self._stream_ptr(tails.device),
         )
 
+    def p2p_ar_hc_combine_rmsnorm(
+        self,
+        local_in: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        hyper: torch.Tensor,
+        inj: torch.Tensor,
+        *,
+        next_w: torch.Tensor | None = None,
+        next_h_norm: torch.Tensor | None = None,
+        rank: int,
+        world_size: int,
+        eps: float = 1.0e-6,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm(
+            local_in.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            hyper.data_ptr(),
+            inj.data_ptr(),
+            0 if next_w is None else next_w.data_ptr(),
+            0 if next_h_norm is None else next_h_norm.data_ptr(),
+            int(local_in.shape[0]),
+            int(local_in.shape[1]),
+            int(rank),
+            int(world_size),
+            float(eps),
+            self._stream_ptr(local_in.device),
+        )
+
     def has_mix_w8a8_moe(self) -> bool:
         return hasattr(self._lib, "xengine_launch_qwen4_mix_w8a8_moe")
 
@@ -1518,18 +1756,26 @@ class Qwen4AscendOps:
         shared_gate: torch.Tensor | None = None,
         peer_ptrs: torch.Tensor | None = None,
         epoch: torch.Tensor | None = None,
+        use_mc_p2p: bool = False,
+        hyper: torch.Tensor | None = None,
+        inj: torch.Tensor | None = None,
+        next_w: torch.Tensor | None = None,
+        next_h_norm: torch.Tensor | None = None,
+        eps: float = 1.0e-6,
     ) -> torch.Tensor:
         has_shared = 1 if (shared_partial is not None and shared_gate is not None) else 0
+        slot_cap = (32 if use_mc_p2p else 8) * 1024 * 1024
         do_p2p = (
             1
             if (
                 peer_ptrs is not None
                 and epoch is not None
                 and world_size > 1
-                and world_size * int(x.numel()) * 2 <= 8 * 1024 * 1024
+                and world_size * int(x.numel()) * 2 <= slot_cap
             )
             else 0
         )
+        fuse_hc = do_p2p and hyper is not None and inj is not None
         self._lib.xengine_launch_qwen4_mix_w8a8_moe(
             x.data_ptr(),
             topk_ids.data_ptr(),
@@ -1558,6 +1804,10 @@ class Qwen4AscendOps:
             ws.c2_i32.data_ptr(),
             ws.y_local.data_ptr(),
             out.data_ptr(),
+            hyper.data_ptr() if fuse_hc and hyper is not None else 0,
+            inj.data_ptr() if fuse_hc and inj is not None else 0,
+            next_w.data_ptr() if fuse_hc and next_w is not None else 0,
+            next_h_norm.data_ptr() if fuse_hc and next_h_norm is not None else 0,
             int(x.shape[0]),
             int(x.shape[1]),
             int(w2_nz.shape[2]) * int(w2_nz.shape[5]) * 32,
@@ -1569,6 +1819,8 @@ class Qwen4AscendOps:
             int(ws.max_slots),
             has_shared,
             do_p2p,
+            1 if (do_p2p and use_mc_p2p) else 0,
+            float(eps),
             self._stream_ptr(x.device),
         )
         return out
@@ -1817,6 +2069,101 @@ def qwen4_moe_bf16_grouped_matmul(
     return torch_npu.npu_moe_token_unpermute(dn_pad, safe_idx, probs=topk_w.to(torch.bfloat16))
 
 
+class Qwen4ApcGdnGraphCache:
+    """Stateless multi-segment NPUGraph cache for APC chunked GDN prefill.
+
+    Captures chained `K`-segment (`K in (8, 4, 1)`) `npu_chunk_gated_delta_rule` graphs of
+    `node_tokens=128` tokens each with `torch.cat` output packing and in-graph state carry,
+    shared across all 36 GDN layers (~7 MiB static workspace, 0-ULP bit-exact).
+    """
+
+    def __init__(
+        self,
+        *,
+        n_k: int,
+        n_v: int,
+        device: torch.device,
+        node_tokens: int = 128,
+        seg_counts: tuple[int, ...] = (8, 4, 1),
+    ) -> None:
+        self.n_k = int(n_k)
+        self.n_v = int(n_v)
+        self.device = device
+        self.node_tokens = int(node_tokens)
+        self.seg_counts = tuple(sorted((int(k) for k in seg_counts if int(k) > 0), reverse=True))
+        max_k = self.seg_counts[0] if self.seg_counts else 1
+        max_tok = max_k * self.node_tokens
+        self.q_buf = torch.empty((max_tok, self.n_k, 128), dtype=torch.bfloat16, device=device)
+        self.k_buf = torch.empty((max_tok, self.n_k, 128), dtype=torch.bfloat16, device=device)
+        self.v_buf = torch.empty((max_tok, self.n_v, 128), dtype=torch.bfloat16, device=device)
+        self.beta_buf = torch.empty((max_tok, self.n_v), dtype=torch.bfloat16, device=device)
+        self.g_buf = torch.empty((max_tok, self.n_v), dtype=torch.float32, device=device)
+        self.s_in_buf = torch.zeros((1, self.n_v, 128, 128), dtype=torch.bfloat16, device=device)
+        self.y_out_buf = torch.empty((max_tok, self.n_v, 128), dtype=torch.bfloat16, device=device)
+        self.s_out_buf = torch.empty((max_k, self.n_v, 128, 128), dtype=torch.float32, device=device)
+        self.len_seg_t = torch.tensor([self.node_tokens], dtype=torch.int32, device=device)
+        self.graphs: dict[int, Any] = {}
+
+    def clear(self) -> None:
+        self.graphs.clear()
+
+    def capture(self, *, graph_pool: Any = None) -> None:
+        import torch_npu
+
+        self.graphs.clear()
+        self.q_buf.zero_()
+        self.k_buf.zero_()
+        self.v_buf.zero_()
+        self.beta_buf.zero_()
+        self.g_buf.zero_()
+        self.s_in_buf.zero_()
+        nt = self.node_tokens
+        scale = 128.0**-0.5
+
+        for kseg in self.seg_counts:
+
+            def _body(_k: int = kseg) -> None:
+                cur = self.s_in_buf
+                ys_list: list[torch.Tensor] = []
+                cs_list: list[torch.Tensor] = []
+                for idx in range(_k):
+                    b0 = idx * nt
+                    b1 = b0 + nt
+                    ys, cur = torch_npu.npu_chunk_gated_delta_rule(
+                        self.q_buf[b0:b1],
+                        self.k_buf[b0:b1],
+                        self.v_buf[b0:b1],
+                        beta=self.beta_buf[b0:b1],
+                        initial_state=cur,
+                        actual_seq_lengths=self.len_seg_t,
+                        scale=scale,
+                        g=self.g_buf[b0:b1],
+                    )
+                    ys_list.append(ys)
+                    cs_list.append(cur)
+                if _k == 1:
+                    self.y_out_buf[:nt].copy_(ys_list[0])
+                    self.s_out_buf[0].copy_(cs_list[0][0])
+                else:
+                    torch.cat(ys_list, dim=0, out=self.y_out_buf[: _k * nt])
+                    self.s_out_buf[:_k].copy_(torch.cat(cs_list, dim=0))
+                self.s_in_buf[0].copy_(cur[0])
+
+            _body()
+            torch.npu.synchronize(self.device)
+            gr = torch.npu.NPUGraph()
+            ctx = (
+                torch.npu.graph(gr, pool=graph_pool)
+                if graph_pool is not None
+                else torch.npu.graph(gr)
+            )
+            with ctx:
+                _body()
+            gr.replay()
+            torch.npu.synchronize(self.device)
+            self.graphs[kseg] = gr
+
+
 def qwen4_gdn_chunk_prefill_npu(
     ops: Qwen4AscendOps,
     qkv_conv: torch.Tensor,
@@ -1845,6 +2192,8 @@ def qwen4_gdn_chunk_prefill_npu(
     y_chunk_buf: torch.Tensor | None = None,
     apc_gdn_segments: list[tuple[int, int, list[tuple[int, int, int, torch.Tensor]]]] | None = None,
     apc_save_ssm_states: torch.Tensor | None = None,
+    apc_gdn_graph_cache: Qwen4ApcGdnGraphCache | None = None,
+    apc_gdn_chunk_plans: list[list[tuple[str, int, int, int, torch.Tensor | None]]] | None = None,
 ) -> torch.Tensor:
     """Prefill GDN via CANN `npu_chunk_gated_delta_rule` (Cube+Vector) with Ascend C prep/norm."""
     import torch_npu
@@ -1897,32 +2246,112 @@ def qwen4_gdn_chunk_prefill_npu(
             if y_chunk_buf is not None and y_chunk_buf.shape[0] >= total_tokens
             else torch.empty((total_tokens, n_v, 128), dtype=torch.bfloat16, device=device)
         )
-        init_1 = (
-            init_states_buf[:1]
-            if init_states_buf is not None and init_states_buf.shape[0] >= 1
-            else torch.empty((1, n_v, 128, 128), dtype=torch.bfloat16, device=device)
+        use_graph_cache = (
+            apc_gdn_graph_cache is not None
+            and bool(apc_gdn_graph_cache.graphs)
+            and apc_gdn_chunk_plans is not None
+            and len(apc_gdn_chunk_plans) == len(apc_gdn_segments)
         )
-        for slot, spos, segments in apc_gdn_segments:
-            if spos == 0:
-                init_1.zero_()
+        if use_graph_cache:
+            assert apc_gdn_graph_cache is not None and apc_gdn_chunk_plans is not None
+            cache = apc_gdn_graph_cache
+            for (slot, spos, segments), chunk_plan in zip(
+                apc_gdn_segments, apc_gdn_chunk_plans, strict=True
+            ):
+                if spos == 0:
+                    cache.s_in_buf.zero_()
+                else:
+                    cache.s_in_buf[0].copy_(ssm_states[slot])
+                cur_s = cache.s_in_buf
+                for mode, seg_idx, count, contig_cid0, ckpt_idx_t in chunk_plan:
+                    if mode == "graph":
+                        b0 = segments[seg_idx][0]
+                        b1 = segments[seg_idx + count - 1][1]
+                        n_tok = b1 - b0
+                        if cur_s.data_ptr() != cache.s_in_buf.data_ptr():
+                            cache.s_in_buf[0].copy_(cur_s[0])
+                        cache.q_buf[:n_tok].copy_(q_l2[b0:b1])
+                        cache.k_buf[:n_tok].copy_(k_l2[b0:b1])
+                        cache.v_buf[:n_tok].copy_(v_in[b0:b1])
+                        cache.beta_buf[:n_tok].copy_(beta[b0:b1])
+                        cache.g_buf[:n_tok].copy_(g[b0:b1])
+                        cache.graphs[count].replay()
+                        y_chunk[b0:b1].copy_(cache.y_out_buf[:n_tok])
+                        if count == 1:
+                            apc_save_ssm_states[contig_cid0].copy_(cache.s_out_buf[0])
+                        elif contig_cid0 >= 0:
+                            apc_save_ssm_states[contig_cid0 : contig_cid0 + count].copy_(
+                                cache.s_out_buf[:count]
+                            )
+                        elif ckpt_idx_t is not None:
+                            apc_save_ssm_states.index_copy_(0, ckpt_idx_t, cache.s_out_buf[:count])
+                        cur_s = cache.s_in_buf
+                    else:
+                        seg_beg, seg_end, ckpt_id, seg_len_t = segments[seg_idx]
+                        y_seg, cur_s = torch_npu.npu_chunk_gated_delta_rule(
+                            q_l2[seg_beg:seg_end],
+                            k_l2[seg_beg:seg_end],
+                            v_in[seg_beg:seg_end],
+                            beta=beta[seg_beg:seg_end],
+                            initial_state=cur_s,
+                            actual_seq_lengths=seg_len_t,
+                            scale=128.0**-0.5,
+                            g=g[seg_beg:seg_end],
+                        )
+                        y_chunk[seg_beg:seg_end].copy_(y_seg)
+                        if ckpt_id >= 0:
+                            apc_save_ssm_states[ckpt_id].copy_(cur_s[0])
+                ssm_states[slot].copy_(cur_s[0])
+        else:
+            init_1 = (
+                init_states_buf[:1]
+                if init_states_buf is not None and init_states_buf.shape[0] >= 1
+                else torch.empty((1, n_v, 128, 128), dtype=torch.bfloat16, device=device)
+            )
+            y_parts: list[torch.Tensor] = []
+            ckpt_states: list[torch.Tensor] = []
+            ckpt_ids_flat: list[int] = []
+            for slot, spos, segments in apc_gdn_segments:
+                if spos == 0:
+                    init_1.zero_()
+                else:
+                    init_1[0].copy_(ssm_states[slot])
+                cur_s = init_1
+                for seg_beg, seg_end, ckpt_id, seg_len_t in segments:
+                    y_seg, cur_s = torch_npu.npu_chunk_gated_delta_rule(
+                        q_l2[seg_beg:seg_end],
+                        k_l2[seg_beg:seg_end],
+                        v_in[seg_beg:seg_end],
+                        beta=beta[seg_beg:seg_end],
+                        initial_state=cur_s,
+                        actual_seq_lengths=seg_len_t,
+                        scale=128.0**-0.5,
+                        g=g[seg_beg:seg_end],
+                    )
+                    y_parts.append(y_seg)
+                    if ckpt_id >= 0:
+                        ckpt_states.append(cur_s)
+                        ckpt_ids_flat.append(ckpt_id)
+                ssm_states[slot].copy_(cur_s[0])
+            if len(y_parts) == 1:
+                y_chunk = y_parts[0]
             else:
-                init_1[0].copy_(ssm_states[slot])
-            cur_s = init_1
-            for seg_beg, seg_end, ckpt_id, seg_len_t in segments:
-                y_seg, cur_s = torch_npu.npu_chunk_gated_delta_rule(
-                    q_l2[seg_beg:seg_end],
-                    k_l2[seg_beg:seg_end],
-                    v_in[seg_beg:seg_end],
-                    beta=beta[seg_beg:seg_end],
-                    initial_state=cur_s,
-                    actual_seq_lengths=seg_len_t,
-                    scale=128.0**-0.5,
-                    g=g[seg_beg:seg_end],
-                )
-                y_chunk[seg_beg:seg_end].copy_(y_seg)
-                if ckpt_id >= 0:
-                    apc_save_ssm_states[ckpt_id].copy_(cur_s[0])
-            ssm_states[slot].copy_(cur_s[0])
+                torch.cat(y_parts, dim=0, out=y_chunk)
+            if ckpt_states:
+                if len(ckpt_states) == 1:
+                    apc_save_ssm_states[ckpt_ids_flat[0]].copy_(ckpt_states[0][0])
+                else:
+                    stacked = torch.cat(ckpt_states, dim=0).to(apc_save_ssm_states.dtype)
+                    if all(
+                        ckpt_ids_flat[j] == ckpt_ids_flat[0] + j
+                        for j in range(1, len(ckpt_ids_flat))
+                    ):
+                        apc_save_ssm_states[
+                            ckpt_ids_flat[0] : ckpt_ids_flat[0] + len(ckpt_ids_flat)
+                        ].copy_(stacked)
+                    else:
+                        idx_t = torch.tensor(ckpt_ids_flat, dtype=torch.int64, device=device)
+                        apc_save_ssm_states.index_copy_(0, idx_t, stacked)
     else:
         num_seqs = len(req_slots_list)
         init_states = (

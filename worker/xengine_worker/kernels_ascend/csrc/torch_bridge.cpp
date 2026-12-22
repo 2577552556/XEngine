@@ -60,10 +60,14 @@
 #include "aclrtlaunch_dsv41_engram_lookup_dequant.h"
 #include "aclrtlaunch_dsv41_engram_gated_residual.h"
 #include "aclrtlaunch_qwen4_grouped_gemma_rmsnorm.h"
+#include "aclrtlaunch_qwen4_grouped_gemma_rmsnorm_prefill.h"
 #include "aclrtlaunch_qwen4_ungrouped_gemma_rmsnorm.h"
 #include "aclrtlaunch_qwen4_hc_down_act.h"
+#include "aclrtlaunch_qwen4_hc_down_act_prefill.h"
 #include "aclrtlaunch_qwen4_hc_up_mix_mean.h"
+#include "aclrtlaunch_qwen4_hc_up_mix_mean_prefill.h"
 #include "aclrtlaunch_qwen4_hc_combine_and_rmsnorm.h"
+#include "aclrtlaunch_qwen4_hc_combine_and_rmsnorm_prefill.h"
 #include "aclrtlaunch_qwen4_ple_hist_advance.h"
 #include "aclrtlaunch_qwen4_ple_hist_advance_prefill_fwd.h"
 #include "aclrtlaunch_qwen4_ple_hist_advance_prefill_state.h"
@@ -94,7 +98,11 @@
 #include "aclrtlaunch_qwen4_mtp_fuse_streams.h"
 #include "aclrtlaunch_qwen4_mtp_idx_k_tail_copy.h"
 #include "aclrtlaunch_qwen4_stage_verify_rollback_mtp.h"
+#include "aclrtlaunch_qwen4_unpack_step_inputs.h"
+#include "aclrtlaunch_qwen4_stage_prefill_mtp.h"
+#include "aclrtlaunch_qwen4_pack_step_outputs.h"
 #include "aclrtlaunch_qwen4_mix_w8a8_moe.h"
+#include "aclrtlaunch_qwen4_p2p_ar_hc_combine_rmsnorm.h"
 #include "aclrtlaunch_dsv41_rmsnorm_bf16.h"
 #include "aclrtlaunch_dsv41_swiglu_limited_bf16.h"
 #include "aclrtlaunch_dsv41_dynamic_quant_i8.h"
@@ -1843,6 +1851,11 @@ void xengine_launch_qwen4_grouped_gemma_rmsnorm(
 {
     if (num_rows <= 0 || hidden_size <= 0) return;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * 4);
+    if (num_rows >= 64 && hidden_size <= 2560 && (hidden_size & 15) == 0) {
+        ACLRT_LAUNCH_KERNEL(qwen4_grouped_gemma_rmsnorm_prefill)(
+            block_dim, reinterpret_cast<aclrtStream>(stream), x, w, out, num_rows, hidden_size, eps);
+        return;
+    }
     ACLRT_LAUNCH_KERNEL(qwen4_grouped_gemma_rmsnorm)(
         block_dim, reinterpret_cast<aclrtStream>(stream), x, w, out, num_rows, hidden_size, eps);
 }
@@ -1860,6 +1873,13 @@ void xengine_launch_qwen4_hc_down_act(
     void* down_inj, void* low_out, void* inj_out, int32_t num_rows, int32_t stride, int32_t hc_low, void* stream)
 {
     if (num_rows <= 0 || hc_low <= 0) return;
+    if (num_rows >= 64 && hc_low <= 320 && (hc_low & 15) == 0 && stride >= hc_low) {
+        int64_t total_chunks = (static_cast<int64_t>(num_rows) + 7) / 8;
+        uint32_t block_dim = xengine_clamp_block_dim(total_chunks);
+        ACLRT_LAUNCH_KERNEL(qwen4_hc_down_act_prefill)(
+            block_dim, reinterpret_cast<aclrtStream>(stream), down_inj, low_out, inj_out, num_rows, stride, hc_low);
+        return;
+    }
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
     ACLRT_LAUNCH_KERNEL(qwen4_hc_down_act)(
         block_dim, reinterpret_cast<aclrtStream>(stream), down_inj, low_out, inj_out, num_rows, stride, hc_low);
@@ -1869,6 +1889,12 @@ void xengine_launch_qwen4_hc_up_mix_mean(
     void* up, void* h_norm, void* mixed_out, int32_t num_rows, int32_t hidden_size, void* stream)
 {
     if (num_rows <= 0 || hidden_size <= 0) return;
+    if (num_rows >= 64 && hidden_size <= 2560 && (hidden_size & 31) == 0) {
+        uint32_t block_dim = xengine_clamp_block_dim(num_rows);
+        ACLRT_LAUNCH_KERNEL(qwen4_hc_up_mix_mean_prefill)(
+            block_dim, reinterpret_cast<aclrtStream>(stream), up, h_norm, mixed_out, num_rows, hidden_size);
+        return;
+    }
     int64_t n_chunks = hidden_size / 256;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * n_chunks);
     ACLRT_LAUNCH_KERNEL(qwen4_hc_up_mix_mean)(
@@ -1888,6 +1914,12 @@ void xengine_launch_qwen4_hc_combine_and_rmsnorm(
 {
     if (num_rows <= 0 || hidden_size <= 0) return;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * 4);
+    if (num_rows >= 64 && hidden_size <= 2560 && (hidden_size & 15) == 0) {
+        ACLRT_LAUNCH_KERNEL(qwen4_hc_combine_and_rmsnorm_prefill)(
+            block_dim, reinterpret_cast<aclrtStream>(stream),
+            hyper, sub_out, inj, next_w, next_h_norm, num_rows, hidden_size, eps);
+        return;
+    }
     ACLRT_LAUNCH_KERNEL(qwen4_hc_combine_and_rmsnorm)(
         block_dim, reinterpret_cast<aclrtStream>(stream),
         hyper, sub_out, inj, next_w, next_h_norm, num_rows, hidden_size, eps);
@@ -2496,6 +2528,180 @@ void xengine_launch_qwen4_stage_verify_rollback_mtp(
         tail_stride);
 }
 
+void xengine_launch_qwen4_unpack_step_inputs(
+    void* host_packed_i32,
+    void* packed_i32,
+    void* token_ids,
+    void* positions,
+    void* req_slots,
+    void* slots_i64,
+    void* qsl,
+    void* tok_to_seq,
+    void* block_table,
+    void* slot_mapping,
+    void* sample_rows,
+    int32_t host_pack_bytes,
+    int32_t total_tokens,
+    int32_t copy_rows,
+    int32_t num_seqs,
+    int32_t copy_seqs,
+    int32_t active_pages,
+    int32_t bt_stride,
+    int32_t bt_pack_stride,
+    int32_t page_block_tokens,
+    int32_t dummy_slot,
+    int32_t dummy_kv_page,
+    int32_t off_pos,
+    int32_t off_rs,
+    int32_t off_qsl,
+    int32_t off_sr,
+    int32_t off_bt,
+    int32_t num_sample_pack,
+    int32_t sample_pad_len,
+    int32_t flags,
+    void* stream)
+{
+    if (total_tokens <= 0 || num_seqs <= 0) return;
+    aclrtStream s = reinterpret_cast<aclrtStream>(stream);
+    if (host_packed_i32 != nullptr && host_pack_bytes > 0) {
+        size_t nbytes = static_cast<size_t>(host_pack_bytes);
+        aclrtMemcpyAsync(packed_i32, nbytes, host_packed_i32, nbytes, ACL_MEMCPY_HOST_TO_DEVICE, s);
+    }
+    ACLRT_LAUNCH_KERNEL(qwen4_unpack_step_inputs)(
+        1u,
+        s,
+        packed_i32,
+        token_ids,
+        positions,
+        req_slots,
+        slots_i64,
+        qsl,
+        tok_to_seq,
+        block_table,
+        slot_mapping,
+        sample_rows,
+        total_tokens,
+        copy_rows,
+        num_seqs,
+        copy_seqs,
+        active_pages,
+        bt_stride,
+        bt_pack_stride,
+        page_block_tokens,
+        dummy_slot,
+        dummy_kv_page,
+        off_pos,
+        off_rs,
+        off_qsl,
+        off_sr,
+        off_bt,
+        num_sample_pack,
+        sample_pad_len,
+        flags);
+}
+
+void xengine_launch_qwen4_stage_prefill_mtp(
+    void* out_tokens,
+    void* runner_tokens,
+    void* runner_positions,
+    void* runner_req_slots,
+    void* runner_slot_mapping,
+    void* runner_tok_to_seq,
+    void* runner_qsl,
+    void* runner_bt,
+    void* slot_last_tok,
+    void* mtp_tokens,
+    void* mtp_positions,
+    void* mtp_req_slots,
+    void* mtp_slot_mapping,
+    void* mtp_row_seq_ids,
+    void* mtp_qsl,
+    void* mtp_bt,
+    void* mtp_batch_last_rows,
+    void* mtp_tail_req_slots,
+    void* mtp_tail_positions,
+    void* mtp_tail_slot_mapping,
+    int32_t num_seqs,
+    int32_t p_seq_b,
+    int32_t total_tokens,
+    int32_t p_rows_b,
+    int32_t k_draft,
+    int32_t bt_stride,
+    int32_t active_pages,
+    int32_t page_block_tokens,
+    int32_t dummy_slot,
+    int32_t dummy_kv_page,
+    int32_t tail_stride,
+    void* stream)
+{
+    if (num_seqs <= 0 || p_seq_b < num_seqs || total_tokens <= 0) return;
+    ACLRT_LAUNCH_KERNEL(qwen4_stage_prefill_mtp)(
+        1u,
+        reinterpret_cast<aclrtStream>(stream),
+        out_tokens,
+        runner_tokens,
+        runner_positions,
+        runner_req_slots,
+        runner_slot_mapping,
+        runner_tok_to_seq,
+        runner_qsl,
+        runner_bt,
+        slot_last_tok,
+        mtp_tokens,
+        mtp_positions,
+        mtp_req_slots,
+        mtp_slot_mapping,
+        mtp_row_seq_ids,
+        mtp_qsl,
+        mtp_bt,
+        mtp_batch_last_rows,
+        mtp_tail_req_slots,
+        mtp_tail_positions,
+        mtp_tail_slot_mapping,
+        num_seqs,
+        p_seq_b,
+        total_tokens,
+        p_rows_b,
+        k_draft,
+        bt_stride,
+        active_pages,
+        page_block_tokens,
+        dummy_slot,
+        dummy_kv_page,
+        tail_stride);
+}
+
+void xengine_launch_qwen4_pack_step_outputs(
+    void* out_tokens,
+    void* out_logprobs,
+    void* draft_tokens,
+    void* packed_out,
+    void* host_packed_out,
+    int32_t num_out,
+    int32_t num_seqs,
+    int32_t k_draft,
+    int32_t draft_stride,
+    void* stream)
+{
+    if (num_out <= 0 || num_seqs <= 0 || k_draft <= 0) return;
+    aclrtStream s = reinterpret_cast<aclrtStream>(stream);
+    ACLRT_LAUNCH_KERNEL(qwen4_pack_step_outputs)(
+        1u,
+        s,
+        out_tokens,
+        out_logprobs,
+        draft_tokens,
+        packed_out,
+        num_out,
+        num_seqs,
+        k_draft,
+        draft_stride);
+    if (host_packed_out != nullptr) {
+        size_t nbytes = static_cast<size_t>(2 * num_out + k_draft * num_seqs) * sizeof(int32_t);
+        aclrtMemcpyAsync(host_packed_out, nbytes, packed_out, nbytes, ACL_MEMCPY_DEVICE_TO_HOST, s);
+    }
+}
+
 void xengine_launch_qwen4_mix_w8a8_moe(
     void* x,
     void* topk_ids,
@@ -2524,6 +2730,10 @@ void xengine_launch_qwen4_mix_w8a8_moe(
     void* c2_i32,
     void* y_local,
     void* moe_out,
+    void* hyper,
+    void* inj,
+    void* next_w,
+    void* next_h_norm,
     int32_t T,
     int32_t H,
     int32_t I,
@@ -2535,6 +2745,8 @@ void xengine_launch_qwen4_mix_w8a8_moe(
     int32_t max_slots,
     int32_t has_shared,
     int32_t do_p2p_ar,
+    int32_t use_mc_p2p,
+    float eps,
     void* stream)
 {
     if (T <= 0 || H <= 0 || I <= 0) return;
@@ -2570,6 +2782,10 @@ void xengine_launch_qwen4_mix_w8a8_moe(
         c2_i32,
         y_local,
         moe_out,
+        hyper,
+        inj,
+        next_w,
+        next_h_norm,
         T,
         H,
         I,
@@ -2580,7 +2796,43 @@ void xengine_launch_qwen4_mix_w8a8_moe(
         top_k,
         max_slots,
         has_shared,
-        do_p2p_ar);
+        do_p2p_ar,
+        use_mc_p2p,
+        eps);
+}
+
+void xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm(
+    void* local_in,
+    void* peer_ptrs,
+    void* epoch,
+    void* hyper,
+    void* inj,
+    void* next_w,
+    void* next_h_norm,
+    int32_t T,
+    int32_t H,
+    int32_t rank,
+    int32_t world_size,
+    float eps,
+    void* stream)
+{
+    if (T <= 0 || H <= 0 || world_size <= 1) return;
+    uint32_t block_dim = static_cast<uint32_t>(world_size);
+    ACLRT_LAUNCH_KERNEL(qwen4_p2p_ar_hc_combine_rmsnorm)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        local_in,
+        peer_ptrs,
+        epoch,
+        hyper,
+        inj,
+        next_w,
+        next_h_norm,
+        T,
+        H,
+        rank,
+        world_size,
+        eps);
 }
 
 void xengine_launch_indexer_relu_wsum_bf16(

@@ -45,7 +45,9 @@ QWEN4_VERIFY_GRAPH_BUCKETS: tuple[int, ...] = (
 QWEN4_PREFILL_GRAPH_BUCKETS: tuple[tuple[int, int], ...] = (
     (64, 1),
     (128, 2),
+    (208, 4),
     (256, 4),
+    (416, 8),
     (512, 8),
 )
 QWEN4_LONGCTX_PREFILL_GRAPH_BUCKETS: tuple[tuple[int, int], ...] = (
@@ -225,6 +227,42 @@ def classify_qwen4_fused_verify_mtp_regime(
     return (True, tier_max)
 
 
+def classify_qwen4_fused_prefill_mtp_regime(
+    *,
+    min_pos: int,
+    max_last_pos: int,
+    num_draft_tokens: int,
+    max_ctx: int,
+    is_longctx: bool,
+    lc_tier: int = 0,
+    indexer_budget: int = 2048,
+    disable_sparse_indexer: bool = False,
+) -> tuple[bool, int] | None:
+    """Return `(is_longctx, lc_tier)` when post-prefill MTP Step 0 and Tail `1..K-1`
+    stay cleanly inside a single captured short-ctx or long-ctx prefill MTP NPUGraph regime,
+    else `None` (fallback to standard CPU `draft()`).
+    """
+    if (
+        num_draft_tokens <= 0
+        or min_pos < 0
+        or max_last_pos < min_pos
+        or max_last_pos + num_draft_tokens >= max_ctx
+    ):
+        return None
+    if disable_sparse_indexer:
+        return (False, 0)
+    threshold = indexer_budget + 3
+    if not is_longctx:
+        if (max_last_pos + num_draft_tokens) > threshold:
+            return None
+        return (False, 0)
+    if min_pos < indexer_budget + 4 or lc_tier <= 0:
+        return None
+    if (max_last_pos + num_draft_tokens + 1) > int(lc_tier):
+        return None
+    return (True, int(lc_tier))
+
+
 def update_qwen4_mtp_bypass_slots(
     *,
     step_slots: Sequence[int],
@@ -374,6 +412,163 @@ def choose_qwen4_gdn_v_splits(
     return best_vs
 
 
+def select_qwen4_p2p_ar_mode(
+    rows: int,
+    hidden_size: int,
+    world_size: int,
+    *,
+    p2p_enabled: bool,
+    is_atlas_a2: bool = False,
+    is_moe: bool = False,
+) -> str:
+    """Select AllReduce transport mode: `"p2p"` (fused HCCS P2P) or `"hccl"` (HCCL AIV ring).
+
+    Atlas A2 (`Ascend910B*`) has narrower per-link HCCS bandwidth than Atlas A3 (`910C`), so
+    HCCL AIV ring AllReduce (`1.75x` link traffic) outperforms all-to-all P2P (`7x` traffic)
+    above 320 KiB total for Attention (`T <= 8` at TP8/H=2560) and 1280 KiB total for fused
+    40-core MoE Stage 5b (`T <= 32`).
+    """
+    if rows <= 0 or hidden_size <= 0 or world_size <= 1 or not p2p_enabled:
+        return "hccl"
+    if (hidden_size & 63) != 0:
+        return "hccl"
+    total_bytes = int(world_size) * int(rows) * int(hidden_size) * 2
+    cap = ((1280 if is_moe else 320) * 1024) if is_atlas_a2 else (8 * 1024 * 1024)
+    return "p2p" if total_bytes <= cap else "hccl"
+
+
 def has_nvfp4_experts(weight_map: Mapping[str, str], mlp_prefix: str) -> bool:
     """ModelOpt mixed-precision exports may omit config_groups entirely."""
     return f"{mlp_prefix}experts.0.gate_proj.weight_scale_2" in weight_map
+
+
+QWEN4_PACKED_H2D_MAX_ROWS: int = 1024
+QWEN4_PACKED_H2D_MAX_SEQS: int = 128
+QWEN4_PACKED_H2D_MAX_PAGES: int = 2048
+QWEN4_PACKED_D2H_MAX_ROWS: int = 1024
+QWEN4_PACKED_D2H_MAX_SEQS: int = 128
+QWEN4_PACKED_D2H_MAX_K: int = 7
+
+
+def compute_qwen4_h2d_pack_layout(
+    *,
+    total_tokens: int,
+    copy_rows: int,
+    num_seqs: int,
+    copy_seqs: int,
+    active_pages: int,
+    num_sample_pack: int = 0,
+    use_dev_tok: bool = False,
+    has_qsl: bool = True,
+) -> tuple[int, int, int, int, int, int, int, int] | None:
+    """Return `(off_tok, off_pos, off_rs, off_qsl, off_sr, off_bt, bt_pack_stride, total_i32)`
+    for single-copy contiguous H2D staging into `qwen4_unpack_step_inputs`, or `None` if
+    the step exceeds kernel UB limits.
+
+    `off_bt` and `bt_pack_stride` are aligned to 8 `int32` elements (32 bytes) so every
+    GM->UB `DataCopyPad` read in `qwen4_unpack_step_inputs` is 32-byte aligned.
+    """
+    if (
+        total_tokens <= 0
+        or copy_rows < total_tokens
+        or copy_rows > QWEN4_PACKED_H2D_MAX_ROWS
+        or num_seqs <= 0
+        or copy_seqs < num_seqs
+        or copy_seqs > QWEN4_PACKED_H2D_MAX_SEQS
+        or active_pages <= 0
+        or active_pages > QWEN4_PACKED_H2D_MAX_PAGES
+        or num_sample_pack < 0
+        or num_sample_pack > copy_seqs
+    ):
+        return None
+    off_tok = 0
+    off_pos = 0 if use_dev_tok else int(total_tokens)
+    off_rs = off_pos + int(total_tokens)
+    off_qsl = off_rs + int(num_seqs)
+    qsl_len = (int(num_seqs) + 1) if has_qsl else 0
+    off_sr = off_qsl + qsl_len
+    off_bt_raw = off_sr + int(num_sample_pack)
+    off_bt = (off_bt_raw + 7) & ~7
+    bt_pack_stride = (int(active_pages) + 7) & ~7
+    total_i32 = off_bt + int(num_seqs) * bt_pack_stride
+    return (off_tok, off_pos, off_rs, off_qsl, off_sr, off_bt, bt_pack_stride, total_i32)
+
+
+def compute_qwen4_d2h_pack_len(
+    *,
+    num_out: int,
+    num_seqs: int,
+    k_draft: int,
+) -> int | None:
+    """Return flat `int32` element count for `qwen4_pack_step_outputs`, or `None` if outside
+    kernel UB limits."""
+    if (
+        num_out <= 0
+        or num_out > QWEN4_PACKED_D2H_MAX_ROWS
+        or num_seqs <= 0
+        or num_seqs > QWEN4_PACKED_D2H_MAX_SEQS
+        or k_draft <= 0
+        or k_draft > QWEN4_PACKED_D2H_MAX_K
+    ):
+        return None
+    return 2 * int(num_out) + int(k_draft) * int(num_seqs)
+
+
+QWEN4_HC_PREFILL_MIN_ROWS: int = 64
+QWEN4_APC_GDN_NODE_TOKENS: int = 128
+QWEN4_APC_GDN_GRAPH_SEG_COUNTS: tuple[int, ...] = (8, 4, 1)
+
+
+def select_qwen4_hc_prefill_fastpath(rows: int) -> bool:
+    """Return True when HC vector ops should use the prefill-only double-buffered kernels.
+
+    Strictly gates on `rows >= 64` so decode/verify steps (`T <= 32`) continue executing
+    the exact incumbent kernels with zero register/UB or timing perturbation.
+    """
+    return int(rows) >= QWEN4_HC_PREFILL_MIN_ROWS
+
+
+def plan_qwen4_apc_gdn_segment_chunks(
+    seg_lens: Sequence[int],
+    seg_ckpt_ids: Sequence[int],
+    *,
+    node_tokens: int = QWEN4_APC_GDN_NODE_TOKENS,
+    graph_ks: Sequence[int] = QWEN4_APC_GDN_GRAPH_SEG_COUNTS,
+) -> list[tuple[str, int, int]]:
+    """Greedily partition APC GDN segments into multi-segment NPUGraph replays and eager tails.
+
+    Returns a list of `(mode, start_seg_idx, count)` tuples where:
+      - `mode == "graph"`: replay the captured `count`-segment NPUGraph covering `count`
+        consecutive full `node_tokens`-length checkpoint segments starting at `start_seg_idx`.
+      - `mode == "eager"`: run a single eager `npu_chunk_gated_delta_rule` segment (`count == 1`).
+    """
+    n = len(seg_lens)
+    if n != len(seg_ckpt_ids):
+        raise ValueError("seg_lens and seg_ckpt_ids must have the same length")
+    ks = sorted((int(k) for k in graph_ks if int(k) > 0), reverse=True)
+    plan: list[tuple[str, int, int]] = []
+    i = 0
+    while i < n:
+        if ks and int(seg_lens[i]) == int(node_tokens) and int(seg_ckpt_ids[i]) >= 0:
+            run_end = i
+            while (
+                run_end < n
+                and int(seg_lens[run_end]) == int(node_tokens)
+                and int(seg_ckpt_ids[run_end]) >= 0
+            ):
+                run_end += 1
+            rem = run_end - i
+            while rem > 0:
+                chosen = next((k for k in ks if k <= rem), 0)
+                if chosen > 0:
+                    plan.append(("graph", i, chosen))
+                    i += chosen
+                    rem -= chosen
+                else:
+                    plan.append(("eager", i, 1))
+                    i += 1
+                    rem -= 1
+        else:
+            plan.append(("eager", i, 1))
+            i += 1
+    return plan

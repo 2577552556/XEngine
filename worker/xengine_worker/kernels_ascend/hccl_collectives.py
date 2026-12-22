@@ -283,6 +283,7 @@ class AscendHcclCollectives:
         tensor: torch.Tensor,
         *,
         output: torch.Tensor | None = None,
+        prefer_p2p: bool = True,
     ) -> torch.Tensor:
         dst = tensor if output is None else output
         if self._is_local_only():
@@ -291,7 +292,8 @@ class AscendHcclCollectives:
             return dst
         num_elems = int(tensor.numel())
         if (
-            self._p2p_enabled
+            prefer_p2p
+            and self._p2p_enabled
             and self._p2p_ext is not None
             and self._p2p_ext.has_hccs_p2p_allreduce_bf16()
             and self._p2p_peer_ptrs is not None
