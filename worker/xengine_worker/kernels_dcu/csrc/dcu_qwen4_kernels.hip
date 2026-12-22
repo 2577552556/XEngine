@@ -2086,6 +2086,29 @@ __global__ void dcu_qwen4_moe_bmm_swiglu_u4_k64_kernel(
   reinterpret_cast<uint4*>(inter_pad + static_cast<size_t>(slot) * 64u)[c8] = ov;
 }
 
+// Vectorized 128-bit uint4 SwiGLU for inter_local == 128 (TP=4): 16 slots/block, 16 threads/slot.
+__global__ void dcu_qwen4_moe_bmm_swiglu_u4_k128_kernel(
+    const hip_bfloat16* __restrict__ gu_pad,
+    hip_bfloat16* __restrict__ inter_pad,
+    int total_slots) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int slot = static_cast<int>(blockIdx.x) * 16 + (tid >> 4);
+  const int c16 = tid & 15;
+  if (slot >= total_slots) return;
+  const hip_bfloat16* row = gu_pad + static_cast<size_t>(slot) * 256u;
+  const uint4 gv = reinterpret_cast<const uint4*>(row)[c16];
+  const uint4 uv = reinterpret_cast<const uint4*>(row + 128u)[c16];
+  const hip_bfloat16* gb = reinterpret_cast<const hip_bfloat16*>(&gv);
+  const hip_bfloat16* ub = reinterpret_cast<const hip_bfloat16*>(&uv);
+  uint4 ov;
+  hip_bfloat16* ob = reinterpret_cast<hip_bfloat16*>(&ov);
+  #pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    ob[j] = hip_bfloat16(q4_silu(static_cast<float>(gb[j])) * static_cast<float>(ub[j]));
+  }
+  reinterpret_cast<uint4*>(inter_pad + static_cast<size_t>(slot) * 128u)[c16] = ov;
+}
+
 __global__ void dcu_qwen4_moe_bmm_overflow_fc1_kernel(
     const hip_bfloat16* __restrict__ x,
     const hip_bfloat16* __restrict__ w_gate_up,
@@ -3813,6 +3836,18 @@ hipError_t xengine_dcu_qwen4_moe_bmm_swiglu_bf16(
     hipLaunchKernelGGL(
         xengine_dcu::dcu_qwen4_moe_bmm_swiglu_u4_k64_kernel,
         dim3(static_cast<unsigned int>((total_slots + 31) / 32)),
+        dim3(256u),
+        0,
+        stream,
+        static_cast<const hip_bfloat16*>(gu_pad),
+        static_cast<hip_bfloat16*>(inter_pad),
+        total_slots);
+    return hipGetLastError();
+  }
+  if (inter_local == 128) {
+    hipLaunchKernelGGL(
+        xengine_dcu::dcu_qwen4_moe_bmm_swiglu_u4_k128_kernel,
+        dim3(static_cast<unsigned int>((total_slots + 15) / 16)),
         dim3(256u),
         0,
         stream,
