@@ -518,6 +518,51 @@ QWEN4_HC_PREFILL_MIN_ROWS: int = 64
 QWEN4_APC_GDN_NODE_TOKENS: int = 128
 QWEN4_APC_GDN_GRAPH_SEG_COUNTS: tuple[int, ...] = (8, 4, 1)
 QWEN4_SHORT_KV_GQA_MAX_LEN: int = 512
+QWEN4_LONGCTX_PREFILL_TILE_M: int = 128
+
+
+def plan_qwen4_longctx_prefill_tiles(
+    total_tokens: int,
+    rows_bucket: int,
+    positions: Sequence[int],
+    *,
+    tile_m: int = QWEN4_LONGCTX_PREFILL_TILE_M,
+    indexer_budget: int = 2048,
+    compress_ratio: int = 4,
+) -> tuple[list[int], list[int]]:
+    """Compute per-tile `(q_lens, kv_lens)` for tiled-BSND long-context prefill NPUGraphs.
+
+    Each `tile_m`-token tile shares one gathered `[budget + open_tail]` KV window sorted
+    ascending with local blocks forced to the tail, matching eager `qwen4_qsa_prefill_sparse_fia`
+    bit-for-bit while cutting sparse KV gather HBM traffic by `tile_m`x.
+    """
+    if tile_m <= 0 or rows_bucket <= 0 or rows_bucket % tile_m != 0:
+        raise ValueError(f"rows_bucket={rows_bucket} must be a positive multiple of tile_m={tile_m}")
+    if total_tokens <= 0 or total_tokens > rows_bucket:
+        raise ValueError(f"total_tokens={total_tokens} out of range for rows_bucket={rows_bucket}")
+    if len(positions) < total_tokens:
+        raise ValueError(f"positions length {len(positions)} < total_tokens={total_tokens}")
+    n_tiles = rows_bucket // tile_m
+    rem_mask = compress_ratio - 1
+    q_lens: list[int] = []
+    kv_lens: list[int] = []
+    for t in range(n_tiles):
+        t_beg = t * tile_m
+        if t_beg < total_tokens:
+            q_len = min(tile_m, total_tokens - t_beg)
+            last_idx = t_beg + q_len - 1
+        else:
+            q_len = 1
+            last_idx = total_tokens - 1
+        vis_max = int(positions[last_idx]) + 1
+        kv_len = (
+            indexer_budget + (vis_max & rem_mask)
+            if vis_max >= indexer_budget + compress_ratio
+            else max(1, vis_max)
+        )
+        q_lens.append(q_len)
+        kv_lens.append(kv_len)
+    return q_lens, kv_lens
 
 
 def select_qwen4_verify_short_kv_gqa_splits(

@@ -2285,3 +2285,49 @@ def test_qwen4_ascend_mtp_step0_pruning_and_fast_splitk_contract() -> None:
     assert "AscendC::BinaryRepeatParams repRowBcast{1, 1, 1, 32, 32, 0};" in k_src
     assert "auto kBf16_1 = Q4UbAlloc<bfloat16_t>" in k_src
     assert "auto pmAll = Q4UbAlloc<float>(ub, ML_CAP, off);" in k_src
+
+
+def test_qwen4_ascend_longctx_prefill_tiled_sparse_contract() -> None:
+    """Ratchet: Tiled-128 BSND sparse QSA in long-context prefill NPUGraphs."""
+    from pathlib import Path
+
+    import pytest
+
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_LONGCTX_PREFILL_TILE_M,
+        plan_qwen4_longctx_prefill_tiles,
+    )
+
+    assert QWEN4_LONGCTX_PREFILL_TILE_M == 128
+
+    # Single tile: 122 warm suffix tokens at positions 2688..2809 (vis_max=2810 -> 2048 + 2)
+    q_lens, kv_lens = plan_qwen4_longctx_prefill_tiles(122, 128, list(range(2688, 2810)))
+    assert q_lens == [122]
+    assert kv_lens == [2050]
+
+    # Single tile: exact 128 tokens at positions 2688..2815 (vis_max=2816 -> 2048 + 0)
+    q_lens, kv_lens = plan_qwen4_longctx_prefill_tiles(128, 128, list(range(2688, 2816)))
+    assert q_lens == [128]
+    assert kv_lens == [2048]
+
+    # Two tiles: 137 tokens at positions 2688..2824 -> tile 0 = 128 (2048), tile 1 = 9 (2049)
+    q_lens, kv_lens = plan_qwen4_longctx_prefill_tiles(137, 256, list(range(2688, 2825)))
+    assert q_lens == [128, 9]
+    assert kv_lens == [2048, 2049]
+
+    # Defensive check when total_tokens <= 128 in a 256-row bucket
+    q_lens, kv_lens = plan_qwen4_longctx_prefill_tiles(64, 256, list(range(2688, 2752)))
+    assert q_lens == [64, 1]
+    assert kv_lens == [2048, 2048]
+
+    with pytest.raises(ValueError, match="multiple of tile_m"):
+        plan_qwen4_longctx_prefill_tiles(64, 100, list(range(2688, 2752)))
+    with pytest.raises(ValueError, match="out of range"):
+        plan_qwen4_longctx_prefill_tiles(129, 128, list(range(2688, 2817)))
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    assert "self.longctx_prefill_fia_ws" in runner_src
+    assert "def _update_tiled_sparse_fia_tasks" in runner_src
+    assert "plan_qwen4_longctx_prefill_tiles" in runner_src
+    assert "fia_sparse_tiled_ws" in runner_src
