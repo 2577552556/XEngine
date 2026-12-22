@@ -5581,94 +5581,99 @@ class Qwen4AscendStepRunner:
                 cu_q_lens_list = [int(x) for x in q_start_np[1:]]
                 kv_lens_list = [int(x) for x in seq_lens_np]
 
-                h_out = self._forward_backbone(
-                    tokens_npu=self.token_ids_npu[:total_tokens],
-                    positions_npu=self.positions_npu[:total_tokens],
-                    req_slots_npu=self.req_slots_npu[:num_seqs],
-                    slot_mapping_npu=self.slot_mapping_npu[:total_tokens],
-                    block_table_npu=self.block_table_npu[:num_seqs],
-                    qsl_npu=self.qsl_npu[: num_seqs + 1],
-                    tok_to_seq_npu=self.tok_to_seq_npu[:total_tokens],
-                    rows=total_tokens,
-                    num_seqs=num_seqs,
-                    is_decode=is_decode,
-                    is_verify=is_spec_verify,
-                    is_longctx=is_longctx,
-                    max_kv_len=max_kv_len,
-                    capture_multi_hidden=(self.mtp_drafter is not None),
-                    req_slots_list=req_slots_list,
-                    q_lens_list=q_lens_list,
-                    start_pos_list=start_pos_list,
-                    cu_q_lens_list=cu_q_lens_list,
-                    kv_lens_list=kv_lens_list,
-                    apc_save_ids_np=apc_save_ids_np,
-                    q_start_np=q_start_np,
-                    slot_np=slot_np,
-                    pos_np=pos_np,
-                    is_multimodal=is_multimodal,
-                    rope_positions_npu=rope_pos_arg,
-                )
+                with self.ops.async_taskq_context(self.comm._p2p_ext):
+                    h_out = self._forward_backbone(
+                        tokens_npu=self.token_ids_npu[:total_tokens],
+                        positions_npu=self.positions_npu[:total_tokens],
+                        req_slots_npu=self.req_slots_npu[:num_seqs],
+                        slot_mapping_npu=self.slot_mapping_npu[:total_tokens],
+                        block_table_npu=self.block_table_npu[:num_seqs],
+                        qsl_npu=self.qsl_npu[: num_seqs + 1],
+                        tok_to_seq_npu=self.tok_to_seq_npu[:total_tokens],
+                        rows=total_tokens,
+                        num_seqs=num_seqs,
+                        is_decode=is_decode,
+                        is_verify=is_spec_verify,
+                        is_longctx=is_longctx,
+                        max_kv_len=max_kv_len,
+                        capture_multi_hidden=(self.mtp_drafter is not None),
+                        req_slots_list=req_slots_list,
+                        q_lens_list=q_lens_list,
+                        start_pos_list=start_pos_list,
+                        cu_q_lens_list=cu_q_lens_list,
+                        kv_lens_list=kv_lens_list,
+                        apc_save_ids_np=apc_save_ids_np,
+                        q_start_np=q_start_np,
+                        slot_np=slot_np,
+                        pos_np=pos_np,
+                        is_multimodal=is_multimodal,
+                        rope_positions_npu=rope_pos_arg,
+                    )
 
-                num_out = num_sample
-                sample_slots_out = []
-                if num_out > 0:
-                    if num_out == total_tokens and bool(
-                        np.array_equal(
-                            sample_rows_np, np.arange(total_tokens, dtype=sample_rows_np.dtype)
-                        )
-                    ):
-                        sample_h = h_out
-                        sample_slots_arr = slot_np
-                    else:
-                        self.sample_rows_cpu[:num_out].numpy()[:] = sample_rows_np.astype(np.int64)
-                        self.sample_rows_npu[:num_out].copy_(
-                            self.sample_rows_cpu[:num_out], non_blocking=True
-                        )
-                        sample_h = torch.index_select(h_out, 0, self.sample_rows_npu[:num_out])
-                        sample_slots_arr = slot_np[sample_rows_np]
-                    sample_slots_out = [int(x) for x in sample_slots_arr]
+                    num_out = num_sample
+                    sample_slots_out = []
+                    if num_out > 0:
+                        if num_out == total_tokens and bool(
+                            np.array_equal(
+                                sample_rows_np, np.arange(total_tokens, dtype=sample_rows_np.dtype)
+                            )
+                        ):
+                            sample_h = h_out
+                            sample_slots_arr = slot_np
+                        else:
+                            self.sample_rows_cpu[:num_out].numpy()[:] = sample_rows_np.astype(
+                                np.int64
+                            )
+                            self.sample_rows_npu[:num_out].copy_(
+                                self.sample_rows_cpu[:num_out], non_blocking=True
+                            )
+                            sample_h = torch.index_select(h_out, 0, self.sample_rows_npu[:num_out])
+                            sample_slots_arr = slot_np[sample_rows_np]
+                        sample_slots_out = [int(x) for x in sample_slots_arr]
 
-                    if num_out <= self.sample_capacity:
-                        logits_slice = self.local_logits_buf[:num_out]
-                        dense_bf16_gemm(sample_h, self.lm_head_w_t, out=logits_slice)
-                    else:
-                        logits_slice = dense_bf16_gemm(sample_h, self.lm_head_w_t)
+                        if num_out <= self.sample_capacity:
+                            logits_slice = self.local_logits_buf[:num_out]
+                            dense_bf16_gemm(sample_h, self.lm_head_w_t, out=logits_slice)
+                        else:
+                            logits_slice = dense_bf16_gemm(sample_h, self.lm_head_w_t)
 
-                    if need_stochastic_path:
-                        self._apply_stochastic_sampling(
-                            plan,
-                            logits_slice,
-                            num_out,
-                            use_penalty=is_penalty,
-                            use_logit_mask=is_logit_mask,
-                            sample_slots_np=sample_slots_arr,
-                        )
-                    else:
-                        self.comm.top2_argmax(
-                            logits_slice,
-                            vocab_per_rank=self.vocab_per_rank,
-                            out_tokens=self.out_tokens_npu[:num_out],
-                            out_logprobs=self.out_logprobs_npu[:num_out],
-                        )
+                        if need_stochastic_path:
+                            self._apply_stochastic_sampling(
+                                plan,
+                                logits_slice,
+                                num_out,
+                                use_penalty=is_penalty,
+                                use_logit_mask=is_logit_mask,
+                                sample_slots_np=sample_slots_arr,
+                            )
+                        else:
+                            self.comm.top2_argmax(
+                                logits_slice,
+                                vocab_per_rank=self.vocab_per_rank,
+                                out_tokens=self.out_tokens_npu[:num_out],
+                                out_logprobs=self.out_logprobs_npu[:num_out],
+                            )
 
-                    if not is_spec_verify:
-                        self.slots_i64_cpu[:num_out].numpy()[:] = sample_slots_arr.astype(np.int64)
-                        self.slots_i64_npu[:num_out].copy_(
-                            self.slots_i64_cpu[:num_out], non_blocking=True
-                        )
-                        self.slot_last_tok_npu.index_copy_(
-                            0,
-                            self.slots_i64_npu[:num_out],
-                            self.out_tokens_npu[:num_out, 0].to(torch.int64),
-                        )
+                        if not is_spec_verify:
+                            self.slots_i64_cpu[:num_out].numpy()[:] = sample_slots_arr.astype(
+                                np.int64
+                            )
+                            self.slots_i64_npu[:num_out].copy_(
+                                self.slots_i64_cpu[:num_out], non_blocking=True
+                            )
+                            self.slot_last_tok_npu.index_copy_(
+                                0,
+                                self.slots_i64_npu[:num_out],
+                                self.out_tokens_npu[:num_out, 0].to(torch.int64),
+                            )
 
-                    if self.is_result_rank or is_speculative:
-                        self.out_tokens_cpu[parity, :num_out].copy_(
-                            self.out_tokens_npu[:num_out], non_blocking=True
-                        )
-                        self.out_logprobs_cpu[parity, :num_out].copy_(
-                            self.out_logprobs_npu[:num_out], non_blocking=True
-                        )
+                        if self.is_result_rank or is_speculative:
+                            self.out_tokens_cpu[parity, :num_out].copy_(
+                                self.out_tokens_npu[:num_out], non_blocking=True
+                            )
+                            self.out_logprobs_cpu[parity, :num_out].copy_(
+                                self.out_logprobs_npu[:num_out], non_blocking=True
+                            )
 
         self.end_events[parity].record()
         keep_host_spec = is_speculative and (
@@ -5827,16 +5832,17 @@ class Qwen4AscendStepRunner:
             self._rollback_recurrent_states(verified)
             drafts: dict[int, list[int]] = {}
             if self.mtp_drafter is not None:
-                drafts = self.mtp_drafter.draft(
-                    verified,
-                    token_ids=step.tok_np,
-                    positions=step.pos_np,
-                    req_slot_ids=step.slot_np,
-                    query_start_loc=step.q_start_np,
-                    page_table_np=step.pt_np,
-                    target_multi_hidden=self.target_multi_hidden_buf,
-                    apc_restored_seq_indices=step.restored_seq_indices,
-                )
+                with self.ops.async_taskq_context(self.comm._p2p_ext):
+                    drafts = self.mtp_drafter.draft(
+                        verified,
+                        token_ids=step.tok_np,
+                        positions=step.pos_np,
+                        req_slot_ids=step.slot_np,
+                        query_start_loc=step.q_start_np,
+                        page_table_np=step.pt_np,
+                        target_multi_hidden=self.target_multi_hidden_buf,
+                        apc_restored_seq_indices=step.restored_seq_indices,
+                    )
             if drafts:
                 done_event = self.mtp_done_event
             else:

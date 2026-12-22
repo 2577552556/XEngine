@@ -806,3 +806,19 @@ def plan_qwen4_qsa_prefill_sparse_split(
             sparse_rel += cnt
         tok_off += ql
     return dense_spans, sparse_tiles
+
+
+def should_use_ascend_async_taskq(
+    *,
+    has_symbol: bool,
+    native_ready: bool,
+    no_aclnn: bool = False,
+) -> bool:
+    """Return True when C-ABI Ascend C kernels should dispatch via torch_npu's async TaskQueue.
+
+    Passing `stream=0` to wrapped C-ABI launchers lets `torch_bridge.cpp` enqueue directly into
+    `at_npu::native::OpCommand::RunOpApiV2` using `NPUStream::stream(false)`, preserving strict
+    FIFO ordering with `torch.matmul`/HCCL and NPUGraph capture while eliminating per-op
+    `torch.npu.current_stream().npu_stream` TaskQueue drains.
+    """
+    return bool(has_symbol) and bool(native_ready) and not bool(no_aclnn)

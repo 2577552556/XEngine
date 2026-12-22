@@ -2550,3 +2550,63 @@ def test_qwen4_ascend_fused_parallel_scan_wy_apc_gdn_contract() -> None:
     assert "gdn_wy_unpack_add_rmsnorm_gated" in ops_src
     assert "plan_qwen4_apc_gdn_wy_padded_chunks" in runner_src
     assert "apc_gdn_all_wy" in runner_src
+
+
+def test_qwen4_async_taskq_dispatch_policy_and_contracts() -> None:
+    import re
+
+    from xengine_worker.models._qwen4_common import should_use_ascend_async_taskq
+
+    assert should_use_ascend_async_taskq(has_symbol=True, native_ready=True, no_aclnn=False) is True
+    assert should_use_ascend_async_taskq(has_symbol=False, native_ready=True, no_aclnn=False) is False
+    assert should_use_ascend_async_taskq(has_symbol=True, native_ready=False, no_aclnn=False) is False
+    assert should_use_ascend_async_taskq(has_symbol=True, native_ready=True, no_aclnn=True) is False
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    bridge_src = (worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
+        encoding="utf-8"
+    )
+    q4_ops_src = (worker_root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(
+        encoding="utf-8"
+    )
+    dsv_ops_src = (worker_root / "kernels_ascend" / "dsv41_ascend_ops.py").read_text(
+        encoding="utf-8"
+    )
+
+    assert "xengine_has_torch_npu_async_taskq" in bridge_src
+    assert "XENGINE_DISPATCH_STREAM" in bridge_src
+    assert "xengine_has_torch_npu_async_taskq" in q4_ops_src
+    assert "should_use_ascend_async_taskq(" in q4_ops_src
+    assert "def async_taskq_context(" in q4_ops_src
+    assert "xengine_has_torch_npu_async_taskq" in dsv_ops_src
+    assert "def _async_stream_ptr(" in dsv_ops_src
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    assert "with self.ops.async_taskq_context(self.comm._p2p_ext):" in runner_src
+
+    # Ratchet: every Qwen4 and HCCS P2P/top-k C-ABI launcher that can receive stream=0 must
+    # route through XENGINE_DISPATCH_STREAM with strict by-value lambda capture ([=]).
+    required_fns = [
+        "xengine_launch_hccs_p2p_allgather",
+        "xengine_launch_hccs_p2p_reducescatter_bf16",
+        "xengine_launch_hccs_p2p_allreduce_bf16",
+        "xengine_launch_hccs_p2p_allgather_mc",
+        "xengine_launch_hccs_p2p_reducescatter_bf16_mc",
+        "xengine_launch_hccs_p2p_allgather_qx_sx",
+        "xengine_launch_bf16_top2_pack",
+        "xengine_launch_bf16_add_top1_pack",
+        "xengine_launch_tp_top1_reduce",
+        "xengine_launch_tp_top2_reduce",
+    ]
+    q4_fns = re.findall(r"^void (xengine_launch_qwen4_[a-zA-Z0-9_]+)\(", bridge_src, re.M)
+    assert len(q4_fns) >= 35
+    all_fn_matches = list(re.finditer(r"^void (xengine_launch_[a-zA-Z0-9_]+)\(", bridge_src, re.M))
+    fn_bodies: dict[str, str] = {}
+    for idx, m in enumerate(all_fn_matches):
+        end = all_fn_matches[idx + 1].start() if idx + 1 < len(all_fn_matches) else len(bridge_src)
+        fn_bodies[m.group(1)] = bridge_src[m.start() : end]
+
+    for fn_name in required_fns + q4_fns:
+        body = fn_bodies[fn_name]
+        assert "XENGINE_DISPATCH_STREAM(" in body, f"{fn_name} missing XENGINE_DISPATCH_STREAM"
+        assert "[=](aclrtStream" in body, f"{fn_name} must capture by value ([=]) for async TaskQueue"
+        assert "[&](" not in body, f"{fn_name} must not capture stack arguments by reference"

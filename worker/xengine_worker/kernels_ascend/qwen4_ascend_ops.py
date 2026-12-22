@@ -17,6 +17,8 @@ provides dedicated Ascend C kernels for:
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+import contextlib
 import ctypes
 from dataclasses import dataclass
 from typing import Any
@@ -27,10 +29,12 @@ from xengine_worker.kernels_ascend.dsv41_ascend_ops import (
     cast_weight_nz,
     get_ascend_ops_extension,
     get_npu_vector_core_num,
+    is_ascend_no_aclnn_mode,
 )
 from xengine_worker.models._qwen4_common import (
     QWEN4_LONGCTX_PREFILL_TILE_M,
     plan_qwen4_qsa_prefill_sparse_split,
+    should_use_ascend_async_taskq,
 )
 
 _QWEN4_OPS_BRIDGE: Qwen4AscendOps | None = None
@@ -854,8 +858,46 @@ class Qwen4AscendOps:
             )
             lib.xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm.restype = None
 
-    @staticmethod
-    def _stream_ptr(device: torch.device) -> int:
+        has_tq_sym = hasattr(lib, "xengine_has_torch_npu_async_taskq")
+        tq_ready = False
+        if has_tq_sym:
+            lib.xengine_has_torch_npu_async_taskq.argtypes = []
+            lib.xengine_has_torch_npu_async_taskq.restype = ctypes.c_int32
+            tq_ready = int(lib.xengine_has_torch_npu_async_taskq()) == 1
+        self._async_taskq_supported = should_use_ascend_async_taskq(
+            has_symbol=has_tq_sym,
+            native_ready=tq_ready,
+            no_aclnn=is_ascend_no_aclnn_mode(),
+        )
+        # Opt into async TaskQueue strictly inside eager prefill/draft scopes so captured
+        # NPUGraphs and graph-replay launch() tails stay bit-for-bit identical to direct dispatch.
+        self._use_async_taskq = False
+
+    @property
+    def has_async_taskq(self) -> bool:
+        return self._async_taskq_supported
+
+    @contextlib.contextmanager
+    def async_taskq_context(self, dsv_ext: Any | None = None) -> Iterator[None]:
+        if not self._async_taskq_supported:
+            yield
+            return
+        prev_q4 = self._use_async_taskq
+        prev_dsv = bool(getattr(dsv_ext, "_use_async_taskq", False)) if dsv_ext is not None else False
+        dsv_ok = bool(getattr(dsv_ext, "_async_taskq_supported", False)) if dsv_ext is not None else False
+        self._use_async_taskq = True
+        if dsv_ext is not None and dsv_ok:
+            dsv_ext._use_async_taskq = True
+        try:
+            yield
+        finally:
+            self._use_async_taskq = prev_q4
+            if dsv_ext is not None and dsv_ok:
+                dsv_ext._use_async_taskq = prev_dsv
+
+    def _stream_ptr(self, device: torch.device) -> int:
+        if self._use_async_taskq:
+            return 0
         return int(torch.npu.current_stream(device).npu_stream)
 
     def grouped_gemma_rmsnorm(

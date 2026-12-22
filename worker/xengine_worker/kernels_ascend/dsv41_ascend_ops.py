@@ -909,12 +909,25 @@ class _AscendCOpsBridge:
             if vec_cores > 0:
                 self._aiv_cores = vec_cores
                 lib.xengine_set_max_aiv_cores(vec_cores)
+        has_tq_sym = hasattr(lib, "xengine_has_torch_npu_async_taskq")
+        tq_ready = False
+        if has_tq_sym:
+            lib.xengine_has_torch_npu_async_taskq.argtypes = []
+            lib.xengine_has_torch_npu_async_taskq.restype = ctypes.c_int32
+            tq_ready = int(lib.xengine_has_torch_npu_async_taskq()) == 1
+        self._async_taskq_supported = bool(has_tq_sym and tq_ready and not _ASCEND_NO_ACLNN)
+        self._use_async_taskq = False
         self._lib = lib
         self._so_path = so_path
 
     @staticmethod
     def _stream_ptr(device: torch.device) -> int:
         return int(torch.npu.current_stream(device).npu_stream)
+
+    def _async_stream_ptr(self, device: torch.device) -> int:
+        if self._use_async_taskq:
+            return 0
+        return self._stream_ptr(device)
 
     def has_swa_mla_kv_gather(self) -> bool:
         return hasattr(self._lib, "xengine_launch_swa_mla_kv_gather")
@@ -1077,7 +1090,7 @@ class _AscendCOpsBridge:
             int(world_size),
             int(rows),
             int(rows_pad),
-            self._stream_ptr(out_tokens.device),
+            self._async_stream_ptr(out_tokens.device),
         )
         return out_tokens
 
@@ -1107,7 +1120,7 @@ class _AscendCOpsBridge:
             int(world_size),
             int(rows),
             int(rows_pad),
-            self._stream_ptr(out_tokens.device),
+            self._async_stream_ptr(out_tokens.device),
         )
 
     def attn_sink_softmax_bf16(
@@ -1454,7 +1467,7 @@ class _AscendCOpsBridge:
             int(b_row_stride),
             int(b_col_off),
             int(vocab_offset),
-            self._stream_ptr(a.device),
+            self._async_stream_ptr(a.device),
         )
         return out_pack
 
@@ -1583,7 +1596,7 @@ class _AscendCOpsBridge:
             int(logits.shape[0]),
             int(logits.shape[1]),
             int(vocab_offset),
-            self._stream_ptr(logits.device),
+            self._async_stream_ptr(logits.device),
         )
         return out_pack
 
@@ -2243,7 +2256,7 @@ class _AscendCOpsBridge:
             int(rank),
             int(world_size),
             int(chunk_bytes),
-            self._stream_ptr(local_in.device),
+            self._async_stream_ptr(local_in.device),
         )
         return out
 
@@ -2266,7 +2279,7 @@ class _AscendCOpsBridge:
             int(rank),
             int(world_size),
             int(slice_elems),
-            self._stream_ptr(local_in.device),
+            self._async_stream_ptr(local_in.device),
         )
         return out
 
@@ -2308,7 +2321,7 @@ class _AscendCOpsBridge:
             int(mhc_rows),
             int(qx_chunk_bytes),
             1 if use_mc_layout else 0,
-            self._stream_ptr(qx_in.device),
+            self._async_stream_ptr(qx_in.device),
         )
         return qx_out, sx_out
 
@@ -2331,7 +2344,7 @@ class _AscendCOpsBridge:
             int(rank),
             int(world_size),
             int(chunk_bytes),
-            self._stream_ptr(local_in.device),
+            self._async_stream_ptr(local_in.device),
         )
         return out
 
@@ -2354,7 +2367,7 @@ class _AscendCOpsBridge:
             int(rank),
             int(world_size),
             int(slice_elems),
-            self._stream_ptr(local_in.device),
+            self._async_stream_ptr(local_in.device),
         )
         return out
 
@@ -2377,7 +2390,7 @@ class _AscendCOpsBridge:
             int(rank),
             int(world_size),
             int(num_elems),
-            self._stream_ptr(local_in.device),
+            self._async_stream_ptr(local_in.device),
         )
         return out
 
