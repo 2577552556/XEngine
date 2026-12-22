@@ -71,7 +71,7 @@ from evokernels.sm120.dsv41_native_ops import (
     indexer_paged_score_sm120,
     indexer_select_topk_and_candidates_sm120,
     mhc_mixes_sinkhorn_sm120,
-    mhc_post_sm120,
+    mhc_post_collapse_rmsnorm_sm120,
     mhc_pre_rmsnorm_sm120,
     mxfp8_linear,
     mxfp8_linear_from_quant,
@@ -1743,6 +1743,8 @@ class DeepSeekV41Sm120StepRunner:
         self.tmp_comb_buf = torch.empty((max_rows, 16), dtype=torch.float32, device=self.device)
         self.mhc_proj_buf = torch.empty((max_rows, 24), dtype=torch.bfloat16, device=self.device)
         self.mhc_inv_rms_buf = torch.empty((max_rows,), dtype=torch.float32, device=self.device)
+        self.mhc_mul_buf = torch.empty((32 * max_rows * 24,), dtype=torch.float32, device=self.device)
+        self.mhc_sqr_buf = torch.empty((32 * max_rows,), dtype=torch.float32, device=self.device)
 
         self.normed_buf = torch.empty((max_rows, self.hidden_size), dtype=torch.bfloat16, device=self.device)
         self.wq_a_kv_buf = torch.empty((max_rows, self.q_lora_rank + self.head_dim), dtype=torch.bfloat16, device=self.device)
@@ -2299,10 +2301,13 @@ class DeepSeekV41Sm120StepRunner:
             and not self.runtime_config.dsv41_stable_prefill
         )
         main_stream = torch.cuda.current_stream(self.device)
+        h_cur = self.h_stream_buf[0][:rows]
+        x_norm = self.normed_buf[:rows]
+        final_h = self.decode_hidden_gpu[:rows]
+        num_layers = len(self.layers)
+        x_norm_ready = False
 
         for lid, lw in enumerate(self.layers):
-            h_cur = self.h_stream_buf[0][:rows]
-            h_mid = self.h_stream_buf[1][:rows]
             pm_cur = self.pre_mix_buf[lid & 1][:rows]
             pm_nxt = self.pre_mix_buf[(lid + 1) & 1][:rows]
 
@@ -2315,6 +2320,7 @@ class DeepSeekV41Sm120StepRunner:
                     qsl_gpu=qsl_gpu,
                     is_image_mask=is_image_mask,
                 )
+                x_norm_ready = False
 
             if self.dspark_enabled and lid in self.dspark_target_layers:
                 assert self.dspark_aux_cat_buf is not None
@@ -2329,7 +2335,6 @@ class DeepSeekV41Sm120StepRunner:
             attn_pre = self.tmp_pre_buf[:rows]
             attn_post = self.tmp_post_buf[:rows]
             attn_comb = self.tmp_comb_buf[:rows]
-            x_norm = self.normed_buf[:rows]
             if use_aux_overlap:
                 self.aux_stream.wait_stream(main_stream)
             with torch.cuda.stream(self.aux_stream if use_aux_overlap else None):
@@ -2343,18 +2348,21 @@ class DeepSeekV41Sm120StepRunner:
                     comb_out=attn_comb,
                     raw_proj_buf=self.mhc_proj_buf[:rows],
                     inv_rms_buf=self.mhc_inv_rms_buf[:rows],
+                    mul_buf=self.mhc_mul_buf,
+                    sqr_buf=self.mhc_sqr_buf,
                     norm_eps=self.norm_eps,
                     hc_eps=self.hc_eps,
                     sinkhorn_iters=self.hc_sinkhorn_iters,
                 )
 
-            mhc_pre_rmsnorm_sm120(
-                h_cur,
-                pm_cur,
-                lw.attn_norm_weight,
-                out=x_norm,
-                norm_eps=self.norm_eps,
-            )
+            if not x_norm_ready:
+                mhc_pre_rmsnorm_sm120(
+                    h_cur,
+                    pm_cur,
+                    lw.attn_norm_weight,
+                    out=x_norm,
+                    norm_eps=self.norm_eps,
+                )
 
             cos_sin = self.comp_cos_sin_gpu if lw.compress_ratio > 0 else self.swa_cos_sin_gpu
             layer_swa_base = self.swa_arena_base[lw.arena_swa_layer_idx]
@@ -2438,23 +2446,25 @@ class DeepSeekV41Sm120StepRunner:
             self._all_reduce_bf16(attn_local, attn_red)
             if use_aux_overlap:
                 main_stream.wait_stream(self.aux_stream)
-            mhc_post_sm120(attn_red, h_cur, attn_post, attn_comb, out=h_mid)
-
-            # --- FFN / MoE Sub-Block ---
-            ffn_post = self.tmp_post_buf[:rows]
-            ffn_comb = self.tmp_comb_buf[:rows]
-            mhc_pre_rmsnorm_sm120(
-                h_mid,
+            mhc_post_collapse_rmsnorm_sm120(
+                attn_red,
+                h_cur,
+                attn_post,
+                attn_comb,
                 attn_pre,
                 lw.ffn_norm_weight,
                 out=x_norm,
                 norm_eps=self.norm_eps,
             )
+
+            # --- FFN / MoE Sub-Block ---
+            ffn_post = self.tmp_post_buf[:rows]
+            ffn_comb = self.tmp_comb_buf[:rows]
             if use_aux_overlap:
                 self.aux_stream.wait_stream(main_stream)
             with torch.cuda.stream(self.aux_stream if use_aux_overlap else None):
                 mhc_mixes_sinkhorn_sm120(
-                    h_mid,
+                    h_cur,
                     lw.hc_ffn_fn_bf16,
                     lw.hc_ffn_scale_f32,
                     lw.hc_ffn_base_f32,
@@ -2463,6 +2473,8 @@ class DeepSeekV41Sm120StepRunner:
                     comb_out=ffn_comb,
                     raw_proj_buf=self.mhc_proj_buf[:rows],
                     inv_rms_buf=self.mhc_inv_rms_buf[:rows],
+                    mul_buf=self.mhc_mul_buf,
+                    sqr_buf=self.mhc_sqr_buf,
                     norm_eps=self.norm_eps,
                     hc_eps=self.hc_eps,
                     sinkhorn_iters=self.hc_sinkhorn_iters,
@@ -2526,16 +2538,50 @@ class DeepSeekV41Sm120StepRunner:
             torch.add(shared_out, routed_out, out=moe_local)
             moe_red = self.sub_red_buf[:rows]
             self._all_reduce_bf16(moe_local, moe_red)
-            mhc_post_sm120(moe_red, h_mid, ffn_post, ffn_comb, out=h_cur)
+            if lid + 1 < num_layers:
+                next_lw = self.layers[lid + 1]
+                if next_lw.engram is None:
+                    mhc_post_collapse_rmsnorm_sm120(
+                        moe_red,
+                        h_cur,
+                        ffn_post,
+                        ffn_comb,
+                        pm_nxt,
+                        next_lw.attn_norm_weight,
+                        out=x_norm,
+                        norm_eps=self.norm_eps,
+                    )
+                    x_norm_ready = True
+                else:
+                    mhc_post_collapse_rmsnorm_sm120(
+                        moe_red,
+                        h_cur,
+                        ffn_post,
+                        ffn_comb,
+                        post_only=True,
+                        norm_eps=self.norm_eps,
+                    )
+                    x_norm_ready = False
+            else:
+                mhc_post_collapse_rmsnorm_sm120(
+                    moe_red,
+                    h_cur,
+                    ffn_post,
+                    ffn_comb,
+                    pm_nxt,
+                    self.final_norm_weight,
+                    out=final_h,
+                    norm_eps=self.norm_eps,
+                )
 
-        final_h = self.decode_hidden_gpu[:rows]
-        mhc_pre_rmsnorm_sm120(
-            self.h_stream_buf[0][:rows],
-            self.pre_mix_buf[len(self.layers) & 1][:rows],
-            self.final_norm_weight,
-            out=final_h,
-            norm_eps=self.norm_eps,
-        )
+        if num_layers == 0:
+            mhc_pre_rmsnorm_sm120(
+                h_cur,
+                self.pre_mix_buf[0][:rows],
+                self.final_norm_weight,
+                out=final_h,
+                norm_eps=self.norm_eps,
+            )
         main_x_out: torch.Tensor | None = None
         if self.dspark_enabled:
             assert self.dspark_aux_cat_buf is not None

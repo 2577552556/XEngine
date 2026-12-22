@@ -820,3 +820,96 @@ def test_sparse_attn_splitk_parity_and_batch_invariance() -> None:
     out_graph.zero_()
     graph.replay()
     assert torch.equal(out_graph.view(torch.uint16), out_eager.view(torch.uint16))
+
+
+def test_fused_mhc_and_tc_stable_mm_batch_invariance() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("requires SM120 GPU")
+    from evokernels.sm120.dsv41_native_ops import (
+        dsv41_router_topk_sm120,
+        mhc_mixes_sinkhorn_sm120,
+        mhc_post_collapse_rmsnorm_sm120,
+        mhc_post_sm120,
+        mhc_pre_rmsnorm_sm120,
+        stable_mm,
+    )
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(4105)
+    max_m, hidden = 2048, 5120
+    h_full = torch.randn((max_m, 4, hidden), dtype=torch.bfloat16, device=device) * 0.15
+    sub_full = torch.randn((max_m, hidden), dtype=torch.bfloat16, device=device) * 0.15
+    hc_fn = torch.randn((24, 4 * hidden), dtype=torch.bfloat16, device=device) * 0.02
+    hc_sc = torch.tensor([0.1, 0.15, 0.12], dtype=torch.float32, device=device)
+    hc_bs = torch.randn((24,), dtype=torch.float32, device=device) * 0.1
+    norm_w = torch.randn((hidden,), dtype=torch.bfloat16, device=device) * 0.2 + 1.0
+    gate_w = torch.randn((384, hidden), dtype=torch.bfloat16, device=device) * 0.03
+    gate_b = torch.randn((384,), dtype=torch.float32, device=device) * 0.05
+
+    mul_buf = torch.empty((32 * max_m * 24,), dtype=torch.float32, device=device)
+    sqr_buf = torch.empty((32 * max_m,), dtype=torch.float32, device=device)
+    raw_buf = torch.empty((max_m, 24), dtype=torch.bfloat16, device=device)
+    inv_buf = torch.empty((max_m,), dtype=torch.float32, device=device)
+    rlog_buf = torch.empty((max_m, 384), dtype=torch.bfloat16, device=device)
+
+    ref_pre = ref_post = ref_comb = ref_h = ref_xn = ref_mm = ref_ri = ref_rw = None
+    for rows in (1, 8, 64, 512, 2048):
+        pre = torch.empty((rows, 4), dtype=torch.float32, device=device)
+        post = torch.empty((rows, 4), dtype=torch.float32, device=device)
+        comb = torch.empty((rows, 16), dtype=torch.float32, device=device)
+        mhc_mixes_sinkhorn_sm120(
+            h_full[:rows],
+            hc_fn,
+            hc_sc,
+            hc_bs,
+            pre_out=pre,
+            post_out=post,
+            comb_out=comb,
+            raw_proj_buf=raw_buf[:rows],
+            inv_rms_buf=inv_buf[:rows],
+            mul_buf=mul_buf,
+            sqr_buf=sqr_buf,
+        )
+        h_in = h_full[:rows].clone()
+        xn = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+        mhc_post_collapse_rmsnorm_sm120(
+            sub_full[:rows], h_in, post, comb, pre, norm_w, out=xn, norm_eps=1.0e-20
+        )
+        mm_out = torch.empty((rows, 384), dtype=torch.bfloat16, device=device)
+        stable_mm(xn, gate_w, mm_out, 8)
+        tw = torch.empty((rows, 6), dtype=torch.float32, device=device)
+        ti = torch.empty((rows, 6), dtype=torch.int32, device=device)
+        dsv41_router_topk_sm120(
+            xn, gate_w, gate_b, top_k=6, route_scale=1.5, out_weights=tw, out_indices=ti, logits_buf=rlog_buf
+        )
+
+        if ref_pre is None:
+            ref_pre, ref_post, ref_comb = pre[0].clone(), post[0].clone(), comb[0].clone()
+            ref_h, ref_xn, ref_mm = h_in[0].clone(), xn[0].clone(), mm_out[0].clone()
+            ref_ri, ref_rw = ti[0].clone(), tw[0].clone()
+            # Parity check against separate Triton mhc_post + mhc_pre_rmsnorm.
+            h_sep = torch.empty_like(h_in)
+            xn_sep = torch.empty_like(xn)
+            mhc_post_sm120(sub_full[:1], h_full[:1], post, comb, out=h_sep)
+            mhc_pre_rmsnorm_sm120(h_sep, pre, norm_w, out=xn_sep, norm_eps=1.0e-20)
+            assert torch.equal(h_in[0].view(torch.uint16), h_sep[0].view(torch.uint16))
+            assert (xn[0].float() - xn_sep[0].float()).abs().max().item() < 2e-2
+        else:
+            assert torch.equal(pre[0], ref_pre)
+            assert torch.equal(post[0], ref_post)
+            assert torch.equal(comb[0], ref_comb)
+            assert torch.equal(h_in[0].view(torch.uint16), ref_h.view(torch.uint16))
+            assert torch.equal(xn[0].view(torch.uint16), ref_xn.view(torch.uint16))
+            assert torch.equal(mm_out[0].view(torch.uint16), ref_mm.view(torch.uint16))
+            assert torch.equal(ti[0], ref_ri)
+            assert torch.equal(tw[0], ref_rw)
+
+    # Verify post_only=True path matches mhc_post_sm120 bit-for-bit.
+    h_po = h_full[:8].clone()
+    h_ref_po = torch.empty_like(h_po)
+    post8 = torch.full((8, 4), 1.25, dtype=torch.float32, device=device)
+    comb8 = torch.full((8, 16), 0.25, dtype=torch.float32, device=device)
+    mhc_post_collapse_rmsnorm_sm120(sub_full[:8], h_po, post8, comb8, post_only=True)
+    mhc_post_sm120(sub_full[:8], h_full[:8], post8, comb8, out=h_ref_po)
+    assert torch.equal(h_po.view(torch.uint16), h_ref_po.view(torch.uint16))
