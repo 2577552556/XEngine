@@ -14,8 +14,17 @@ from xengine_worker.env_config import (
 )
 
 
+@pytest.mark.parametrize("value,enabled", [(" ON ", True), ("0", False), ("", False)])
+def test_qwen4_stable_bfp_rows(value: str, enabled: bool) -> None:
+    cfg = WorkerRuntimeConfig.from_env({"XENGINE_QWEN4_STABLE_BFP_ROWS": value})
+    assert cfg.qwen4_stable_bfp_rows is enabled
+    assert cfg.shm_pxb_bfp_mode == 1
+    assert f"qwen4_stable_bfp_rows={int(enabled)} " in cfg.format_log_line()
+
+
 def test_worker_runtime_config_defaults_and_summary() -> None:
     cfg = WorkerRuntimeConfig.from_env({})
+    assert cfg.qwen4_stable_bfp_rows is False
     assert cfg.spec_method == "none"
     assert cfg.num_spec_tokens == 0
     assert cfg.max_model_len == 32768
@@ -211,6 +220,7 @@ def test_worker_runtime_config_sail_policy_and_env_precedence(tmp_path) -> None:
         ({"XENGINE_NUM_RECURRENT_CHECKPOINTS": "256"}, "XENGINE_NUM_RECURRENT_CHECKPOINTS"),
         ({"XENGINE_P2P_MODE": "bogus"}, "XENGINE_P2P_MODE"),
         ({"XENGINE_P2P_MIN_PXB_BI_GBPS": "-1.0"}, "XENGINE_P2P_MIN_PXB_BI_GBPS"),
+        ({"XENGINE_QWEN4_STABLE_BFP_ROWS": "2"}, "XENGINE_QWEN4_STABLE_BFP_ROWS"),
         ({"XENGINE_SHM_ENABLE_PXB_BFP": "3"}, "XENGINE_SHM_ENABLE_PXB_BFP"),
         ({"XENGINE_SHM_ENABLE_PXB_BFP": "bogus"}, "XENGINE_SHM_ENABLE_PXB_BFP"),
         ({"XENGINE_SHM_MAX_AR_NUMEL": "-4"}, "XENGINE_SHM_MAX_AR_NUMEL"),
