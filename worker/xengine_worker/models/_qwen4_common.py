@@ -464,6 +464,46 @@ def select_qwen4_p2p_ag_mode(
     return "p2p_mc" if int(world_size) * int(chunk_bytes) <= 32 * 1024 * 1024 else "hccl"
 
 
+QWEN4_P2P_RS_HC_MC_MAX_HIDDEN: int = 2560
+QWEN4_P2P_RS_HC_MC_MIN_SLICE_ELEMS: int = 32768
+QWEN4_P2P_RS_HC_MC_SYM_SLOT_BYTES: int = 32 * 1024 * 1024
+
+
+def should_use_qwen4_p2p_rs_hc_mc(
+    local_rows: int,
+    hidden_size: int,
+    world_size: int,
+    *,
+    p2p_mc_enabled: bool,
+    rs_chunk_cap_bytes: int | None = None,
+    has_hccl_group: bool = True,
+) -> bool:
+    """Return True when SP-HC ReduceScatter + HC combine + RMSNorm can run in fused MC-P2P.
+
+    Matches `AscendHcclCollectives.reduce_scatter_bf16` MC-P2P bounds (world_size in {4, 8},
+    slice_elems > 32768, 64-aligned H <= 2560 fitting the 164 KB UB arena, total payload
+    <= 32 MiB symmetric ring slot) with 0-ULP ascending FP32 reduction parity.
+    """
+    if (
+        not p2p_mc_enabled
+        or world_size not in (4, 8)
+        or local_rows <= 0
+        or hidden_size <= 0
+        or hidden_size > QWEN4_P2P_RS_HC_MC_MAX_HIDDEN
+        or (hidden_size & 63) != 0
+    ):
+        return False
+    slice_elems = int(local_rows) * int(hidden_size)
+    if slice_elems <= QWEN4_P2P_RS_HC_MC_MIN_SLICE_ELEMS:
+        return False
+    slice_bytes = slice_elems * 2
+    if int(world_size) * slice_bytes > QWEN4_P2P_RS_HC_MC_SYM_SLOT_BYTES:
+        return False
+    if has_hccl_group and rs_chunk_cap_bytes is not None and slice_bytes > rs_chunk_cap_bytes:
+        return False
+    return True
+
+
 def has_nvfp4_experts(weight_map: Mapping[str, str], mlp_prefix: str) -> bool:
     """ModelOpt mixed-precision exports may omit config_groups entirely."""
     return f"{mlp_prefix}experts.0.gate_proj.weight_scale_2" in weight_map

@@ -859,6 +859,17 @@ class Qwen4AscendOps:
             )
             lib.xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm.restype = None
 
+        self.has_p2p_rs_hc_combine_rmsnorm_mc = hasattr(
+            lib, "xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc"
+        )
+        if self.has_p2p_rs_hc_combine_rmsnorm_mc:
+            lib.xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc.argtypes = (
+                [ctypes.c_void_p] * 7
+                + [ctypes.c_int32] * 4
+                + [ctypes.c_float, ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc.restype = None
+
         has_tq_sym = hasattr(lib, "xengine_has_torch_npu_async_taskq")
         tq_ready = False
         if has_tq_sym:
@@ -2144,6 +2155,36 @@ class Qwen4AscendOps:
             0 if next_w is None else next_w.data_ptr(),
             0 if next_h_norm is None else next_h_norm.data_ptr(),
             int(local_in.shape[0]),
+            int(local_in.shape[1]),
+            int(rank),
+            int(world_size),
+            float(eps),
+            self._stream_ptr(local_in.device),
+        )
+
+    def p2p_rs_hc_combine_rmsnorm_mc(
+        self,
+        local_in: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        hyper: torch.Tensor,
+        inj: torch.Tensor,
+        *,
+        next_w: torch.Tensor | None = None,
+        next_h_norm: torch.Tensor | None = None,
+        rank: int,
+        world_size: int,
+        eps: float = 1.0e-6,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc(
+            local_in.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            hyper.data_ptr(),
+            inj.data_ptr(),
+            0 if next_w is None else next_w.data_ptr(),
+            0 if next_h_norm is None else next_h_norm.data_ptr(),
+            int(hyper.shape[0]),
             int(local_in.shape[1]),
             int(rank),
             int(world_size),

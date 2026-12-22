@@ -101,6 +101,7 @@ from xengine_worker.models._qwen4_common import (
     select_qwen4_prefill_bucket,
     select_qwen4_verify_graph_plan,
     select_qwen4_verify_short_kv_gqa_splits,
+    should_use_qwen4_p2p_rs_hc_mc,
 )
 from xengine_worker.models.qwen4_mtp_ascend import Qwen4MtpAscendDrafter
 from xengine_worker.multimodal import (
@@ -1789,6 +1790,25 @@ class Qwen4AscendStepRunner:
             return comm._p2p_peer_ptrs, comm._p2p_epoch
         return None, None
 
+    def _resolve_p2p_rs_hc_mc_handles(
+        self, local_rows: int
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        comm = self.comm
+        if self.ops.has_p2p_rs_hc_combine_rmsnorm_mc and should_use_qwen4_p2p_rs_hc_mc(
+            local_rows,
+            self.cfg.hidden_size,
+            self.world_size,
+            p2p_mc_enabled=bool(
+                comm._p2p_mc_enabled
+                and comm._p2p_mc_peer_ptrs is not None
+                and comm._p2p_mc_epoch is not None
+            ),
+            rs_chunk_cap_bytes=comm._max_mc_rs_chunk_bytes,
+            has_hccl_group=comm.hccl_group is not None,
+        ):
+            return comm._p2p_mc_peer_ptrs, comm._p2p_mc_epoch
+        return None, None
+
     def _run_moe_sublayer(
         self,
         mx: torch.Tensor,
@@ -1805,6 +1825,33 @@ class Qwen4AscendStepRunner:
     ) -> torch.Tensor | None:
         ops = self.ops
         comm = self.comm
+
+        def _finish_sp_moe(rs_in: torch.Tensor) -> torch.Tensor | None:
+            if (
+                fuse_hyper is not None
+                and fuse_inj is not None
+                and rs_in.is_contiguous()
+                and fuse_hyper.is_contiguous()
+                and fuse_inj.is_contiguous()
+                and (fuse_next_h_norm is None or fuse_next_h_norm.is_contiguous())
+            ):
+                rs_ptrs, rs_ep = self._resolve_p2p_rs_hc_mc_handles(local_rows)
+                if rs_ptrs is not None and rs_ep is not None:
+                    ops.p2p_rs_hc_combine_rmsnorm_mc(
+                        rs_in,
+                        rs_ptrs,
+                        rs_ep,
+                        fuse_hyper,
+                        fuse_inj,
+                        next_w=fuse_next_w,
+                        next_h_norm=fuse_next_h_norm,
+                        rank=self.rank,
+                        world_size=self.world_size,
+                        eps=self.eps,
+                    )
+                    return None
+            return comm.reduce_scatter_bf16(rs_in, output=self.sp_rs_buf[:local_rows])
+
         rs_dim = int(moe.w_router_shared_t.shape[1])
         rs_need = rows * rs_dim
         rs_out = (
@@ -1921,10 +1968,8 @@ class Qwen4AscendStepRunner:
                     if rows_pad > rows:
                         self.sp_ag_buf[:rows].copy_(moe_partial)
                         self.sp_ag_buf[rows:rows_pad].zero_()
-                        return comm.reduce_scatter_bf16(
-                            self.sp_ag_buf[:rows_pad], output=self.sp_rs_buf[:local_rows]
-                        )
-                    return comm.reduce_scatter_bf16(moe_partial, output=self.sp_rs_buf[:local_rows])
+                        return _finish_sp_moe(self.sp_ag_buf[:rows_pad])
+                    return _finish_sp_moe(moe_partial)
                 return comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
 
             # Chunked MIX W8A8 MoE fallback (SP-HC with rows <= 256, TP=2, or no_aclnn=True)
@@ -1952,7 +1997,7 @@ class Qwen4AscendStepRunner:
             if in_sp:
                 if rows_pad > rows:
                     dst_full[rows:rows_pad].zero_()
-                return comm.reduce_scatter_bf16(dst_full, output=self.sp_rs_buf[:local_rows])
+                return _finish_sp_moe(dst_full)
             return comm.all_reduce_bf16(dst_full, output=self.ar_out_buf[:rows])
 
         if (
@@ -1982,10 +2027,8 @@ class Qwen4AscendStepRunner:
                 if rows_pad > rows:
                     self.sp_ag_buf[:rows].copy_(moe_partial)
                     self.sp_ag_buf[rows:rows_pad].zero_()
-                    return comm.reduce_scatter_bf16(
-                        self.sp_ag_buf[:rows_pad], output=self.sp_rs_buf[:local_rows]
-                    )
-                return comm.reduce_scatter_bf16(moe_partial, output=self.sp_rs_buf[:local_rows])
+                    return _finish_sp_moe(self.sp_ag_buf[:rows_pad])
+                return _finish_sp_moe(moe_partial)
             return comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
 
         assert moe.w_experts_gu_t is not None and moe.w_experts_down_t is not None
@@ -2005,10 +2048,8 @@ class Qwen4AscendStepRunner:
             if rows_pad > rows:
                 self.sp_ag_buf[:rows].copy_(moe_partial)
                 self.sp_ag_buf[rows:rows_pad].zero_()
-                return comm.reduce_scatter_bf16(
-                    self.sp_ag_buf[:rows_pad], output=self.sp_rs_buf[:local_rows]
-                )
-            return comm.reduce_scatter_bf16(moe_partial, output=self.sp_rs_buf[:local_rows])
+                return _finish_sp_moe(self.sp_ag_buf[:rows_pad])
+            return _finish_sp_moe(moe_partial)
         return comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
 
     def _hc_pre_mix(
@@ -3209,12 +3250,34 @@ class Qwen4AscendStepRunner:
             if in_sp:
                 if rows_pad > rows:
                     self.attn_partial_buf[rows:rows_pad].zero_()
-                    attn_sub = comm.reduce_scatter_bf16(
-                        self.attn_partial_buf[:rows_pad], output=self.sp_rs_buf[:local_rows]
+                    attn_rs_in = self.attn_partial_buf[:rows_pad]
+                else:
+                    attn_rs_in = attn_partial
+                rs_ptrs, rs_ep = self._resolve_p2p_rs_hc_mc_handles(local_rows)
+                if (
+                    rs_ptrs is not None
+                    and rs_ep is not None
+                    and attn_rs_in.is_contiguous()
+                    and hyper_cur.is_contiguous()
+                    and attn_inj.is_contiguous()
+                    and hc_n.is_contiguous()
+                ):
+                    ops.p2p_rs_hc_combine_rmsnorm_mc(
+                        attn_rs_in,
+                        rs_ptrs,
+                        rs_ep,
+                        hyper_cur,
+                        attn_inj,
+                        next_w=lyr.mlp_hc.norm_w,
+                        next_h_norm=hc_n,
+                        rank=self.rank,
+                        world_size=self.world_size,
+                        eps=self.eps,
                     )
+                    attn_fused_hc = True
                 else:
                     attn_sub = comm.reduce_scatter_bf16(
-                        attn_partial, output=self.sp_rs_buf[:local_rows]
+                        attn_rs_in, output=self.sp_rs_buf[:local_rows]
                     )
             else:
                 p2p_ptrs, p2p_ep = (
@@ -3271,7 +3334,7 @@ class Qwen4AscendStepRunner:
                 mx = mx_local
 
             has_deepstack_add = deepstack_buf is not None and i < deepstack_buf.shape[0]
-            can_fuse_moe_hc = not in_sp and not has_deepstack_add
+            can_fuse_moe_hc = not has_deepstack_add
             if can_fuse_moe_hc:
                 if i + 1 == self.cfg.ple_layer_idx and self.ple is not None:
                     fuse_next_w: torch.Tensor | None = None

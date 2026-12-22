@@ -2773,3 +2773,62 @@ def test_qwen4_dense_gemm_transb_nz_and_static_out_contracts() -> None:
     assert 'rd.get("mtp.fc_hidden.weight", dev).contiguous(), enable=nz' in mtp_src
     assert "out=qkv_idx_out" in mtp_src
     assert "out=attn_partial_out" in mtp_src
+
+
+def test_qwen4_p2p_rs_hc_mc_fusion_policy_and_contracts() -> None:
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_P2P_RS_HC_MC_MAX_HIDDEN,
+        QWEN4_P2P_RS_HC_MC_MIN_SLICE_ELEMS,
+        should_use_qwen4_p2p_rs_hc_mc,
+    )
+
+    assert QWEN4_P2P_RS_HC_MC_MAX_HIDDEN == 2560
+    assert QWEN4_P2P_RS_HC_MC_MIN_SLICE_ELEMS == 32768
+
+    # TP8, H=2560: SP-HC chunks local_rows=16..512 (T=128..4096) all qualify.
+    for local_rows in (16, 18, 23, 32, 128, 352, 512):
+        assert should_use_qwen4_p2p_rs_hc_mc(local_rows, 2560, 8, p2p_mc_enabled=True) is True
+    # TP4, H=2048 also qualifies for large SP-HC chunks.
+    assert should_use_qwen4_p2p_rs_hc_mc(64, 2048, 4, p2p_mc_enabled=True) is True
+    # Boundary rejections: too small slice_elems, >32MiB total, H>2560, non-64-aligned, TP2/1, disabled.
+    assert should_use_qwen4_p2p_rs_hc_mc(12, 2560, 8, p2p_mc_enabled=True) is False
+    assert should_use_qwen4_p2p_rs_hc_mc(820, 2560, 8, p2p_mc_enabled=True) is False
+    assert should_use_qwen4_p2p_rs_hc_mc(64, 3072, 8, p2p_mc_enabled=True) is False
+    assert should_use_qwen4_p2p_rs_hc_mc(64, 2500, 8, p2p_mc_enabled=True) is False
+    assert should_use_qwen4_p2p_rs_hc_mc(64, 2560, 2, p2p_mc_enabled=True) is False
+    assert should_use_qwen4_p2p_rs_hc_mc(64, 2560, 8, p2p_mc_enabled=False) is False
+    assert (
+        should_use_qwen4_p2p_rs_hc_mc(
+            512, 2560, 8, p2p_mc_enabled=True, rs_chunk_cap_bytes=1024 * 1024
+        )
+        is False
+    )
+    assert (
+        should_use_qwen4_p2p_rs_hc_mc(
+            512,
+            2560,
+            8,
+            p2p_mc_enabled=True,
+            rs_chunk_cap_bytes=1024 * 1024,
+            has_hccl_group=False,
+        )
+        is True
+    )
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    q4_k_src = (worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp").read_text(
+        encoding="utf-8"
+    )
+    bridge_src = (worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
+        encoding="utf-8"
+    )
+    ops_src = (worker_root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    assert "void qwen4_p2p_rs_hc_combine_rmsnorm_mc(" in q4_k_src
+    assert "pipe.InitBuffer(ub, 168 * 1024);" in q4_k_src
+    assert "aclrtlaunch_qwen4_p2p_rs_hc_combine_rmsnorm_mc.h" in bridge_src
+    assert "xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc" in bridge_src
+    assert "def p2p_rs_hc_combine_rmsnorm_mc(" in ops_src
+    assert "ops.p2p_rs_hc_combine_rmsnorm_mc(" in runner_src
+    assert "can_fuse_moe_hc = not has_deepstack_add" in runner_src

@@ -25,7 +25,7 @@ from xengine_worker.ascend_config import apply_hccl_op_expansion_mode_env
 _P2P_SYM_SLOT_BYTES = 8 * 1024 * 1024
 _P2P_SYM_TOTAL_BYTES = 8192 + 4 * _P2P_SYM_SLOT_BYTES
 _P2P_MC_SYM_SLOT_BYTES = 32 * 1024 * 1024
-_P2P_MC_SYM_TOTAL_BYTES = 16384 + 4 * _P2P_MC_SYM_SLOT_BYTES
+_P2P_MC_SYM_TOTAL_BYTES = 32768 + 4 * _P2P_MC_SYM_SLOT_BYTES
 # Small messages (<=64 KB/rank) run on world_size cores with minimum dispatch overhead;
 # larger messages (>64 KB/rank, up to 16 MB total/slot) run on 32-core multi-core HCCS P2P
 # (4 cores/peer on TP=8, 8 cores/peer on TP=4), beating HCCL AIV up through prefill mc=128.
@@ -272,7 +272,7 @@ class AscendHcclCollectives:
                                 mc_ptrs, dtype=torch.int64, device=self.device
                             )
                             self._p2p_mc_epoch = torch.zeros(
-                                (32, 16), dtype=torch.int64, device=self.device
+                                (64, 16), dtype=torch.int64, device=self.device
                             )
                             self._p2p_mc_enabled = True
                         else:

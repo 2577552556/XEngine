@@ -119,6 +119,7 @@
 #include "aclrtlaunch_qwen4_pack_step_outputs.h"
 #include "aclrtlaunch_qwen4_mix_w8a8_moe.h"
 #include "aclrtlaunch_qwen4_p2p_ar_hc_combine_rmsnorm.h"
+#include "aclrtlaunch_qwen4_p2p_rs_hc_combine_rmsnorm_mc.h"
 #include "aclrtlaunch_dsv41_rmsnorm_bf16.h"
 #include "aclrtlaunch_dsv41_swiglu_limited_bf16.h"
 #include "aclrtlaunch_dsv41_dynamic_quant_i8.h"
@@ -1164,7 +1165,7 @@ void xengine_launch_hccs_p2p_allreduce_bf16(
 
 static inline int32_t xengine_p2p_mc_k_sub(int32_t world_size)
 {
-    int32_t max_blk = g_max_aiv_cores < 32 ? g_max_aiv_cores : 32;
+    int32_t max_blk = g_max_aiv_cores < 64 ? g_max_aiv_cores : 64;
     if (world_size <= 1 || world_size > max_blk) {
         return 1;
     }
@@ -3244,6 +3245,44 @@ void xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm(
             H,
             rank,
             world_size,
+            eps);
+    });
+}
+
+void xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc(
+    void* local_in,
+    void* peer_ptrs,
+    void* epoch,
+    void* hyper,
+    void* inj,
+    void* next_w,
+    void* next_h_norm,
+    int32_t local_rows,
+    int32_t H,
+    int32_t rank,
+    int32_t world_size,
+    float eps,
+    void* stream)
+{
+    if (local_rows <= 0 || H <= 0 || world_size <= 1) return;
+    int32_t k_sub = xengine_p2p_mc_k_sub(world_size);
+    uint32_t block_dim = static_cast<uint32_t>(world_size * k_sub);
+    XENGINE_DISPATCH_STREAM(stream, "xe_q4_p2p_rshc", [=](aclrtStream _xe_s) {
+        ACLRT_LAUNCH_KERNEL(qwen4_p2p_rs_hc_combine_rmsnorm_mc)(
+            block_dim,
+            _xe_s,
+            local_in,
+            peer_ptrs,
+            epoch,
+            hyper,
+            inj,
+            next_w,
+            next_h_norm,
+            local_rows,
+            H,
+            rank,
+            world_size,
+            k_sub,
             eps);
     });
 }

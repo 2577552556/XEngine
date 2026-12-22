@@ -4840,12 +4840,12 @@ extern "C" __global__ __aicore__ void dsv41_hccs_p2p_allreduce_bf16(
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID3);
 }
 
-// Multi-core HCCS P2P AllGather & ReduceScatter (`world_size * k_sub <= 32` AIV blocks).
-// Uses a dedicated symmetric buffer (`16 KB` flags + `4 x 32 MB` ring slots) and disjoint
-// `32`-entry epoch table so `k_sub`-fixed calls stay in strict lockstep without colliding
+// Multi-core HCCS P2P AllGather & ReduceScatter (`world_size * k_sub <= 64` AIV blocks).
+// Uses a dedicated symmetric buffer (`32 KB` flags + `4 x 32 MB` ring slots) and disjoint
+// `64`-entry epoch table so `k_sub`-fixed calls stay in strict lockstep without colliding
 // with single-core (`k_sub == 1`) P2P calls or requiring intra-die barriers.
-constexpr int64_t XENGINE_P2P_MC_FLAG_SLOT_BYTES = 4096;  // 32 blocks * 128B stride
-constexpr int64_t XENGINE_P2P_MC_DATA_BASE_OFF   = 16384; // 4 flag slots * 4096B
+constexpr int64_t XENGINE_P2P_MC_FLAG_SLOT_BYTES = 8192;  // 64 blocks * 128B stride
+constexpr int64_t XENGINE_P2P_MC_DATA_BASE_OFF   = 32768; // 4 flag slots * 8192B
 constexpr int64_t XENGINE_P2P_MC_DATA_SLOT_BYTES = 32 * 1024 * 1024;
 
 extern "C" __global__ __aicore__ void dsv41_hccs_p2p_allgather_mc(
