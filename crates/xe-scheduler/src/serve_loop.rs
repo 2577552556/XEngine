@@ -752,64 +752,69 @@ fn run_loop(
     let mut pending_hot_reloads: VecDeque<PendingHotReload> = VecDeque::new();
     let mut pending_ep_updates: VecDeque<PendingEpReplicaUpdate> = VecDeque::new();
     let mut held_waiting: VecDeque<PendingRequest> = VecDeque::new();
+    let mut prefetched_cmd: Option<LoopCommand> = None;
 
     loop {
         loop {
-            let next_cmd = match rx.try_recv() {
-                Ok(cmd) => Ok(cmd),
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    let can_coalesce = !draining
-                        && !shutting_down
-                        && online.published_ahead.is_none()
-                        && online.pre_staged.is_none()
-                        && pending_hot_reloads.is_empty()
-                        && pending_ep_updates.is_empty();
-                    let rem = if can_coalesce {
-                        let cfg = engine.coordinator.config();
-                        let chunk_cap = cfg.max_prefill_chunk.max(1);
-                        let queued_prefill_tokens: usize = online
-                            .waiting
-                            .iter()
-                            .map(|req| req.prompt_tokens.len().clamp(1, chunk_cap))
-                            .sum();
-                        idle_burst_coalesce_remaining(IdleBurstCoalesceState {
-                            single_dp_gap,
-                            first_gap,
-                            attention_dp_width: engine.attention_dp_width(),
-                            max_prefill_coalesce_wait_ms: engine.max_prefill_coalesce_wait_ms,
-                            max_seqs,
-                            max_waiting: online.max_waiting,
-                            queued_prefill_tokens,
-                            max_step_tokens: (cfg.geometry.max_step_tokens as usize).max(1),
-                            active_empty: online.active.is_empty(),
-                            waiting_len: online.waiting.len(),
-                            front_elapsed: online
+            let next_cmd = if let Some(cmd) = prefetched_cmd.take() {
+                Ok(cmd)
+            } else {
+                match rx.try_recv() {
+                    Ok(cmd) => Ok(cmd),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        let can_coalesce = !draining
+                            && !shutting_down
+                            && online.published_ahead.is_none()
+                            && online.pre_staged.is_none()
+                            && pending_hot_reloads.is_empty()
+                            && pending_ep_updates.is_empty();
+                        let rem = if can_coalesce {
+                            let cfg = engine.coordinator.config();
+                            let chunk_cap = cfg.max_prefill_chunk.max(1);
+                            let queued_prefill_tokens: usize = online
                                 .waiting
-                                .front()
-                                .map(|req| req.submit_time.elapsed()),
-                            last_elapsed: online
-                                .waiting
-                                .back()
-                                .map(|req| req.submit_time.elapsed()),
-                        })
-                    } else {
-                        None
-                    };
-                    match rem {
-                        Some(wait_dur) => match rx.recv_timeout(wait_dur) {
-                            Ok(cmd) => Ok(cmd),
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                Err(std::sync::mpsc::TryRecvError::Empty)
-                            }
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                Err(std::sync::mpsc::TryRecvError::Disconnected)
-                            }
-                        },
-                        None => Err(std::sync::mpsc::TryRecvError::Empty),
+                                .iter()
+                                .map(|req| req.prompt_tokens.len().clamp(1, chunk_cap))
+                                .sum();
+                            idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+                                single_dp_gap,
+                                first_gap,
+                                attention_dp_width: engine.attention_dp_width(),
+                                max_prefill_coalesce_wait_ms: engine.max_prefill_coalesce_wait_ms,
+                                max_seqs,
+                                max_waiting: online.max_waiting,
+                                queued_prefill_tokens,
+                                max_step_tokens: (cfg.geometry.max_step_tokens as usize).max(1),
+                                active_empty: online.active.is_empty(),
+                                waiting_len: online.waiting.len(),
+                                front_elapsed: online
+                                    .waiting
+                                    .front()
+                                    .map(|req| req.submit_time.elapsed()),
+                                last_elapsed: online
+                                    .waiting
+                                    .back()
+                                    .map(|req| req.submit_time.elapsed()),
+                            })
+                        } else {
+                            None
+                        };
+                        match rem {
+                            Some(wait_dur) => match rx.recv_timeout(wait_dur) {
+                                Ok(cmd) => Ok(cmd),
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                    Err(std::sync::mpsc::TryRecvError::Empty)
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    Err(std::sync::mpsc::TryRecvError::Disconnected)
+                                }
+                            },
+                            None => Err(std::sync::mpsc::TryRecvError::Empty),
+                        }
                     }
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Err(std::sync::mpsc::TryRecvError::Disconnected)
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        Err(std::sync::mpsc::TryRecvError::Disconnected)
+                    }
                 }
             };
             match next_cmd {
@@ -1038,7 +1043,16 @@ fn run_loop(
                 break;
             }
             update_gauges(&engine, &online, &metrics);
-            std::thread::sleep(idle);
+            match rx.recv_timeout(idle) {
+                Ok(cmd) => {
+                    prefetched_cmd = Some(cmd);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    draining = true;
+                    shutting_down = true;
+                }
+            }
             continue;
         }
 
@@ -2080,6 +2094,7 @@ const IDLE_MULTI_DP_INTER_ARRIVAL_GAP_US: u64 = 1_200;
 const IDLE_MULTI_DP_SMALL_BURST_CAP_US: u64 = 5_500;
 const IDLE_MULTI_DP_MEDIUM_BURST_CAP_US: u64 = 10_500;
 const IDLE_MULTI_DP_IMMEDIATE_BATCH_SEQS: usize = 32;
+const IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS: usize = 512;
 
 #[derive(Debug, Clone, Copy)]
 struct IdleBurstCoalesceState {
@@ -2113,6 +2128,10 @@ fn idle_burst_coalesce_remaining(s: IdleBurstCoalesceState) -> Option<Duration> 
     let elapsed = s.front_elapsed?;
     let max_cfg = Duration::from_millis(s.max_prefill_coalesce_wait_ms);
     if s.attention_dp_width == 1 {
+        if s.waiting_len == 1 && s.queued_prefill_tokens >= IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS
+        {
+            return None;
+        }
         let budget = max_cfg.checked_sub(elapsed)?;
         let silence = s.last_elapsed.unwrap_or(elapsed);
         let window = if s.waiting_len == 1 {
@@ -3733,6 +3752,22 @@ mod tests {
         assert_eq!(
             wait(IdleBurstCoalesceState {
                 first_gap: Duration::from_millis(9),
+                ..first
+            }),
+            Some(Duration::from_millis(3))
+        );
+        assert_eq!(
+            wait(IdleBurstCoalesceState {
+                waiting_len: 1,
+                queued_prefill_tokens: IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS,
+                ..first
+            }),
+            None
+        );
+        assert_eq!(
+            wait(IdleBurstCoalesceState {
+                waiting_len: 2,
+                queued_prefill_tokens: IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS,
                 ..first
             }),
             Some(Duration::from_millis(3))

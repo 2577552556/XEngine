@@ -10,8 +10,9 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -201,6 +202,52 @@ fn collect_eos_from_json_value(dst: &mut Vec<u32>, value: &serde_json::Value) {
     }
 }
 
+const PLAIN_CACHE_MIN_BYTES: usize = 16;
+const PLAIN_CACHE_MAX_ENTRY_BYTES: usize = 256 * 1024;
+const PLAIN_CACHE_MAX_ENTRIES: usize = 256;
+const PLAIN_CACHE_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct PlainSegmentCache {
+    entries: HashMap<Arc<str>, Arc<[u32]>>,
+    order: VecDeque<Arc<str>>,
+    total_bytes: usize,
+}
+
+impl PlainSegmentCache {
+    fn get(&self, text: &str) -> Option<Arc<[u32]>> {
+        self.entries.get(text).cloned()
+    }
+
+    fn insert(&mut self, text: &str, ids: &[u32]) {
+        if self.entries.contains_key(text) {
+            return;
+        }
+        let entry_bytes = text.len().saturating_add(std::mem::size_of_val(ids));
+        if entry_bytes > PLAIN_CACHE_MAX_TOTAL_BYTES {
+            return;
+        }
+        while self.entries.len() >= PLAIN_CACHE_MAX_ENTRIES
+            || self.total_bytes.saturating_add(entry_bytes) > PLAIN_CACHE_MAX_TOTAL_BYTES
+        {
+            let Some(evicted_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted_val) = self.entries.remove(&evicted_key) {
+                let evicted_bytes = evicted_key
+                    .len()
+                    .saturating_add(std::mem::size_of_val(evicted_val.as_ref()));
+                self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+            }
+        }
+        let key: Arc<str> = Arc::from(text);
+        let val: Arc<[u32]> = Arc::from(ids);
+        self.order.push_back(Arc::clone(&key));
+        self.entries.insert(key, val);
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+    }
+}
+
 /// Loaded HuggingFace tokenizer plus model metadata and EOS token IDs.
 #[derive(Clone)]
 pub struct Tokenizer {
@@ -214,6 +261,7 @@ pub struct Tokenizer {
     multimodal_config: Option<MultimodalConfig>,
     pub model_dir: PathBuf,
     constraint_index: Arc<OnceLock<Arc<VocabConstraintIndex>>>,
+    plain_segment_cache: Arc<RwLock<PlainSegmentCache>>,
 }
 
 impl std::fmt::Debug for Tokenizer {
@@ -382,6 +430,7 @@ impl Tokenizer {
             multimodal_config,
             model_dir,
             constraint_index: Arc::new(OnceLock::new()),
+            plain_segment_cache: Arc::new(RwLock::new(PlainSegmentCache::default())),
         })
     }
 
@@ -470,14 +519,41 @@ impl Tokenizer {
         Ok(encoding.get_ids().to_vec())
     }
 
-    /// Encode plain data text without matching any `added_tokens` (prevents control-token
-    /// injection on Qwen4, matching `tiktoken` `disallowed_special=()`).
-    pub fn encode_plain(&self, text: &str) -> Result<Vec<u32>> {
+    fn encode_plain_into(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
+        let cacheable =
+            text.len() >= PLAIN_CACHE_MIN_BYTES && text.len() <= PLAIN_CACHE_MAX_ENTRY_BYTES;
+        if cacheable {
+            let guard = self
+                .plain_segment_cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = guard.get(text) {
+                out.extend_from_slice(&cached);
+                return Ok(());
+            }
+        }
         let target = self.plain_inner.as_ref().unwrap_or(&self.inner);
         let encoding = target
             .encode(text, false)
             .map_err(|error| TokenizerError::Encode(error.to_string()))?;
-        Ok(encoding.get_ids().to_vec())
+        let ids = encoding.get_ids();
+        out.extend_from_slice(ids);
+        if cacheable {
+            let mut guard = self
+                .plain_segment_cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(text, ids);
+        }
+        Ok(())
+    }
+
+    /// Encode plain data text without matching any `added_tokens` (prevents control-token
+    /// injection on Qwen4, matching `tiktoken` `disallowed_special=()`).
+    pub fn encode_plain(&self, text: &str) -> Result<Vec<u32>> {
+        let mut out = Vec::new();
+        self.encode_plain_into(text, &mut out)?;
+        Ok(out)
     }
 
     /// Decode a token sequence with EOS/control tokens filtered out (preserving `<think>`,
@@ -532,22 +608,49 @@ impl Tokenizer {
         messages: &[ChatMessage],
         options: &ChatTemplateOptions,
     ) -> Result<EncodedChat> {
+        self.encode_chat_inner(messages, options, true)
+    }
+
+    /// Render + encode a chat request for online serving without allocating an unused rendered
+    /// prompt string or redundant text-only cache-key copy.
+    pub fn encode_chat_for_serving(
+        &self,
+        messages: &[ChatMessage],
+        options: &ChatTemplateOptions,
+    ) -> Result<EncodedChat> {
+        self.encode_chat_inner(messages, options, false)
+    }
+
+    fn encode_chat_inner(
+        &self,
+        messages: &[ChatMessage],
+        options: &ChatTemplateOptions,
+        include_prompt: bool,
+    ) -> Result<EncodedChat> {
         let mm_cfg = self.multimodal_config.as_ref();
         match options.format {
             ChatTemplateFormat::Qwen4 => {
                 let segs = chat::render_qwen4_segments_with_mm(messages, options, mm_cfg)?;
-                self.encode_segments_with_mm(segs, mm_cfg)
+                self.encode_segments_with_mm(segs, mm_cfg, include_prompt)
             }
             ChatTemplateFormat::DeepSeekV41 => {
                 let segs = chat::render_deepseek_segments_with_mm(messages, options, mm_cfg)?;
-                self.encode_segments_with_mm(segs, mm_cfg)
+                self.encode_segments_with_mm(segs, mm_cfg, include_prompt)
             }
             ChatTemplateFormat::ChatMl | ChatTemplateFormat::HyV4Flash => {
                 let prompt = chat::render_chat(messages, options)?;
                 let token_ids = self.encode(&prompt)?;
-                let cache_key_tokens = token_ids.iter().map(|&id| id as i32).collect();
+                let cache_key_tokens = if include_prompt {
+                    token_ids.iter().map(|&id| id as i32).collect()
+                } else {
+                    Vec::new()
+                };
                 Ok(EncodedChat {
-                    prompt,
+                    prompt: if include_prompt {
+                        prompt
+                    } else {
+                        String::new()
+                    },
                     token_ids,
                     cache_key_tokens,
                     multimodal: MultimodalPromptData::default(),
@@ -560,6 +663,7 @@ impl Tokenizer {
         &self,
         segs: Vec<EncodeSegment>,
         mm_cfg: Option<&MultimodalConfig>,
+        include_prompt: bool,
     ) -> Result<EncodedChat> {
         let mut prompt = String::new();
         let mut token_ids: Vec<u32> = Vec::new();
@@ -576,11 +680,13 @@ impl Tokenizer {
                     if text.is_empty() {
                         continue;
                     }
-                    prompt.push_str(&text);
+                    if include_prompt {
+                        prompt.push_str(&text);
+                    }
                     if allow_special {
                         if !pending_plain.is_empty() {
-                            token_ids
-                                .extend(self.encode_plain(&std::mem::take(&mut pending_plain))?);
+                            self.encode_plain_into(&pending_plain, &mut token_ids)?;
+                            pending_plain.clear();
                         }
                         if let Some(exact_id) = self.inner.token_to_id(&text) {
                             token_ids.push(exact_id);
@@ -593,7 +699,8 @@ impl Tokenizer {
                 }
                 EncodeSegmentKind::Image { url } => {
                     if !pending_plain.is_empty() {
-                        token_ids.extend(self.encode_plain(&std::mem::take(&mut pending_plain))?);
+                        self.encode_plain_into(&pending_plain, &mut token_ids)?;
+                        pending_plain.clear();
                     }
                     let Some(cfg) = mm_cfg.filter(|c| c.supports_images()) else {
                         return Err(TokenizerError::Unsupported(
@@ -630,9 +737,11 @@ impl Tokenizer {
                                     "model config is missing `vision_end_token_id`".to_owned(),
                                 )
                             })?;
-                            prompt.push_str(QWEN_VISION_START_TOKEN);
-                            prompt.push_str(QWEN_IMAGE_PAD_TOKEN);
-                            prompt.push_str(QWEN_VISION_END_TOKEN);
+                            if include_prompt {
+                                prompt.push_str(QWEN_VISION_START_TOKEN);
+                                prompt.push_str(QWEN_IMAGE_PAD_TOKEN);
+                                prompt.push_str(QWEN_VISION_END_TOKEN);
+                            }
                             token_ids.push(vs);
                             let off = token_ids.len();
                             token_ids.extend(std::iter::repeat_n(image_token_id, num_tokens));
@@ -642,7 +751,9 @@ impl Tokenizer {
                             off
                         }
                         VisionArchitecture::DeepSeekV41 => {
-                            prompt.push_str(DEEPSEEK_IMAGE_TOKEN);
+                            if include_prompt {
+                                prompt.push_str(DEEPSEEK_IMAGE_TOKEN);
+                            }
                             let off = token_ids.len();
                             token_ids.extend(std::iter::repeat_n(image_token_id, num_tokens));
                             off
@@ -667,7 +778,8 @@ impl Tokenizer {
                 }
                 EncodeSegmentKind::Video { frame_urls, fps } => {
                     if !pending_plain.is_empty() {
-                        token_ids.extend(self.encode_plain(&std::mem::take(&mut pending_plain))?);
+                        self.encode_plain_into(&pending_plain, &mut token_ids)?;
+                        pending_plain.clear();
                     }
                     let Some(cfg) = mm_cfg.filter(|c| c.supports_videos()) else {
                         return Err(TokenizerError::Unsupported(
@@ -720,11 +832,15 @@ impl Tokenizer {
                     let mut frame_token_offsets = Vec::with_capacity(timestamps.len());
                     for &ts in &timestamps {
                         let ts_text = format!("<{ts:.1} seconds>");
-                        prompt.push_str(&ts_text);
-                        token_ids.extend(self.encode_plain(&ts_text)?);
-                        prompt.push_str(QWEN_VISION_START_TOKEN);
-                        prompt.push_str(QWEN_VIDEO_PAD_TOKEN);
-                        prompt.push_str(QWEN_VISION_END_TOKEN);
+                        if include_prompt {
+                            prompt.push_str(&ts_text);
+                        }
+                        self.encode_plain_into(&ts_text, &mut token_ids)?;
+                        if include_prompt {
+                            prompt.push_str(QWEN_VISION_START_TOKEN);
+                            prompt.push_str(QWEN_VIDEO_PAD_TOKEN);
+                            prompt.push_str(QWEN_VISION_END_TOKEN);
+                        }
                         token_ids.push(vs);
                         frame_token_offsets.push(token_ids.len());
                         token_ids.extend(std::iter::repeat_n(video_token_id, tokens_per_frame));
@@ -751,7 +867,7 @@ impl Tokenizer {
             }
         }
         if !pending_plain.is_empty() {
-            token_ids.extend(self.encode_plain(&pending_plain)?);
+            self.encode_plain_into(&pending_plain, &mut token_ids)?;
         }
 
         let multimodal = MultimodalPromptData {
@@ -759,7 +875,11 @@ impl Tokenizer {
             mrope_position_delta: mrope_delta,
         };
         let cache_key_tokens = if multimodal.is_empty() {
-            token_ids.iter().map(|&id| id as i32).collect()
+            if include_prompt {
+                token_ids.iter().map(|&id| id as i32).collect()
+            } else {
+                Vec::new()
+            }
         } else {
             build_cache_key_tokens(&token_ids, &multimodal)
         };
@@ -1554,5 +1674,40 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn plain_segment_cache_preserves_exact_ids_and_evicts_bounded() {
+        let mut cache = PlainSegmentCache::default();
+        assert!(cache.get("hello world repeated segment").is_none());
+        cache.insert("hello world repeated segment", &[1, 2, 3, 4]);
+        assert_eq!(
+            cache.get("hello world repeated segment").as_deref(),
+            Some(&[1u32, 2, 3, 4][..])
+        );
+        // Duplicate insert must not duplicate FIFO entries or inflate byte accounting.
+        let bytes_after_first = cache.total_bytes;
+        cache.insert("hello world repeated segment", &[1, 2, 3, 4]);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.order.len(), 1);
+        assert_eq!(cache.total_bytes, bytes_after_first);
+
+        for i in 0..(PLAIN_CACHE_MAX_ENTRIES + 16) {
+            let key = format!("shared-system-segment-{i:04}");
+            cache.insert(&key, &[i as u32, (i + 1) as u32]);
+        }
+        assert!(cache.entries.len() <= PLAIN_CACHE_MAX_ENTRIES);
+        assert!(cache.total_bytes <= PLAIN_CACHE_MAX_TOTAL_BYTES);
+        assert!(cache.get("hello world repeated segment").is_none());
+        let newest = format!("shared-system-segment-{:04}", PLAIN_CACHE_MAX_ENTRIES + 15);
+        assert_eq!(
+            cache.get(&newest).as_deref(),
+            Some(
+                &[
+                    (PLAIN_CACHE_MAX_ENTRIES + 15) as u32,
+                    (PLAIN_CACHE_MAX_ENTRIES + 16) as u32
+                ][..]
+            )
+        );
     }
 }
