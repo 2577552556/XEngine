@@ -1,6 +1,6 @@
 # One-container SM120 inference
 
-The published Linux amd64 image includes XEngine 1.7.4, EvoKernels 0.2.4 and Nebula. Mount the checkpoint directory read-only at `/weights`. Only the authenticated Nebula API listens on a non-loopback interface inside the container. Keep the host port on loopback.
+The published Linux amd64 image includes XEngine 1.7.4, EvoKernels 0.2.5 and Nebula 3.0.0. Mount the checkpoint directory read-only at `/weights`. Only the authenticated Nebula API listens on a non-loopback interface inside the container. Keep the host port on loopback.
 
 ## DeepSeek V4.1 Flash 1214 on eight RTX 5090 GPUs
 
