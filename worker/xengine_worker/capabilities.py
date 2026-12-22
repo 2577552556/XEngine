@@ -218,7 +218,7 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
         required_page_block_tokens=16,
         supports_multimodal=("image", "video"),
         verified_evidence="Ascend 910C CANN 9.3 (`Qwen4-35B-A3B` BF16 + Ascend C + NPUGraph + MTP-3)",
-        notes="Standalone torch_npu + Ascend C runner (4-stream HC + PLE + GDN + QSA + 256-expert MoE + MTP-3); APC auto-disabled.",
+        notes="Standalone torch_npu + Ascend C runner (4-stream HC + PLE + GDN + QSA + 256/512-expert MoE + MTP + Hybrid APC).",
     ),
     BackendCapability(
         backend="dcu",

@@ -734,12 +734,16 @@ fn run_loop(
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .map(Duration::from_micros)
-        .unwrap_or_default();
+        .unwrap_or(engine.idle_burst_gap);
     let first_gap = std::env::var("XENGINE_IDLE_FIRST_GAP_US")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .map(Duration::from_micros)
-        .unwrap_or(single_dp_gap)
+        .unwrap_or(if engine.idle_first_gap.is_zero() {
+            single_dp_gap
+        } else {
+            engine.idle_first_gap
+        })
         .min(single_dp_gap);
     let idle = Duration::from_millis(2);
     let mut draining = EngineState::from_u8(state.load(Ordering::Acquire)) == EngineState::Draining;

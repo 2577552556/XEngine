@@ -51,6 +51,7 @@ from xengine_worker.kernels_ascend.qwen4_ascend_ops import (
     cast_weight_nz,
     choose_qsa_splitk,
     get_qwen4_ascend_ops,
+    pack_qwen4_prequant_w8a8_nz,
     quant_pack_qwen4_w8a8_nz,
     qwen4_gdn_chunk_prefill_npu,
     qwen4_moe_bf16_grouped_matmul,
@@ -63,12 +64,21 @@ from xengine_worker.models._deepseek_v41_common import stage_and_sample_stochast
 from xengine_worker.models._qwen4_common import (
     DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE,
     QWEN4_DECODE_GRAPH_BUCKETS,
+    QWEN4_FUSED_VERIFY_MAX_MTP_K,
+    QWEN4_LONGCTX_PREFILL_GRAPH_BUCKETS,
+    QWEN4_PREFILL_GRAPH_BUCKETS,
     QWEN4_VERIFY_GRAPH_BUCKETS,
+    choose_qwen4_gdn_v_splits,
+    classify_qwen4_fused_verify_mtp_regime,
     compute_qwen4_active_pages,
     compute_qwen4_sample_capacity,
     is_qwen4_verify_graph_eligible,
+    resolve_qwen4_effective_mtp_k,
     select_qwen4_decode_bucket,
-    select_qwen4_verify_bucket,
+    select_qwen4_longctx_prefill_bucket,
+    select_qwen4_mtp_full_bucket,
+    select_qwen4_prefill_bucket,
+    select_qwen4_verify_graph_plan,
 )
 from xengine_worker.models.qwen4_mtp_ascend import Qwen4MtpAscendDrafter
 from xengine_worker.multimodal import (
@@ -212,19 +222,38 @@ class _SafetensorReader:
 
     def __init__(self, model_dir: Path) -> None:
         self.model_dir = model_dir
-        idx_path = model_dir / "model.safetensors.index.json"
         self._handles: dict[str, Any] = {}
-        if idx_path.is_file():
+        idx_path: Path | None = None
+        for candidate in (
+            "model.safetensors.index.json",
+            "quant_model_weights.safetensors.index.json",
+        ):
+            p = model_dir / candidate
+            if p.is_file():
+                idx_path = p
+                break
+        if idx_path is not None:
             raw = json.loads(idx_path.read_text(encoding="utf-8"))
             self.weight_map: dict[str, str] = dict(raw["weight_map"])
         else:
             single = model_dir / "model.safetensors"
-            if not single.is_file():
-                raise FileNotFoundError(
-                    f"Neither model.safetensors.index.json nor model.safetensors found in {model_dir}"
-                )
-            with safe_open(str(single), framework="pt", device="cpu") as f:
-                self.weight_map = {k: "model.safetensors" for k in f.keys()}
+            if single.is_file():
+                with safe_open(str(single), framework="pt", device="cpu") as f:
+                    self.weight_map = {k: "model.safetensors" for k in f.keys()}
+            else:
+                shards = sorted(model_dir.glob("*.safetensors"))
+                if not shards:
+                    raise FileNotFoundError(
+                        "Neither model.safetensors.index.json, "
+                        "quant_model_weights.safetensors.index.json, "
+                        f"nor *.safetensors found in {model_dir}"
+                    )
+                wmap: dict[str, str] = {}
+                for shard in shards:
+                    with safe_open(str(shard), framework="pt", device="cpu") as f:
+                        for k in f.keys():
+                            wmap[k] = shard.name
+                self.weight_map = wmap
 
     def has(self, key: str) -> bool:
         return key in self.weight_map
@@ -339,6 +368,9 @@ class _Qwen4AscendLaunchedStep:
     sample_rows_np: np.ndarray | None
     pt_np: np.ndarray | None
     restored_seq_indices: frozenset[int] = frozenset()
+    fused_verify_mtp_num_seqs: int = 0
+    fused_verify_mtp_k: int = 0
+    fused_seq_slots_np: np.ndarray | None = None
 
 
 @dataclass
@@ -477,6 +509,16 @@ class Qwen4AscendStepRunner:
         self.num_spec_tokens = (
             cfg_spec_k if cfg_spec_k > 0 else int(getattr(self.geometry, "num_spec_tokens", 0))
         )
+        self.spec_high_batch_threshold = int(self.runtime_config.spec_high_batch_threshold)
+        self.spec_high_batch_tokens = int(self.runtime_config.spec_high_batch_tokens)
+        self.high_batch_spec_tokens: int = (
+            self.spec_high_batch_tokens
+            if (
+                self.spec_high_batch_threshold > 0
+                and 0 < self.spec_high_batch_tokens < self.num_spec_tokens
+            )
+            else 0
+        )
         cfg_mtp_cap = int(self.runtime_config.qwen4_mtp_max_batch_size)
         default_mtp_cap = (
             128
@@ -538,6 +580,9 @@ class Qwen4AscendStepRunner:
             and self.cfg.moe_intermediate_size in (512, 640)
             and self.cfg.num_experts_per_tok <= 16
         )
+        # Dual-copy hybrid W8A8 (MIX zZ + GMM NZ) adds ~14.4 GiB/rank on 48L x 512E (EP8),
+        # which exceeds 64 GiB HBM headroom alongside KV+APC pools; keep <= 256E gate and use
+        # single-copy `XENGINE_ASCEND_MOE_BACKEND=w8a8_gmm` when ablating pure GMM on 512E.
         self.use_hybrid_w8a8_gmm_prefill = (
             self.use_mix_w8a8_moe
             and self.has_grouped_matmul
@@ -626,7 +671,7 @@ class Qwen4AscendStepRunner:
         self.end_events = [torch.npu.Event(enable_timing=True) for _ in range(2)]
         self._mm_start_event = torch.npu.Event(enable_timing=True)
         self._mm_end_event = torch.npu.Event(enable_timing=True)
-        self.mtp_done_event = torch.npu.Event(enable_timing=False)
+        self.mtp_done_event = torch.npu.Event(enable_timing=True)
         self._penalty_state: SlotPenaltyState | None = None
         self._mtp_verify_steps = 0
         self._mtp_verify_seq_steps = 0
@@ -669,6 +714,20 @@ class Qwen4AscendStepRunner:
                 ]
             ],
         ] = {}
+        self.verify_fia_tasks_high_batch: dict[
+            int,
+            list[
+                tuple[
+                    Any,
+                    Any,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                ]
+            ],
+        ] = {}
         self.use_fia_decode_graph = bool(
             self.enable_npugraph
             and self.has_fia_op
@@ -684,6 +743,7 @@ class Qwen4AscendStepRunner:
         )
         self.decode_graphs: dict[int, torch.npu.NPUGraph] = {}
         self.verify_graphs: dict[int, torch.npu.NPUGraph] = {}
+        self.verify_graphs_high_batch: dict[int, torch.npu.NPUGraph] = {}
         self.longctx_tiers: tuple[int, ...] = (
             tuple(
                 sorted(
@@ -708,11 +768,38 @@ class Qwen4AscendStepRunner:
             tuple[int, int],
             list[tuple[Any, Any, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
         ] = {}
+        self.longctx_verify_graphs_high_batch: dict[tuple[int, int], torch.npu.NPUGraph] = {}
+        self.longctx_verify_fia_tasks_high_batch: dict[
+            tuple[int, int],
+            list[tuple[Any, Any, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+        ] = {}
+        self.prefill_fia_ws: dict[tuple[int, int], torch.Tensor] = {}
+        self.prefill_graphs: dict[tuple[int, int], torch.npu.NPUGraph] = {}
+        self.prefill_fia_tasks: dict[
+            tuple[int, int],
+            list[
+                tuple[
+                    Any,
+                    Any,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                ]
+            ],
+        ] = {}
+        self.longctx_prefill_graphs: dict[tuple[int, int, int], torch.npu.NPUGraph] = {}
+        self.longctx_prefill_fia_tasks: dict[
+            tuple[int, int, int],
+            list[tuple[Any, Any, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+        ] = {}
         if self.enable_npugraph:
             self._capture_decode_graphs()
             if self.mtp_drafter is not None:
                 self._capture_verify_graphs()
                 self.mtp_drafter.capture_graphs()
+            self._capture_prefill_graphs()
 
         if dist.is_initialized():
             dist.barrier()
@@ -733,8 +820,12 @@ class Qwen4AscendStepRunner:
                 f"moe={moe_label} no_aclnn={int(self.no_aclnn)} "
                 f"fia_dec={int(self.use_fia_decode_graph)} "
                 f"npugraph={int(self.enable_npugraph)} decode_buckets={sorted(self.decode_graphs)} "
-                f"verify_buckets={sorted(self.verify_graphs)} lc_tiers={list(self.longctx_tiers)} "
+                f"verify_buckets={sorted(self.verify_graphs)} "
+                f"verify_hb_buckets={sorted(self.verify_graphs_high_batch)} "
+                f"prefill_buckets={sorted(self.prefill_graphs)} "
+                f"lc_tiers={list(self.longctx_tiers)} "
                 f"mtp_k={self.num_spec_tokens if self.mtp_drafter is not None else 0} "
+                f"mtp_hb={self.spec_high_batch_threshold}:{self.high_batch_spec_tokens} "
                 f"vision={int(self.vision_tower is not None)} "
                 f"({self.ascend_cfg.format_log_fragment()})",
                 flush=True,
@@ -790,7 +881,65 @@ class Qwen4AscendStepRunner:
 
         fused_gu_key = f"{prefix}experts.gate_up_proj"
         fused_dn_key = f"{prefix}experts.down_proj"
-        if rd.has(fused_gu_key):
+        prequant_w8a8 = not rd.has(fused_gu_key) and rd.has(
+            f"{prefix}experts.{self.e_lo}.gate_proj.weight_scale"
+        )
+        gu_slice: torch.Tensor | None = None
+        dn_slice: torch.Tensor | None = None
+        gu_i8: torch.Tensor | None = None
+        dn_i8: torch.Tensor | None = None
+        gu_sc: torch.Tensor | None = None
+        dn_sc: torch.Tensor | None = None
+
+        if prequant_w8a8:
+            gu_i8_list: list[torch.Tensor] = []
+            dn_i8_list: list[torch.Tensor] = []
+            gu_sc_list: list[torch.Tensor] = []
+            dn_sc_list: list[torch.Tensor] = []
+            has_nonzero_offset = False
+            gu_off_list: list[torch.Tensor] = []
+            dn_off_list: list[torch.Tensor] = []
+            for e in range(self.e_lo, self.e_hi):
+                eg_p = f"{prefix}experts.{e}.gate_proj"
+                eu_p = f"{prefix}experts.{e}.up_proj"
+                ed_p = f"{prefix}experts.{e}.down_proj"
+                eg = rd.get_cpu(f"{eg_p}.weight").to(torch.int8)
+                eu = rd.get_cpu(f"{eu_p}.weight").to(torch.int8)
+                ed = rd.get_cpu(f"{ed_p}.weight").to(torch.int8)
+                eg_s = rd.get_cpu(f"{eg_p}.weight_scale").to(torch.float32).reshape(-1)
+                eu_s = rd.get_cpu(f"{eu_p}.weight_scale").to(torch.float32).reshape(-1)
+                ed_s = rd.get_cpu(f"{ed_p}.weight_scale").to(torch.float32).reshape(-1)
+                gu_i8_list.append(torch.cat([eg, eu], dim=0))
+                dn_i8_list.append(ed)
+                gu_sc_list.append(torch.cat([eg_s, eu_s], dim=0))
+                dn_sc_list.append(ed_s)
+                if rd.has(f"{eg_p}.weight_offset"):
+                    eg_o = rd.get_cpu(f"{eg_p}.weight_offset").to(torch.float32).reshape(-1)
+                    eu_o = rd.get_cpu(f"{eu_p}.weight_offset").to(torch.float32).reshape(-1)
+                    ed_o = rd.get_cpu(f"{ed_p}.weight_offset").to(torch.float32).reshape(-1)
+                    if (
+                        bool(np.any(eg_o.numpy() != 0.0))
+                        or bool(np.any(eu_o.numpy() != 0.0))
+                        or bool(np.any(ed_o.numpy() != 0.0))
+                    ):
+                        has_nonzero_offset = True
+                    gu_off_list.append(torch.cat([eg_o, eu_o], dim=0))
+                    dn_off_list.append(ed_o)
+            gu_i8 = torch.stack(gu_i8_list, dim=0)
+            dn_i8 = torch.stack(dn_i8_list, dim=0)
+            gu_sc = torch.stack(gu_sc_list, dim=0)
+            dn_sc = torch.stack(dn_sc_list, dim=0)
+            if has_nonzero_offset:
+                gu_off = torch.stack(gu_off_list, dim=0).unsqueeze(-1)
+                dn_off = torch.stack(dn_off_list, dim=0).unsqueeze(-1)
+                gu_slice = ((gu_i8.to(torch.float32) - gu_off) * gu_sc.unsqueeze(-1)).to(
+                    torch.bfloat16
+                )
+                dn_slice = ((dn_i8.to(torch.float32) - dn_off) * dn_sc.unsqueeze(-1)).to(
+                    torch.bfloat16
+                )
+                prequant_w8a8 = False
+        elif rd.has(fused_gu_key):
             gu_slice = rd.get_slice(fused_gu_key)[self.e_lo : self.e_hi].to(torch.bfloat16)
             dn_slice = rd.get_slice(fused_dn_key)[self.e_lo : self.e_hi].to(torch.bfloat16)
         else:
@@ -806,20 +955,43 @@ class Qwen4AscendStepRunner:
             dn_slice = torch.stack(dn_list, dim=0)
 
         if self.use_mix_w8a8_moe:
-            if self.use_hybrid_w8a8_gmm_prefill:
-                w13_nz, w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
-                    gu_slice.to(dev), return_gmm=True, use_nz=nz
+            if prequant_w8a8:
+                assert (
+                    gu_i8 is not None
+                    and dn_i8 is not None
+                    and gu_sc is not None
+                    and dn_sc is not None
                 )
-                w2_nz, w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
-                    dn_slice.to(dev), return_gmm=True, use_nz=nz
-                )
+                if self.use_hybrid_w8a8_gmm_prefill:
+                    w13_nz, w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = pack_qwen4_prequant_w8a8_nz(
+                        gu_i8.to(dev), gu_sc.to(dev), return_gmm=True, use_nz=nz
+                    )
+                    w2_nz, w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = pack_qwen4_prequant_w8a8_nz(
+                        dn_i8.to(dev), dn_sc.to(dev), return_gmm=True, use_nz=nz
+                    )
+                else:
+                    w13_nz, w13_sc = pack_qwen4_prequant_w8a8_nz(gu_i8.to(dev), gu_sc.to(dev))
+                    w2_nz, w2_sc = pack_qwen4_prequant_w8a8_nz(dn_i8.to(dev), dn_sc.to(dev))
+                    w13_gmm_i8 = None
+                    w13_gmm_sc_bf16 = None
+                    w2_gmm_i8 = None
+                    w2_gmm_sc_bf16 = None
             else:
-                w13_nz, w13_sc = quant_pack_qwen4_w8a8_nz(gu_slice.to(dev))
-                w2_nz, w2_sc = quant_pack_qwen4_w8a8_nz(dn_slice.to(dev))
-                w13_gmm_i8 = None
-                w13_gmm_sc_bf16 = None
-                w2_gmm_i8 = None
-                w2_gmm_sc_bf16 = None
+                assert gu_slice is not None and dn_slice is not None
+                if self.use_hybrid_w8a8_gmm_prefill:
+                    w13_nz, w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
+                        gu_slice.to(dev), return_gmm=True, use_nz=nz
+                    )
+                    w2_nz, w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
+                        dn_slice.to(dev), return_gmm=True, use_nz=nz
+                    )
+                else:
+                    w13_nz, w13_sc = quant_pack_qwen4_w8a8_nz(gu_slice.to(dev))
+                    w2_nz, w2_sc = quant_pack_qwen4_w8a8_nz(dn_slice.to(dev))
+                    w13_gmm_i8 = None
+                    w13_gmm_sc_bf16 = None
+                    w2_gmm_i8 = None
+                    w2_gmm_sc_bf16 = None
             return _MoeWeights(
                 w_router_shared_t=w_router_shared_t,
                 w_shared_down_t=w_shared_down_t,
@@ -836,12 +1008,27 @@ class Qwen4AscendStepRunner:
             )
 
         if self.use_w8a8_gmm_moe:
-            w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
-                gu_slice.to(dev), gmm_only=True, use_nz=nz
-            )
-            w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
-                dn_slice.to(dev), gmm_only=True, use_nz=nz
-            )
+            if prequant_w8a8:
+                assert (
+                    gu_i8 is not None
+                    and dn_i8 is not None
+                    and gu_sc is not None
+                    and dn_sc is not None
+                )
+                w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = pack_qwen4_prequant_w8a8_nz(
+                    gu_i8.to(dev), gu_sc.to(dev), gmm_only=True, use_nz=nz
+                )
+                w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = pack_qwen4_prequant_w8a8_nz(
+                    dn_i8.to(dev), dn_sc.to(dev), gmm_only=True, use_nz=nz
+                )
+            else:
+                assert gu_slice is not None and dn_slice is not None
+                w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
+                    gu_slice.to(dev), gmm_only=True, use_nz=nz
+                )
+                w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
+                    dn_slice.to(dev), gmm_only=True, use_nz=nz
+                )
             return _MoeWeights(
                 w_router_shared_t=w_router_shared_t,
                 w_shared_down_t=w_shared_down_t,
@@ -855,6 +1042,16 @@ class Qwen4AscendStepRunner:
                 w2_gmm_sc_bf16=w2_gmm_sc_bf16,
             )
 
+        if prequant_w8a8:
+            assert (
+                gu_i8 is not None
+                and dn_i8 is not None
+                and gu_sc is not None
+                and dn_sc is not None
+            )
+            gu_slice = (gu_i8.to(torch.float32) * gu_sc.unsqueeze(-1)).to(torch.bfloat16)
+            dn_slice = (dn_i8.to(torch.float32) * dn_sc.unsqueeze(-1)).to(torch.bfloat16)
+        assert gu_slice is not None and dn_slice is not None
         w_experts_gu_t = cast_weight_nz(
             gu_slice.transpose(1, 2).contiguous().to(dev), enable=nz
         )
@@ -868,6 +1065,39 @@ class Qwen4AscendStepRunner:
             w_experts_down_t=w_experts_down_t,
         )
 
+    def _load_linear_bf16(
+        self,
+        proj_prefix: str,
+        *,
+        row_slice: slice | None = None,
+        col_slice: slice | None = None,
+    ) -> torch.Tensor:
+        """Load linear weight `[N, K]` as BF16, dequantizing ModelSlim `W8A8_DYNAMIC` if present."""
+        rd = self._reader
+        w = rd.get_cpu(f"{proj_prefix}.weight")
+        if row_slice is not None:
+            w = w[row_slice]
+        if col_slice is not None:
+            w = w[:, col_slice]
+        sc_key = f"{proj_prefix}.weight_scale"
+        if not rd.has(sc_key):
+            return w.to(torch.bfloat16)
+        sc = rd.get_cpu(sc_key).to(torch.float32)
+        if sc.ndim == 1:
+            sc = sc.unsqueeze(-1)
+        if row_slice is not None:
+            sc = sc[row_slice]
+        wf = w.to(torch.float32)
+        off_key = f"{proj_prefix}.weight_offset"
+        if rd.has(off_key):
+            off = rd.get_cpu(off_key).to(torch.float32)
+            if off.ndim == 1:
+                off = off.unsqueeze(-1)
+            if row_slice is not None:
+                off = off[row_slice]
+            wf = wf - off
+        return (wf * sc).to(torch.bfloat16)
+
     def _load_qsa_weights(self, prefix: str, *, qsa_idx: int) -> _QsaWeights:
         rd = self._reader
         dev = self.device
@@ -879,14 +1109,18 @@ class Qwen4AscendStepRunner:
         o_lo = self.rank * self.q_out_local_dim
         o_hi = o_lo + self.q_out_local_dim
 
-        wq = rd.get_cpu(f"{prefix}q_proj.weight")[q_lo:q_hi].to(torch.bfloat16)
-        wk = rd.get_cpu(f"{prefix}k_proj.weight")[kv_lo:kv_hi].to(torch.bfloat16)
-        wv = rd.get_cpu(f"{prefix}v_proj.weight")[kv_lo:kv_hi].to(torch.bfloat16)
-        w_idx = rd.get_cpu(f"{prefix}indexer.index_qk_proj.weight").to(torch.bfloat16)
+        wq = self._load_linear_bf16(f"{prefix}q_proj", row_slice=slice(q_lo, q_hi))
+        wk = self._load_linear_bf16(f"{prefix}k_proj", row_slice=slice(kv_lo, kv_hi))
+        wv = self._load_linear_bf16(f"{prefix}v_proj", row_slice=slice(kv_lo, kv_hi))
+        w_idx = self._load_linear_bf16(f"{prefix}indexer.index_qk_proj")
         w_qkv_idx = torch.cat([wq, wk, wv, w_idx], dim=0).to(dev).contiguous()
         w_qkv_idx_t = cast_weight_nz(w_qkv_idx.transpose(0, 1).contiguous(), enable=nz)
 
-        wo = rd.get_cpu(f"{prefix}o_proj.weight")[:, o_lo:o_hi].to(torch.bfloat16).to(dev).contiguous()
+        wo = (
+            self._load_linear_bf16(f"{prefix}o_proj", col_slice=slice(o_lo, o_hi))
+            .to(dev)
+            .contiguous()
+        )
         w_o_t = cast_weight_nz(wo.transpose(0, 1).contiguous(), enable=nz)
 
         return _QsaWeights(
@@ -1272,7 +1506,7 @@ class Qwen4AscendStepRunner:
         self.target_multi_hidden_buf = torch.empty((mt_pad, hc_h), dtype=torch.bfloat16, device=dev)
 
         # PLE workspaces
-        self.ple_triples_buf = torch.empty((mt, 3), dtype=torch.int64, device=dev)
+        self.ple_triples_buf = torch.zeros((mt, 3), dtype=torch.int64, device=dev)
         self.ple_emb_buf = torch.empty((mt, h), dtype=torch.bfloat16, device=dev)
         self.ple_gv_buf = torch.empty((mt, hc_h), dtype=torch.bfloat16, device=dev)
         self.ple_gvn_buf = torch.empty((mt, hc_h), dtype=torch.bfloat16, device=dev)
@@ -1357,7 +1591,7 @@ class Qwen4AscendStepRunner:
         self.sparse_kv_stride = self.topk_blocks * self.cfg.indexer_compress_ratio + (
             self.cfg.indexer_compress_ratio - 1
         )
-        lc_max_rows = min(max(max_b, self.sample_capacity), 128)
+        lc_max_rows = min(max(max_b, self.sample_capacity, 256), mt)
         self.sparse_k_buf = torch.empty(
             (lc_max_rows, self.sparse_kv_stride, 1, self.cfg.head_dim), dtype=torch.bfloat16, device=dev
         )
@@ -1374,7 +1608,7 @@ class Qwen4AscendStepRunner:
         self.moe_partial_buf = torch.empty((mt_pad, h), dtype=torch.bfloat16, device=dev)
         self.mix_moe_ws: Qwen4MixMoeWorkspace | None = (
             Qwen4MixMoeWorkspace(
-                max_tokens=4096 if not self.use_hybrid_w8a8_gmm_prefill else 256,
+                max_tokens=4096 if not self.use_hybrid_w8a8_gmm_prefill else 512,
                 hidden_size=h,
                 inter_size=self.cfg.moe_intermediate_size,
                 max_slots=768,
@@ -1772,10 +2006,15 @@ class Qwen4AscendStepRunner:
                 q_lens_list=q_lens_list,
                 start_pos_list=start_pos_list,
             )
+        is_graph_step = (
+            is_decode
+            or is_verify
+            or (fia_verify_ws is not None)
+            or (fia_sparse_ws is not None)
+        )
         use_chunk_gdn = (
             self.has_chunk_gdn
-            and not is_decode
-            and not is_verify
+            and not is_graph_step
             and req_slots_list is not None
             and q_lens_list is not None
             and start_pos_list is not None
@@ -1788,21 +2027,19 @@ class Qwen4AscendStepRunner:
         )
         use_fia_prefill = (
             self.has_fia_op
-            and not is_decode
-            and not is_verify
+            and not is_graph_step
             and not is_longctx
             and cu_q_lens_list is not None
             and kv_lens_list is not None
             and rows >= 64
         )
-        # Keep SP-HC strictly for prefill chunks (rows >= 128); disabling SP-HC on decode/verify
-        # unlocks in-kernel 0-launch HCCS P2P AllReduce inside mix_w8a8_moe and cuts collectives
-        # per step from 160 (AG+RS) to 40 (attn P2P AR only) across c=16/32/64 and MTP-3 verify.
+        # Keep SP-HC strictly for eager prefill chunks (rows >= 128); disabling SP-HC on
+        # decode/verify/captured prefill graphs unlocks in-kernel 0-launch HCCS P2P AllReduce
+        # inside mix_w8a8_moe and eliminates 96 AG+RS collectives per step.
         use_sp_hc = (
             self.world_size > 1
             and self.ple is not None
-            and not is_decode
-            and not is_verify
+            and not is_graph_step
             and not self.no_aclnn
             and rows >= max(128, self.world_size)
         )
@@ -1863,7 +2100,7 @@ class Qwen4AscendStepRunner:
         if (
             is_longctx
             and not self.no_aclnn
-            and (is_decode or (is_verify and fia_sparse_ws is not None))
+            and (is_decode or fia_sparse_ws is not None)
             and num_seqs > 0
             and rows % num_seqs == 0
         ):
@@ -2489,6 +2726,10 @@ class Qwen4AscendStepRunner:
                         gate_is_sigmoid=self.gate_is_sigmoid,
                         is_decode=is_decode,
                         save_ssm_states=self.save_gdn_ssm_states[gl] if is_verify else None,
+                        y_raw=self.gdn_y_chunk_buf[:rows],
+                        v_splits=choose_qwen4_gdn_v_splits(
+                            num_seqs, self.n_v_local, ops._aiv_cores, rows=rows
+                        ),
                     )
                     gdn_out_2d = gdn_out.view(rows, self.n_v_local * self.cfg.linear_value_head_dim)
                 attn_partial = dense_bf16_gemm(gdn_out_2d, gdn.w_out_t)
@@ -2670,6 +2911,11 @@ class Qwen4AscendStepRunner:
             g = torch.npu.NPUGraph()
             with torch.npu.graph(g, pool=self.graph_pool):
                 _run(_tasks=tasks_b)
+            g.replay()
+            if tasks_b and ws_b is not None:
+                self._update_decode_fia_tasks(tasks_b, ws_b, [fia_cap_kv] * b)
+            torch.npu.synchronize()
+            self._fia_has_prev = False
             self.decode_graphs[b] = g
             if tasks_b:
                 self.decode_fia_tasks[b] = tasks_b
@@ -2745,6 +2991,11 @@ class Qwen4AscendStepRunner:
                 g_lc = torch.npu.NPUGraph()
                 with torch.npu.graph(g_lc, pool=self.graph_pool):
                     _run_lc(_tasks=lc_tasks)
+                g_lc.replay()
+                if lc_tasks and ws_lc is not None:
+                    self._update_sparse_fia_tasks(lc_tasks, ws_lc, [self.cfg.indexer_budget] * b)
+                torch.npu.synchronize()
+                self._fia_has_prev = False
                 self.longctx_decode_graphs[(tier, b)] = g_lc
                 if lc_tasks:
                     self.longctx_decode_fia_tasks[(tier, b)] = lc_tasks
@@ -2753,14 +3004,69 @@ class Qwen4AscendStepRunner:
     def _capture_verify_graphs(self) -> None:
         import torch_npu
 
-        width = self.num_spec_tokens + 1
+        width_lo = self.num_spec_tokens + 1
+        width_hi = self.high_batch_spec_tokens + 1 if self.high_batch_spec_tokens > 0 else 0
         max_b = min(self.max_seqs, self.mtp_max_batch_size)
-        buckets = [b for b in QWEN4_VERIFY_GRAPH_BUCKETS if b <= max_b and b * width <= self.sample_capacity]
+        if width_hi > 0:
+            buckets_lo = [
+                b
+                for b in QWEN4_VERIFY_GRAPH_BUCKETS
+                if b < self.spec_high_batch_threshold
+                and b <= max_b
+                and b * width_lo <= self.sample_capacity
+            ]
+            buckets_hi = [
+                b
+                for b in QWEN4_VERIFY_GRAPH_BUCKETS
+                if b <= max_b and b * width_hi <= self.sample_capacity
+            ]
+            capture_specs: list[
+                tuple[
+                    int,
+                    list[int],
+                    dict[int, torch.npu.NPUGraph],
+                    dict[int, list[Any]],
+                    dict[tuple[int, int], torch.npu.NPUGraph],
+                    dict[tuple[int, int], list[Any]],
+                ]
+            ] = [
+                (
+                    width_lo,
+                    buckets_lo,
+                    self.verify_graphs,
+                    self.verify_fia_tasks,
+                    self.longctx_verify_graphs,
+                    self.longctx_verify_fia_tasks,
+                ),
+                (
+                    width_hi,
+                    buckets_hi,
+                    self.verify_graphs_high_batch,
+                    self.verify_fia_tasks_high_batch,
+                    self.longctx_verify_graphs_high_batch,
+                    self.longctx_verify_fia_tasks_high_batch,
+                ),
+            ]
+        else:
+            buckets_lo = [
+                b
+                for b in QWEN4_VERIFY_GRAPH_BUCKETS
+                if b <= max_b and b * width_lo <= self.sample_capacity
+            ]
+            capture_specs = [
+                (
+                    width_lo,
+                    buckets_lo,
+                    self.verify_graphs,
+                    self.verify_fia_tasks,
+                    self.longctx_verify_graphs,
+                    self.longctx_verify_fia_tasks,
+                )
+            ]
+
         fia_cap_kv = min(16, self._fia_decode_max_kv)
         ws_v: torch.Tensor | None = None
-        if self.use_fia_decode_graph and buckets:
-            b_hi = max(buckets)
-            r_hi = b_hi * width
+        if self.use_fia_decode_graph:
             k0_3d = (
                 self.k_caches[0, 0]
                 if self.n_kv_local > 1
@@ -2775,135 +3081,57 @@ class Qwen4AscendStepRunner:
                     self.v_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
                 )
             )
-            q_ws_v = (
-                self.q_kv_sub_buf[0, :r_hi] if self.q_kv_sub_buf is not None else self.q_buf[:r_hi]
-            )
-            ws_v = torch_npu._npu_fused_infer_attention_score_get_max_workspace(
-                q_ws_v,
-                k0_3d,
-                v0_3d,
-                num_heads=self.n_q_per_kv,
-                num_key_value_heads=1,
-                input_layout="TND",
-                scale=self.sm_scale,
-                block_table=self.block_table_npu[:b_hi],
-                block_size=self.page_block_tokens,
-                actual_seq_lengths=[width * (j + 1) for j in range(b_hi)],
-                actual_seq_lengths_kv=[self._fia_decode_max_kv] * b_hi,
-                atten_mask=self.fia_causal_mask,
-                sparse_mode=3,
-            )
+            for width_c, buckets_c, *_ in capture_specs:
+                if not buckets_c:
+                    continue
+                b_hi = max(buckets_c)
+                r_hi = b_hi * width_c
+                q_ws_v = (
+                    self.q_kv_sub_buf[0, :r_hi]
+                    if self.q_kv_sub_buf is not None
+                    else self.q_buf[:r_hi]
+                )
+                ws_cand = torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+                    q_ws_v,
+                    k0_3d,
+                    v0_3d,
+                    num_heads=self.n_q_per_kv,
+                    num_key_value_heads=1,
+                    input_layout="TND",
+                    scale=self.sm_scale,
+                    block_table=self.block_table_npu[:b_hi],
+                    block_size=self.page_block_tokens,
+                    actual_seq_lengths=[width_c * (j + 1) for j in range(b_hi)],
+                    actual_seq_lengths_kv=[self._fia_decode_max_kv] * b_hi,
+                    atten_mask=self.fia_causal_mask,
+                    sparse_mode=3,
+                )
+                if ws_v is None or ws_cand.numel() > ws_v.numel():
+                    ws_v = ws_cand
             self.verify_fia_ws = ws_v
 
-        for b in buckets:
-            rows = b * width
-            self.token_ids_npu[:rows].zero_()
-            self.positions_npu[:rows].fill_(1)
-            self.req_slots_npu[:b].fill_(self.dummy_slot)
-            self.slot_mapping_npu[:rows].fill_(-1)
-            self.block_table_npu[:b].fill_(self.dummy_kv_page)
-            self.qsl_npu[: b + 1].copy_(
-                torch.arange(0, rows + 1, width, dtype=torch.int32, device=self.device)
-            )
-            self.tok_to_seq_npu[:rows].copy_(
-                torch.arange(b, dtype=torch.int32, device=self.device).repeat_interleave(width)
-            )
-            cu_cap_b = [width * (j + 1) for j in range(b)]
-
-            def _run(
-                _b: int = b,
-                _rows: int = rows,
-                _cu: list[int] = cu_cap_b,
-                _tasks: list[Any] | None = None,
-            ) -> None:
-                h_out = self._forward_backbone(
-                    tokens_npu=self.token_ids_npu[:_rows],
-                    positions_npu=self.positions_npu[:_rows],
-                    req_slots_npu=self.req_slots_npu[:_b],
-                    slot_mapping_npu=self.slot_mapping_npu[:_rows],
-                    block_table_npu=self.block_table_npu[:_b],
-                    qsl_npu=self.qsl_npu[: _b + 1],
-                    tok_to_seq_npu=self.tok_to_seq_npu[:_rows],
-                    rows=_rows,
-                    num_seqs=_b,
-                    is_decode=False,
-                    is_verify=True,
-                    is_longctx=False,
-                    max_kv_len=2048,
-                    capture_multi_hidden=True,
-                    fia_verify_ws=ws_v,
-                    fia_verify_tasks=_tasks,
-                    fia_verify_cu_q=_cu,
-                    fia_verify_kv_len=fia_cap_kv,
-                )
-                dense_bf16_gemm(h_out, self.lm_head_w_t, out=self.local_logits_buf[:_rows])
-                self.comm.top2_argmax(
-                    self.local_logits_buf[:_rows],
-                    vocab_per_rank=self.vocab_per_rank,
-                    out_tokens=self.out_tokens_npu[:_rows],
-                    out_logprobs=self.out_logprobs_npu[:_rows],
-                )
-
-            for _ in range(2):
-                _run(_tasks=None)
-            torch.npu.synchronize()
-            tasks_b: list[Any] | None = [] if ws_v is not None else None
-            g = torch.npu.NPUGraph()
-            with torch.npu.graph(g, pool=self.graph_pool):
-                _run(_tasks=tasks_b)
-            self.verify_graphs[b] = g
-            if tasks_b:
-                self.verify_fia_tasks[b] = tasks_b
-
-        # Capture tiered long-context verify NPUGraphs (Block-4 sparse indexer + Gather + Cube FIA)
-        lc_vbuckets = [
-            b
-            for b in (1, 2, 4, 8, 16, 32)
-            if b <= max_b
-            and b * width <= self.sample_capacity
-            and b * width <= self.sparse_k_buf.shape[0]
-        ]
-        for b in lc_vbuckets:
-            rows = b * width
-            if self.use_fia_decode_graph and rows not in self.longctx_decode_fia_ws:
-                q_ws_r = (
-                    self.q_kv_sub_buf[0, :rows]
-                    if self.q_kv_sub_buf is not None
-                    else self.q_buf[:rows]
-                )
-                self.longctx_decode_fia_ws[rows] = (
-                    torch_npu._npu_fused_infer_attention_score_get_max_workspace(
-                        q_ws_r.unsqueeze(1),
-                        self.sparse_k_buf[:rows],
-                        self.sparse_v_buf[:rows],
-                        num_heads=self.n_q_per_kv,
-                        num_key_value_heads=1,
-                        input_layout="BSND",
-                        scale=self.sm_scale,
-                        actual_seq_lengths_kv=[self.sparse_kv_stride] * rows,
-                    )
-                )
-        for tier in self.longctx_tiers:
-            for b in lc_vbuckets:
-                rows = b * width
+        for width_c, buckets_c, graphs_out, tasks_out, lc_graphs_out, lc_tasks_out in capture_specs:
+            for b in buckets_c:
+                rows = b * width_c
                 self.token_ids_npu[:rows].zero_()
-                self.positions_npu[:rows].fill_(self.cfg.indexer_budget + 8)
+                self.positions_npu[:rows].fill_(1)
                 self.req_slots_npu[:b].fill_(self.dummy_slot)
                 self.slot_mapping_npu[:rows].fill_(-1)
                 self.block_table_npu[:b].fill_(self.dummy_kv_page)
                 self.qsl_npu[: b + 1].copy_(
-                    torch.arange(0, rows + 1, width, dtype=torch.int32, device=self.device)
+                    torch.arange(0, rows + 1, width_c, dtype=torch.int32, device=self.device)
                 )
                 self.tok_to_seq_npu[:rows].copy_(
-                    torch.arange(b, dtype=torch.int32, device=self.device).repeat_interleave(width)
+                    torch.arange(b, dtype=torch.int32, device=self.device).repeat_interleave(
+                        width_c
+                    )
                 )
-                ws_vlc = self.longctx_decode_fia_ws.get(rows)
+                cu_cap_b = [width_c * (j + 1) for j in range(b)]
 
-                def _run_vlc(
+                def _run(
                     _b: int = b,
                     _rows: int = rows,
-                    _tier: int = tier,
-                    _ws: torch.Tensor | None = ws_vlc,
+                    _cu: list[int] = cu_cap_b,
                     _tasks: list[Any] | None = None,
                 ) -> None:
                     h_out = self._forward_backbone(
@@ -2918,11 +3146,13 @@ class Qwen4AscendStepRunner:
                         num_seqs=_b,
                         is_decode=False,
                         is_verify=True,
-                        is_longctx=True,
-                        max_kv_len=_tier,
+                        is_longctx=False,
+                        max_kv_len=2048,
                         capture_multi_hidden=True,
-                        fia_sparse_ws=_ws,
-                        fia_sparse_tasks=_tasks,
+                        fia_verify_ws=ws_v,
+                        fia_verify_tasks=_tasks,
+                        fia_verify_cu_q=_cu,
+                        fia_verify_kv_len=fia_cap_kv,
                     )
                     dense_bf16_gemm(h_out, self.lm_head_w_t, out=self.local_logits_buf[:_rows])
                     self.comm.top2_argmax(
@@ -2933,16 +3163,446 @@ class Qwen4AscendStepRunner:
                     )
 
                 for _ in range(2):
-                    _run_vlc(_tasks=None)
+                    _run(_tasks=None)
                 torch.npu.synchronize()
-                vlc_tasks: list[Any] | None = [] if ws_vlc is not None else None
-                g_vlc = torch.npu.NPUGraph()
-                with torch.npu.graph(g_vlc, pool=self.graph_pool):
-                    _run_vlc(_tasks=vlc_tasks)
-                self.longctx_verify_graphs[(tier, b)] = g_vlc
-                if vlc_tasks:
-                    self.longctx_verify_fia_tasks[(tier, b)] = vlc_tasks
+                tasks_b: list[Any] | None = [] if ws_v is not None else None
+                g = torch.npu.NPUGraph()
+                with torch.npu.graph(g, pool=self.graph_pool):
+                    _run(_tasks=tasks_b)
+                g.replay()
+                if tasks_b and ws_v is not None:
+                    self._update_tnd_fia_tasks(tasks_b, ws_v, cu_cap_b, [fia_cap_kv] * b)
+                torch.npu.synchronize()
+                self._fia_has_prev = False
+                graphs_out[b] = g
+                if tasks_b:
+                    tasks_out[b] = tasks_b
+
+            # Capture tiered long-context verify NPUGraphs (Block-4 sparse indexer + Gather + Cube FIA)
+            lc_vbuckets = [
+                b
+                for b in buckets_c
+                if b in (1, 2, 3, 4, 6, 8, 16, 32)
+                and b * width_c <= self.sparse_k_buf.shape[0]
+            ]
+            for b in lc_vbuckets:
+                rows = b * width_c
+                if self.use_fia_decode_graph and rows not in self.longctx_decode_fia_ws:
+                    q_ws_r = (
+                        self.q_kv_sub_buf[0, :rows]
+                        if self.q_kv_sub_buf is not None
+                        else self.q_buf[:rows]
+                    )
+                    self.longctx_decode_fia_ws[rows] = (
+                        torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+                            q_ws_r.unsqueeze(1),
+                            self.sparse_k_buf[:rows],
+                            self.sparse_v_buf[:rows],
+                            num_heads=self.n_q_per_kv,
+                            num_key_value_heads=1,
+                            input_layout="BSND",
+                            scale=self.sm_scale,
+                            actual_seq_lengths_kv=[self.sparse_kv_stride] * rows,
+                        )
+                    )
+            for tier in self.longctx_tiers:
+                for b in lc_vbuckets:
+                    rows = b * width_c
+                    self.token_ids_npu[:rows].zero_()
+                    self.positions_npu[:rows].fill_(self.cfg.indexer_budget + 8)
+                    self.req_slots_npu[:b].fill_(self.dummy_slot)
+                    self.slot_mapping_npu[:rows].fill_(-1)
+                    self.block_table_npu[:b].fill_(self.dummy_kv_page)
+                    self.qsl_npu[: b + 1].copy_(
+                        torch.arange(0, rows + 1, width_c, dtype=torch.int32, device=self.device)
+                    )
+                    self.tok_to_seq_npu[:rows].copy_(
+                        torch.arange(b, dtype=torch.int32, device=self.device).repeat_interleave(
+                            width_c
+                        )
+                    )
+                    ws_vlc = self.longctx_decode_fia_ws.get(rows)
+
+                    def _run_vlc(
+                        _b: int = b,
+                        _rows: int = rows,
+                        _tier: int = tier,
+                        _ws: torch.Tensor | None = ws_vlc,
+                        _tasks: list[Any] | None = None,
+                    ) -> None:
+                        h_out = self._forward_backbone(
+                            tokens_npu=self.token_ids_npu[:_rows],
+                            positions_npu=self.positions_npu[:_rows],
+                            req_slots_npu=self.req_slots_npu[:_b],
+                            slot_mapping_npu=self.slot_mapping_npu[:_rows],
+                            block_table_npu=self.block_table_npu[:_b],
+                            qsl_npu=self.qsl_npu[: _b + 1],
+                            tok_to_seq_npu=self.tok_to_seq_npu[:_rows],
+                            rows=_rows,
+                            num_seqs=_b,
+                            is_decode=False,
+                            is_verify=True,
+                            is_longctx=True,
+                            max_kv_len=_tier,
+                            capture_multi_hidden=True,
+                            fia_sparse_ws=_ws,
+                            fia_sparse_tasks=_tasks,
+                        )
+                        dense_bf16_gemm(h_out, self.lm_head_w_t, out=self.local_logits_buf[:_rows])
+                        self.comm.top2_argmax(
+                            self.local_logits_buf[:_rows],
+                            vocab_per_rank=self.vocab_per_rank,
+                            out_tokens=self.out_tokens_npu[:_rows],
+                            out_logprobs=self.out_logprobs_npu[:_rows],
+                        )
+
+                    for _ in range(2):
+                        _run_vlc(_tasks=None)
+                    torch.npu.synchronize()
+                    vlc_tasks: list[Any] | None = [] if ws_vlc is not None else None
+                    g_vlc = torch.npu.NPUGraph()
+                    with torch.npu.graph(g_vlc, pool=self.graph_pool):
+                        _run_vlc(_tasks=vlc_tasks)
+                    g_vlc.replay()
+                    if vlc_tasks and ws_vlc is not None:
+                        self._update_sparse_fia_tasks(
+                            vlc_tasks, ws_vlc, [self.cfg.indexer_budget] * rows
+                        )
+                    torch.npu.synchronize()
+                    self._fia_has_prev = False
+                    lc_graphs_out[(tier, b)] = g_vlc
+                    if vlc_tasks:
+                        lc_tasks_out[(tier, b)] = vlc_tasks
         self._zero_dummy_states()
+
+    def _capture_prefill_graphs(self) -> None:
+        import torch_npu
+
+        if not self.use_fia_decode_graph:
+            return
+        max_mix_rows = self.mix_moe_ws.max_tokens if self.mix_moe_ws is not None else 0
+        max_cap_rows = min(
+            self.max_step_tokens,
+            max_mix_rows if max_mix_rows > 0 else self.max_step_tokens,
+        )
+        capture_mh = self.mtp_drafter is not None
+        k0_3d = (
+            self.k_caches[0, 0]
+            if self.n_kv_local > 1
+            else self.k_caches[0].view(
+                self.k_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+            )
+        )
+        v0_3d = (
+            self.v_caches[0, 0]
+            if self.n_kv_local > 1
+            else self.v_caches[0].view(
+                self.v_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+            )
+        )
+
+        # Short-context prefill NPUGraphs (FIA TND + dynamic cu_q/kv update via fia_update_stream)
+        for rows_b, seq_b in QWEN4_PREFILL_GRAPH_BUCKETS:
+            if (
+                rows_b > max_cap_rows
+                or seq_b > self.max_seqs
+                or seq_b > self.sample_capacity
+                or rows_b % seq_b != 0
+            ):
+                continue
+            per_seq = rows_b // seq_b
+            q_ws_p = (
+                self.q_kv_sub_buf[0, :rows_b]
+                if self.q_kv_sub_buf is not None
+                else self.q_buf[:rows_b]
+            )
+            cu_unif = [per_seq * (j + 1) for j in range(seq_b)]
+            skew_first = rows_b - (seq_b - 1)
+            cu_skew = [skew_first] + [skew_first + j + 1 for j in range(seq_b - 1)]
+            ws_unif = torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+                q_ws_p,
+                k0_3d,
+                v0_3d,
+                num_heads=self.n_q_per_kv,
+                num_key_value_heads=1,
+                input_layout="TND",
+                scale=self.sm_scale,
+                block_table=self.block_table_npu[:seq_b],
+                block_size=self.page_block_tokens,
+                actual_seq_lengths=cu_unif,
+                actual_seq_lengths_kv=[self._fia_decode_max_kv] * seq_b,
+                atten_mask=self.fia_causal_mask,
+                sparse_mode=3,
+            )
+            ws_skew = torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+                q_ws_p,
+                k0_3d,
+                v0_3d,
+                num_heads=self.n_q_per_kv,
+                num_key_value_heads=1,
+                input_layout="TND",
+                scale=self.sm_scale,
+                block_table=self.block_table_npu[:seq_b],
+                block_size=self.page_block_tokens,
+                actual_seq_lengths=cu_skew,
+                actual_seq_lengths_kv=[self._fia_decode_max_kv] * seq_b,
+                atten_mask=self.fia_causal_mask,
+                sparse_mode=3,
+            )
+            ws_p = ws_skew if ws_skew.numel() >= ws_unif.numel() else ws_unif
+            self.prefill_fia_ws[(rows_b, seq_b)] = ws_p
+
+            self.token_ids_npu[:rows_b].zero_()
+            self.positions_npu[:rows_b].copy_(
+                torch.arange(per_seq, dtype=torch.int32, device=self.device).repeat(seq_b)
+            )
+            self.req_slots_npu[:seq_b].fill_(self.dummy_slot)
+            self.slot_mapping_npu[:rows_b].fill_(-1)
+            self.block_table_npu[:seq_b].fill_(self.dummy_kv_page)
+            self.qsl_npu[: seq_b + 1].copy_(
+                torch.arange(0, rows_b + 1, per_seq, dtype=torch.int32, device=self.device)
+            )
+            self.tok_to_seq_npu[:rows_b].copy_(
+                torch.arange(seq_b, dtype=torch.int32, device=self.device).repeat_interleave(
+                    per_seq
+                )
+            )
+            self.sample_rows_npu[:seq_b].copy_(
+                torch.arange(per_seq - 1, rows_b, per_seq, dtype=torch.int64, device=self.device)
+            )
+            fia_cap_kv = min(per_seq, self._fia_decode_max_kv)
+
+            def _run_pf(
+                _rows: int = rows_b,
+                _seqs: int = seq_b,
+                _ws: torch.Tensor = ws_p,
+                _cu: list[int] = cu_unif,
+                _kv_cap: int = fia_cap_kv,
+                _tasks: list[Any] | None = None,
+            ) -> None:
+                h_out = self._forward_backbone(
+                    tokens_npu=self.token_ids_npu[:_rows],
+                    positions_npu=self.positions_npu[:_rows],
+                    req_slots_npu=self.req_slots_npu[:_seqs],
+                    slot_mapping_npu=self.slot_mapping_npu[:_rows],
+                    block_table_npu=self.block_table_npu[:_seqs],
+                    qsl_npu=self.qsl_npu[: _seqs + 1],
+                    tok_to_seq_npu=self.tok_to_seq_npu[:_rows],
+                    rows=_rows,
+                    num_seqs=_seqs,
+                    is_decode=False,
+                    is_verify=False,
+                    is_longctx=False,
+                    max_kv_len=self._fia_decode_max_kv,
+                    capture_multi_hidden=capture_mh,
+                    fia_verify_ws=_ws,
+                    fia_verify_tasks=_tasks,
+                    fia_verify_cu_q=_cu,
+                    fia_verify_kv_len=_kv_cap,
+                )
+                h_sample = torch.index_select(h_out, 0, self.sample_rows_npu[:_seqs])
+                dense_bf16_gemm(h_sample, self.lm_head_w_t, out=self.local_logits_buf[:_seqs])
+                self.comm.top2_argmax(
+                    self.local_logits_buf[:_seqs],
+                    vocab_per_rank=self.vocab_per_rank,
+                    out_tokens=self.out_tokens_npu[:_seqs],
+                    out_logprobs=self.out_logprobs_npu[:_seqs],
+                )
+
+            for _ in range(2):
+                _run_pf(_tasks=None)
+            torch.npu.synchronize()
+            pf_tasks: list[Any] = []
+            g_pf = torch.npu.NPUGraph()
+            with torch.npu.graph(g_pf, pool=self.graph_pool):
+                _run_pf(_tasks=pf_tasks)
+            g_pf.replay()
+            if pf_tasks:
+                self._update_tnd_fia_tasks(pf_tasks, ws_p, cu_unif, [fia_cap_kv] * seq_b)
+            torch.npu.synchronize()
+            self._fia_has_prev = False
+            self.prefill_graphs[(rows_b, seq_b)] = g_pf
+            if pf_tasks:
+                self.prefill_fia_tasks[(rows_b, seq_b)] = pf_tasks
+
+        # Long-context warm-suffix prefill NPUGraphs (Cube Block-4 sparse indexer + Gather + FIA BSND)
+        for rows_b, seq_b in QWEN4_LONGCTX_PREFILL_GRAPH_BUCKETS:
+            if (
+                rows_b > max_cap_rows
+                or rows_b > self.sparse_k_buf.shape[0]
+                or seq_b != 1
+                or seq_b > self.max_seqs
+                or seq_b > self.sample_capacity
+            ):
+                continue
+            if rows_b not in self.longctx_decode_fia_ws:
+                q_ws_r = (
+                    self.q_kv_sub_buf[0, :rows_b]
+                    if self.q_kv_sub_buf is not None
+                    else self.q_buf[:rows_b]
+                )
+                self.longctx_decode_fia_ws[rows_b] = (
+                    torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+                        q_ws_r.unsqueeze(1),
+                        self.sparse_k_buf[:rows_b],
+                        self.sparse_v_buf[:rows_b],
+                        num_heads=self.n_q_per_kv,
+                        num_key_value_heads=1,
+                        input_layout="BSND",
+                        scale=self.sm_scale,
+                        actual_seq_lengths_kv=[self.sparse_kv_stride] * rows_b,
+                    )
+                )
+            ws_lc = self.longctx_decode_fia_ws[rows_b]
+            for tier in self.longctx_tiers:
+                self.token_ids_npu[:rows_b].zero_()
+                self.positions_npu[:rows_b].fill_(self.cfg.indexer_budget + 8)
+                self.req_slots_npu[:1].fill_(self.dummy_slot)
+                self.slot_mapping_npu[:rows_b].fill_(-1)
+                self.block_table_npu[:1].fill_(self.dummy_kv_page)
+                self.qsl_npu[:2].copy_(
+                    torch.tensor([0, rows_b], dtype=torch.int32, device=self.device)
+                )
+                self.tok_to_seq_npu[:rows_b].zero_()
+                self.sample_rows_npu[:1].fill_(rows_b - 1)
+
+                def _run_lcp(
+                    _rows: int = rows_b,
+                    _tier: int = tier,
+                    _ws: torch.Tensor = ws_lc,
+                    _tasks: list[Any] | None = None,
+                ) -> None:
+                    h_out = self._forward_backbone(
+                        tokens_npu=self.token_ids_npu[:_rows],
+                        positions_npu=self.positions_npu[:_rows],
+                        req_slots_npu=self.req_slots_npu[:1],
+                        slot_mapping_npu=self.slot_mapping_npu[:_rows],
+                        block_table_npu=self.block_table_npu[:1],
+                        qsl_npu=self.qsl_npu[:2],
+                        tok_to_seq_npu=self.tok_to_seq_npu[:_rows],
+                        rows=_rows,
+                        num_seqs=1,
+                        is_decode=False,
+                        is_verify=False,
+                        is_longctx=True,
+                        max_kv_len=_tier,
+                        capture_multi_hidden=capture_mh,
+                        fia_sparse_ws=_ws,
+                        fia_sparse_tasks=_tasks,
+                    )
+                    h_sample = torch.index_select(h_out, 0, self.sample_rows_npu[:1])
+                    dense_bf16_gemm(h_sample, self.lm_head_w_t, out=self.local_logits_buf[:1])
+                    self.comm.top2_argmax(
+                        self.local_logits_buf[:1],
+                        vocab_per_rank=self.vocab_per_rank,
+                        out_tokens=self.out_tokens_npu[:1],
+                        out_logprobs=self.out_logprobs_npu[:1],
+                    )
+
+                for _ in range(2):
+                    _run_lcp(_tasks=None)
+                torch.npu.synchronize()
+                lcp_tasks: list[Any] = []
+                g_lcp = torch.npu.NPUGraph()
+                with torch.npu.graph(g_lcp, pool=self.graph_pool):
+                    _run_lcp(_tasks=lcp_tasks)
+                g_lcp.replay()
+                if lcp_tasks:
+                    self._update_sparse_fia_tasks(
+                        lcp_tasks, ws_lc, [self.cfg.indexer_budget] * rows_b
+                    )
+                torch.npu.synchronize()
+                self._fia_has_prev = False
+                self.longctx_prefill_graphs[(tier, rows_b, 1)] = g_lcp
+                if lcp_tasks:
+                    self.longctx_prefill_fia_tasks[(tier, rows_b, 1)] = lcp_tasks
+        self._zero_dummy_states()
+
+    def _update_decode_fia_tasks(
+        self,
+        tasks: list[
+            tuple[
+                Any,
+                Any,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+            ]
+        ],
+        ws: torch.Tensor,
+        kv_lens: list[int],
+    ) -> None:
+        us = self.fia_update_stream
+        with torch.npu.stream(us):
+            if self._fia_has_prev:
+                us.wait_event(self._fia_prev_done)
+            for handle, ev, q_4d, k_3d, v_3d, bt_view, out_4d in tasks:
+                torch.npu.graph_task_update_begin(us, handle)
+                torch.ops.npu.npu_fused_infer_attention_score.out(
+                    q_4d,
+                    k_3d,
+                    v_3d,
+                    num_heads=self.n_q_per_kv,
+                    num_key_value_heads=1,
+                    input_layout="BSND",
+                    scale=self.sm_scale,
+                    block_table=bt_view,
+                    block_size=self.page_block_tokens,
+                    actual_seq_lengths_kv=kv_lens,
+                    workspace=ws,
+                    out=[out_4d, self.fia_lse_empty],
+                )
+                torch.npu.graph_task_update_end(us)
+                ev.record(us)
+        self._fia_prev_done.record()
+        self._fia_has_prev = True
+
+    def _update_tnd_fia_tasks(
+        self,
+        tasks: list[
+            tuple[
+                Any,
+                Any,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+            ]
+        ],
+        ws: torch.Tensor,
+        cu_q: list[int],
+        kv_lens: list[int],
+    ) -> None:
+        us = self.fia_update_stream
+        with torch.npu.stream(us):
+            if self._fia_has_prev:
+                us.wait_event(self._fia_prev_done)
+            for handle, ev, q_t, k_3d, v_3d, bt_view, out_t in tasks:
+                torch.npu.graph_task_update_begin(us, handle)
+                torch.ops.npu.npu_fused_infer_attention_score.out(
+                    q_t,
+                    k_3d,
+                    v_3d,
+                    num_heads=self.n_q_per_kv,
+                    num_key_value_heads=1,
+                    input_layout="TND",
+                    scale=self.sm_scale,
+                    block_table=bt_view,
+                    block_size=self.page_block_tokens,
+                    actual_seq_lengths=cu_q,
+                    actual_seq_lengths_kv=kv_lens,
+                    atten_mask=self.fia_causal_mask,
+                    sparse_mode=3,
+                    workspace=ws,
+                    out=[out_t, self.fia_lse_empty],
+                )
+                torch.npu.graph_task_update_end(us)
+                ev.record(us)
+        self._fia_prev_done.record()
+        self._fia_has_prev = True
 
     def _update_sparse_fia_tasks(
         self,
@@ -3192,6 +3852,9 @@ class Qwen4AscendStepRunner:
                     bucket = lc_b
                     decode_graph = self.longctx_decode_graphs[(lc_tier, lc_b)]
         use_decode_graph = decode_graph is not None
+        fused_verify_mtp_num_seqs = 0
+        fused_verify_mtp_k = 0
+        fused_seq_slots_np: np.ndarray | None = None
 
         if use_decode_graph:
             self.slots_i64_cpu[:num_seqs].numpy()[:] = slot_np.astype(np.int64)
@@ -3257,31 +3920,7 @@ class Qwen4AscendStepRunner:
                 kv_lens_b = [max(1, int(pos_np[i]) + 1) for i in range(num_seqs)] + [1] * (
                     bucket - num_seqs
                 )
-                ws_b = self.decode_fia_ws[bucket]
-                us = self.fia_update_stream
-                with torch.npu.stream(us):
-                    if self._fia_has_prev:
-                        us.wait_event(self._fia_prev_done)
-                    for handle, ev, q_4d, k_3d, v_3d, bt_view, out_4d in fia_tasks:
-                        torch.npu.graph_task_update_begin(us, handle)
-                        torch.ops.npu.npu_fused_infer_attention_score.out(
-                            q_4d,
-                            k_3d,
-                            v_3d,
-                            num_heads=self.n_q_per_kv,
-                            num_key_value_heads=1,
-                            input_layout="BSND",
-                            scale=self.sm_scale,
-                            block_table=bt_view,
-                            block_size=self.page_block_tokens,
-                            actual_seq_lengths_kv=kv_lens_b,
-                            workspace=ws_b,
-                            out=[out_4d, self.fia_lse_empty],
-                        )
-                        torch.npu.graph_task_update_end(us)
-                        ev.record(us)
-                self._fia_prev_done.record()
-                self._fia_has_prev = True
+                self._update_decode_fia_tasks(fia_tasks, self.decode_fia_ws[bucket], kv_lens_b)
             elif lc_fia_tasks:
                 budget_toks = self.topk_blocks * self.cfg.indexer_compress_ratio
                 kv_lens_b = [
@@ -3333,7 +3972,10 @@ class Qwen4AscendStepRunner:
                 and total_tokens > num_seqs
             )
             width = self.num_spec_tokens + 1
+            width_hi = self.high_batch_spec_tokens + 1 if self.high_batch_spec_tokens > 0 else 0
             verify_graph: torch.npu.NPUGraph | None = None
+            verify_width = width
+            use_hb_verify = False
             v_bucket = 0
             if (
                 is_spec_verify
@@ -3344,24 +3986,185 @@ class Qwen4AscendStepRunner:
             ):
                 if not is_longctx:
                     if (not self.use_fia_decode_graph) or (max_kv_len <= self._fia_decode_max_kv):
-                        v_bucket = select_qwen4_verify_bucket(num_seqs, self.verify_graphs)
-                        if v_bucket > 0:
-                            verify_graph = self.verify_graphs[v_bucket]
-                elif lc_tier > 0 and all(int(q) == width for q in q_lens[:-1]):
-                    lc_vb = next(
-                        (
-                            b
-                            for b in (1, 2, 4, 8, 16, 32)
-                            if b >= num_seqs and (lc_tier, b) in self.longctx_verify_graphs
-                        ),
-                        0,
+                        cand_w, cand_b = select_qwen4_verify_graph_plan(
+                            q_lens,
+                            num_seqs,
+                            low_width=width,
+                            low_graphs=self.verify_graphs,
+                            high_width=width_hi,
+                            high_graphs=self.verify_graphs_high_batch,
+                        )
+                        if cand_b > 0:
+                            verify_width = cand_w
+                            v_bucket = cand_b
+                            use_hb_verify = width_hi > 0 and cand_w == width_hi
+                            verify_graph = (
+                                self.verify_graphs_high_batch[v_bucket]
+                                if use_hb_verify
+                                else self.verify_graphs[v_bucket]
+                            )
+                elif lc_tier > 0:
+                    lc_low_map = {
+                        b: g
+                        for (t, b), g in self.longctx_verify_graphs.items()
+                        if t == lc_tier
+                    }
+                    lc_hi_map = {
+                        b: g
+                        for (t, b), g in self.longctx_verify_graphs_high_batch.items()
+                        if t == lc_tier
+                    }
+                    cand_w, cand_b = select_qwen4_verify_graph_plan(
+                        q_lens,
+                        num_seqs,
+                        low_width=width,
+                        low_graphs=lc_low_map,
+                        high_width=width_hi,
+                        high_graphs=lc_hi_map,
                     )
-                    if lc_vb > 0:
-                        v_bucket = lc_vb
-                        verify_graph = self.longctx_verify_graphs[(lc_tier, lc_vb)]
+                    if cand_b > 0 and all(int(q) == cand_w for q in q_lens[:-1]):
+                        verify_width = cand_w
+                        v_bucket = cand_b
+                        use_hb_verify = width_hi > 0 and cand_w == width_hi
+                        verify_graph = (
+                            lc_hi_map[v_bucket] if use_hb_verify else lc_low_map[v_bucket]
+                        )
             use_verify_graph = verify_graph is not None
-            copy_seqs = v_bucket if use_verify_graph else num_seqs
-            copy_rows = v_bucket * width if use_verify_graph else total_tokens
+            prefill_graph: torch.npu.NPUGraph | None = None
+            p_short_key: tuple[int, int] | None = None
+            p_lc_key: tuple[int, int, int] | None = None
+            p_rows_b = 0
+            p_seq_b = 0
+            if (
+                not use_verify_graph
+                and not is_spec_verify
+                and not is_decode
+                and self.enable_npugraph
+                and not has_mrope_delta
+                and not is_multimodal
+                and not need_stochastic_path
+                and apc_save_ids_np is None
+                and num_sample == num_seqs
+                and num_sample > 0
+            ):
+                if not is_longctx:
+                    if max_kv_len <= self._fia_decode_max_kv:
+                        p_short_key = select_qwen4_prefill_bucket(
+                            total_tokens, num_seqs, self.prefill_graphs
+                        )
+                        if p_short_key is not None:
+                            p_rows_b, p_seq_b = p_short_key
+                            prefill_graph = self.prefill_graphs[p_short_key]
+                elif lc_tier > 0 and int(pos_np.min()) >= self.cfg.indexer_budget + 4:
+                    p_lc_key = select_qwen4_longctx_prefill_bucket(
+                        total_tokens, num_seqs, lc_tier, self.longctx_prefill_graphs
+                    )
+                    if p_lc_key is not None:
+                        _, p_rows_b, p_seq_b = p_lc_key
+                        prefill_graph = self.longctx_prefill_graphs[p_lc_key]
+            use_prefill_graph = prefill_graph is not None
+            copy_seqs = v_bucket if use_verify_graph else (p_seq_b if use_prefill_graph else num_seqs)
+            copy_rows = (
+                v_bucket * verify_width
+                if use_verify_graph
+                else (p_rows_b if use_prefill_graph else total_tokens)
+            )
+
+            mtp_full_graph: torch.npu.NPUGraph | None = None
+            mtp_full_bucket = 0
+            mtp_k = 0
+            fused_active_pages = 0
+            if (
+                use_verify_graph
+                and not use_dev_tok
+                and self.mtp_drafter is not None
+                and self.mtp_drafter.num_draft_tokens > 0
+                and self.ops.has_stage_verify_rollback_mtp
+                and not restored_seq_indices
+                and num_seqs <= self.mtp_drafter.max_batch_size
+                and total_tokens <= 1024
+                and num_sample == total_tokens
+                and bool(
+                    np.array_equal(
+                        sample_rows_np, np.arange(total_tokens, dtype=sample_rows_np.dtype)
+                    )
+                )
+                and all(
+                    int(s) not in self.mtp_drafter._bypassed_slots
+                    and int(s) not in self.mtp_drafter._pending_chunk_tail
+                    for s in seq_slots_np
+                )
+            ):
+                mtp = self.mtp_drafter
+                mtp_k = resolve_qwen4_effective_mtp_k(
+                    num_seqs,
+                    mtp.num_draft_tokens,
+                    self.spec_high_batch_threshold,
+                    self.high_batch_spec_tokens,
+                )
+                use_hb_mtp = (
+                    self.high_batch_spec_tokens > 0 and mtp_k == self.high_batch_spec_tokens
+                )
+                max_ctx = min(
+                    int(self.max_model_len),
+                    int(self.max_pages_per_seq * self.page_block_tokens),
+                )
+                min_pos = int(pos_np.min())
+                min_last_pos = int(pos_np[q_start_np[:num_seqs]].max())
+                max_last_pos_ub = int(pos_np[q_start_np[1:] - 1].max())
+                regime = classify_qwen4_fused_verify_mtp_regime(
+                    min_pos=min_pos,
+                    min_last_pos=min_last_pos,
+                    max_last_pos_ub=max_last_pos_ub,
+                    num_draft_tokens=mtp_k,
+                    max_ctx=max_ctx,
+                    indexer_budget=self.cfg.indexer_budget,
+                    disable_sparse_indexer=self.disable_sparse_indexer,
+                    longctx_tiers=self.longctx_tiers,
+                )
+                if regime is not None and mtp_k <= QWEN4_FUSED_VERIFY_MAX_MTP_K:
+                    mtp_is_lc, mtp_lc_tier = regime
+                    lc_src_graphs = (
+                        mtp.longctx_mtp_full_graphs_high_batch
+                        if use_hb_mtp
+                        else mtp.longctx_mtp_full_graphs
+                    )
+                    short_src_graphs = (
+                        mtp.mtp_full_graphs_high_batch if use_hb_mtp else mtp.mtp_full_graphs
+                    )
+                    active_full_graphs = (
+                        {
+                            b: g
+                            for (t, b), g in lc_src_graphs.items()
+                            if t == mtp_lc_tier
+                        }
+                        if mtp_is_lc
+                        else short_src_graphs
+                    )
+                    cand_bucket = select_qwen4_mtp_full_bucket(
+                        num_active=num_seqs,
+                        max_m=int(q_lens.max()),
+                        max_last_pos=max_last_pos_ub,
+                        num_draft_tokens=mtp_k,
+                        max_ctx=max_ctx,
+                        captured_buckets=active_full_graphs,
+                    )
+                    cand_pages = compute_qwen4_active_pages(
+                        max(max_kv_len, max_last_pos_ub),
+                        mtp_k + 1,
+                        self.max_pages_per_seq,
+                        page_block_tokens=self.page_block_tokens,
+                    )
+                    if (
+                        cand_bucket > 0
+                        and cand_bucket <= 128
+                        and cand_bucket * (mtp_k + 1) <= 1024
+                        and cand_pages <= 2048
+                    ):
+                        mtp_full_bucket = cand_bucket
+                        mtp_full_graph = active_full_graphs[cand_bucket]
+                        fused_active_pages = cand_pages
+            use_fused_verify_mtp = mtp_full_graph is not None
 
             # Stage tokens, positions, req_slots, qsl, tok_to_seq, block_table, slot_mapping
             if use_dev_tok:
@@ -3422,8 +4225,15 @@ class Qwen4AscendStepRunner:
                 self.tok_to_seq_cpu[:copy_rows], non_blocking=True
             )
 
-            active_pages = compute_qwen4_active_pages(
-                max_kv_len, 0, self.max_pages_per_seq, page_block_tokens=self.page_block_tokens
+            active_pages = (
+                fused_active_pages
+                if use_fused_verify_mtp
+                else compute_qwen4_active_pages(
+                    max_kv_len,
+                    0,
+                    self.max_pages_per_seq,
+                    page_block_tokens=self.page_block_tokens,
+                )
             )
             bt_c = self.block_table_cpu[:copy_seqs, :active_pages].numpy()
             bt_c[:num_seqs] = pt_np[seq_slots_np, :active_pages]
@@ -3448,9 +4258,23 @@ class Qwen4AscendStepRunner:
 
             if use_verify_graph:
                 assert verify_graph is not None
-                vfia_tasks = None if is_longctx else self.verify_fia_tasks.get(v_bucket)
+                vfia_tasks = (
+                    None
+                    if is_longctx
+                    else (
+                        self.verify_fia_tasks_high_batch.get(v_bucket)
+                        if use_hb_verify
+                        else self.verify_fia_tasks.get(v_bucket)
+                    )
+                )
                 vlc_fia_tasks = (
-                    self.longctx_verify_fia_tasks.get((lc_tier, v_bucket)) if is_longctx else None
+                    (
+                        self.longctx_verify_fia_tasks_high_batch.get((lc_tier, v_bucket))
+                        if use_hb_verify
+                        else self.longctx_verify_fia_tasks.get((lc_tier, v_bucket))
+                    )
+                    if is_longctx
+                    else None
                 )
                 verify_graph.replay()
                 if vfia_tasks and self.verify_fia_ws is not None:
@@ -3461,34 +4285,7 @@ class Qwen4AscendStepRunner:
                         max(1, int(pos_np[int(q_start_np[i + 1]) - 1]) + 1)
                         for i in range(num_seqs)
                     ] + [1] * (v_bucket - num_seqs)
-                    ws_v = self.verify_fia_ws
-                    us = self.fia_update_stream
-                    with torch.npu.stream(us):
-                        if self._fia_has_prev:
-                            us.wait_event(self._fia_prev_done)
-                        for handle, ev, q_v, k_3d, v_3d, bt_view, out_v in vfia_tasks:
-                            torch.npu.graph_task_update_begin(us, handle)
-                            torch.ops.npu.npu_fused_infer_attention_score.out(
-                                q_v,
-                                k_3d,
-                                v_3d,
-                                num_heads=self.n_q_per_kv,
-                                num_key_value_heads=1,
-                                input_layout="TND",
-                                scale=self.sm_scale,
-                                block_table=bt_view,
-                                block_size=self.page_block_tokens,
-                                actual_seq_lengths=cu_fia,
-                                actual_seq_lengths_kv=kv_fia,
-                                atten_mask=self.fia_causal_mask,
-                                sparse_mode=3,
-                                workspace=ws_v,
-                                out=[out_v, self.fia_lse_empty],
-                            )
-                            torch.npu.graph_task_update_end(us)
-                            ev.record(us)
-                    self._fia_prev_done.record()
-                    self._fia_has_prev = True
+                    self._update_tnd_fia_tasks(vfia_tasks, self.verify_fia_ws, cu_fia, kv_fia)
                 elif vlc_fia_tasks:
                     budget_toks = self.topk_blocks * self.cfg.indexer_compress_ratio
                     kv_lens_v = [
@@ -3508,6 +4305,132 @@ class Qwen4AscendStepRunner:
                     )
                 num_out = total_tokens
                 sample_slots_out = [int(slot_np[i]) for i in range(total_tokens)]
+                if use_fused_verify_mtp:
+                    assert self.mtp_drafter is not None and mtp_full_graph is not None
+                    mtp = self.mtp_drafter
+                    self.ops.stage_verify_rollback_mtp(
+                        out_tokens=self.out_tokens_npu,
+                        token_ids=self.token_ids_npu,
+                        positions=self.positions_npu,
+                        req_slots=self.req_slots_npu,
+                        qsl=self.qsl_npu,
+                        runner_bt=self.block_table_npu,
+                        rb_dst=self.rb_dst_npu,
+                        rb_src=self.rb_src_npu,
+                        mtp_tokens=mtp.tokens_npu,
+                        mtp_positions=mtp.positions_npu,
+                        mtp_req_slots=mtp.req_slots_npu,
+                        mtp_slot_mapping=mtp.slot_mapping_npu,
+                        mtp_row_seq_ids=mtp.row_seq_ids_npu,
+                        mtp_accept_src_rows=mtp.accept_src_rows_npu,
+                        mtp_qsl=mtp.qsl_npu,
+                        mtp_bt=mtp.block_table_npu,
+                        mtp_batch_last_rows=mtp.batch_last_rows_npu,
+                        mtp_tail_req_slots=mtp.tail_req_slots_npu,
+                        mtp_tail_positions=mtp.tail_positions_npu,
+                        mtp_tail_slot_mapping=mtp.tail_slot_mapping_npu,
+                        num_seqs=num_seqs,
+                        mtp_bucket=mtp_full_bucket,
+                        total_verify_rows=total_tokens,
+                        k_draft=mtp_k,
+                        active_pages=active_pages,
+                        page_block_tokens=self.page_block_tokens,
+                        dummy_slot=mtp.dummy_slot,
+                        dummy_kv_page=mtp.dummy_kv_page,
+                    )
+                    self.ops.batch_rollback_states(
+                        self.gdn_ssm_states,
+                        self.save_gdn_ssm_states,
+                        self.gdn_conv_states,
+                        self.save_gdn_conv_states,
+                        self.idx_k_tails,
+                        self.save_idx_k_tails,
+                        self.ple_conv_state,
+                        self.save_ple_conv_state,
+                        self.ple_tok_hist,
+                        self.save_ple_tok_hist,
+                        self.rb_dst_npu,
+                        self.rb_src_npu,
+                        num_rb=num_seqs,
+                    )
+                    mtp_full_graph.replay()
+                    if self.is_result_rank:
+                        self.out_tokens_cpu[parity, :num_out].copy_(
+                            self.out_tokens_npu[:num_out], non_blocking=True
+                        )
+                        self.out_logprobs_cpu[parity, :num_out].copy_(
+                            self.out_logprobs_npu[:num_out], non_blocking=True
+                        )
+                        mtp.draft_out_tokens_cpu[:mtp_k, :num_seqs].copy_(
+                            mtp.draft_out_tokens_npu[:mtp_k, :num_seqs], non_blocking=True
+                        )
+                    fused_verify_mtp_num_seqs = num_seqs
+                    fused_verify_mtp_k = mtp_k
+                    if self.is_result_rank:
+                        fused_seq_slots_np = seq_slots_np.copy()
+                elif self.is_result_rank or is_speculative:
+                    self.out_tokens_cpu[parity, :num_out].copy_(
+                        self.out_tokens_npu[:num_out], non_blocking=True
+                    )
+                    self.out_logprobs_cpu[parity, :num_out].copy_(
+                        self.out_logprobs_npu[:num_out], non_blocking=True
+                    )
+            elif use_prefill_graph:
+                assert prefill_graph is not None
+                sr_c = self.sample_rows_cpu[:p_seq_b].numpy()
+                sr_c[:num_sample] = sample_rows_np.astype(np.int64)
+                if p_seq_b > num_sample:
+                    sr_c[num_sample:p_seq_b] = 0
+                self.sample_rows_npu[:p_seq_b].copy_(
+                    self.sample_rows_cpu[:p_seq_b], non_blocking=True
+                )
+                pfia_tasks = (
+                    self.prefill_fia_tasks.get(p_short_key) if p_short_key is not None else None
+                )
+                plc_fia_tasks = (
+                    self.longctx_prefill_fia_tasks.get(p_lc_key) if p_lc_key is not None else None
+                )
+                prefill_graph.replay()
+                if pfia_tasks and p_short_key is not None:
+                    cu_fia = [int(q_start_np[i + 1]) for i in range(num_seqs)] + [
+                        total_tokens + (j + 1) for j in range(p_seq_b - num_seqs)
+                    ]
+                    kv_fia = [
+                        max(1, int(pos_np[int(q_start_np[i + 1]) - 1]) + 1)
+                        for i in range(num_seqs)
+                    ] + [1] * (p_seq_b - num_seqs)
+                    self._update_tnd_fia_tasks(
+                        pfia_tasks, self.prefill_fia_ws[p_short_key], cu_fia, kv_fia
+                    )
+                elif plc_fia_tasks:
+                    budget_toks = self.topk_blocks * self.cfg.indexer_compress_ratio
+                    kv_lens_p = [
+                        (
+                            budget_toks + ((int(pos_np[r]) + 1) & 3)
+                            if (int(pos_np[r]) + 1) >= budget_toks + 4
+                            else max(1, int(pos_np[r]) + 1)
+                        )
+                        for r in range(total_tokens)
+                    ] + [1] * (copy_rows - total_tokens)
+                    self._update_sparse_fia_tasks(
+                        plc_fia_tasks, self.longctx_decode_fia_ws[copy_rows], kv_lens_p
+                    )
+                if self.exec_auditor.enabled:
+                    self.exec_auditor.record_graph_step(
+                        phase="prefill", num_tokens=total_tokens, bucket=p_rows_b, used_graph=True
+                    )
+                num_out = num_sample
+                sample_slots_arr = slot_np[sample_rows_np]
+                sample_slots_out = [int(x) for x in sample_slots_arr]
+                self.slots_i64_cpu[:num_out].numpy()[:] = sample_slots_arr.astype(np.int64)
+                self.slots_i64_npu[:num_out].copy_(
+                    self.slots_i64_cpu[:num_out], non_blocking=True
+                )
+                self.slot_last_tok_npu.index_copy_(
+                    0,
+                    self.slots_i64_npu[:num_out],
+                    self.out_tokens_npu[:num_out, 0].to(torch.int64),
+                )
                 if self.is_result_rank or is_speculative:
                     self.out_tokens_cpu[parity, :num_out].copy_(
                         self.out_tokens_npu[:num_out], non_blocking=True
@@ -3619,18 +4542,24 @@ class Qwen4AscendStepRunner:
                         )
 
         self.end_events[parity].record()
+        keep_host_spec = is_speculative and (
+            fused_verify_mtp_num_seqs == 0 or self.is_result_rank
+        )
         return _Qwen4AscendLaunchedStep(
             parity=parity,
             num_out=num_out,
             sample_slots_out=sample_slots_out,
             is_speculative=is_speculative,
-            tok_np=tok_np.copy() if is_speculative else None,
-            pos_np=pos_np.copy() if is_speculative else None,
-            slot_np=slot_np.copy() if is_speculative else None,
-            q_start_np=q_start_np.copy() if is_speculative else None,
-            sample_rows_np=sample_rows_np.copy() if is_speculative else None,
-            pt_np=pt_np.copy() if is_speculative else None,
+            tok_np=tok_np.copy() if keep_host_spec else None,
+            pos_np=pos_np.copy() if keep_host_spec and fused_verify_mtp_num_seqs == 0 else None,
+            slot_np=slot_np.copy() if keep_host_spec else None,
+            q_start_np=q_start_np.copy() if keep_host_spec else None,
+            sample_rows_np=sample_rows_np.copy() if keep_host_spec else None,
+            pt_np=pt_np.copy() if keep_host_spec and fused_verify_mtp_num_seqs == 0 else None,
             restored_seq_indices=restored_seq_indices,
+            fused_verify_mtp_num_seqs=fused_verify_mtp_num_seqs,
+            fused_verify_mtp_k=fused_verify_mtp_k,
+            fused_seq_slots_np=fused_seq_slots_np,
         )
 
     def _rollback_recurrent_states(self, verified: list[VerifiedSequence]) -> None:
@@ -3675,6 +4604,55 @@ class Qwen4AscendStepRunner:
         self.end_events[p].synchronize()
 
         if step.is_speculative:
+            if step.fused_verify_mtp_num_seqs > 0:
+                outputs_fused: list[SeqResult] = []
+                npu_exec_us = max(
+                    1, int(self.start_events[p].elapsed_time(self.end_events[p]) * 1000.0)
+                )
+                if self.is_result_rank:
+                    assert (
+                        self.mtp_drafter is not None
+                        and step.tok_np is not None
+                        and step.sample_rows_np is not None
+                        and step.q_start_np is not None
+                        and step.slot_np is not None
+                        and step.fused_seq_slots_np is not None
+                    )
+                    toks_np = self._out_tokens_np[p]
+                    lps_np = self._out_logprobs_np[p]
+                    verified = verify_batch(
+                        predictions=toks_np[: step.num_out, 0],
+                        logprob_bits=lps_np[: step.num_out, 0],
+                        token_ids=step.tok_np,
+                        sample_rows=step.sample_rows_np,
+                        query_start_loc=step.q_start_np,
+                        req_slot_ids=step.slot_np,
+                    )
+                    k = (
+                        step.fused_verify_mtp_k
+                        if step.fused_verify_mtp_k > 0
+                        else self.mtp_drafter.num_draft_tokens
+                    )
+                    n_seqs = step.fused_verify_mtp_num_seqs
+                    out_np = self.mtp_drafter.draft_out_tokens_cpu[:k, :n_seqs].numpy()
+                    drafts_fused: dict[int, list[int]] = {
+                        int(step.fused_seq_slots_np[idx_s]): [
+                            int(out_np[step_i, idx_s]) for step_i in range(k)
+                        ]
+                        for idx_s in range(n_seqs)
+                    }
+                    outputs_fused = seq_results(verified, drafts_fused)
+                    if verified:
+                        verify_seqs = [s for s in verified if len(s.rows) > 1]
+                        if verify_seqs:
+                            self._mtp_verify_steps += 1
+                            self._mtp_verify_seq_steps += len(verify_seqs)
+                            self._mtp_accepted_tokens += sum(
+                                len(s.accepted_tokens) for s in verify_seqs
+                            )
+                            self._mtp_total_us += npu_exec_us
+                return outputs_fused, npu_exec_us
+
             assert (
                 step.tok_np is not None
                 and step.sample_rows_np is not None
@@ -3706,11 +4684,15 @@ class Qwen4AscendStepRunner:
                     target_multi_hidden=self.target_multi_hidden_buf,
                     apc_restored_seq_indices=step.restored_seq_indices,
                 )
-            self.end_events[p].record()
-            self.end_events[p].synchronize()
+            if drafts:
+                done_event = self.mtp_done_event
+            else:
+                self.end_events[p].record()
+                self.end_events[p].synchronize()
+                done_event = self.end_events[p]
             outputs = seq_results(verified, drafts) if self.is_result_rank else []
             npu_exec_us = max(
-                1, int(self.start_events[p].elapsed_time(self.end_events[p]) * 1000.0)
+                1, int(self.start_events[p].elapsed_time(done_event) * 1000.0)
             )
             if self.is_result_rank and verified:
                 verify_seqs = [s for s in verified if len(s.rows) > 1]
@@ -3755,14 +4737,31 @@ class Qwen4AscendStepRunner:
             dist.barrier()
         self.decode_graphs.clear()
         self.verify_graphs.clear()
+        self.verify_graphs_high_batch.clear()
+        self.prefill_graphs.clear()
         self.longctx_decode_graphs.clear()
         self.longctx_verify_graphs.clear()
+        self.longctx_verify_graphs_high_batch.clear()
+        self.longctx_prefill_graphs.clear()
         self.decode_fia_tasks.clear()
         self.verify_fia_tasks.clear()
+        self.verify_fia_tasks_high_batch.clear()
+        self.prefill_fia_tasks.clear()
         self.longctx_decode_fia_tasks.clear()
         self.longctx_verify_fia_tasks.clear()
+        self.longctx_verify_fia_tasks_high_batch.clear()
+        self.longctx_prefill_fia_tasks.clear()
         if self.mtp_drafter is not None:
-            for attr in ("mtp_full_graphs", "longctx_mtp_full_graphs"):
+            for attr in (
+                "mtp_full_graphs",
+                "mtp_full_graphs_high_batch",
+                "longctx_mtp_full_graphs",
+                "longctx_mtp_full_graphs_high_batch",
+                "mtp_tail_graphs",
+                "mtp_tail_graphs_high_batch",
+                "longctx_mtp_tail_graphs",
+                "longctx_mtp_tail_graphs_high_batch",
+            ):
                 gdict = getattr(self.mtp_drafter, attr, None)
                 if isinstance(gdict, dict):
                     gdict.clear()
@@ -3775,6 +4774,7 @@ class Qwen4AscendStepRunner:
         if self.mtp_drafter is not None:
             self._capture_verify_graphs()
             self.mtp_drafter.capture_graphs()
+        self._capture_prefill_graphs()
         if dist.is_initialized():
             dist.barrier()
         stages: list[str] = []
@@ -3784,6 +4784,10 @@ class Qwen4AscendStepRunner:
             stages.append("longctx_decode")
         if self.verify_graphs:
             stages.append("verify")
+        if self.prefill_graphs:
+            stages.append("prefill")
+        if self.longctx_prefill_graphs:
+            stages.append("longctx_prefill")
         if self.mtp_drafter is not None:
             stages.append("mtp")
         return stages

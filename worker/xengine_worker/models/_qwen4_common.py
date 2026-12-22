@@ -29,7 +29,9 @@ QWEN4_DECODE_GRAPH_BUCKETS: tuple[int, ...] = (
 QWEN4_VERIFY_GRAPH_BUCKETS: tuple[int, ...] = (
     1,
     2,
+    3,
     4,
+    6,
     8,
     12,
     16,
@@ -39,6 +41,16 @@ QWEN4_VERIFY_GRAPH_BUCKETS: tuple[int, ...] = (
     64,
     96,
     128,
+)
+QWEN4_PREFILL_GRAPH_BUCKETS: tuple[tuple[int, int], ...] = (
+    (64, 1),
+    (128, 2),
+    (256, 4),
+    (512, 8),
+)
+QWEN4_LONGCTX_PREFILL_GRAPH_BUCKETS: tuple[tuple[int, int], ...] = (
+    (128, 1),
+    (256, 1),
 )
 
 
@@ -62,6 +74,46 @@ def select_qwen4_verify_bucket(num_seqs: int, captured_buckets: Mapping[int, obj
     return 0
 
 
+def select_qwen4_prefill_bucket(
+    total_tokens: int,
+    num_seqs: int,
+    captured_buckets: Mapping[tuple[int, int], object],
+) -> tuple[int, int] | None:
+    """Return smallest captured `(rows_bucket, seq_bucket)` prefill graph that can safely
+    pad `total_tokens` across `num_seqs` (reserving 1 token per padded FIA TND sequence),
+    or `None` when eager prefill must run.
+    """
+    if total_tokens <= 0 or num_seqs <= 0 or not captured_buckets:
+        return None
+    for key in QWEN4_PREFILL_GRAPH_BUCKETS:
+        rows_b, seq_b = key
+        if (
+            key in captured_buckets
+            and num_seqs <= seq_b
+            and total_tokens + (seq_b - num_seqs) <= rows_b
+        ):
+            return key
+    return None
+
+
+def select_qwen4_longctx_prefill_bucket(
+    total_tokens: int,
+    num_seqs: int,
+    lc_tier: int,
+    captured_buckets: Mapping[tuple[int, int, int], object],
+) -> tuple[int, int, int] | None:
+    """Return smallest captured `(tier, rows_bucket, seq_bucket)` long-context prefill graph
+    for single-sequence warm suffix prefills (`rows_bucket % num_seqs == 0`), or `None`.
+    """
+    if total_tokens <= 0 or num_seqs != 1 or lc_tier <= 0 or not captured_buckets:
+        return None
+    for rows_b, seq_b in QWEN4_LONGCTX_PREFILL_GRAPH_BUCKETS:
+        key = (lc_tier, rows_b, seq_b)
+        if key in captured_buckets and num_seqs == seq_b and total_tokens <= rows_b:
+            return key
+    return None
+
+
 def select_qwen4_mtp_full_bucket(
     *,
     num_active: int,
@@ -82,6 +134,95 @@ def select_qwen4_mtp_full_bucket(
         if num_active <= b and b in captured_buckets:
             return b
     return 0
+
+
+def classify_qwen4_mtp_tail_regime(
+    *,
+    max_last_pos: int,
+    num_draft_tokens: int,
+    max_ctx: int,
+    indexer_budget: int = 2048,
+    disable_sparse_indexer: bool = False,
+) -> bool | None:
+    """Classify post-prefill MTP tail steps `1..K-1` as short-ctx (`False`), long-ctx (`True`),
+    or eager-only (`None`) when context bounds or the sparse-indexer threshold would change mid-tail.
+    """
+    if num_draft_tokens <= 1 or max_last_pos + num_draft_tokens >= max_ctx:
+        return None
+    if disable_sparse_indexer:
+        return False
+    threshold = indexer_budget + 3
+    first_lc = (max_last_pos + 2) > threshold
+    last_lc = (max_last_pos + num_draft_tokens) > threshold
+    if first_lc != last_lc:
+        return None
+    return last_lc
+
+
+def select_qwen4_mtp_tail_bucket(
+    *,
+    num_active: int,
+    max_last_pos: int,
+    num_draft_tokens: int,
+    max_ctx: int,
+    captured_buckets: Mapping[int, object],
+) -> int:
+    """Return smallest captured post-prefill MTP tail-graph bucket, or 0 for eager."""
+    if num_active <= 0 or num_draft_tokens <= 1 or not captured_buckets:
+        return 0
+    if max_last_pos + num_draft_tokens >= max_ctx:
+        return 0
+    for b in QWEN4_VERIFY_GRAPH_BUCKETS:
+        if num_active <= b and b in captured_buckets:
+            return b
+    return 0
+
+
+QWEN4_FUSED_VERIFY_MAX_MTP_K = 4
+
+
+def classify_qwen4_fused_verify_mtp_regime(
+    *,
+    min_pos: int,
+    min_last_pos: int,
+    max_last_pos_ub: int,
+    num_draft_tokens: int,
+    max_ctx: int,
+    indexer_budget: int = 2048,
+    disable_sparse_indexer: bool = False,
+    longctx_tiers: Sequence[int] = (),
+) -> tuple[bool, int] | None:
+    """Return `(is_longctx, lc_tier)` when the MTP full-graph regime is invariant
+    across every possible greedy acceptance length `1..q_len`, else `None` (CPU fallback).
+    """
+    if (
+        num_draft_tokens <= 0
+        or num_draft_tokens > QWEN4_FUSED_VERIFY_MAX_MTP_K
+        or min_pos < 0
+        or max_last_pos_ub < min_last_pos
+        or max_last_pos_ub + num_draft_tokens >= max_ctx
+    ):
+        return None
+    if disable_sparse_indexer:
+        return (False, 0)
+    threshold = indexer_budget + 3
+    min_lc = (min_last_pos + num_draft_tokens) > threshold
+    max_lc = (max_last_pos_ub + num_draft_tokens) > threshold
+    if min_lc != max_lc:
+        return None
+    if not max_lc:
+        return (False, 0)
+    tier_min = next(
+        (int(t) for t in longctx_tiers if min_last_pos + num_draft_tokens + 1 <= int(t)),
+        0,
+    )
+    tier_max = next(
+        (int(t) for t in longctx_tiers if max_last_pos_ub + num_draft_tokens + 1 <= int(t)),
+        0,
+    )
+    if tier_min <= 0 or tier_min != tier_max:
+        return None
+    return (True, tier_max)
 
 
 def update_qwen4_mtp_bypass_slots(
@@ -140,6 +281,55 @@ def is_qwen4_verify_graph_eligible(q_lens: Sequence[int], width: int) -> bool:
     return all(1 <= int(ql) <= int(width) for ql in q_lens)
 
 
+def resolve_qwen4_effective_mtp_k(
+    num_seqs: int,
+    num_spec_tokens: int,
+    high_batch_threshold: int = 0,
+    high_batch_tokens: int = 0,
+) -> int:
+    """Match Rust `SpeculativeConfig::effective_num_tokens(active_batch_size)`."""
+    k = int(num_spec_tokens)
+    if k <= 0:
+        return 0
+    thr = int(high_batch_threshold)
+    hi_k = int(high_batch_tokens)
+    if thr > 0 and 0 < hi_k < k and int(num_seqs) >= thr:
+        return hi_k
+    return k
+
+
+def select_qwen4_verify_graph_plan(
+    q_lens: Sequence[int],
+    num_seqs: int,
+    *,
+    low_width: int,
+    low_graphs: Mapping[int, object],
+    high_width: int = 0,
+    high_graphs: Mapping[int, object] | None = None,
+) -> tuple[int, int]:
+    """Select `(verify_width, bucket)` preferring the tighter high-batch width when it fits.
+
+    Returns `(0, 0)` when eager verify must run. Preferring `high_width` whenever
+    `max(q_lens) <= high_width` keeps high-concurrency steps (`B >= threshold`) and
+    batch-dropoff transition steps (surviving sequences carrying `high_width - 1` drafts)
+    on the smaller verify NPUGraph without eager fallback.
+    """
+    if num_seqs <= 0 or len(q_lens) == 0:
+        return (0, 0)
+    if any(int(ql) <= 0 for ql in q_lens):
+        return (0, 0)
+    max_q = max(int(ql) for ql in q_lens)
+    if high_width > 0 and high_graphs and max_q <= int(high_width):
+        hb = select_qwen4_verify_bucket(num_seqs, high_graphs)
+        if hb > 0:
+            return (int(high_width), hb)
+    if low_width > 0 and low_graphs and max_q <= int(low_width):
+        lb = select_qwen4_verify_bucket(num_seqs, low_graphs)
+        if lb > 0:
+            return (int(low_width), lb)
+    return (0, 0)
+
+
 def update_qwen4_mtp_bypass_state(
     active_seqs: int,
     currently_bypassed: bool,
@@ -152,6 +342,36 @@ def update_qwen4_mtp_bypass_state(
     if currently_bypassed and active_seqs <= max(1, (cap * 3) // 4):
         return False
     return currently_bypassed
+
+
+def choose_qwen4_gdn_v_splits(
+    num_seqs: int,
+    n_v: int,
+    aiv_cores: int = 40,
+    *,
+    rows: int = 0,
+) -> int:
+    """Choose Dv=128 split factor in `{1, 2, 4, 8}` for Ascend GDN delta recurrence.
+
+    Always selects the largest single-wave split (`num_seqs * n_v * vs <= aiv_cores`),
+    which strictly cuts per-core Dv rows with zero extra wave loop overhead.
+    For multi-wave prefill (`rows >= num_seqs * 16` and `num_seqs * n_v > aiv_cores`),
+    also allows `v_splits=2` when it trims bottleneck row-waves by at least 20%
+    (e.g., B=8 n_v=6 on 40 cores: 3x64=192 vs 2x128=256 rows/core).
+    """
+    if num_seqs <= 0 or n_v <= 0 or n_v > 32 or aiv_cores <= 1:
+        return 1
+    base_heads = int(num_seqs) * int(n_v)
+    best_vs = 1
+    for vs in (2, 4, 8):
+        if base_heads * vs <= aiv_cores:
+            best_vs = vs
+    if best_vs == 1 and rows >= int(num_seqs) * 16 and base_heads > aiv_cores:
+        base_cost = ((base_heads + aiv_cores - 1) // aiv_cores) * 128
+        split2_cost = ((base_heads * 2 + aiv_cores - 1) // aiv_cores) * 64
+        if split2_cost * 100 <= base_cost * 80:
+            return 2
+    return best_vs
 
 
 def has_nvfp4_experts(weight_map: Mapping[str, str], mlp_prefix: str) -> bool:

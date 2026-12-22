@@ -76,6 +76,7 @@
 #include "aclrtlaunch_qwen4_gdn_conv1d_prefill_fwd.h"
 #include "aclrtlaunch_qwen4_gdn_conv1d_prefill_state.h"
 #include "aclrtlaunch_qwen4_gdn_delta_recurrence_gated_norm.h"
+#include "aclrtlaunch_qwen4_gdn_delta_recurrence_splitv_gated_norm.h"
 #include "aclrtlaunch_qwen4_gdn_prefill_prep.h"
 #include "aclrtlaunch_qwen4_gdn_rmsnorm_gated.h"
 #include "aclrtlaunch_qwen4_qsa_qkv_norm_rope_scatter.h"
@@ -92,6 +93,7 @@
 #include "aclrtlaunch_qwen4_batch_rollback_states.h"
 #include "aclrtlaunch_qwen4_mtp_fuse_streams.h"
 #include "aclrtlaunch_qwen4_mtp_idx_k_tail_copy.h"
+#include "aclrtlaunch_qwen4_stage_verify_rollback_mtp.h"
 #include "aclrtlaunch_qwen4_mix_w8a8_moe.h"
 #include "aclrtlaunch_dsv41_rmsnorm_bf16.h"
 #include "aclrtlaunch_dsv41_swiglu_limited_bf16.h"
@@ -2097,6 +2099,45 @@ void xengine_launch_qwen4_gdn_delta_recurrence_gated_norm(
         gate_is_sigmoid, is_decode, has_save);
 }
 
+void xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm(
+    void* qkv_conv,
+    void* qkvzba,
+    void* ssm_states,
+    void* save_ssm_states,
+    void* a_log,
+    void* dt_bias,
+    void* norm_w,
+    void* y_raw,
+    void* out,
+    void* qsl,
+    void* req_slots,
+    void* positions,
+    int32_t num_rows,
+    int32_t num_seqs,
+    int32_t n_k,
+    int32_t n_v,
+    int32_t conv_dim,
+    int32_t proj_dim,
+    float eps,
+    int32_t gate_is_sigmoid,
+    int32_t is_decode,
+    int32_t has_save,
+    int32_t v_splits,
+    void* stream)
+{
+    if (num_seqs <= 0 || n_v <= 0 || num_rows <= 0) return;
+    int64_t p1 = static_cast<int64_t>(num_seqs) * n_v * v_splits;
+    int64_t p2 = static_cast<int64_t>(num_rows) * n_v;
+    uint32_t aiv_needed = xengine_clamp_block_dim(p1 > p2 ? p1 : p2);
+    uint32_t block_dim = (aiv_needed + 1U) / 2U;
+    if (block_dim == 0U) block_dim = 1U;
+    ACLRT_LAUNCH_KERNEL(qwen4_gdn_delta_recurrence_splitv_gated_norm)(
+        block_dim, reinterpret_cast<aclrtStream>(stream),
+        qkv_conv, qkvzba, ssm_states, save_ssm_states, a_log, dt_bias, norm_w,
+        y_raw, out, qsl, req_slots, positions, num_seqs, n_k, n_v, conv_dim,
+        proj_dim, eps, gate_is_sigmoid, is_decode, has_save, v_splits);
+}
+
 void xengine_launch_qwen4_gdn_prefill_prep(
     void* qkv_conv,
     void* qkvzba,
@@ -2384,6 +2425,75 @@ void xengine_launch_qwen4_mtp_idx_k_tail_copy(
     ACLRT_LAUNCH_KERNEL(qwen4_mtp_idx_k_tail_copy)(
         block_dim, reinterpret_cast<aclrtStream>(stream),
         tails, saved, req_slots, num_seqs, restore_mode);
+}
+
+void xengine_launch_qwen4_stage_verify_rollback_mtp(
+    void* out_tokens,
+    void* token_ids,
+    void* positions,
+    void* req_slots,
+    void* qsl,
+    void* runner_bt,
+    void* rb_dst,
+    void* rb_src,
+    void* mtp_tokens,
+    void* mtp_positions,
+    void* mtp_req_slots,
+    void* mtp_slot_mapping,
+    void* mtp_row_seq_ids,
+    void* mtp_accept_src_rows,
+    void* mtp_qsl,
+    void* mtp_bt,
+    void* mtp_batch_last_rows,
+    void* mtp_tail_req_slots,
+    void* mtp_tail_positions,
+    void* mtp_tail_slot_mapping,
+    int32_t num_seqs,
+    int32_t mtp_bucket,
+    int32_t total_verify_rows,
+    int32_t k_draft,
+    int32_t bt_stride,
+    int32_t active_pages,
+    int32_t page_block_tokens,
+    int32_t dummy_slot,
+    int32_t dummy_kv_page,
+    int32_t tail_stride,
+    void* stream)
+{
+    if (num_seqs <= 0 || mtp_bucket < num_seqs) return;
+    ACLRT_LAUNCH_KERNEL(qwen4_stage_verify_rollback_mtp)(
+        1u,
+        reinterpret_cast<aclrtStream>(stream),
+        out_tokens,
+        token_ids,
+        positions,
+        req_slots,
+        qsl,
+        runner_bt,
+        rb_dst,
+        rb_src,
+        mtp_tokens,
+        mtp_positions,
+        mtp_req_slots,
+        mtp_slot_mapping,
+        mtp_row_seq_ids,
+        mtp_accept_src_rows,
+        mtp_qsl,
+        mtp_bt,
+        mtp_batch_last_rows,
+        mtp_tail_req_slots,
+        mtp_tail_positions,
+        mtp_tail_slot_mapping,
+        num_seqs,
+        mtp_bucket,
+        total_verify_rows,
+        k_draft,
+        bt_stride,
+        active_pages,
+        page_block_tokens,
+        dummy_slot,
+        dummy_kv_page,
+        tail_stride);
 }
 
 void xengine_launch_qwen4_mix_w8a8_moe(

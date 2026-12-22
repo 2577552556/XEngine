@@ -238,6 +238,35 @@ def _default_acl_config_path() -> str:
     return ""
 
 
+def resolve_cmake_soc_version(soc_version: str, cann_root: Path | None = None) -> str:
+    """Resolve `SOC_VERSION` for `ascendc.cmake` (normalizing `Ascend910B4-1` -> `Ascend910B4` when needed).
+
+    CANN 9.2+ `host_config.cmake` natively lists `ascend910b4-1` (and checks the compiled SoC
+    string via `AscendCheckSoCVersion` at `.so` load time), whereas older CANN releases only list
+    base names such as `ascend910b4`. Keep the hyphenated SoC when present in `host_config.cmake`,
+    and strip the `-<rev>` suffix otherwise.
+    """
+    soc = soc_version.strip()
+    if "-" not in soc:
+        return soc
+    base_soc = soc.split("-", 1)[0]
+    if cann_root is not None:
+        soc_lower = soc.lower()
+        for rel in (
+            "aarch64-linux/tikcpp/ascendc_kernel_cmake/legacy_modules/host_config.cmake",
+            "x86_64-linux/tikcpp/ascendc_kernel_cmake/legacy_modules/host_config.cmake",
+            "tikcpp/ascendc_kernel_cmake/legacy_modules/host_config.cmake",
+            "tools/tikcpp/ascendc_kernel_cmake/legacy_modules/host_config.cmake",
+            "compiler/tikcpp/ascendc_kernel_cmake/legacy_modules/host_config.cmake",
+        ):
+            cfg = cann_root / rel
+            if cfg.is_file():
+                with suppress(OSError):
+                    if soc_lower in cfg.read_text(encoding="utf-8", errors="ignore").lower():
+                        return soc
+    return base_soc
+
+
 def resolve_aot_ops_library(
     *,
     explicit_path: str = "",
@@ -268,6 +297,7 @@ def resolve_aot_ops_library(
     eff_cann = cann_version if cann_version else detect_cann_version()
     cann_major = parse_cann_major_version(eff_cann)
     safe_soc = re.sub(r"[^A-Za-z0-9_.-]+", "_", soc_version) if soc_version else ""
+    base_soc = safe_soc.split("-", 1)[0] if "-" in safe_soc else ""
 
     candidates: list[Path] = []
     if cann_major:
@@ -275,10 +305,16 @@ def resolve_aot_ops_library(
             candidates.append(
                 search_prebuilt / f"libxengine_ascend_ops_{safe_soc}_cann{cann_major}.so"
             )
+        if base_soc:
+            candidates.append(
+                search_prebuilt / f"libxengine_ascend_ops_{base_soc}_cann{cann_major}.so"
+            )
         candidates.append(search_prebuilt / f"libxengine_ascend_ops_dav2201_cann{cann_major}.so")
         candidates.append(search_prebuilt / f"libxengine_ascend_ops_cann{cann_major}.so")
     if safe_soc:
         candidates.append(search_prebuilt / f"libxengine_ascend_ops_{safe_soc}.so")
+    if base_soc:
+        candidates.append(search_prebuilt / f"libxengine_ascend_ops_{base_soc}.so")
     candidates.extend(
         [
             search_prebuilt / "libxengine_ascend_ops_dav2201.so",

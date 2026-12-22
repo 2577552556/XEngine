@@ -442,6 +442,38 @@ class Qwen4AscendOps:
         ]
         lib.xengine_launch_qwen4_gdn_delta_recurrence_gated_norm.restype = None
 
+        self.has_gdn_delta_recurrence_splitv = hasattr(
+            lib, "xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm"
+        )
+        if self.has_gdn_delta_recurrence_splitv:
+            lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm.restype = None
+
         lib.xengine_launch_qwen4_gdn_prefill_prep.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -649,6 +681,12 @@ class Qwen4AscendOps:
             ctypes.c_void_p,
         ]
         lib.xengine_launch_qwen4_mtp_idx_k_tail_copy.restype = None
+
+        if hasattr(lib, "xengine_launch_qwen4_stage_verify_rollback_mtp"):
+            lib.xengine_launch_qwen4_stage_verify_rollback_mtp.argtypes = (
+                [ctypes.c_void_p] * 20 + [ctypes.c_int32] * 10 + [ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_stage_verify_rollback_mtp.restype = None
 
         if hasattr(lib, "xengine_launch_qwen4_mix_w8a8_moe"):
             lib.xengine_launch_qwen4_mix_w8a8_moe.argtypes = (
@@ -948,7 +986,42 @@ class Qwen4AscendOps:
         gate_is_sigmoid: bool = True,
         is_decode: bool = True,
         save_ssm_states: torch.Tensor | None = None,
+        y_raw: torch.Tensor | None = None,
+        v_splits: int = 1,
     ) -> torch.Tensor:
+        if (
+            self.has_gdn_delta_recurrence_splitv
+            and y_raw is not None
+            and v_splits in (2, 4, 8)
+            and n_v <= 32
+        ):
+            self._lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm(
+                qkv_conv.data_ptr(),
+                qkvzba.data_ptr(),
+                ssm_states.data_ptr(),
+                0 if save_ssm_states is None else save_ssm_states.data_ptr(),
+                a_log.data_ptr(),
+                dt_bias.data_ptr(),
+                norm_w.data_ptr(),
+                y_raw.data_ptr(),
+                out.data_ptr(),
+                qsl.data_ptr(),
+                req_slots.data_ptr(),
+                positions.data_ptr(),
+                int(qkv_conv.shape[0]),
+                int(num_seqs),
+                int(n_k),
+                int(n_v),
+                int(conv_dim),
+                int(qkvzba.shape[1]),
+                float(eps),
+                1 if gate_is_sigmoid else 0,
+                1 if is_decode else 0,
+                1 if save_ssm_states is not None else 0,
+                int(v_splits),
+                self._stream_ptr(qkv_conv.device),
+            )
+            return out
         self._lib.xengine_launch_qwen4_gdn_delta_recurrence_gated_norm(
             qkv_conv.data_ptr(),
             qkvzba.data_ptr(),
@@ -1333,6 +1406,76 @@ class Qwen4AscendOps:
         )
         return out
 
+    @property
+    def has_stage_verify_rollback_mtp(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_qwen4_stage_verify_rollback_mtp")
+
+    def stage_verify_rollback_mtp(
+        self,
+        *,
+        out_tokens: torch.Tensor,
+        token_ids: torch.Tensor,
+        positions: torch.Tensor,
+        req_slots: torch.Tensor,
+        qsl: torch.Tensor,
+        runner_bt: torch.Tensor,
+        rb_dst: torch.Tensor,
+        rb_src: torch.Tensor,
+        mtp_tokens: torch.Tensor,
+        mtp_positions: torch.Tensor,
+        mtp_req_slots: torch.Tensor,
+        mtp_slot_mapping: torch.Tensor,
+        mtp_row_seq_ids: torch.Tensor,
+        mtp_accept_src_rows: torch.Tensor,
+        mtp_qsl: torch.Tensor,
+        mtp_bt: torch.Tensor,
+        mtp_batch_last_rows: torch.Tensor,
+        mtp_tail_req_slots: torch.Tensor,
+        mtp_tail_positions: torch.Tensor,
+        mtp_tail_slot_mapping: torch.Tensor,
+        num_seqs: int,
+        mtp_bucket: int,
+        total_verify_rows: int,
+        k_draft: int,
+        active_pages: int,
+        page_block_tokens: int,
+        dummy_slot: int,
+        dummy_kv_page: int,
+    ) -> None:
+        self._lib.xengine_launch_qwen4_stage_verify_rollback_mtp(
+            out_tokens.data_ptr(),
+            token_ids.data_ptr(),
+            positions.data_ptr(),
+            req_slots.data_ptr(),
+            qsl.data_ptr(),
+            runner_bt.data_ptr(),
+            rb_dst.data_ptr(),
+            rb_src.data_ptr(),
+            mtp_tokens.data_ptr(),
+            mtp_positions.data_ptr(),
+            mtp_req_slots.data_ptr(),
+            mtp_slot_mapping.data_ptr(),
+            mtp_row_seq_ids.data_ptr(),
+            mtp_accept_src_rows.data_ptr(),
+            mtp_qsl.data_ptr(),
+            mtp_bt.data_ptr(),
+            mtp_batch_last_rows.data_ptr(),
+            mtp_tail_req_slots.data_ptr(),
+            mtp_tail_positions.data_ptr(),
+            mtp_tail_slot_mapping.data_ptr(),
+            int(num_seqs),
+            int(mtp_bucket),
+            int(total_verify_rows),
+            int(k_draft),
+            int(runner_bt.shape[1]),
+            int(active_pages),
+            int(page_block_tokens),
+            int(dummy_slot),
+            int(dummy_kv_page),
+            int(mtp_tail_positions.shape[1]),
+            self._stream_ptr(out_tokens.device),
+        )
+
     def mtp_idx_k_tail_copy(
         self,
         tails: torch.Tensor,
@@ -1482,6 +1625,38 @@ def quant_pack_qwen4_w8a8_nz(
     sc = wf.abs().amax(dim=-1, keepdim=True).clamp_min(1.0e-8) / 127.0
     q = torch.round(wf / sc).clamp(-127.0, 127.0).to(torch.int8)
     sc_f32 = sc.squeeze(-1).contiguous()
+    if gmm_only:
+        w_gmm_i8 = cast_weight_nz(q.transpose(1, 2).contiguous(), enable=use_nz)
+        sc_bf16 = sc_f32.to(torch.bfloat16).contiguous()
+        return sc_f32, w_gmm_i8, sc_bf16
+    w_mix_nz = pack_cube_w8a8_nz(q)
+    if return_gmm:
+        w_gmm_i8 = cast_weight_nz(q.transpose(1, 2).contiguous(), enable=use_nz)
+        sc_bf16 = sc_f32.to(torch.bfloat16).contiguous()
+        return w_mix_nz, sc_f32, w_gmm_i8, sc_bf16
+    return w_mix_nz, sc_f32
+
+
+def pack_qwen4_prequant_w8a8_nz(
+    q_e_n_k_i8: torch.Tensor,
+    sc_e_n_f32: torch.Tensor,
+    *,
+    return_gmm: bool = False,
+    gmm_only: bool = False,
+    use_nz: bool = True,
+) -> tuple[torch.Tensor, ...]:
+    """Pack pre-quantized per-output-channel symmetric INT8 weights `[E, N, K]` + FP32 scales `[E, N]`.
+
+    Preserves ModelSlim `W8A8_DYNAMIC` quantized integer values and per-channel scales directly
+    without dequantize+requantize precision loss.
+    """
+    from xengine_worker.kernels_ascend.dsv41_ascend_ops import pack_cube_w8a8_nz
+
+    q = q_e_n_k_i8.to(torch.int8).contiguous()
+    sc_f32 = sc_e_n_f32.to(torch.float32)
+    if sc_f32.ndim == 3 and sc_f32.shape[-1] == 1:
+        sc_f32 = sc_f32.squeeze(-1)
+    sc_f32 = sc_f32.contiguous()
     if gmm_only:
         w_gmm_i8 = cast_weight_nz(q.transpose(1, 2).contiguous(), enable=use_nz)
         sc_bf16 = sc_f32.to(torch.bfloat16).contiguous()
@@ -2135,6 +2310,7 @@ __all__ = [
     "cast_weight_nz",
     "choose_qsa_splitk",
     "get_qwen4_ascend_ops",
+    "pack_qwen4_prequant_w8a8_nz",
     "quant_pack_qwen4_w8a8_nz",
     "qwen4_gdn_chunk_prefill_npu",
     "qwen4_moe_bf16_grouped_matmul",

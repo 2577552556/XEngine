@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import importlib.util
 import math
+from pathlib import Path
 
 import pytest
 
@@ -1087,7 +1089,7 @@ def test_qwen4_ascend_hybrid_apc_and_longctx_contract() -> None:
     mtp_src = (models_dir / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
     assert "does not yet support --enable-prefix-caching" not in runner_src
     assert "_build_apc_step_plan" in runner_src
-    assert "for b in (1, 2, 4, 8, 16, 32)" in runner_src
+    assert "if b in (1, 2, 3, 4, 6, 8, 16, 32)" in runner_src
     assert "for b in (1, 2, 4, 8, 16, 32, 64, 128)" in runner_src
     assert "apc_restored_seq_indices" in mtp_src
     assert "if b <= 32:" in mtp_src
@@ -1199,3 +1201,655 @@ def test_qwen38_tp1_gdn_nv48_and_qsa_nkv2_npu() -> None:
     torch.npu.synchronize()
     cos = F.cosine_similarity(y_fia.float().flatten(), y_gqa.float().flatten(), dim=0).item()
     assert cos >= 0.999, f"TP=1 n_kv=2 QSA FIA vs GQA mismatch: cos={cos:.6f}"
+
+
+def _has_torch_and_safetensors() -> bool:
+    return (
+        importlib.util.find_spec("torch") is not None
+        and importlib.util.find_spec("safetensors") is not None
+    )
+
+
+def test_qwen4_ascend_modelslim_and_910b4_contracts(tmp_path: Path) -> None:
+    """Ratchet: ModelSlim W8A8_DYNAMIC loader, 910B4-1 SoC resolution, and MTP D=10240 UB cap."""
+    from xengine_worker.kernels_ascend.aclrt_runtime import (
+        resolve_aot_ops_library,
+        resolve_cmake_soc_version,
+    )
+
+    # 1. CMake SoC normalization: preserve Ascend910B4-1 when CANN host_config lists it, else strip -1
+    cann_new = tmp_path / "cann_new"
+    hc_new = cann_new / "aarch64-linux/tikcpp/ascendc_kernel_cmake/legacy_modules/host_config.cmake"
+    hc_new.parent.mkdir(parents=True)
+    hc_new.write_text("set(ascend910b_list ascend910b4 ascend910b4-1)\n", encoding="utf-8")
+    assert resolve_cmake_soc_version("Ascend910B4-1", cann_new) == "Ascend910B4-1"
+
+    cann_old = tmp_path / "cann_old"
+    hc_old = cann_old / "aarch64-linux/tikcpp/ascendc_kernel_cmake/legacy_modules/host_config.cmake"
+    hc_old.parent.mkdir(parents=True)
+    hc_old.write_text("set(ascend910b_list ascend910b4)\n", encoding="utf-8")
+    assert resolve_cmake_soc_version("Ascend910B4-1", cann_old) == "Ascend910B4"
+    assert resolve_cmake_soc_version("Ascend910B4-1", None) == "Ascend910B4"
+    assert resolve_cmake_soc_version("Ascend910_9362", cann_old) == "Ascend910_9362"
+
+    # Prebuilt AOT lookup falls back from Ascend910B4-1 to Ascend910B4
+    prebuilt = tmp_path / "prebuilt"
+    prebuilt.mkdir()
+    base_so = prebuilt / "libxengine_ascend_ops_Ascend910B4_cann9.so"
+    base_so.write_bytes(b"stub")
+    assert (
+        resolve_aot_ops_library(
+            soc_version="Ascend910B4-1",
+            cann_version="9.2.1",
+            prebuilt_dir=prebuilt,
+        )
+        == base_so
+    )
+
+    # 2. MTP D=10240 UB budget safety: qwen4_ungrouped_gemma_rmsnorm must stay <= 152 KB UB
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    ascend_k_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    assert "pipe.InitBuffer(ub, 184 * 1024);" not in ascend_k_src
+    assert "pipe.InitBuffer(ub, 148 * 1024);" in ascend_k_src
+
+    # 3. ModelSlim index + W8A8_DYNAMIC wiring present in runner & vision
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    vision_src = (worker_root / "multimodal" / "qwen4_vision.py").read_text(encoding="utf-8")
+    assert "quant_model_weights.safetensors.index.json" in runner_src
+    assert "quant_model_weights.safetensors.index.json" in vision_src
+    assert "pack_qwen4_prequant_w8a8_nz" in runner_src
+    assert "_load_linear_bf16" in runner_src
+
+
+@pytest.mark.skipif(not _has_torch_and_safetensors(), reason="PyTorch + safetensors required")
+def test_qwen4_ascend_modelslim_w8a8_dynamic_loader_cpu(tmp_path: Path) -> None:
+    """Verify ModelSlim W8A8_DYNAMIC backbone loading vs FLOAT MTP loading on CPU."""
+    import json
+    from types import SimpleNamespace
+
+    from safetensors.torch import save_file
+    import torch
+
+    from xengine_worker.models.qwen4_ascend import Qwen4AscendStepRunner, _SafetensorReader
+
+    torch.manual_seed(42)
+    h, inter, e_loc = 256, 128, 2
+    n_q_local, n_kv_local, hd = 1, 1, 16
+    q_dim, kv_dim, idx_dim = n_q_local * 2 * hd, n_kv_local * hd, 32
+
+    # Build a synthetic ModelSlim checkpoint: backbone = W8A8_DYNAMIC (int8 + scale), MTP = FLOAT
+    tensors: dict[str, torch.Tensor] = {}
+    ref_gu: list[torch.Tensor] = []
+    ref_dn: list[torch.Tensor] = []
+
+    def _add_w8a8(key_prefix: str, w_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        sc = w_f32.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6) / 127.0
+        q_i8 = torch.round(w_f32 / sc).clamp(-127.0, 127.0).to(torch.int8)
+        tensors[f"{key_prefix}.weight"] = q_i8
+        tensors[f"{key_prefix}.weight_scale"] = sc.to(torch.float32)
+        tensors[f"{key_prefix}.weight_offset"] = torch.zeros_like(sc, dtype=torch.float32)
+        return q_i8, sc.squeeze(-1)
+
+    for pfx, is_w8a8 in (("model.language_model.layers.3.", True), ("mtp.layers.0.", False)):
+        tensors[f"{pfx}mlp.gate.weight"] = torch.randn((4, h), dtype=torch.float32)
+        tensors[f"{pfx}mlp.shared_expert_gate.weight"] = torch.randn((1, h), dtype=torch.float32)
+        tensors[f"{pfx}mlp.shared_expert.gate_proj.weight"] = torch.randn((32, h), dtype=torch.float32)
+        tensors[f"{pfx}mlp.shared_expert.up_proj.weight"] = torch.randn((32, h), dtype=torch.float32)
+        tensors[f"{pfx}mlp.shared_expert.down_proj.weight"] = torch.randn((h, 32), dtype=torch.float32)
+        for e in range(e_loc):
+            wg = torch.randn((inter, h), dtype=torch.float32) * 0.05
+            wu = torch.randn((inter, h), dtype=torch.float32) * 0.05
+            wd = torch.randn((h, inter), dtype=torch.float32) * 0.05
+            if is_w8a8:
+                qg, sg = _add_w8a8(f"{pfx}mlp.experts.{e}.gate_proj", wg)
+                qu, su = _add_w8a8(f"{pfx}mlp.experts.{e}.up_proj", wu)
+                qd, sd = _add_w8a8(f"{pfx}mlp.experts.{e}.down_proj", wd)
+                ref_gu.append(torch.cat([qg.float() * sg[:, None], qu.float() * su[:, None]], dim=0))
+                ref_dn.append(qd.float() * sd[:, None])
+            else:
+                tensors[f"{pfx}mlp.experts.{e}.gate_proj.weight"] = wg
+                tensors[f"{pfx}mlp.experts.{e}.up_proj.weight"] = wu
+                tensors[f"{pfx}mlp.experts.{e}.down_proj.weight"] = wd
+
+        wq_f = torch.randn((q_dim, h), dtype=torch.float32) * 0.05
+        wk_f = torch.randn((kv_dim, h), dtype=torch.float32) * 0.05
+        wv_f = torch.randn((kv_dim, h), dtype=torch.float32) * 0.05
+        wi_f = torch.randn((idx_dim, h), dtype=torch.float32) * 0.05
+        wo_f = torch.randn((h, n_q_local * hd), dtype=torch.float32) * 0.05
+        if is_w8a8:
+            _add_w8a8(f"{pfx}self_attn.q_proj", wq_f)
+            _add_w8a8(f"{pfx}self_attn.k_proj", wk_f)
+            _add_w8a8(f"{pfx}self_attn.v_proj", wv_f)
+            _add_w8a8(f"{pfx}self_attn.indexer.index_qk_proj", wi_f)
+            _add_w8a8(f"{pfx}self_attn.o_proj", wo_f)
+        else:
+            tensors[f"{pfx}self_attn.q_proj.weight"] = wq_f
+            tensors[f"{pfx}self_attn.k_proj.weight"] = wk_f
+            tensors[f"{pfx}self_attn.v_proj.weight"] = wv_f
+            tensors[f"{pfx}self_attn.indexer.index_qk_proj.weight"] = wi_f
+            tensors[f"{pfx}self_attn.o_proj.weight"] = wo_f
+        tensors[f"{pfx}self_attn.q_norm.weight"] = torch.zeros((hd,), dtype=torch.float32)
+        tensors[f"{pfx}self_attn.k_norm.weight"] = torch.zeros((hd,), dtype=torch.float32)
+        tensors[f"{pfx}self_attn.indexer.q_layernorm.weight"] = torch.zeros((16,), dtype=torch.float32)
+        tensors[f"{pfx}self_attn.indexer.k_layernorm.weight"] = torch.zeros((16,), dtype=torch.float32)
+
+    shard_name = "quant_model_weights-00001-of-00001.safetensors"
+    save_file(tensors, str(tmp_path / shard_name))
+    (tmp_path / "quant_model_weights.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {k: shard_name for k in tensors}}),
+        encoding="utf-8",
+    )
+
+    rd = _SafetensorReader(tmp_path)
+    dummy = SimpleNamespace(
+        _reader=rd,
+        device=torch.device("cpu"),
+        use_nz_weights=False,
+        rank=0,
+        sh_inter_local=32,
+        e_lo=0,
+        e_hi=e_loc,
+        use_mix_w8a8_moe=True,
+        use_hybrid_w8a8_gmm_prefill=False,
+        use_w8a8_gmm_moe=False,
+        n_q_local=n_q_local,
+        n_kv_local=n_kv_local,
+        kv_head_idx=0,
+        q_out_local_dim=n_q_local * hd,
+        cfg=SimpleNamespace(head_dim=hd),
+    )
+    dummy._load_linear_bf16 = Qwen4AscendStepRunner._load_linear_bf16.__get__(dummy)
+
+    # Backbone W8A8_DYNAMIC MoE: preserves exact checkpoint scales without re-quantizing raw int8
+    moe_bb = Qwen4AscendStepRunner._load_moe_weights(dummy, "model.language_model.layers.3.mlp.")
+    assert moe_bb.w13_sc is not None and moe_bb.w2_sc is not None
+    expected_w13_sc = torch.stack(
+        [
+            torch.cat(
+                [
+                    tensors[f"model.language_model.layers.3.mlp.experts.{e}.gate_proj.weight_scale"].reshape(-1),
+                    tensors[f"model.language_model.layers.3.mlp.experts.{e}.up_proj.weight_scale"].reshape(-1),
+                ],
+                dim=0,
+            )
+            for e in range(e_loc)
+        ],
+        dim=0,
+    )
+    assert torch.allclose(moe_bb.w13_sc, expected_w13_sc, atol=0.0, rtol=0.0)
+
+    # Backbone W8A8_DYNAMIC MoE in BF16 fallback: dequantizes accurately (NOT raw int8!)
+    dummy.use_mix_w8a8_moe = False
+    moe_bf16 = Qwen4AscendStepRunner._load_moe_weights(dummy, "model.language_model.layers.3.mlp.")
+    assert moe_bf16.w_experts_gu_t is not None
+    assert torch.allclose(
+        moe_bf16.w_experts_gu_t.transpose(1, 2).float(),
+        torch.stack(ref_gu, dim=0).to(torch.bfloat16).float(),
+        atol=1e-4,
+    )
+
+    # MTP FLOAT MoE: quantizes from float32 cleanly under use_mix_w8a8_moe
+    dummy.use_mix_w8a8_moe = True
+    moe_mtp = Qwen4AscendStepRunner._load_moe_weights(dummy, "mtp.layers.0.mlp.")
+    assert moe_mtp.w13_nz is not None and moe_mtp.w13_sc is not None
+    assert float(moe_mtp.w13_sc.max()) < 0.01
+
+    # QSA W8A8_DYNAMIC vs MTP FLOAT
+    qsa_bb = Qwen4AscendStepRunner._load_qsa_weights(
+        dummy, "model.language_model.layers.3.self_attn.", qsa_idx=0
+    )
+    qsa_mtp = Qwen4AscendStepRunner._load_qsa_weights(
+        dummy, "mtp.layers.0.self_attn.", qsa_idx=0
+    )
+    # Backbone q_proj max abs must reflect real float scale (~0.15), NOT raw int8 (~127)
+    assert float(qsa_bb.w_qkv_idx_t.float().abs().max()) < 1.0
+    assert float(qsa_bb.w_o_t.float().abs().max()) < 1.0
+    assert float(qsa_mtp.w_qkv_idx_t.float().abs().max()) < 1.0
+    rd.close()
+
+
+def test_qwen4_ascend_mtp_tail_graph_policy() -> None:
+    """Verify post-prefill MTP tail-graph regime classification and bucket selection."""
+    from xengine_worker.models._qwen4_common import (
+        classify_qwen4_mtp_tail_regime,
+        select_qwen4_mtp_tail_bucket,
+    )
+
+    assert (
+        classify_qwen4_mtp_tail_regime(
+            max_last_pos=64, num_draft_tokens=3, max_ctx=32768, indexer_budget=2048
+        )
+        is False
+    )
+    assert (
+        classify_qwen4_mtp_tail_regime(
+            max_last_pos=2809, num_draft_tokens=3, max_ctx=32768, indexer_budget=2048
+        )
+        is True
+    )
+    # Crosses indexer_budget + 3 = 2051 mid-tail (pos+2=2051 <= 2051, pos+3=2052 > 2051) -> eager
+    assert (
+        classify_qwen4_mtp_tail_regime(
+            max_last_pos=2049, num_draft_tokens=3, max_ctx=32768, indexer_budget=2048
+        )
+        is None
+    )
+    # Exceeds max_ctx or K <= 1 -> eager
+    assert (
+        classify_qwen4_mtp_tail_regime(
+            max_last_pos=32765, num_draft_tokens=3, max_ctx=32768, indexer_budget=2048
+        )
+        is None
+    )
+    assert (
+        classify_qwen4_mtp_tail_regime(
+            max_last_pos=64, num_draft_tokens=1, max_ctx=32768, indexer_budget=2048
+        )
+        is None
+    )
+    assert (
+        classify_qwen4_mtp_tail_regime(
+            max_last_pos=2049,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            indexer_budget=2048,
+            disable_sparse_indexer=True,
+        )
+        is False
+    )
+
+    captured = {1: object(), 2: object(), 4: object(), 8: object()}
+    assert (
+        select_qwen4_mtp_tail_bucket(
+            num_active=1,
+            max_last_pos=64,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            captured_buckets=captured,
+        )
+        == 1
+    )
+    assert (
+        select_qwen4_mtp_tail_bucket(
+            num_active=3,
+            max_last_pos=64,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            captured_buckets=captured,
+        )
+        == 4
+    )
+    assert (
+        select_qwen4_mtp_tail_bucket(
+            num_active=8,
+            max_last_pos=2809,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            captured_buckets=captured,
+        )
+        == 8
+    )
+    assert (
+        select_qwen4_mtp_tail_bucket(
+            num_active=9,
+            max_last_pos=64,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            captured_buckets=captured,
+        )
+        == 0
+    )
+
+    mtp_src = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "models"
+        / "qwen4_mtp_ascend.py"
+    ).read_text(encoding="utf-8")
+    assert "self.mtp_tail_graphs" in mtp_src
+    assert "self.longctx_mtp_tail_graphs" in mtp_src
+    assert "classify_qwen4_mtp_tail_regime(" in mtp_src
+    assert "select_qwen4_mtp_tail_bucket(" in mtp_src
+
+
+def test_qwen4_ascend_fused_verify_mtp_policy_and_contracts() -> None:
+    """Verify zero-sync device-side verify+rollback+MTP regime policy and kernel contracts."""
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_FUSED_VERIFY_MAX_MTP_K,
+        classify_qwen4_fused_verify_mtp_regime,
+    )
+
+    assert QWEN4_FUSED_VERIFY_MAX_MTP_K == 4
+
+    tiers = (8192, 32768)
+    # Short context (entire acceptance range below indexer_budget + 3 = 2051)
+    assert classify_qwen4_fused_verify_mtp_regime(
+        min_pos=0,
+        min_last_pos=64,
+        max_last_pos_ub=67,
+        num_draft_tokens=3,
+        max_ctx=32768,
+        indexer_budget=2048,
+        longctx_tiers=tiers,
+    ) == (False, 0)
+
+    # Long context within same tier
+    assert classify_qwen4_fused_verify_mtp_regime(
+        min_pos=2800,
+        min_last_pos=2809,
+        max_last_pos_ub=2812,
+        num_draft_tokens=3,
+        max_ctx=32768,
+        indexer_budget=2048,
+        longctx_tiers=tiers,
+    ) == (True, 8192)
+
+    # Straddles sparse-indexer threshold (2048+3=2051): min=2047+3=2050<=2051, max=2050+3=2053>2051
+    assert (
+        classify_qwen4_fused_verify_mtp_regime(
+            min_pos=2047,
+            min_last_pos=2047,
+            max_last_pos_ub=2050,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            indexer_budget=2048,
+            longctx_tiers=tiers,
+        )
+        is None
+    )
+
+    # Straddles longctx tier boundary 8192: min+4=8191<=8192, max+4=8194>8192
+    assert (
+        classify_qwen4_fused_verify_mtp_regime(
+            min_pos=8187,
+            min_last_pos=8187,
+            max_last_pos_ub=8190,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            indexer_budget=2048,
+            longctx_tiers=tiers,
+        )
+        is None
+    )
+
+    # Exceeds max_ctx or negative pos or K <= 0 -> CPU fallback
+    assert (
+        classify_qwen4_fused_verify_mtp_regime(
+            min_pos=32762,
+            min_last_pos=32762,
+            max_last_pos_ub=32765,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            indexer_budget=2048,
+            longctx_tiers=tiers,
+        )
+        is None
+    )
+    assert (
+        classify_qwen4_fused_verify_mtp_regime(
+            min_pos=-1,
+            min_last_pos=10,
+            max_last_pos_ub=13,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            indexer_budget=2048,
+            longctx_tiers=tiers,
+        )
+        is None
+    )
+    assert classify_qwen4_fused_verify_mtp_regime(
+        min_pos=2047,
+        min_last_pos=2047,
+        max_last_pos_ub=2050,
+        num_draft_tokens=3,
+        max_ctx=32768,
+        indexer_budget=2048,
+        disable_sparse_indexer=True,
+        longctx_tiers=tiers,
+    ) == (False, 0)
+
+    root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    kernel_src = (
+        root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    bridge_src = (root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
+        encoding="utf-8"
+    )
+    ops_src = (root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+    runner_src = (root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    # K=4 aligns with the 4-slot rollback buffer; K>4 must fall back to CPU path
+    assert classify_qwen4_fused_verify_mtp_regime(
+        min_pos=0,
+        min_last_pos=64,
+        max_last_pos_ub=68,
+        num_draft_tokens=4,
+        max_ctx=32768,
+        indexer_budget=2048,
+        longctx_tiers=tiers,
+    ) == (False, 0)
+    assert (
+        classify_qwen4_fused_verify_mtp_regime(
+            min_pos=0,
+            min_last_pos=64,
+            max_last_pos_ub=69,
+            num_draft_tokens=5,
+            max_ctx=32768,
+            indexer_budget=2048,
+            longctx_tiers=tiers,
+        )
+        is None
+    )
+
+    assert "qwen4_stage_verify_rollback_mtp" in kernel_src
+    assert "if (dst_slot < 0 || src_slot < 0)" in kernel_src
+    assert "xengine_launch_qwen4_stage_verify_rollback_mtp" in bridge_src
+    assert "def stage_verify_rollback_mtp(" in ops_src
+    assert "classify_qwen4_fused_verify_mtp_regime(" in runner_src
+    assert "mtp_k <= QWEN4_FUSED_VERIFY_MAX_MTP_K" in runner_src
+    assert "mtp_k <= 7" not in runner_src
+    assert "self.ops.stage_verify_rollback_mtp(" in runner_src
+    assert "step.fused_verify_mtp_num_seqs > 0" in runner_src
+
+
+def test_qwen4_ascend_prefill_graph_policy_and_contracts() -> None:
+    """Verify Qwen4 Ascend short/long-context prefill NPUGraph bucket selection and contracts."""
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_LONGCTX_PREFILL_GRAPH_BUCKETS,
+        QWEN4_PREFILL_GRAPH_BUCKETS,
+        select_qwen4_longctx_prefill_bucket,
+        select_qwen4_prefill_bucket,
+    )
+
+    short_caps = {k: object() for k in QWEN4_PREFILL_GRAPH_BUCKETS}
+    assert select_qwen4_prefill_bucket(46, 1, short_caps) == (64, 1)
+    assert select_qwen4_prefill_bucket(64, 1, short_caps) == (64, 1)
+    assert select_qwen4_prefill_bucket(100, 1, short_caps) == (128, 2)
+    assert select_qwen4_prefill_bucket(127, 1, short_caps) == (128, 2)
+    # 128 tokens across 1 seq cannot fit (128, 2) because padded seq needs +1 row -> promotes to (256, 4)
+    assert select_qwen4_prefill_bucket(128, 1, short_caps) == (256, 4)
+    assert select_qwen4_prefill_bucket(216, 4, short_caps) == (256, 4)
+    assert select_qwen4_prefill_bucket(256, 4, short_caps) == (256, 4)
+    assert select_qwen4_prefill_bucket(432, 8, short_caps) == (512, 8)
+    assert select_qwen4_prefill_bucket(512, 8, short_caps) == (512, 8)
+    assert select_qwen4_prefill_bucket(513, 8, short_caps) is None
+    assert select_qwen4_prefill_bucket(100, 9, short_caps) is None
+    assert select_qwen4_prefill_bucket(0, 1, short_caps) is None
+    assert select_qwen4_prefill_bucket(46, 0, short_caps) is None
+
+    lc_caps = {
+        (tier, rows_b, seq_b): object()
+        for tier in (8192, 32768)
+        for rows_b, seq_b in QWEN4_LONGCTX_PREFILL_GRAPH_BUCKETS
+    }
+    assert select_qwen4_longctx_prefill_bucket(122, 1, 8192, lc_caps) == (8192, 128, 1)
+    assert select_qwen4_longctx_prefill_bucket(128, 1, 8192, lc_caps) == (8192, 128, 1)
+    assert select_qwen4_longctx_prefill_bucket(150, 1, 8192, lc_caps) == (8192, 256, 1)
+    assert select_qwen4_longctx_prefill_bucket(257, 1, 8192, lc_caps) is None
+    assert select_qwen4_longctx_prefill_bucket(64, 2, 8192, lc_caps) is None
+    assert select_qwen4_longctx_prefill_bucket(64, 1, 0, lc_caps) is None
+
+    runner_src = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "models"
+        / "qwen4_ascend.py"
+    ).read_text(encoding="utf-8")
+    assert "def _capture_prefill_graphs(" in runner_src
+    assert "select_qwen4_prefill_bucket(" in runner_src
+    assert "select_qwen4_longctx_prefill_bucket(" in runner_src
+    assert "self.prefill_graphs.clear()" in runner_src
+    assert "self.longctx_prefill_graphs.clear()" in runner_src
+
+
+def test_qwen4_ascend_gdn_splitv_policy_and_contracts() -> None:
+    """Verify Dv-split GDN selection policy and Ascend C/Python wiring contracts."""
+    from xengine_worker.models._qwen4_common import choose_qwen4_gdn_v_splits
+
+    # TP8 Qwen3.8-Flash-Next (n_v=6, aiv_cores=40): single-wave split only
+    assert choose_qwen4_gdn_v_splits(1, 6, 40) == 4
+    assert choose_qwen4_gdn_v_splits(2, 6, 40) == 2
+    assert choose_qwen4_gdn_v_splits(3, 6, 40) == 2
+    assert choose_qwen4_gdn_v_splits(4, 6, 40) == 1
+    assert choose_qwen4_gdn_v_splits(6, 6, 40) == 1
+    assert choose_qwen4_gdn_v_splits(8, 6, 40) == 1
+    assert choose_qwen4_gdn_v_splits(8, 6, 40, rows=32) == 1
+    assert choose_qwen4_gdn_v_splits(8, 6, 40, rows=512) == 2
+    assert choose_qwen4_gdn_v_splits(4, 6, 40, rows=256) == 1
+    assert choose_qwen4_gdn_v_splits(16, 6, 40) == 1
+    assert choose_qwen4_gdn_v_splits(32, 6, 40) == 1
+    # Small n_v=4, B=1 -> 4 * 8 = 32 <= 40 -> vs=8
+    assert choose_qwen4_gdn_v_splits(1, 4, 40) == 8
+    # Guardrails: invalid args or n_v > 32 fall back to 1
+    assert choose_qwen4_gdn_v_splits(0, 6, 40) == 1
+    assert choose_qwen4_gdn_v_splits(1, 0, 40) == 1
+    assert choose_qwen4_gdn_v_splits(1, 48, 40) == 1
+    assert choose_qwen4_gdn_v_splits(1, 6, 1) == 1
+
+    root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    mix_kernel_src = (
+        root / "kernels_ascend" / "csrc" / "qwen4_mix_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    aiv_kernel_src = (
+        root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    bridge_src = (
+        root / "kernels_ascend" / "csrc" / "torch_bridge.cpp"
+    ).read_text(encoding="utf-8")
+    ops_src = (root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
+    runner_src = (root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    # Ratchet: splitv kernel uses SyncAll<true>() so it must stay in the MIX TU, not AIV-only TU
+    assert "qwen4_gdn_delta_recurrence_splitv_gated_norm" in mix_kernel_src
+    assert "qwen4_gdn_delta_recurrence_splitv_gated_norm" not in aiv_kernel_src
+    assert "xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm" in bridge_src
+    assert "has_gdn_delta_recurrence_splitv" in ops_src
+    assert "choose_qwen4_gdn_v_splits(" in runner_src
+
+
+def test_qwen4_adaptive_mtp_dual_width_and_warm_replay_contract() -> None:
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_VERIFY_GRAPH_BUCKETS,
+        resolve_qwen4_effective_mtp_k,
+        select_qwen4_verify_graph_plan,
+    )
+
+    assert 3 in QWEN4_VERIFY_GRAPH_BUCKETS
+    assert 6 in QWEN4_VERIFY_GRAPH_BUCKETS
+
+    # Adaptive K=4 (B<4) / K=3 (B>=4) matches Rust SpeculativeConfig::effective_num_tokens
+    assert resolve_qwen4_effective_mtp_k(1, 4, 4, 3) == 4
+    assert resolve_qwen4_effective_mtp_k(2, 4, 4, 3) == 4
+    assert resolve_qwen4_effective_mtp_k(3, 4, 4, 3) == 4
+    assert resolve_qwen4_effective_mtp_k(4, 4, 4, 3) == 3
+    assert resolve_qwen4_effective_mtp_k(8, 4, 4, 3) == 3
+    # Disabled or invalid high-batch overrides preserve base K
+    assert resolve_qwen4_effective_mtp_k(8, 4, 0, 0) == 4
+    assert resolve_qwen4_effective_mtp_k(8, 3, 4, 3) == 3
+    assert resolve_qwen4_effective_mtp_k(1, 0, 4, 3) == 0
+
+    low_graphs = {b: object() for b in (1, 2, 3)}
+    high_graphs = {b: object() for b in (1, 2, 3, 4, 6, 8, 12, 16)}
+    # Low-batch K=4 verify uses width=5
+    assert (
+        select_qwen4_verify_graph_plan(
+            [5], 1, low_width=5, low_graphs=low_graphs, high_width=4, high_graphs=high_graphs
+        )
+        == (5, 1)
+    )
+    assert (
+        select_qwen4_verify_graph_plan(
+            [5, 5, 5],
+            3,
+            low_width=5,
+            low_graphs=low_graphs,
+            high_width=4,
+            high_graphs=high_graphs,
+        )
+        == (5, 3)
+    )
+    # High-batch K=3 verify uses tighter width=4 and fine-grained B=6 bucket
+    assert (
+        select_qwen4_verify_graph_plan(
+            [4, 4, 4, 4],
+            4,
+            low_width=5,
+            low_graphs=low_graphs,
+            high_width=4,
+            high_graphs=high_graphs,
+        )
+        == (4, 4)
+    )
+    assert (
+        select_qwen4_verify_graph_plan(
+            [4] * 6,
+            6,
+            low_width=5,
+            low_graphs=low_graphs,
+            high_width=4,
+            high_graphs=high_graphs,
+        )
+        == (4, 6)
+    )
+    # Batch-dropoff transition (B=4 -> B=2 carrying 3 drafts -> q_len=4) stays on width=4 graph
+    assert (
+        select_qwen4_verify_graph_plan(
+            [4, 4],
+            2,
+            low_width=5,
+            low_graphs=low_graphs,
+            high_width=4,
+            high_graphs=high_graphs,
+        )
+        == (4, 2)
+    )
+    # Exceeding low_graphs buckets at width=5 falls back cleanly to eager (0, 0)
+    assert (
+        select_qwen4_verify_graph_plan(
+            [5, 5, 5, 5],
+            4,
+            low_width=5,
+            low_graphs=low_graphs,
+            high_width=4,
+            high_graphs=high_graphs,
+        )
+        == (0, 0)
+    )
+
+    root = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
+    runner_src = (root / "qwen4_ascend.py").read_text(encoding="utf-8")
+    mtp_src = (root / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
+
+    assert "self.verify_graphs_high_batch" in runner_src
+    assert "self.longctx_verify_graphs_high_batch" in runner_src
+    assert "fused_verify_mtp_k" in runner_src
+    assert "select_qwen4_verify_graph_plan(" in runner_src
+    assert "resolve_qwen4_effective_mtp_k(" in runner_src
+    assert "self.mtp_full_graphs_high_batch" in mtp_src
+    assert "self.mtp_tail_graphs_high_batch" in mtp_src
+    assert "resolve_qwen4_effective_mtp_k(" in mtp_src
+    assert "g_pf.replay()" in runner_src
+    assert "g_lcp.replay()" in runner_src
+    assert "g_short.replay()" in mtp_src

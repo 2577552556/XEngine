@@ -27,7 +27,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use xe_kv::{
     BlockLease, BlockPool, CacheGroupKind, DramPrefixCache, DramTierConfig, DramTierStats,
@@ -897,6 +897,8 @@ pub struct ServingEngine {
     max_mixed_step_tokens: Option<usize>,
     spec_mixed_prefill: bool,
     pub(crate) max_prefill_coalesce_wait_ms: u64,
+    pub(crate) idle_burst_gap: Duration,
+    pub(crate) idle_first_gap: Duration,
     prefill_chunk_align: usize,
     attention_dp_width: usize,
     prefill_policy: PrefillSchedulingPolicy,
@@ -1880,6 +1882,8 @@ impl ServingEngine {
             max_mixed_step_tokens: None,
             spec_mixed_prefill: false,
             max_prefill_coalesce_wait_ms: DEFAULT_PREFILL_COALESCE_WAIT_MS,
+            idle_burst_gap: Duration::ZERO,
+            idle_first_gap: Duration::ZERO,
             prefill_chunk_align: 4,
             attention_dp_width,
             prefill_policy: PrefillSchedulingPolicy::default(),
@@ -3154,6 +3158,13 @@ impl ServingEngine {
 
     pub fn set_max_prefill_coalesce_wait_ms(&mut self, wait_ms: u64) {
         self.max_prefill_coalesce_wait_ms = wait_ms;
+    }
+
+    /// Configure default single-DP idle burst coalescing gaps `(first_gap, inter_arrival_gap)`
+    /// used when `XENGINE_IDLE_BURST_GAP_US` / `XENGINE_IDLE_FIRST_GAP_US` are unset.
+    pub fn set_idle_burst_gaps(&mut self, first_gap: Duration, inter_arrival_gap: Duration) {
+        self.idle_burst_gap = inter_arrival_gap;
+        self.idle_first_gap = first_gap.min(inter_arrival_gap);
     }
 
     pub fn prefill_scheduling_policy(&self) -> PrefillSchedulingPolicy {

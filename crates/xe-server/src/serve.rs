@@ -2980,6 +2980,7 @@ fn launch_engine(
     let is_sail = std::env::var("XENGINE_BACKEND")
         .ok()
         .is_some_and(|v| v.eq_ignore_ascii_case("sail"));
+    let is_ascend = xe_scheduler::is_effective_ascend_backend_from_env();
     let mixed = match args.max_mixed_step_tokens {
         Some(0) => None,
         Some(explicit) => Some(explicit),
@@ -3086,6 +3087,13 @@ fn launch_engine(
             if let Some(wait_ms) = args.max_prefill_coalesce_wait_ms {
                 engine.set_max_prefill_coalesce_wait_ms(wait_ms);
             }
+            let mut idle_burst_gap_us = 0u64;
+            if is_qwen4 && is_ascend && args.attention_dp_width == 1 {
+                let first_gap = Duration::from_micros(2_500);
+                let inter_gap = Duration::from_micros(3_000);
+                engine.set_idle_burst_gaps(first_gap, inter_gap);
+                idle_burst_gap_us = inter_gap.as_micros() as u64;
+            }
             engine.set_prefill_scheduling_policy(args.prefill_policy);
             engine.set_prefill_chunk_align(if is_dsv41 || is_hy4 { 4 } else { 1 });
             engine.set_attention_dp_width(args.attention_dp_width);
@@ -3099,7 +3107,7 @@ fn launch_engine(
             let handle = spawn_serve_loop_with_state(engine, online, Arc::clone(&state.phase));
             publish_launched_handle(&state, handle);
             println!(
-                "xengine_serve engine ready (mixed_step_tokens={mixed:?}, enable_prefix_caching={}, apc_pages_per_node={apc_pages_per_node}, apc_recurrent_checkpoints={apc_recurrent_checkpoints})",
+                "xengine_serve engine ready (mixed_step_tokens={mixed:?}, enable_prefix_caching={}, apc_pages_per_node={apc_pages_per_node}, apc_recurrent_checkpoints={apc_recurrent_checkpoints}, idle_burst_gap_us={idle_burst_gap_us})",
                 apc_pages_per_node > 0
             );
             let _ = launch_done_tx.send(());

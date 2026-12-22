@@ -842,6 +842,136 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
         Some("dcu"),
     )
     .expect("qwen4 dcu supports Hybrid APC and adaptive MTP");
+
+    let ascend_q4_apc_mtp = parse_backend(
+        &[
+            "--model-dir",
+            dcu_q4_path,
+            "--world-size",
+            "8",
+            "--enable-prefix-caching",
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "1",
+        ],
+        Some("ascend"),
+    )
+    .expect("qwen4 ascend supports Hybrid APC and MTP");
+    assert!(ascend_q4_apc_mtp.enable_prefix_caching);
+    assert_eq!(
+        ascend_q4_apc_mtp
+            .resolved_apc_geometry()
+            .expect("qwen4 ascend apc"),
+        (8, 255)
+    );
+    let ascend_q4_default_apc = parse_backend(
+        &["--model-dir", dcu_q4_path, "--world-size", "8"],
+        Some("ascend"),
+    )
+    .expect("qwen4 ascend default apc");
+    assert!(ascend_q4_default_apc.enable_prefix_caching);
+    assert_eq!(
+        ascend_q4_default_apc.speculative.method,
+        SpeculativeMethod::None,
+        "qwen4 checkpoint without MTP config stays non-speculative by default"
+    );
+
+    // Qwen4 checkpoints with MTP config + ModelSlim index auto-enable MTP-3 on Ascend,
+    // while explicit `--speculative-method none`, non-Ascend backends, missing MTP weights,
+    // and insufficient `--max-step-tokens` stay disabled.
+    let ascend_q4_mtp_dir = TempModelDir(
+        std::env::temp_dir().join(format!("xengine_ascend_q4_auto_mtp_{}", std::process::id())),
+    );
+    std::fs::create_dir_all(&ascend_q4_mtp_dir.0).expect("ascend q4 mtp temp dir");
+    std::fs::write(
+        ascend_q4_mtp_dir.0.join("config.json"),
+        r#"{"model_type":"qwen4_exp","text_config":{"model_type":"qwen4_exp_text","mtp_num_hidden_layers":1,"mtp":{"hybrid":true,"num_hidden_layers":1}}}"#,
+    )
+    .expect("write ascend q4 mtp config");
+    std::fs::write(
+        ascend_q4_mtp_dir
+            .0
+            .join("quant_model_weights.safetensors.index.json"),
+        r#"{"weight_map":{"mtp.pre_fc_norm_embedding.weight":"quant_model_weights-00066-of-00066.safetensors"}}"#,
+    )
+    .expect("write ascend q4 modelslim index");
+    let ascend_q4_mtp_path = ascend_q4_mtp_dir.0.to_str().expect("utf8 path");
+    let ascend_auto_mtp = parse_backend(
+        &[
+            "--model-dir",
+            ascend_q4_mtp_path,
+            "--world-size",
+            "8",
+            "--max-seqs",
+            "64",
+        ],
+        Some("ascend"),
+    )
+    .expect("ascend qwen4 mtp auto-default");
+    assert_eq!(ascend_auto_mtp.speculative.method, SpeculativeMethod::Mtp);
+    assert_eq!(ascend_auto_mtp.speculative.num_speculative_tokens, 3);
+    assert_eq!(ascend_auto_mtp.speculative.max_spec_batch_size, 0);
+
+    let ascend_explicit_none = parse_backend(
+        &[
+            "--model-dir",
+            ascend_q4_mtp_path,
+            "--world-size",
+            "8",
+            "--speculative-method",
+            "none",
+        ],
+        Some("ascend"),
+    )
+    .expect("explicit --speculative-method none must override auto MTP");
+    assert_eq!(
+        ascend_explicit_none.speculative.method,
+        SpeculativeMethod::None
+    );
+
+    let cuda_no_auto_mtp = parse_backend(
+        &["--model-dir", ascend_q4_mtp_path, "--world-size", "8"],
+        Some("sm120"),
+    )
+    .expect("non-ascend keeps explicit opt-in default");
+    assert_eq!(cuda_no_auto_mtp.speculative.method, SpeculativeMethod::None);
+
+    let ascend_small_step = parse_backend(
+        &[
+            "--model-dir",
+            ascend_q4_mtp_path,
+            "--world-size",
+            "8",
+            "--max-seqs",
+            "64",
+            "--max-step-tokens",
+            "128",
+        ],
+        Some("ascend"),
+    )
+    .expect("small --max-step-tokens avoids auto MTP validation error");
+    assert_eq!(
+        ascend_small_step.speculative.method,
+        SpeculativeMethod::None
+    );
+
+    std::fs::write(
+        ascend_q4_mtp_dir
+            .0
+            .join("quant_model_weights.safetensors.index.json"),
+        r#"{"weight_map":{"model.language_model.embed_tokens.weight":"quant_model_weights-00001-of-00066.safetensors"}}"#,
+    )
+    .expect("rewrite index without mtp weight");
+    let ascend_missing_mtp_weights = parse_backend(
+        &["--model-dir", ascend_q4_mtp_path, "--world-size", "8"],
+        Some("ascend"),
+    )
+    .expect("missing mtp weights in index disables auto MTP");
+    assert_eq!(
+        ascend_missing_mtp_weights.speculative.method,
+        SpeculativeMethod::None
+    );
     assert!(dcu_q4_apc_mtp.enable_prefix_caching);
     assert_eq!(dcu_q4_apc_mtp.speculative.method, SpeculativeMethod::Mtp);
     assert_eq!(dcu_q4_apc_mtp.speculative.num_speculative_tokens, 3);

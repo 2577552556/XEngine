@@ -2978,6 +2978,12 @@ def get_npu_vector_core_num() -> int:
     return _NPU_VEC_CORES
 
 
+def _resolve_cmake_soc_version(soc_version: str, cann_root: Path | None = None) -> str:
+    from xengine_worker.kernels_ascend.aclrt_runtime import resolve_cmake_soc_version
+
+    return resolve_cmake_soc_version(soc_version, cann_root)
+
+
 def _detect_soc_version() -> str:
     with suppress(Exception):
         if hasattr(torch, "npu") and torch.npu.is_available():
@@ -3034,7 +3040,7 @@ def get_ascend_ops_extension(
             if cann_root is None:
                 _ASCEND_EXT_ERROR = "CANN ascendc.cmake not found and no prebuilt AOT .so present"
                 return None
-            soc_version = _detect_soc_version()
+            soc_version = _resolve_cmake_soc_version(_detect_soc_version(), cann_root)
             if not force_rebuild and soc_version.startswith("Ascend950"):
                 _ASCEND_EXT_ERROR = (
                     f"No prebuilt Ascend C AOT .so for {soc_version}; skipping JIT CMake"
