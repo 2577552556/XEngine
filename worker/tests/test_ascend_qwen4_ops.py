@@ -1668,10 +1668,12 @@ def test_qwen4_ascend_prefill_graph_policy_and_contracts() -> None:
     assert select_qwen4_prefill_bucket(64, 1, short_caps) == (64, 1)
     assert select_qwen4_prefill_bucket(100, 1, short_caps) == (128, 2)
     assert select_qwen4_prefill_bucket(127, 1, short_caps) == (128, 2)
-    # 128 tokens across 1 seq cannot fit (128, 2) because padded seq needs +1 row -> promotes to (256, 4)
-    assert select_qwen4_prefill_bucket(128, 1, short_caps) == (256, 4)
+    # 128 tokens across 1 seq cannot fit (128, 2) because padded seq needs +1 row -> promotes to (208, 4)
+    assert select_qwen4_prefill_bucket(128, 1, short_caps) == (208, 4)
+    assert select_qwen4_prefill_bucket(198, 4, short_caps) == (208, 4)
     assert select_qwen4_prefill_bucket(216, 4, short_caps) == (256, 4)
     assert select_qwen4_prefill_bucket(256, 4, short_caps) == (256, 4)
+    assert select_qwen4_prefill_bucket(396, 8, short_caps) == (416, 8)
     assert select_qwen4_prefill_bucket(432, 8, short_caps) == (512, 8)
     assert select_qwen4_prefill_bucket(512, 8, short_caps) == (512, 8)
     assert select_qwen4_prefill_bucket(513, 8, short_caps) is None
@@ -1691,17 +1693,84 @@ def test_qwen4_ascend_prefill_graph_policy_and_contracts() -> None:
     assert select_qwen4_longctx_prefill_bucket(64, 2, 8192, lc_caps) is None
     assert select_qwen4_longctx_prefill_bucket(64, 1, 0, lc_caps) is None
 
+    from xengine_worker.models._qwen4_common import classify_qwen4_fused_prefill_mtp_regime
+
+    assert classify_qwen4_fused_prefill_mtp_regime(
+        min_pos=0, max_last_pos=57, num_draft_tokens=3, max_ctx=32768, is_longctx=False
+    ) == (False, 0)
+    # Crosses sparse-indexer threshold during tail steps -> fallback to CPU draft()
+    assert (
+        classify_qwen4_fused_prefill_mtp_regime(
+            min_pos=0, max_last_pos=2049, num_draft_tokens=3, max_ctx=32768, is_longctx=False
+        )
+        is None
+    )
+    # Warm long-ctx suffix cleanly inside tier=8192
+    assert classify_qwen4_fused_prefill_mtp_regime(
+        min_pos=2688,
+        max_last_pos=2809,
+        num_draft_tokens=3,
+        max_ctx=32768,
+        is_longctx=True,
+        lc_tier=8192,
+    ) == (True, 8192)
+    # Long-ctx suffix straddling sparse threshold (min_pos < 2052) or exceeding tier -> fallback
+    assert (
+        classify_qwen4_fused_prefill_mtp_regime(
+            min_pos=2000,
+            max_last_pos=2100,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            is_longctx=True,
+            lc_tier=8192,
+        )
+        is None
+    )
+    assert (
+        classify_qwen4_fused_prefill_mtp_regime(
+            min_pos=8000,
+            max_last_pos=8190,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            is_longctx=True,
+            lc_tier=8192,
+        )
+        is None
+    )
+    assert (
+        classify_qwen4_fused_prefill_mtp_regime(
+            min_pos=32700,
+            max_last_pos=32765,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            is_longctx=True,
+            lc_tier=32768,
+        )
+        is None
+    )
+
     runner_src = (
         Path(__file__).resolve().parents[1]
         / "xengine_worker"
         / "models"
         / "qwen4_ascend.py"
     ).read_text(encoding="utf-8")
+    mtp_src = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "models"
+        / "qwen4_mtp_ascend.py"
+    ).read_text(encoding="utf-8")
     assert "def _capture_prefill_graphs(" in runner_src
     assert "select_qwen4_prefill_bucket(" in runner_src
     assert "select_qwen4_longctx_prefill_bucket(" in runner_src
+    assert "classify_qwen4_fused_prefill_mtp_regime(" in runner_src
     assert "self.prefill_graphs.clear()" in runner_src
     assert "self.longctx_prefill_graphs.clear()" in runner_src
+    assert "mtp_prefill_full_graphs" in mtp_src
+    assert "longctx_mtp_prefill_full_graphs" in mtp_src
+    assert "mtp_prefill_full_graphs" in runner_src
+    assert "longctx_mtp_prefill_full_graphs" in runner_src
 
 
 def test_qwen4_ascend_gdn_splitv_policy_and_contracts() -> None:

@@ -45,7 +45,9 @@ QWEN4_VERIFY_GRAPH_BUCKETS: tuple[int, ...] = (
 QWEN4_PREFILL_GRAPH_BUCKETS: tuple[tuple[int, int], ...] = (
     (64, 1),
     (128, 2),
+    (208, 4),
     (256, 4),
+    (416, 8),
     (512, 8),
 )
 QWEN4_LONGCTX_PREFILL_GRAPH_BUCKETS: tuple[tuple[int, int], ...] = (
@@ -223,6 +225,42 @@ def classify_qwen4_fused_verify_mtp_regime(
     if tier_min <= 0 or tier_min != tier_max:
         return None
     return (True, tier_max)
+
+
+def classify_qwen4_fused_prefill_mtp_regime(
+    *,
+    min_pos: int,
+    max_last_pos: int,
+    num_draft_tokens: int,
+    max_ctx: int,
+    is_longctx: bool,
+    lc_tier: int = 0,
+    indexer_budget: int = 2048,
+    disable_sparse_indexer: bool = False,
+) -> tuple[bool, int] | None:
+    """Return `(is_longctx, lc_tier)` when post-prefill MTP Step 0 and Tail `1..K-1`
+    stay cleanly inside a single captured short-ctx or long-ctx prefill MTP NPUGraph regime,
+    else `None` (fallback to standard CPU `draft()`).
+    """
+    if (
+        num_draft_tokens <= 0
+        or min_pos < 0
+        or max_last_pos < min_pos
+        or max_last_pos + num_draft_tokens >= max_ctx
+    ):
+        return None
+    if disable_sparse_indexer:
+        return (False, 0)
+    threshold = indexer_budget + 3
+    if not is_longctx:
+        if (max_last_pos + num_draft_tokens) > threshold:
+            return None
+        return (False, 0)
+    if min_pos < indexer_budget + 4 or lc_tier <= 0:
+        return None
+    if (max_last_pos + num_draft_tokens + 1) > int(lc_tier):
+        return None
+    return (True, int(lc_tier))
 
 
 def update_qwen4_mtp_bypass_slots(
