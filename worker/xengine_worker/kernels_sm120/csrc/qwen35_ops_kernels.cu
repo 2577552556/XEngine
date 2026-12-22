@@ -23,6 +23,48 @@ namespace {
 constexpr int kNumExperts = 256;
 constexpr int kBlockM = 16;
 
+// Specialization for 64 pairs. Invalid IDs do not contribute to the histogram.
+__global__ void moe_align_64_pairs_kernel(const int* ids, int* pairs, int* experts, int* valid) {
+    __shared__ int counts[256], warp_tiles[8], start[256];
+    const int t = threadIdx.x, lane = t % 32, warp = t / 32;
+    const unsigned e = t < 64 ? ids[t] : 256;
+    counts[t] = 0;
+    __syncthreads();
+    // The histogram atomic already assigns a unique position within this expert.
+    const int rank = e < 256 ? atomicAdd(counts + e, 1) : 0;
+    __syncthreads();
+
+    // At most four 16-slot tiles per expert. Count the preceding tiles
+    // within each warp, then add totals from earlier warps.
+    const int n = counts[t];
+    const unsigned before = (1u << lane) - 1;
+    int local = 0, sum = 0;
+#pragma unroll
+    for (int i = 0; i < 64; i += 16) {
+        unsigned mask = __ballot_sync(0xffffffffu, n > i);
+        local += __popc(mask & before);
+        sum += __popc(mask);
+    }
+    if (!lane) warp_tiles[warp] = sum;
+    __syncthreads();
+    int tile = local, total = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        int v = warp_tiles[w];
+        if (w < warp) tile += v;
+        total += v;
+    }
+    if (!t) *valid = total;
+    start[t] = tile;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (t + i * 256 < total * 16) pairs[t + i * 256] = -1;
+        if (n > 16 * i) experts[tile + i] = t;
+    }
+    __syncthreads();
+    if (e < 256) pairs[16 * start[e] + rank] = t;
+}
+
 __global__ void moe_align_block_size_256_kernel(
     const int32_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_pair_ids,
@@ -2718,6 +2760,12 @@ void launch_moe_align_block_size_cuda(
     int64_t max_padded_slots,
     std::uintptr_t stream_handle) {
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    if (num_pairs == 64 && max_padded_slots >= 64 * kBlockM) {
+        moe_align_64_pairs_kernel<<<1, 256, 0, stream>>>(
+            topk_ids, sorted_pair_ids, expert_ids_per_tile, num_valid_tiles);
+        XENGINE_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     moe_align_block_size_256_kernel<<<1, 256, 0, stream>>>(
         topk_ids,
         sorted_pair_ids,
