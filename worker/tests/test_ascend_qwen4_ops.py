@@ -2145,7 +2145,7 @@ def test_qwen4_ascend_prefill_hc_and_apc_gdn_graph_contract() -> None:
     with pytest.raises(ValueError):
         plan_qwen4_apc_gdn_segment_chunks([128], [0, 1])
 
-    assert QWEN4_APC_GDN_GRAPH_SEG_COUNTS == (24, 16, 8, 4, 2, 1)
+    assert QWEN4_APC_GDN_GRAPH_SEG_COUNTS == (32, 24, 16, 8, 4, 2, 1)
 
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
     bridge_src = (worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
@@ -2464,10 +2464,14 @@ def test_qwen4_ascend_fused_parallel_scan_wy_apc_gdn_contract() -> None:
     # 3. Exact 256-tok multiple -> single K=2 WY replay
     assert plan_qwen4_apc_gdn_wy_padded_chunks([128, 128], [0, 1]) == [("wy", 0, 2, 2)]
 
-    # 4. Long prompt > 3072 tokens (31x128 + 32 tail = 32 chunks) -> 24 + 8
+    # 4. Full 4096-tok chunk (31x128 + 32 tail = 32 chunks) -> single K=32 WY replay;
+    #    >4096 tokens (36 chunks) -> 32 + 4
     assert plan_qwen4_apc_gdn_wy_padded_chunks([128] * 31 + [32], list(range(31)) + [-1]) == [
-        ("wy", 0, 24, 24),
-        ("wy", 24, 8, 8),
+        ("wy", 0, 32, 32),
+    ]
+    assert plan_qwen4_apc_gdn_wy_padded_chunks([128] * 35 + [32], list(range(35)) + [-1]) == [
+        ("wy", 0, 32, 32),
+        ("wy", 32, 4, 4),
     ]
 
     # 5. Short non-checkpoint segment in mixed batch -> single K=1 WY replay
@@ -2512,23 +2516,28 @@ def test_qwen4_ascend_fused_parallel_scan_wy_apc_gdn_contract() -> None:
     for c in range(nc):
         s_cur = s_cur @ m_list[c] + b_list[c]
         seq_states.append(s_cur.copy())
-    # Hillis-Steele parallel prefix scan
+    # Absorbed-S0 + Pruned-M Hillis-Steele parallel prefix scan
     cur_m = np.stack(m_list, axis=0)
     cur_b = np.stack(b_list, axis=0)
+    cur_b[0] = s0 @ cur_m[0] + cur_b[0]
     step = 1
     while step < nc:
-        nxt_m = cur_m.copy()
+        is_last = step * 2 >= nc
         nxt_b = cur_b.copy()
         nxt_b[step:] = np.matmul(cur_b[:-step], cur_m[step:]) + cur_b[step:]
-        nxt_m[step:] = np.matmul(cur_m[:-step], cur_m[step:])
-        cur_m, cur_b = nxt_m, nxt_b
+        if not is_last:
+            m_start = step * 2
+            nxt_m = cur_m.copy()
+            nxt_m[m_start:] = np.matmul(cur_m[step:-step], cur_m[m_start:])
+            cur_m = nxt_m
+        cur_b = nxt_b
         step *= 2
-    par_states = np.matmul(np.broadcast_to(s0, (nc, d, d)), cur_m) + cur_b
+    par_states = cur_b
     assert np.max(np.abs(par_states - np.stack(seq_states, axis=0))) < 1.0e-5
     # Trailing zero-padded identity chunks preserve final state exactly
     assert np.max(np.abs(par_states[nc - 1] - par_states[n_valid - 1])) < 1.0e-6
 
-    assert QWEN4_APC_GDN_GRAPH_SEG_COUNTS == (24, 16, 8, 4, 2, 1)
+    assert QWEN4_APC_GDN_GRAPH_SEG_COUNTS == (32, 24, 16, 8, 4, 2, 1)
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
     k_src = (worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp").read_text(
         encoding="utf-8"

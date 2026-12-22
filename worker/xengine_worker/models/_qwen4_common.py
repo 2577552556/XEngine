@@ -516,7 +516,7 @@ def compute_qwen4_d2h_pack_len(
 
 QWEN4_HC_PREFILL_MIN_ROWS: int = 64
 QWEN4_APC_GDN_NODE_TOKENS: int = 128
-QWEN4_APC_GDN_GRAPH_SEG_COUNTS: tuple[int, ...] = (24, 16, 8, 4, 2, 1)
+QWEN4_APC_GDN_GRAPH_SEG_COUNTS: tuple[int, ...] = (32, 24, 16, 8, 4, 2, 1)
 QWEN4_SHORT_KV_GQA_MAX_LEN: int = 512
 QWEN4_LONGCTX_PREFILL_TILE_M: int = 128
 

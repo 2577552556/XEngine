@@ -33,6 +33,26 @@ constexpr int32_t Q4_MAX_NQ = 16;
 constexpr int32_t Q4_SCORE_STRIDE = 32;  // [0..15] scores, [16] m_old - m_new, [17..31] pad
 constexpr int32_t Q4_REDUCE_STRIDE = 64; // 16 tokens * 4 partial sums (256 / 64 = 4)
 
+template <AscendC::HardEvent E>
+__aicore__ inline void Q4SetFlagSlot(int32_t slot)
+{
+    if (slot == 0) {
+        AscendC::SetFlag<E>(EVENT_ID0);
+    } else {
+        AscendC::SetFlag<E>(EVENT_ID1);
+    }
+}
+
+template <AscendC::HardEvent E>
+__aicore__ inline void Q4WaitFlagSlot(int32_t slot)
+{
+    if (slot == 0) {
+        AscendC::WaitFlag<E>(EVENT_ID0);
+    } else {
+        AscendC::WaitFlag<E>(EVENT_ID1);
+    }
+}
+
 template <typename T>
 __aicore__ inline AscendC::LocalTensor<T> Q4UbAlloc(
     AscendC::TBuf<AscendC::TPosition::VECCALC>& buf, uint32_t n, uint32_t& off)
@@ -40,6 +60,29 @@ __aicore__ inline AscendC::LocalTensor<T> Q4UbAlloc(
     auto t = buf.GetWithOffset<T>(n, off);
     off += ((n * static_cast<uint32_t>(sizeof(T)) + 31u) / 32u) * 32u;
     return t;
+}
+
+// Full-FP32 (24-bit) vector 1/sqrt(x): Sqrt + Reciprocal + 1 Newton-Raphson step.
+// Ascend 910B hardware Reciprocal is ~14-bit; 1 NR step achieves 0-ULP parity with scalar 1/sqrt.
+__aicore__ inline void VecRsqrtExact(
+    AscendC::LocalTensor<float>& dst,
+    AscendC::LocalTensor<float>& src,
+    AscendC::LocalTensor<float>& sBuf,
+    AscendC::LocalTensor<float>& tmp,
+    int32_t count)
+{
+    AscendC::Sqrt(sBuf, src, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Reciprocal(dst, sBuf, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Mul(tmp, sBuf, dst, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Muls(tmp, tmp, -1.0f, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Adds(tmp, tmp, 2.0f, count);
+    AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Mul(dst, dst, tmp, count);
+    AscendC::PipeBarrier<PIPE_V>();
 }
 
 // Vector sigmoid: dst = 1 / (1 + exp(-src)). Clobbers tmp (may alias dst).
@@ -4032,8 +4075,10 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
     uint32_t off = 0;
     auto aLogBuf     = Q4UbAlloc<float>(ub, 64, off);
     auto dtBuf       = Q4UbAlloc<float>(ub, 64, off);
-    auto baRawBf16   = Q4UbAlloc<bfloat16_t>(ub, C * 64, off);       // 16 KB
-    auto baRawFp32   = Q4UbAlloc<float>(ub, C * 64, off);            // 32 KB
+    // 48 KB union: holds (baRawBf16, baRawFp32) before tile loop, and 2-slot MTE3 outputs during tile loop.
+    auto baArena     = Q4UbAlloc<bfloat16_t>(ub, 24 * 1024, off);    // 48 KB
+    auto baRawBf16   = baArena[0];                                   // 16 KB
+    auto baRawFp32   = baArena[8 * 1024].ReinterpretCast<float>();   // 32 KB
     auto bFp32       = Q4UbAlloc<float>(ub, C, off);
     auto aFp32       = Q4UbAlloc<float>(ub, C, off);
     auto spFp32      = Q4UbAlloc<float>(ub, C, off);
@@ -4045,20 +4090,37 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
     auto expDiffUb   = Q4UbAlloc<float>(ub, C, off);
     auto betaExpGUb  = Q4UbAlloc<float>(ub, C, off);
     auto qScaleUb    = Q4UbAlloc<float>(ub, C, off);
-    auto red         = Q4UbAlloc<float>(ub, 64, off);
+    auto rowSum      = Q4UbAlloc<float>(ub, 16, off);
+    auto rowSqrt     = Q4UbAlloc<float>(ub, 16, off);
+    auto rowNrTmp    = Q4UbAlloc<float>(ub, 16, off);
+    auto scBrc       = Q4UbAlloc<float>(ub, TILE_T * 8, off);        // 512 B
     auto glOutF32    = Q4UbAlloc<float>(ub, 8, off);
     auto glOutBf16   = Q4UbAlloc<bfloat16_t>(ub, 16, off);
-    auto qTileBf16   = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);   // 4 KB
-    auto kTileBf16   = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);   // 4 KB
-    auto vTileBf16   = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);   // 4 KB
-    auto out0Bf16    = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);   // 4 KB
-    auto out1Bf16    = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);   // 4 KB
-    auto out2Bf16    = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);   // 4 KB
-    auto out3Bf16    = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);   // 4 KB
+    // 2-slot MTE2 inputs (24 KB)
+    auto qTileBf16_0 = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);   // 4 KB
+    auto kTileBf16_0 = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);   // 4 KB
+    auto vTileBf16_0 = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);   // 4 KB
+    auto qTileBf16_1 = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);   // 4 KB
+    auto kTileBf16_1 = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);   // 4 KB
+    auto vTileBf16_1 = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);   // 4 KB
+    // V-pipe FP32 scratch (32 KB)
     auto qFp32       = Q4UbAlloc<float>(ub, TILE_ELEMS, off);        // 8 KB
     auto kFp32       = Q4UbAlloc<float>(ub, TILE_ELEMS, off);        // 8 KB
     auto vFp32       = Q4UbAlloc<float>(ub, TILE_ELEMS, off);        // 8 KB
     auto tmpFp32     = Q4UbAlloc<float>(ub, TILE_ELEMS, off);        // 8 KB
+    // 2-slot MTE3 outputs aliased inside dead baArena (2 * 6 * 4 KB = 48 KB)
+    auto out0Bf16_0  = baArena[0 * TILE_ELEMS];
+    auto out1Bf16_0  = baArena[1 * TILE_ELEMS];
+    auto out2Bf16_0  = baArena[2 * TILE_ELEMS];
+    auto out3Bf16_0  = baArena[3 * TILE_ELEMS];
+    auto qNkOut_0    = baArena[4 * TILE_ELEMS];
+    auto kNkOut_0    = baArena[5 * TILE_ELEMS];
+    auto out0Bf16_1  = baArena[6 * TILE_ELEMS];
+    auto out1Bf16_1  = baArena[7 * TILE_ELEMS];
+    auto out2Bf16_1  = baArena[8 * TILE_ELEMS];
+    auto out3Bf16_1  = baArena[9 * TILE_ELEMS];
+    auto qNkOut_1    = baArena[10 * TILE_ELEMS];
+    auto kNkOut_1    = baArena[11 * TILE_ELEMS];
 
     AscendC::GlobalTensor<bfloat16_t> cG, pG;
     AscendC::GlobalTensor<bfloat16_t> qNkG, kNkG, kBetaG, vBetaG, kDecG, qDecG, gLastExpG;
@@ -4081,9 +4143,13 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
     AscendC::DataCopyPadExtParams<float> padF32{false, 0, 0, 0};
     AscendC::DataCopyPadExtParams<bfloat16_t> padBf16{false, 0, 0, 0};
     AscendC::DataCopyExtParams cp1bf16{1, 2u, 0, 0, 0};
+    AscendC::BrcbRepeatParams brc2{1, 8};
+    AscendC::BinaryRepeatParams repRowFold{1, 1, 1, 16, 16, 16};
+    AscendC::BinaryRepeatParams repRowScale{1, 1, 0, 16, 16, 1};
 
     AscendC::Duplicate(aLogBuf, 0.0f, 64);
     AscendC::Duplicate(dtBuf, 0.0f, 64);
+    AscendC::Duplicate(rowSum, 0.0f, TILE_T);
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
     AscendC::DataCopyPad(aLogBuf, aLogG[0], cpNvF32, padF32);
@@ -4129,7 +4195,7 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
             AscendC::Duplicate(betaUb, 0.0f, C);
             AscendC::Duplicate(tmpFp32, 0.0f, TILE_ELEMS);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(out0Bf16, tmpFp32, AscendC::RoundMode::CAST_RINT, TILE_ELEMS);
+            AscendC::Cast(out0Bf16_0, tmpFp32, AscendC::RoundMode::CAST_RINT, TILE_ELEMS);
             glOutF32.SetValue(0, 1.0f);
             AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID1);
             AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID1);
@@ -4144,13 +4210,13 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
                 int64_t nv_off = dst_nv_base + static_cast<int64_t>(tb * TILE_T) * Q4_GDN_D;
                 if (write_nk) {
                     int64_t nk_off = dst_nk_base + static_cast<int64_t>(tb * TILE_T) * Q4_GDN_D;
-                    AscendC::DataCopy(qNkG[nk_off], out0Bf16, TILE_ELEMS);
-                    AscendC::DataCopy(kNkG[nk_off], out0Bf16, TILE_ELEMS);
+                    AscendC::DataCopy(qNkG[nk_off], out0Bf16_0, TILE_ELEMS);
+                    AscendC::DataCopy(kNkG[nk_off], out0Bf16_0, TILE_ELEMS);
                 }
-                AscendC::DataCopy(kBetaG[nv_off], out0Bf16, TILE_ELEMS);
-                AscendC::DataCopy(vBetaG[nv_off], out0Bf16, TILE_ELEMS);
-                AscendC::DataCopy(kDecG[nv_off], out0Bf16, TILE_ELEMS);
-                AscendC::DataCopy(qDecG[nv_off], out0Bf16, TILE_ELEMS);
+                AscendC::DataCopy(kBetaG[nv_off], out0Bf16_0, TILE_ELEMS);
+                AscendC::DataCopy(vBetaG[nv_off], out0Bf16_0, TILE_ELEMS);
+                AscendC::DataCopy(kDecG[nv_off], out0Bf16_0, TILE_ELEMS);
+                AscendC::DataCopy(qDecG[nv_off], out0Bf16_0, TILE_ELEMS);
             }
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
@@ -4252,7 +4318,26 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
 
-        for (int32_t tb = 0; tb < C / TILE_T; ++tb) {
+        // 2-slot ping-pong tile loop (pure V-pipe Brcb+Mul scaling, zero V_S/S_V stalls)
+        constexpr int32_t kNumTiles = C / TILE_T;
+        bool mte3_v_pend[2] = {false, false};
+        bool mte3_mte2_pend[2] = {false, false};
+
+        // Prefetch tile 0 into slot 0 (chunk_valid > 0 guarantees tile 0 has >= 1 valid token)
+        {
+            int32_t tv0 = (chunk_valid > TILE_T) ? TILE_T : chunk_valid;
+            int64_t c_row0 = chunk_t0 * conv_dim;
+            AscendC::DataCopyParams cpConv0{
+                static_cast<uint16_t>(tv0), 8u, conv_stride_blk, 0u};
+            AscendC::DataCopy(qTileBf16_0, cG[c_row0 + hk * Q4_GDN_D], cpConv0);
+            AscendC::DataCopy(kTileBf16_0, cG[c_row0 + k_off + hk * Q4_GDN_D], cpConv0);
+            AscendC::DataCopy(vTileBf16_0, cG[c_row0 + v_off + hv * Q4_GDN_D], cpConv0);
+            Q4SetFlagSlot<AscendC::HardEvent::MTE2_V>(0);
+        }
+
+        for (int32_t tb = 0; tb < kNumTiles; ++tb) {
+            int32_t cur = tb & 1;
+            int32_t nxt = cur ^ 1;
             int32_t t_rel = tb * TILE_T;
             int32_t tile_valid = chunk_valid - t_rel;
             if (tile_valid < 0) tile_valid = 0;
@@ -4260,125 +4345,194 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
             int64_t nv_off = dst_nv_base + static_cast<int64_t>(t_rel) * Q4_GDN_D;
             int64_t nk_off = dst_nk_base + static_cast<int64_t>(t_rel) * Q4_GDN_D;
 
+            // Prefetch next valid tile into slot `nxt` before running V-pipe on `cur`
+            if (tb + 1 < kNumTiles) {
+                int32_t nxt_valid = chunk_valid - (tb + 1) * TILE_T;
+                if (nxt_valid > 0) {
+                    if (nxt_valid > TILE_T) nxt_valid = TILE_T;
+                    if (tb >= 1) {
+                        Q4WaitFlagSlot<AscendC::HardEvent::V_MTE2>(nxt);
+                    }
+                    int64_t c_row_n = (chunk_t0 + (tb + 1) * TILE_T) * conv_dim;
+                    AscendC::DataCopyParams cpConvN{
+                        static_cast<uint16_t>(nxt_valid), 8u, conv_stride_blk, 0u};
+                    auto& qInN = (nxt == 0) ? qTileBf16_0 : qTileBf16_1;
+                    auto& kInN = (nxt == 0) ? kTileBf16_0 : kTileBf16_1;
+                    auto& vInN = (nxt == 0) ? vTileBf16_0 : vTileBf16_1;
+                    AscendC::DataCopy(qInN, cG[c_row_n + hk * Q4_GDN_D], cpConvN);
+                    AscendC::DataCopy(kInN, cG[c_row_n + k_off + hk * Q4_GDN_D], cpConvN);
+                    AscendC::DataCopy(vInN, cG[c_row_n + v_off + hv * Q4_GDN_D], cpConvN);
+                    Q4SetFlagSlot<AscendC::HardEvent::MTE2_V>(nxt);
+                }
+            }
+
+            if (mte3_v_pend[cur]) {
+                Q4WaitFlagSlot<AscendC::HardEvent::MTE3_V>(cur);
+                mte3_v_pend[cur] = false;
+            }
+
+            auto& out0 = (cur == 0) ? out0Bf16_0 : out0Bf16_1;
+            auto& out1 = (cur == 0) ? out1Bf16_0 : out1Bf16_1;
+            auto& out2 = (cur == 0) ? out2Bf16_0 : out2Bf16_1;
+            auto& out3 = (cur == 0) ? out3Bf16_0 : out3Bf16_1;
+            auto& qNkO = (cur == 0) ? qNkOut_0 : qNkOut_1;
+            auto& kNkO = (cur == 0) ? kNkOut_0 : kNkOut_1;
+
             if (tile_valid == 0) {
                 AscendC::Duplicate(tmpFp32, 0.0f, TILE_ELEMS);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Cast(out0Bf16, tmpFp32, AscendC::RoundMode::CAST_RINT, TILE_ELEMS);
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::Cast(out0, tmpFp32, AscendC::RoundMode::CAST_RINT, TILE_ELEMS);
+                Q4SetFlagSlot<AscendC::HardEvent::V_MTE3>(cur);
+                Q4WaitFlagSlot<AscendC::HardEvent::V_MTE3>(cur);
                 if (write_nk) {
-                    AscendC::DataCopy(qNkG[nk_off], out0Bf16, TILE_ELEMS);
-                    AscendC::DataCopy(kNkG[nk_off], out0Bf16, TILE_ELEMS);
+                    AscendC::DataCopy(qNkG[nk_off], out0, TILE_ELEMS);
+                    AscendC::DataCopy(kNkG[nk_off], out0, TILE_ELEMS);
                 }
-                AscendC::DataCopy(kBetaG[nv_off], out0Bf16, TILE_ELEMS);
-                AscendC::DataCopy(vBetaG[nv_off], out0Bf16, TILE_ELEMS);
-                AscendC::DataCopy(kDecG[nv_off], out0Bf16, TILE_ELEMS);
-                AscendC::DataCopy(qDecG[nv_off], out0Bf16, TILE_ELEMS);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-                continue;
-            }
+                AscendC::DataCopy(kBetaG[nv_off], out0, TILE_ELEMS);
+                AscendC::DataCopy(vBetaG[nv_off], out0, TILE_ELEMS);
+                AscendC::DataCopy(kDecG[nv_off], out0, TILE_ELEMS);
+                AscendC::DataCopy(qDecG[nv_off], out0, TILE_ELEMS);
+            } else {
+                auto& qIn = (cur == 0) ? qTileBf16_0 : qTileBf16_1;
+                auto& kIn = (cur == 0) ? kTileBf16_0 : kTileBf16_1;
+                auto& vIn = (cur == 0) ? vTileBf16_0 : vTileBf16_1;
 
-            int64_t c_row0 = (chunk_t0 + t_rel) * conv_dim;
-            AscendC::DataCopyParams cpConv{
-                static_cast<uint16_t>(tile_valid), 8u, conv_stride_blk, 0u};
-            AscendC::DataCopy(qTileBf16, cG[c_row0 + hk * Q4_GDN_D], cpConv);
-            AscendC::DataCopy(kTileBf16, cG[c_row0 + k_off + hk * Q4_GDN_D], cpConv);
-            AscendC::DataCopy(vTileBf16, cG[c_row0 + v_off + hv * Q4_GDN_D], cpConv);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
-
-            int32_t valid_elems = tile_valid * Q4_GDN_D;
-            AscendC::Cast(qFp32, qTileBf16, AscendC::RoundMode::CAST_NONE, valid_elems);
-            AscendC::Cast(kFp32, kTileBf16, AscendC::RoundMode::CAST_NONE, valid_elems);
-            AscendC::Cast(vFp32, vTileBf16, AscendC::RoundMode::CAST_NONE, valid_elems);
-            AscendC::PipeBarrier<PIPE_V>();
-
-            // L2-norm Q (bit-exact BF16 rounding matching qwen4_gdn_prefill_prep)
-            AscendC::Mul(tmpFp32, qFp32, qFp32, valid_elems);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::WholeReduceSum(red, tmpFp32, 64, 2 * tile_valid, 1, 1, 8);
-            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-            for (int32_t j = 0; j < tile_valid; ++j) {
-                float qsc = 1.0f / sqrt(red.GetValue(2 * j) + red.GetValue(2 * j + 1) + 1.0e-6f);
-                AscendC::Muls(qFp32[j * Q4_GDN_D], qFp32[j * Q4_GDN_D], qsc, Q4_GDN_D);
-            }
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(qTileBf16, qFp32, AscendC::RoundMode::CAST_RINT, valid_elems);
-
-            // L2-norm K (bit-exact BF16 rounding matching qwen4_gdn_prefill_prep)
-            AscendC::Mul(tmpFp32, kFp32, kFp32, valid_elems);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::WholeReduceSum(red, tmpFp32, 64, 2 * tile_valid, 1, 1, 8);
-            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-            for (int32_t j = 0; j < tile_valid; ++j) {
-                float ksc = 1.0f / sqrt(red.GetValue(2 * j) + red.GetValue(2 * j + 1) + 1.0e-6f);
-                AscendC::Muls(kFp32[j * Q4_GDN_D], kFp32[j * Q4_GDN_D], ksc, Q4_GDN_D);
-            }
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(kTileBf16, kFp32, AscendC::RoundMode::CAST_RINT, valid_elems);
-            AscendC::PipeBarrier<PIPE_V>();
-
-            // Re-cast rounded BF16 Q/K -> FP32 so downstream scaling matches gdn_wy_pack 0-ULP
-            AscendC::Cast(qFp32, qTileBf16, AscendC::RoundMode::CAST_NONE, valid_elems);
-            AscendC::Cast(kFp32, kTileBf16, AscendC::RoundMode::CAST_NONE, valid_elems);
-            if (tile_valid < TILE_T) {
-                int32_t pad_elems = (TILE_T - tile_valid) * Q4_GDN_D;
-                AscendC::Duplicate(qFp32[valid_elems], 0.0f, pad_elems);
-                AscendC::Duplicate(kFp32[valid_elems], 0.0f, pad_elems);
-                AscendC::Duplicate(vFp32[valid_elems], 0.0f, pad_elems);
+                Q4WaitFlagSlot<AscendC::HardEvent::MTE2_V>(cur);
+                int32_t valid_elems = tile_valid * Q4_GDN_D;
+                AscendC::Cast(qFp32, qIn, AscendC::RoundMode::CAST_NONE, valid_elems);
+                AscendC::Cast(kFp32, kIn, AscendC::RoundMode::CAST_NONE, valid_elems);
+                AscendC::Cast(vFp32, vIn, AscendC::RoundMode::CAST_NONE, valid_elems);
+                if (tb + 2 < kNumTiles && (chunk_valid - (tb + 2) * TILE_T) > 0) {
+                    Q4SetFlagSlot<AscendC::HardEvent::V_MTE2>(cur);
+                }
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Cast(
-                    qTileBf16[valid_elems], qFp32[valid_elems], AscendC::RoundMode::CAST_RINT, pad_elems);
-                AscendC::Cast(
-                    kTileBf16[valid_elems], kFp32[valid_elems], AscendC::RoundMode::CAST_RINT, pad_elems);
-            }
-            AscendC::PipeBarrier<PIPE_V>();
 
-            if (write_nk) {
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1);
-                AscendC::DataCopy(qNkG[nk_off], qTileBf16, TILE_ELEMS);
-                AscendC::DataCopy(kNkG[nk_off], kTileBf16, TILE_ELEMS);
+                // Vectorized L2-norm Q (zero V_S/S_V stalls)
+                AscendC::Mul(tmpFp32, qFp32, qFp32, valid_elems);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Add(
+                    tmpFp32[0], tmpFp32[0], tmpFp32[64], 64, static_cast<uint8_t>(tile_valid),
+                    repRowFold);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::WholeReduceSum(
+                    rowSum, tmpFp32, 64, static_cast<uint8_t>(tile_valid), 1, 1, 16);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Adds(rowSum, rowSum, 1.0e-6f, TILE_T);
+                AscendC::PipeBarrier<PIPE_V>();
+                VecRsqrtExact(rowSum, rowSum, rowSqrt, rowNrTmp, TILE_T);
+                AscendC::Brcb(scBrc, rowSum, 2, brc2);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mul(
+                    qFp32[0], qFp32[0], scBrc, 64, static_cast<uint8_t>(tile_valid), repRowScale);
+                AscendC::Mul(
+                    qFp32[64], qFp32[64], scBrc, 64, static_cast<uint8_t>(tile_valid),
+                    repRowScale);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Cast(qNkO, qFp32, AscendC::RoundMode::CAST_RINT, valid_elems);
+
+                // Vectorized L2-norm K (zero V_S/S_V stalls)
+                AscendC::Mul(tmpFp32, kFp32, kFp32, valid_elems);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Add(
+                    tmpFp32[0], tmpFp32[0], tmpFp32[64], 64, static_cast<uint8_t>(tile_valid),
+                    repRowFold);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::WholeReduceSum(
+                    rowSum, tmpFp32, 64, static_cast<uint8_t>(tile_valid), 1, 1, 16);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Adds(rowSum, rowSum, 1.0e-6f, TILE_T);
+                AscendC::PipeBarrier<PIPE_V>();
+                VecRsqrtExact(rowSum, rowSum, rowSqrt, rowNrTmp, TILE_T);
+                AscendC::Brcb(scBrc, rowSum, 2, brc2);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mul(
+                    kFp32[0], kFp32[0], scBrc, 64, static_cast<uint8_t>(tile_valid), repRowScale);
+                AscendC::Mul(
+                    kFp32[64], kFp32[64], scBrc, 64, static_cast<uint8_t>(tile_valid),
+                    repRowScale);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Cast(kNkO, kFp32, AscendC::RoundMode::CAST_RINT, valid_elems);
+                AscendC::PipeBarrier<PIPE_V>();
+
+                // Re-cast rounded BF16 Q/K -> FP32 so downstream scaling matches gdn_wy_pack
+                AscendC::Cast(qFp32, qNkO, AscendC::RoundMode::CAST_NONE, valid_elems);
+                AscendC::Cast(kFp32, kNkO, AscendC::RoundMode::CAST_NONE, valid_elems);
+                if (tile_valid < TILE_T) {
+                    int32_t pad_elems = (TILE_T - tile_valid) * Q4_GDN_D;
+                    AscendC::Duplicate(qFp32[valid_elems], 0.0f, pad_elems);
+                    AscendC::Duplicate(kFp32[valid_elems], 0.0f, pad_elems);
+                    AscendC::Duplicate(vFp32[valid_elems], 0.0f, pad_elems);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Cast(
+                        qNkO[valid_elems], qFp32[valid_elems], AscendC::RoundMode::CAST_RINT,
+                        pad_elems);
+                    AscendC::Cast(
+                        kNkO[valid_elems], kFp32[valid_elems], AscendC::RoundMode::CAST_RINT,
+                        pad_elems);
+                }
+                AscendC::PipeBarrier<PIPE_V>();
+
+                // Vectorized Brcb + Mul row-wise scaling for k_beta, v_beta, q_decay, k_decay
+                AscendC::Brcb(scBrc, betaExpGUb[t_rel], 2, brc2);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mul(tmpFp32[0], kFp32[0], scBrc, 64, TILE_T, repRowScale);
+                AscendC::Mul(tmpFp32[64], kFp32[64], scBrc, 64, TILE_T, repRowScale);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Cast(out0, tmpFp32, AscendC::RoundMode::CAST_RINT, TILE_ELEMS);
+
+                AscendC::Brcb(scBrc, betaUb[t_rel], 2, brc2);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mul(vFp32[0], vFp32[0], scBrc, 64, TILE_T, repRowScale);
+                AscendC::Mul(vFp32[64], vFp32[64], scBrc, 64, TILE_T, repRowScale);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Cast(out1, vFp32, AscendC::RoundMode::CAST_RINT, TILE_ELEMS);
+
+                AscendC::Brcb(scBrc, expDiffUb[t_rel], 2, brc2);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mul(kFp32[0], kFp32[0], scBrc, 64, TILE_T, repRowScale);
+                AscendC::Mul(kFp32[64], kFp32[64], scBrc, 64, TILE_T, repRowScale);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Cast(out2, kFp32, AscendC::RoundMode::CAST_RINT, TILE_ELEMS);
+
+                AscendC::Brcb(scBrc, qScaleUb[t_rel], 2, brc2);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mul(qFp32[0], qFp32[0], scBrc, 64, TILE_T, repRowScale);
+                AscendC::Mul(qFp32[64], qFp32[64], scBrc, 64, TILE_T, repRowScale);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Cast(out3, qFp32, AscendC::RoundMode::CAST_RINT, TILE_ELEMS);
+
+                Q4SetFlagSlot<AscendC::HardEvent::V_MTE3>(cur);
+                Q4WaitFlagSlot<AscendC::HardEvent::V_MTE3>(cur);
+                if (write_nk) {
+                    AscendC::DataCopy(qNkG[nk_off], qNkO, TILE_ELEMS);
+                    AscendC::DataCopy(kNkG[nk_off], kNkO, TILE_ELEMS);
+                }
+                AscendC::DataCopy(kBetaG[nv_off], out0, TILE_ELEMS);
+                AscendC::DataCopy(vBetaG[nv_off], out1, TILE_ELEMS);
+                AscendC::DataCopy(kDecG[nv_off], out2, TILE_ELEMS);
+                AscendC::DataCopy(qDecG[nv_off], out3, TILE_ELEMS);
             }
 
-            for (int32_t j = 0; j < TILE_T; ++j) {
-                int32_t t = t_rel + j;
-                AscendC::Muls(tmpFp32[j * Q4_GDN_D], kFp32[j * Q4_GDN_D], betaExpGUb.GetValue(t), Q4_GDN_D);
-                AscendC::Muls(vFp32[j * Q4_GDN_D], vFp32[j * Q4_GDN_D], betaUb.GetValue(t), Q4_GDN_D);
-                AscendC::Muls(qFp32[j * Q4_GDN_D], qFp32[j * Q4_GDN_D], qScaleUb.GetValue(t), Q4_GDN_D);
+            if (tb + 2 < kNumTiles) {
+                Q4SetFlagSlot<AscendC::HardEvent::MTE3_V>(cur);
+                mte3_v_pend[cur] = true;
+            } else {
+                Q4SetFlagSlot<AscendC::HardEvent::MTE3_MTE2>(cur);
+                mte3_mte2_pend[cur] = true;
             }
-            AscendC::PipeBarrier<PIPE_V>();
-            for (int32_t j = 0; j < TILE_T; ++j) {
-                int32_t t = t_rel + j;
-                AscendC::Muls(kFp32[j * Q4_GDN_D], kFp32[j * Q4_GDN_D], expDiffUb.GetValue(t), Q4_GDN_D);
-            }
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(out0Bf16, tmpFp32, AscendC::RoundMode::CAST_RINT, TILE_ELEMS);
-            AscendC::Cast(out1Bf16, vFp32, AscendC::RoundMode::CAST_RINT, TILE_ELEMS);
-            AscendC::Cast(out2Bf16, kFp32, AscendC::RoundMode::CAST_RINT, TILE_ELEMS);
-            AscendC::Cast(out3Bf16, qFp32, AscendC::RoundMode::CAST_RINT, TILE_ELEMS);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-            AscendC::DataCopy(kBetaG[nv_off], out0Bf16, TILE_ELEMS);
-            AscendC::DataCopy(vBetaG[nv_off], out1Bf16, TILE_ELEMS);
-            AscendC::DataCopy(kDecG[nv_off], out2Bf16, TILE_ELEMS);
-            AscendC::DataCopy(qDecG[nv_off], out3Bf16, TILE_ELEMS);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
         }
-        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+
+        // Drain final MTE3 outputs before next task reloads baRawBf16 into aliased baArena
+        // or executes chunk_valid==0 PIPE_V writes into out0Bf16_0.
+        for (int32_t s = 0; s < 2; ++s) {
+            if (mte3_mte2_pend[s]) {
+                Q4WaitFlagSlot<AscendC::HardEvent::MTE3_MTE2>(s);
+            }
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
     }
 }
 
@@ -4490,20 +4644,36 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy128_prep_schur(
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
-    pipe.InitBuffer(ub, 56 * 1024);
+    pipe.InitBuffer(ub, 80 * 1024);
     uint32_t off = 0;
-    auto kkBf16    = Q4UbAlloc<bfloat16_t>(ub, STRIP, off);    // 4 KB
-    auto qkBf16    = Q4UbAlloc<bfloat16_t>(ub, STRIP, off);    // 4 KB
-    auto aFp32     = Q4UbAlloc<float>(ub, STRIP, off);         // 8 KB
-    auto qkFp32    = Q4UbAlloc<float>(ub, STRIP, off);         // 8 KB
-    auto diffFp32  = Q4UbAlloc<float>(ub, STRIP, off);         // 8 KB
-    auto qkcBf16   = Q4UbAlloc<bfloat16_t>(ub, STRIP, off);    // 4 KB
-    auto aNegBf16  = Q4UbAlloc<bfloat16_t>(ub, STRIP, off);    // 4 KB
-    auto t16Fp32   = Q4UbAlloc<float>(ub, S * S, off);         // 1 KB
-    auto t16Bf16   = Q4UbAlloc<bfloat16_t>(ub, S * S, off);    // 512 B
-    auto gCumUb    = Q4UbAlloc<float>(ub, C, off);
-    auto negGCum   = Q4UbAlloc<float>(ub, C, off);
-    auto betaUb    = Q4UbAlloc<float>(ub, C, off);
+    // Constant masks (2 KB)
+    auto trilMask16 = Q4UbAlloc<float>(ub, S * S, off);         // 1 KB
+    auto eye16      = Q4UbAlloc<float>(ub, S * S, off);         // 1 KB
+    // 2-slot MTE2 inputs (18 KB)
+    auto kkBf16_0   = Q4UbAlloc<bfloat16_t>(ub, STRIP, off);    // 4 KB
+    auto qkBf16_0   = Q4UbAlloc<bfloat16_t>(ub, STRIP, off);    // 4 KB
+    auto gCumUb_0   = Q4UbAlloc<float>(ub, C, off);             // 512 B
+    auto betaUb_0   = Q4UbAlloc<float>(ub, C, off);             // 512 B
+    auto kkBf16_1   = Q4UbAlloc<bfloat16_t>(ub, STRIP, off);    // 4 KB
+    auto qkBf16_1   = Q4UbAlloc<bfloat16_t>(ub, STRIP, off);    // 4 KB
+    auto gCumUb_1   = Q4UbAlloc<float>(ub, C, off);             // 512 B
+    auto betaUb_1   = Q4UbAlloc<float>(ub, C, off);             // 512 B
+    // 2-slot MTE3 outputs (17 KB)
+    auto qkcBf16_0  = Q4UbAlloc<bfloat16_t>(ub, STRIP, off);    // 4 KB
+    auto aNegBf16_0 = Q4UbAlloc<bfloat16_t>(ub, STRIP, off);    // 4 KB
+    auto t16Bf16_0  = Q4UbAlloc<bfloat16_t>(ub, S * S, off);    // 512 B
+    auto qkcBf16_1  = Q4UbAlloc<bfloat16_t>(ub, STRIP, off);    // 4 KB
+    auto aNegBf16_1 = Q4UbAlloc<bfloat16_t>(ub, STRIP, off);    // 4 KB
+    auto t16Bf16_1  = Q4UbAlloc<bfloat16_t>(ub, S * S, off);    // 512 B
+    // V-pipe FP32 scratch (28 KB)
+    auto aFp32      = Q4UbAlloc<float>(ub, STRIP, off);         // 8 KB
+    auto qkFp32     = Q4UbAlloc<float>(ub, STRIP, off);         // 8 KB
+    auto diffFp32   = Q4UbAlloc<float>(ub, STRIP, off);         // 8 KB
+    auto negGCum    = Q4UbAlloc<float>(ub, C, off);             // 512 B
+    auto rowBrc     = Q4UbAlloc<float>(ub, S * 8, off);         // 512 B
+    auto negA16     = Q4UbAlloc<float>(ub, S * S, off);         // 1 KB
+    auto t16Fp32    = Q4UbAlloc<float>(ub, S * S, off);         // 1 KB
+    auto prod16     = Q4UbAlloc<float>(ub, S * S, off);         // 1 KB
 
     AscendC::GlobalTensor<bfloat16_t> kkG, qkG, qkcOutG, t16EvenG, t16OddG;
     AscendC::GlobalTensor<bfloat16_t> negB16G, negB32G, negB64G;
@@ -4519,39 +4689,105 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy128_prep_schur(
     negB32G.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(neg_b32_out_gm));
     negB64G.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(neg_b64_out_gm));
 
+    // Precompute 16x16 lower-triangular mask and I_16 once per core (zero scalar loops inside task)
+    AscendC::Duplicate(trilMask16, 0.0f, S * S);
+    AscendC::Duplicate(eye16, 0.0f, S * S);
+    AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    for (int32_t r = 0; r < S; ++r) {
+        eye16.SetValue(r * S + r, 1.0f);
+        for (int32_t j = 0; j <= r; ++j) {
+            trilMask16.SetValue(r * S + j, 1.0f);
+        }
+    }
+    AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+
     AscendC::DataCopyParams cpB16{16u, 1u, 7u, 0u};
     AscendC::DataCopyParams cpB32{16u, 2u, 6u, 0u};
     AscendC::DataCopyParams cpB64{16u, 4u, 4u, 0u};
+    AscendC::BrcbRepeatParams brc2{1, 8};
+    AscendC::BinaryRepeatParams repDiffAdd{1, 1, 0, 16, 0, 1};
+    AscendC::BinaryRepeatParams repRowScale{1, 1, 0, 16, 16, 1};
+    AscendC::BinaryRepeatParams repTrilMask{1, 1, 1, 16, 16, 2};
+    AscendC::UnaryRepeatParams repExtractNegA{1, 1, 2, 16};
+    AscendC::BinaryRepeatParams repRowSweepMul{1, 1, 1, 2, 2, 1};
 
-    for (int32_t task = bid; task < total; task += nblocks) {
+    // Prefetch first task into slot 0
+    {
+        int32_t mat_id0 = bid >> 3;
+        int32_t blk0 = bid & 7;
+        int32_t c0 = mat_id0 / n_v;
+        int32_t hv0 = mat_id0 % n_v;
+        int32_t hk0 = hv0 / v_per_k;
+        int64_t nk_strip0 = (static_cast<int64_t>(c0 * n_k + hk0) * C + blk0 * S) * C;
+        AscendC::DataCopy(kkBf16_0, kkG[nk_strip0], STRIP);
+        AscendC::DataCopy(qkBf16_0, qkG[nk_strip0], STRIP);
+        AscendC::DataCopy(gCumUb_0, gCumG[static_cast<int64_t>(mat_id0) * C], C);
+        AscendC::DataCopy(betaUb_0, betaG[static_cast<int64_t>(mat_id0) * C], C);
+        Q4SetFlagSlot<AscendC::HardEvent::MTE2_V>(0);
+    }
+
+    bool mte3_v_pend[2] = {false, false};
+    int32_t iter = 0;
+    for (int32_t task = bid; task < total; task += nblocks, ++iter) {
+        int32_t cur = iter & 1;
+        int32_t nxt = cur ^ 1;
+
+        // Prefetch next task into slot `nxt` before running V-pipe on `cur`
+        int32_t next_task = task + nblocks;
+        if (next_task < total) {
+            if (iter >= 1) {
+                Q4WaitFlagSlot<AscendC::HardEvent::V_MTE2>(nxt);
+            }
+            int32_t mat_n = next_task >> 3;
+            int32_t blk_n = next_task & 7;
+            int32_t c_n = mat_n / n_v;
+            int32_t hv_n = mat_n % n_v;
+            int32_t hk_n = hv_n / v_per_k;
+            int64_t nk_strip_n = (static_cast<int64_t>(c_n * n_k + hk_n) * C + blk_n * S) * C;
+            auto& kkInN = (nxt == 0) ? kkBf16_0 : kkBf16_1;
+            auto& qkInN = (nxt == 0) ? qkBf16_0 : qkBf16_1;
+            auto& gcInN = (nxt == 0) ? gCumUb_0 : gCumUb_1;
+            auto& btInN = (nxt == 0) ? betaUb_0 : betaUb_1;
+            AscendC::DataCopy(kkInN, kkG[nk_strip_n], STRIP);
+            AscendC::DataCopy(qkInN, qkG[nk_strip_n], STRIP);
+            AscendC::DataCopy(gcInN, gCumG[static_cast<int64_t>(mat_n) * C], C);
+            AscendC::DataCopy(btInN, betaG[static_cast<int64_t>(mat_n) * C], C);
+            Q4SetFlagSlot<AscendC::HardEvent::MTE2_V>(nxt);
+        }
+
         int32_t mat_id = task >> 3;
         int32_t blk = task & 7;
-        int32_t c = mat_id / n_v;
-        int32_t hv = mat_id % n_v;
-        int32_t hk = hv / v_per_k;
-        int64_t nk_strip = (static_cast<int64_t>(c * n_k + hk) * C + blk * S) * C;
-        int64_t nv_strip = (static_cast<int64_t>(mat_id) * C + blk * S) * C;
+        int32_t r_base = blk * S;
+        int64_t nv_strip = (static_cast<int64_t>(mat_id) * C + r_base) * C;
 
-        AscendC::DataCopy(kkBf16, kkG[nk_strip], STRIP);
-        AscendC::DataCopy(qkBf16, qkG[nk_strip], STRIP);
-        AscendC::DataCopy(gCumUb, gCumG[static_cast<int64_t>(mat_id) * C], C);
-        AscendC::DataCopy(betaUb, betaG[static_cast<int64_t>(mat_id) * C], C);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+        auto& kkIn = (cur == 0) ? kkBf16_0 : kkBf16_1;
+        auto& qkIn = (cur == 0) ? qkBf16_0 : qkBf16_1;
+        auto& gcIn = (cur == 0) ? gCumUb_0 : gCumUb_1;
+        auto& btIn = (cur == 0) ? betaUb_0 : betaUb_1;
+        auto& qkcO = (cur == 0) ? qkcBf16_0 : qkcBf16_1;
+        auto& aNegO = (cur == 0) ? aNegBf16_0 : aNegBf16_1;
+        auto& t16O = (cur == 0) ? t16Bf16_0 : t16Bf16_1;
 
-        AscendC::Cast(aFp32, kkBf16, AscendC::RoundMode::CAST_NONE, STRIP);
-        AscendC::Cast(qkFp32, qkBf16, AscendC::RoundMode::CAST_NONE, STRIP);
-        AscendC::Muls(negGCum, gCumUb, -1.0f, C);
-        AscendC::Duplicate(t16Fp32, 0.0f, S * S);
+        Q4WaitFlagSlot<AscendC::HardEvent::MTE2_V>(cur);
+        AscendC::Cast(aFp32, kkIn, AscendC::RoundMode::CAST_NONE, STRIP);
+        AscendC::Cast(qkFp32, qkIn, AscendC::RoundMode::CAST_NONE, STRIP);
+        AscendC::Muls(negGCum, gcIn, -1.0f, C);
+        AscendC::Brcb(rowBrc, gcIn[r_base], 2, brc2);
         AscendC::PipeBarrier<PIPE_V>();
 
-        int32_t r_base = blk * S;
-        for (int32_t r = 0; r < S; ++r) {
-            AscendC::Adds(diffFp32[r * C], negGCum, gCumUb.GetValue(r_base + r), C);
+        // Vectorized diff = min(g_cum[r_base + r] - g_cum[:], 0)
+        AscendC::Add(diffFp32[0], negGCum[0], rowBrc, 64, S, repDiffAdd);
+        AscendC::Add(diffFp32[64], negGCum[64], rowBrc, 64, S, repDiffAdd);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Brcb(rowBrc, btIn[r_base], 2, brc2);
+        // Free MTE2 input slot `cur` for `task + 2 * nblocks` once gcIn/btIn/kkIn/qkIn are consumed
+        if (task + 2 * nblocks < total) {
+            Q4SetFlagSlot<AscendC::HardEvent::V_MTE2>(cur);
         }
         AscendC::PipeBarrier<PIPE_V>();
+
         AscendC::Mins(diffFp32, diffFp32, 0.0f, STRIP);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Exp(diffFp32, diffFp32, STRIP);
@@ -4561,80 +4797,86 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy128_prep_schur(
         AscendC::Mul(aFp32, aFp32, diffFp32, STRIP);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Muls(qkFp32, qkFp32, scale, STRIP);
-        for (int32_t r = 0; r < S; ++r) {
-            AscendC::Muls(aFp32[r * C], aFp32[r * C], betaUb.GetValue(r_base + r), C);
-        }
-        // Vectorized zeroing of all strictly upper-right 16-col blocks of qkFp32
+        AscendC::Mul(aFp32[0], aFp32[0], rowBrc, 64, S, repRowScale);
+        AscendC::Mul(aFp32[64], aFp32[64], rowBrc, 64, S, repRowScale);
+        AscendC::PipeBarrier<PIPE_V>();
+
+        // Vectorized causal masking of qkFp32 (diagonal 16x16 + strictly upper-right blocks)
+        AscendC::Mul(qkFp32[r_base], qkFp32[r_base], trilMask16, S, S, repTrilMask);
         int32_t hi_col = (blk + 1) * S;
         if (hi_col < C) {
             int32_t rem_c = C - hi_col;
+            if (rem_c <= 64) {
+                AscendC::Duplicate(qkFp32[hi_col], 0.0f, static_cast<uint64_t>(rem_c), S, 1, 16);
+            } else {
+                AscendC::Duplicate(qkFp32[hi_col], 0.0f, 64u, S, 1, 16);
+                AscendC::Duplicate(
+                    qkFp32[hi_col + 64], 0.0f, static_cast<uint64_t>(rem_c - 64), S, 1, 16);
+            }
+        }
+
+        // Pure V-pipe exact 16x16 row-sweep inversion T = (I + L_16)^-1 (zero GetValue/V_S/S_V!)
+        AscendC::Muls(negA16, aFp32[r_base], -1.0f, S, S, repExtractNegA);
+        AscendC::Adds(t16Fp32, eye16, 0.0f, S * S);
+        AscendC::PipeBarrier<PIPE_V>();
+        for (int32_t r = 1; r < S; ++r) {
+            AscendC::Brcb(rowBrc, negA16[r * S], 2, brc2);
             AscendC::PipeBarrier<PIPE_V>();
-            for (int32_t r = 0; r < S; ++r) {
-                AscendC::Duplicate(qkFp32[r * C + hi_col], 0.0f, rem_c);
+            AscendC::Mul(
+                prod16[0], t16Fp32[0], rowBrc, 8u, static_cast<uint8_t>(r), repRowSweepMul);
+            AscendC::Mul(
+                prod16[8], t16Fp32[8], rowBrc, 8u, static_cast<uint8_t>(r), repRowSweepMul);
+            AscendC::PipeBarrier<PIPE_V>();
+            int32_t cur_n = r;
+            while (cur_n > 1) {
+                int32_t half = cur_n >> 1;
+                AscendC::Add(prod16[0], prod16[0], prod16[(cur_n - half) * S], half * S);
+                AscendC::PipeBarrier<PIPE_V>();
+                cur_n -= half;
             }
-        }
-        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-
-        // Zero upper triangle inside the diagonal 16x16 block of qkFp32 & init t16 = I_16
-        for (int32_t r = 0; r < S; ++r) {
-            t16Fp32.SetValue(r * S + r, 1.0f);
-            for (int32_t j = r + 1; j < S; ++j) {
-                qkFp32.SetValue(r * C + r_base + j, 0.0f);
-            }
-        }
-        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-
-        // Exact 16x16 column-sweep inversion (only 15 PipeBarriers, 120 16-float Axpys!)
-        for (int32_t m = 0; m < S - 1; ++m) {
-            auto tm = t16Fp32[m * S];
-            for (int32_t r = m + 1; r < S; ++r) {
-                float neg_arm = -aFp32.GetValue(r * C + r_base + m);
-                AscendC::Axpy(t16Fp32[r * S], tm, neg_arm, S);
-            }
+            AscendC::Add(t16Fp32[r * S], t16Fp32[r * S], prod16[0], S);
             AscendC::PipeBarrier<PIPE_V>();
         }
-        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID1);
-        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID1);
 
-        AscendC::Cast(qkcBf16, qkFp32, AscendC::RoundMode::CAST_RINT, STRIP);
-        AscendC::Cast(t16Bf16, t16Fp32, AscendC::RoundMode::CAST_RINT, S * S);
+        if (mte3_v_pend[cur]) {
+            Q4WaitFlagSlot<AscendC::HardEvent::MTE3_V>(cur);
+            mte3_v_pend[cur] = false;
+        }
+        AscendC::Cast(qkcO, qkFp32, AscendC::RoundMode::CAST_RINT, STRIP);
+        AscendC::Cast(t16O, t16Fp32, AscendC::RoundMode::CAST_RINT, S * S);
         if (blk > 0) {
             AscendC::Muls(aFp32, aFp32, -1.0f, STRIP);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(aNegBf16, aFp32, AscendC::RoundMode::CAST_RINT, STRIP);
+            AscendC::Cast(aNegO, aFp32, AscendC::RoundMode::CAST_RINT, STRIP);
         }
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        Q4SetFlagSlot<AscendC::HardEvent::V_MTE3>(cur);
+        Q4WaitFlagSlot<AscendC::HardEvent::V_MTE3>(cur);
 
-        AscendC::DataCopy(qkcOutG[nv_strip], qkcBf16, STRIP);
+        AscendC::DataCopy(qkcOutG[nv_strip], qkcO, STRIP);
         int64_t t16_idx = (static_cast<int64_t>(mat_id) * 4 + (blk >> 1)) * (S * S);
         if ((blk & 1) == 0) {
-            AscendC::DataCopy(t16EvenG[t16_idx], t16Bf16, S * S);
+            AscendC::DataCopy(t16EvenG[t16_idx], t16O, S * S);
         } else {
-            AscendC::DataCopy(t16OddG[t16_idx], t16Bf16, S * S);
-            AscendC::DataCopy(negB16G[t16_idx], aNegBf16[(blk - 1) * S], cpB16);
+            AscendC::DataCopy(t16OddG[t16_idx], t16O, S * S);
+            AscendC::DataCopy(negB16G[t16_idx], aNegO[(blk - 1) * S], cpB16);
         }
         if ((blk & 3) >= 2) {
             int64_t b32_off =
                 (static_cast<int64_t>(mat_id) * 2 + (blk >> 2)) * (32 * 32)
                 + static_cast<int64_t>(blk & 1) * (16 * 32);
-            AscendC::DataCopy(negB32G[b32_off], aNegBf16[(blk & ~3) * S], cpB32);
+            AscendC::DataCopy(negB32G[b32_off], aNegO[(blk & ~3) * S], cpB32);
         }
         if (blk >= 4) {
             int64_t b64_off =
                 static_cast<int64_t>(mat_id) * (64 * 64)
                 + static_cast<int64_t>(blk - 4) * (16 * 64);
-            AscendC::DataCopy(negB64G[b64_off], aNegBf16, cpB64);
+            AscendC::DataCopy(negB64G[b64_off], aNegO, cpB64);
         }
 
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+        if (task + 2 * nblocks < total) {
+            Q4SetFlagSlot<AscendC::HardEvent::MTE3_V>(cur);
+            mte3_v_pend[cur] = true;
+        }
     }
 }
 
@@ -4811,18 +5053,28 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_unpack_add_rmsnorm_gated(
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
-    pipe.InitBuffer(ub, 56 * 1024);
+    pipe.InitBuffer(ub, 80 * 1024);
     uint32_t off = 0;
-    auto y1Bf16  = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);  // 4 KB
-    auto y2Bf16  = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);  // 4 KB
-    auto zBf16   = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);  // 4 KB
-    auto outBf16 = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);  // 4 KB
-    auto yFp32   = Q4UbAlloc<float>(ub, TILE_ELEMS, off);       // 8 KB
-    auto y2Fp32  = Q4UbAlloc<float>(ub, TILE_ELEMS, off);       // 8 KB
-    auto zFp32   = Q4UbAlloc<float>(ub, TILE_ELEMS, off);       // 8 KB
-    auto tmpFp32 = Q4UbAlloc<float>(ub, TILE_ELEMS, off);       // 8 KB
-    auto nwFp32  = Q4UbAlloc<float>(ub, Q4_GDN_D, off);         // 512 B
-    auto red     = Q4UbAlloc<float>(ub, 64, off);               // 256 B
+    // 2-slot MTE2 inputs (24 KB)
+    auto y1Bf16_0  = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);  // 4 KB
+    auto y2Bf16_0  = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);  // 4 KB
+    auto zBf16_0   = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);  // 4 KB
+    auto y1Bf16_1  = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);  // 4 KB
+    auto y2Bf16_1  = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);  // 4 KB
+    auto zBf16_1   = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);  // 4 KB
+    // 2-slot MTE3 outputs (8 KB)
+    auto outBf16_0 = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);  // 4 KB
+    auto outBf16_1 = Q4UbAlloc<bfloat16_t>(ub, TILE_ELEMS, off);  // 4 KB
+    // V-pipe FP32 scratch (33 KB)
+    auto yFp32     = Q4UbAlloc<float>(ub, TILE_ELEMS, off);       // 8 KB
+    auto y2Fp32    = Q4UbAlloc<float>(ub, TILE_ELEMS, off);       // 8 KB
+    auto zFp32     = Q4UbAlloc<float>(ub, TILE_ELEMS, off);       // 8 KB
+    auto tmpFp32   = Q4UbAlloc<float>(ub, TILE_ELEMS, off);       // 8 KB
+    auto nwFp32    = Q4UbAlloc<float>(ub, Q4_GDN_D, off);         // 512 B
+    auto rowSum    = Q4UbAlloc<float>(ub, 16, off);               // 64 B
+    auto rowSqrt   = Q4UbAlloc<float>(ub, 16, off);               // 64 B
+    auto rowNrTmp  = Q4UbAlloc<float>(ub, 16, off);               // 64 B
+    auto scBrc     = Q4UbAlloc<float>(ub, TILE_T * 8, off);       // 512 B
 
     AscendC::GlobalTensor<bfloat16_t> y1G, y2G, pG, outG;
     AscendC::GlobalTensor<float> nwG;
@@ -4832,68 +5084,130 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_unpack_add_rmsnorm_gated(
     nwG.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(norm_w_gm));
     outG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(out_gm));
 
+    AscendC::Duplicate(rowSum, 0.0f, TILE_T);
     AscendC::DataCopy(nwFp32, nwG, Q4_GDN_D);
-    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
 
     const uint32_t z_src_gap = static_cast<uint32_t>((proj_dim - Q4_GDN_D) * 2);
     AscendC::DataCopyPadExtParams<bfloat16_t> padBf16{false, 0, 0, 0};
+    AscendC::BrcbRepeatParams brc2{1, 8};
+    AscendC::BinaryRepeatParams repRowFold{1, 1, 1, 16, 16, 16};
+    AscendC::BinaryRepeatParams repRowScale{1, 1, 0, 16, 16, 1};
+    AscendC::BinaryRepeatParams repRowNw{1, 1, 1, 16, 16, 0};
 
     for (int32_t task = bid; task < total; task += nblocks) {
         int32_t c = task / n_v;
         int32_t hv = task % n_v;
         int64_t src_base = static_cast<int64_t>(task) * C * Q4_GDN_D;
         int64_t chunk_t0 = static_cast<int64_t>(c) * C;
+        int32_t chunk_valid = valid_tokens - static_cast<int32_t>(chunk_t0);
+        if (chunk_valid <= 0) continue;
+        if (chunk_valid > C) chunk_valid = C;
+        int32_t n_tiles = (chunk_valid + TILE_T - 1) / TILE_T;
 
-        for (int32_t tb = 0; tb < C / TILE_T; ++tb) {
+        // Prefetch tile 0 into slot 0
+        {
+            int32_t tv0 = (chunk_valid > TILE_T) ? TILE_T : chunk_valid;
+            int32_t n_elems0 = tv0 * Q4_GDN_D;
+            int64_t z_off0 = chunk_t0 * proj_dim + conv_dim + hv * Q4_GDN_D;
+            AscendC::DataCopyExtParams cpZ0{
+                static_cast<uint16_t>(tv0), 256u, z_src_gap, 0u, 0u};
+            AscendC::DataCopy(y1Bf16_0, y1G[src_base], n_elems0);
+            AscendC::DataCopy(y2Bf16_0, y2G[src_base], n_elems0);
+            AscendC::DataCopyPad(zBf16_0, pG[z_off0], cpZ0, padBf16);
+            Q4SetFlagSlot<AscendC::HardEvent::MTE2_V>(0);
+        }
+
+        bool mte3_v_pend[2] = {false, false};
+        for (int32_t tb = 0; tb < n_tiles; ++tb) {
+            int32_t cur = tb & 1;
+            int32_t nxt = cur ^ 1;
+
+            if (tb + 1 < n_tiles) {
+                if (tb >= 1) {
+                    Q4WaitFlagSlot<AscendC::HardEvent::V_MTE2>(nxt);
+                }
+                int32_t t_rel_n = (tb + 1) * TILE_T;
+                int32_t tv_n = chunk_valid - t_rel_n;
+                if (tv_n > TILE_T) tv_n = TILE_T;
+                int32_t n_elems_n = tv_n * Q4_GDN_D;
+                int64_t s_off_n = src_base + static_cast<int64_t>(t_rel_n) * Q4_GDN_D;
+                int64_t z_off_n = (chunk_t0 + t_rel_n) * proj_dim + conv_dim + hv * Q4_GDN_D;
+                AscendC::DataCopyExtParams cpZN{
+                    static_cast<uint16_t>(tv_n), 256u, z_src_gap, 0u, 0u};
+                auto& y1InN = (nxt == 0) ? y1Bf16_0 : y1Bf16_1;
+                auto& y2InN = (nxt == 0) ? y2Bf16_0 : y2Bf16_1;
+                auto& zInN = (nxt == 0) ? zBf16_0 : zBf16_1;
+                AscendC::DataCopy(y1InN, y1G[s_off_n], n_elems_n);
+                AscendC::DataCopy(y2InN, y2G[s_off_n], n_elems_n);
+                AscendC::DataCopyPad(zInN, pG[z_off_n], cpZN, padBf16);
+                Q4SetFlagSlot<AscendC::HardEvent::MTE2_V>(nxt);
+            }
+
             int64_t t0 = chunk_t0 + tb * TILE_T;
-            int32_t tile_valid = valid_tokens - static_cast<int32_t>(t0);
-            if (tile_valid <= 0) break;
+            int32_t tile_valid = chunk_valid - tb * TILE_T;
             if (tile_valid > TILE_T) tile_valid = TILE_T;
             int32_t n_elems = tile_valid * Q4_GDN_D;
-
-            int64_t s_off = src_base + static_cast<int64_t>(tb * TILE_T) * Q4_GDN_D;
-            int64_t z_off = t0 * proj_dim + conv_dim + hv * Q4_GDN_D;
             int64_t d_off = (t0 * n_v + hv) * Q4_GDN_D;
 
-            AscendC::DataCopyExtParams cpZ{
-                static_cast<uint16_t>(tile_valid), 256u, z_src_gap, 0u, 0u};
-            AscendC::DataCopy(y1Bf16, y1G[s_off], n_elems);
-            AscendC::DataCopy(y2Bf16, y2G[s_off], n_elems);
-            AscendC::DataCopyPad(zBf16, pG[z_off], cpZ, padBf16);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+            auto& y1In = (cur == 0) ? y1Bf16_0 : y1Bf16_1;
+            auto& y2In = (cur == 0) ? y2Bf16_0 : y2Bf16_1;
+            auto& zIn = (cur == 0) ? zBf16_0 : zBf16_1;
+            auto& outO = (cur == 0) ? outBf16_0 : outBf16_1;
 
-            AscendC::Cast(yFp32, y1Bf16, AscendC::RoundMode::CAST_NONE, n_elems);
-            AscendC::Cast(y2Fp32, y2Bf16, AscendC::RoundMode::CAST_NONE, n_elems);
-            AscendC::Cast(zFp32, zBf16, AscendC::RoundMode::CAST_NONE, n_elems);
+            Q4WaitFlagSlot<AscendC::HardEvent::MTE2_V>(cur);
+            if (mte3_v_pend[cur]) {
+                Q4WaitFlagSlot<AscendC::HardEvent::MTE3_V>(cur);
+                mte3_v_pend[cur] = false;
+            }
+
+            AscendC::Cast(yFp32, y1In, AscendC::RoundMode::CAST_NONE, n_elems);
+            AscendC::Cast(y2Fp32, y2In, AscendC::RoundMode::CAST_NONE, n_elems);
+            AscendC::Cast(zFp32, zIn, AscendC::RoundMode::CAST_NONE, n_elems);
+            if (tb + 2 < n_tiles) {
+                Q4SetFlagSlot<AscendC::HardEvent::V_MTE2>(cur);
+            }
             AscendC::PipeBarrier<PIPE_V>();
+
             AscendC::Add(yFp32, yFp32, y2Fp32, n_elems);
             AscendC::PipeBarrier<PIPE_V>();
             // Match exact wy_unpack_add BF16 rounding before RMSNorm
-            AscendC::Cast(outBf16, yFp32, AscendC::RoundMode::CAST_RINT, n_elems);
+            AscendC::Cast(outO, yFp32, AscendC::RoundMode::CAST_RINT, n_elems);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(yFp32, outBf16, AscendC::RoundMode::CAST_NONE, n_elems);
+            AscendC::Cast(yFp32, outO, AscendC::RoundMode::CAST_NONE, n_elems);
             AscendC::PipeBarrier<PIPE_V>();
 
+            // Vectorized RMSNorm + norm_w scaling (zero V_S/S_V stalls)
             AscendC::Mul(tmpFp32, yFp32, yFp32, n_elems);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::WholeReduceSum(red, tmpFp32, 64, 2 * tile_valid, 1, 1, 8);
-            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-            for (int32_t j = 0; j < tile_valid; ++j) {
-                float inv_rms = 1.0f / sqrt(
-                    (red.GetValue(2 * j) + red.GetValue(2 * j + 1)) * (1.0f / 128.0f) + eps);
-                AscendC::Muls(yFp32[j * Q4_GDN_D], yFp32[j * Q4_GDN_D], inv_rms, Q4_GDN_D);
-            }
+            AscendC::Add(
+                tmpFp32[0], tmpFp32[0], tmpFp32[64], 64, static_cast<uint8_t>(tile_valid),
+                repRowFold);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(outBf16, yFp32, AscendC::RoundMode::CAST_RINT, n_elems);
+            AscendC::WholeReduceSum(
+                rowSum, tmpFp32, 64, static_cast<uint8_t>(tile_valid), 1, 1, 16);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(yFp32, outBf16, AscendC::RoundMode::CAST_NONE, n_elems);
+            AscendC::Muls(rowSum, rowSum, 1.0f / 128.0f, TILE_T);
             AscendC::PipeBarrier<PIPE_V>();
-            for (int32_t j = 0; j < tile_valid; ++j) {
-                AscendC::Mul(yFp32[j * Q4_GDN_D], yFp32[j * Q4_GDN_D], nwFp32, Q4_GDN_D);
-            }
+            AscendC::Adds(rowSum, rowSum, eps, TILE_T);
+            AscendC::PipeBarrier<PIPE_V>();
+            VecRsqrtExact(rowSum, rowSum, rowSqrt, rowNrTmp, TILE_T);
+            AscendC::Brcb(scBrc, rowSum, 2, brc2);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Mul(
+                yFp32[0], yFp32[0], scBrc, 64, static_cast<uint8_t>(tile_valid), repRowScale);
+            AscendC::Mul(
+                yFp32[64], yFp32[64], scBrc, 64, static_cast<uint8_t>(tile_valid), repRowScale);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(outO, yFp32, AscendC::RoundMode::CAST_RINT, n_elems);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(yFp32, outO, AscendC::RoundMode::CAST_NONE, n_elems);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Mul(
+                yFp32[0], yFp32[0], nwFp32[0], 64, static_cast<uint8_t>(tile_valid), repRowNw);
+            AscendC::Mul(
+                yFp32[64], yFp32[64], nwFp32[64], 64, static_cast<uint8_t>(tile_valid), repRowNw);
             if (gate_is_sigmoid) {
                 VecSigmoid(zFp32, zFp32, tmpFp32, n_elems);
             } else {
@@ -4902,18 +5216,23 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_unpack_add_rmsnorm_gated(
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Mul(yFp32, yFp32, zFp32, n_elems);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(outBf16, yFp32, AscendC::RoundMode::CAST_RINT, n_elems);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            AscendC::Cast(outO, yFp32, AscendC::RoundMode::CAST_RINT, n_elems);
+            Q4SetFlagSlot<AscendC::HardEvent::V_MTE3>(cur);
+            Q4WaitFlagSlot<AscendC::HardEvent::V_MTE3>(cur);
 
             AscendC::DataCopyParams cpOut{
                 static_cast<uint16_t>(tile_valid), 8u, 0u, static_cast<uint16_t>((n_v - 1) * 8)};
-            AscendC::DataCopy(outG[d_off], outBf16, cpOut);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+            AscendC::DataCopy(outG[d_off], outO, cpOut);
+            if (tb + 2 < n_tiles) {
+                Q4SetFlagSlot<AscendC::HardEvent::MTE3_V>(cur);
+                mte3_v_pend[cur] = true;
+            }
         }
+        // Drain final MTE3 outputs and V reads before next task reuses slot 0/1 buffers
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
     }
 }
 
