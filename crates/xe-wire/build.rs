@@ -39,13 +39,15 @@ fn main() {
     }
 
     let env_sha = std::env::var("XENGINE_GIT_SHA").ok();
-    if let Some(sha) = git_watch::resolve_build_git_sha_in(repo_dir, env_sha.as_deref()) {
-        println!("cargo:rustc-env=XENGINE_BUILD_GIT_SHA={sha}");
-    }
-    if let Ok(digest) = std::env::var("XENGINE_BUILD_IMAGE_DIGEST") {
-        let trimmed = digest.trim();
-        if !trimmed.is_empty() {
-            println!("cargo:rustc-env=XENGINE_BUILD_IMAGE_DIGEST={trimmed}");
-        }
-    }
+    let resolved_sha =
+        git_watch::resolve_build_git_sha_in(repo_dir, env_sha.as_deref()).unwrap_or_default();
+    // Always emit `XENGINE_BUILD_GIT_SHA` (empty when unresolved) so Cargo shadows any stale
+    // ambient `XENGINE_BUILD_GIT_SHA` variable inherited from the build environment.
+    println!("cargo:rustc-env=XENGINE_BUILD_GIT_SHA={resolved_sha}");
+
+    let resolved_digest = std::env::var("XENGINE_BUILD_IMAGE_DIGEST")
+        .ok()
+        .map(|raw| raw.trim().to_owned())
+        .unwrap_or_default();
+    println!("cargo:rustc-env=XENGINE_BUILD_IMAGE_DIGEST={resolved_digest}");
 }

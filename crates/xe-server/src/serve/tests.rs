@@ -5242,7 +5242,7 @@ fn child_probe_runtime_identity_in_foreign_cwd() {
 
 #[tokio::test]
 async fn runtime_identity_ignores_launch_cwd_git_head_and_missing_build_info() {
-    use super::version::{InstanceId, VerifiedCommitSha};
+    use super::version::{InstanceId, VerifiedCommitSha, VerifiedImageDigest};
     use std::process::Command;
 
     let unique = std::time::SystemTime::now()
@@ -5318,6 +5318,9 @@ async fn runtime_identity_ignores_launch_cwd_git_head_and_missing_build_info() {
     let expected_build_sha = xe_wire::BUILD_GIT_SHA
         .and_then(VerifiedCommitSha::parse)
         .map(|s| s.as_str().to_owned());
+    let expected_build_digest = xe_wire::BUILD_IMAGE_DIGEST
+        .and_then(VerifiedImageDigest::parse)
+        .map(|d| d.as_str().to_owned());
     assert_ne!(
         child_json["commit_sha"].as_str(),
         Some(sha_b.as_str()),
@@ -5328,8 +5331,12 @@ async fn runtime_identity_ignores_launch_cwd_git_head_and_missing_build_info() {
         expected_build_sha.as_deref()
     );
     assert_eq!(
+        child_json["image_digest"].as_str(),
+        expected_build_digest.as_deref()
+    );
+    assert_eq!(
         child_json["verifiable"].as_bool(),
-        Some(expected_build_sha.is_some())
+        Some(expected_build_sha.is_some() || expected_build_digest.is_some())
     );
 
     // 2. Binary built without build SHA/digest launched from a checkout that HAS Git HEAD B

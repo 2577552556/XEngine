@@ -596,12 +596,20 @@ pub struct SeqStepOutput {
     pub accepted_logprobs_bits: [u32; 8],
 }
 
+const fn non_empty_opt(raw: Option<&'static str>) -> Option<&'static str> {
+    match raw {
+        Some(s) if !s.is_empty() => Some(s),
+        _ => None,
+    }
+}
+
 /// Optional Git SHA embedded at `cargo build` time when built from a Git checkout or with
 /// `XENGINE_GIT_SHA` set. Absent (`None`) when built from a `git archive` / sdist tree.
-pub const BUILD_GIT_SHA: Option<&str> = option_env!("XENGINE_BUILD_GIT_SHA");
+pub const BUILD_GIT_SHA: Option<&str> = non_empty_opt(option_env!("XENGINE_BUILD_GIT_SHA"));
 
 /// Optional OCI image digest embedded at `cargo build` time via `XENGINE_BUILD_IMAGE_DIGEST`.
-pub const BUILD_IMAGE_DIGEST: Option<&str> = option_env!("XENGINE_BUILD_IMAGE_DIGEST");
+pub const BUILD_IMAGE_DIGEST: Option<&str> =
+    non_empty_opt(option_env!("XENGINE_BUILD_IMAGE_DIGEST"));
 
 #[cfg(test)]
 mod git_watch;
@@ -1196,5 +1204,190 @@ mod tests {
             watched_packed.iter().any(|p| p.is_dir()),
             "existing ancestor ref directory must be watched for packed-only branches: {watched_packed:?}"
         );
+    }
+
+    #[test]
+    fn cargo_build_artifact_provenance_handles_repo_worktree_nested_sdist_and_ambient_env() {
+        use std::process::Command;
+
+        struct CleanupDir(std::path::PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let root = CleanupDir(std::env::temp_dir().join(format!(
+            "xe_wire_cargo_{}_{}",
+            std::process::id(),
+            unique
+        )));
+        let main_repo = root.0.join("main");
+        let linked_wt = root.0.join("linked-wt");
+        std::fs::create_dir_all(&main_repo).expect("mkdir main");
+
+        let manifest_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let build_rs_src =
+            std::fs::read_to_string(manifest_src.join("build.rs")).expect("read build.rs");
+        let git_watch_src = std::fs::read_to_string(manifest_src.join("src/git_watch.rs"))
+            .expect("read git_watch.rs");
+        let lib_rs_src =
+            std::fs::read_to_string(manifest_src.join("src/lib.rs")).expect("read lib.rs");
+
+        let stage_crate = |repo_root: &std::path::Path| -> std::path::PathBuf {
+            let crate_dir = repo_root.join("crates").join("xe-wire");
+            std::fs::create_dir_all(crate_dir.join("src").join("bin")).expect("mkdir crate");
+            std::fs::write(
+                crate_dir.join("Cargo.toml"),
+                "[package]\nname = \"xe-wire\"\nversion = \"1.7.5\"\nedition = \"2024\"\n",
+            )
+            .expect("write Cargo.toml");
+            std::fs::write(crate_dir.join("build.rs"), &build_rs_src).expect("write build.rs");
+            std::fs::write(crate_dir.join("src/git_watch.rs"), &git_watch_src)
+                .expect("write git_watch.rs");
+            std::fs::write(crate_dir.join("src/lib.rs"), &lib_rs_src).expect("write lib.rs");
+            std::fs::write(
+                crate_dir.join("src/bin/print_build_id.rs"),
+                "fn main() {\n    println!(\"SHA={}\", xe_wire::BUILD_GIT_SHA.unwrap_or(\"NONE\"));\n    println!(\"DIGEST={}\", xe_wire::BUILD_IMAGE_DIGEST.unwrap_or(\"NONE\"));\n}\n",
+            )
+            .expect("write bin");
+            crate_dir
+        };
+
+        let run_git = |dir: &std::path::Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "xengine-test")
+                .env("GIT_AUTHOR_EMAIL", "test@xengine.invalid")
+                .env("GIT_COMMITTER_NAME", "xengine-test")
+                .env("GIT_COMMITTER_EMAIL", "test@xengine.invalid")
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout)
+                .expect("utf8")
+                .trim()
+                .to_owned()
+        };
+
+        let run_cargo_probe = |crate_dir: &std::path::Path,
+                               target_dir: &std::path::Path,
+                               extra_env: &[(&str, &str)]|
+         -> (String, String) {
+            let mut cmd = Command::new(env!("CARGO"));
+            cmd.args(["run", "--quiet", "--offline", "--bin", "print_build_id"])
+                .current_dir(crate_dir)
+                .env("CARGO_TARGET_DIR", target_dir)
+                .env_remove("XENGINE_GIT_SHA")
+                .env_remove("XENGINE_BUILD_GIT_SHA")
+                .env_remove("XENGINE_BUILD_IMAGE_DIGEST")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE");
+            for &(k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().expect("run cargo probe");
+            assert!(
+                out.status.success(),
+                "cargo run failed:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8(out.stdout).expect("utf8");
+            let sha = stdout
+                .lines()
+                .find_map(|l| l.strip_prefix("SHA="))
+                .expect("SHA line")
+                .to_owned();
+            let digest = stdout
+                .lines()
+                .find_map(|l| l.strip_prefix("DIGEST="))
+                .expect("DIGEST line")
+                .to_owned();
+            (sha, digest)
+        };
+
+        // 1) Normal Git repo root: real Cargo artifact embeds commit A.
+        run_git(&main_repo, &["init", "-b", "main"]);
+        let main_crate = stage_crate(&main_repo);
+        run_git(&main_repo, &["add", "."]);
+        run_git(&main_repo, &["commit", "-m", "commit A"]);
+        let sha_a = run_git(&main_repo, &["rev-parse", "HEAD"]);
+
+        let main_target = root.0.join("target-main");
+        let (got_sha, got_digest) = run_cargo_probe(&main_crate, &main_target, &[]);
+        assert_eq!(got_sha, sha_a);
+        assert_eq!(got_digest, "NONE");
+
+        // 2) Linked worktree incremental rebuild on same-branch commit A -> B (shared target dir).
+        run_git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/wt-cargo",
+                linked_wt.to_str().expect("wt path"),
+            ],
+        );
+        let wt_crate = linked_wt.join("crates").join("xe-wire");
+        let wt_target = root.0.join("target-wt");
+        let (wt_sha_1, _) = run_cargo_probe(&wt_crate, &wt_target, &[]);
+        assert_eq!(wt_sha_1, sha_a);
+
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        run_git(&linked_wt, &["commit", "--allow-empty", "-m", "commit B"]);
+        let sha_b = run_git(&linked_wt, &["rev-parse", "HEAD"]);
+        assert_ne!(sha_a, sha_b);
+
+        // Rebuild in the SAME `target-wt` without editing any source file: `build.rs` must rerun
+        // via linked-worktree ref watch and refresh `BUILD_GIT_SHA` to B.
+        let (wt_sha_2, _) = run_cargo_probe(&wt_crate, &wt_target, &[]);
+        assert_eq!(
+            wt_sha_2, sha_b,
+            "incremental Cargo build in linked worktree must refresh BUILD_GIT_SHA after commit"
+        );
+
+        // 3) Nested sdist (no `.git`) inside outer Git repo WITH stale ambient
+        //    `XENGINE_BUILD_GIT_SHA` in the build environment: MUST produce NONE (never outer
+        //    repo HEAD and never stale ambient `XENGINE_BUILD_GIT_SHA`).
+        let nested_sdist = main_repo.join("nested-sdist");
+        let nested_crate = stage_crate(&nested_sdist);
+        let nested_target = root.0.join("target-nested");
+        let stale_ambient_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let (nested_sha, nested_digest) = run_cargo_probe(
+            &nested_crate,
+            &nested_target,
+            &[("XENGINE_BUILD_GIT_SHA", stale_ambient_sha)],
+        );
+        assert_eq!(
+            nested_sha, "NONE",
+            "nested sdist must neither inherit outer repo HEAD nor leak ambient XENGINE_BUILD_GIT_SHA"
+        );
+        assert_eq!(nested_digest, "NONE");
+
+        // 4) Nested sdist WITH explicit `XENGINE_GIT_SHA` and `XENGINE_BUILD_IMAGE_DIGEST`.
+        let explicit_sha = "1234567890abcdef1234567890abcdef12345678";
+        let explicit_digest = format!("sha256:{}", "cd".repeat(32));
+        let (exp_sha, exp_digest) = run_cargo_probe(
+            &nested_crate,
+            &nested_target,
+            &[
+                ("XENGINE_GIT_SHA", explicit_sha),
+                ("XENGINE_BUILD_IMAGE_DIGEST", &explicit_digest),
+            ],
+        );
+        assert_eq!(exp_sha, explicit_sha);
+        assert_eq!(exp_digest, explicit_digest);
     }
 }
