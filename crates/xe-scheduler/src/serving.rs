@@ -671,13 +671,8 @@ impl ActiveSequence {
                 );
             }
             SpeculativeMethod::Ngram => {
-                let history: Vec<i32> = self
-                    .prompt_tokens
-                    .iter()
-                    .chain(&self.generated_tokens)
-                    .copied()
-                    .collect();
-                self.pending_draft_tokens = ngram_draft_tokens(&history, config);
+                self.pending_draft_tokens =
+                    ngram_draft_tokens_chained(&self.prompt_tokens, &self.generated_tokens, config);
             }
         }
     }
@@ -713,18 +708,41 @@ fn rewind_rejected_suffix_pages(
     Ok(())
 }
 
+#[cfg(test)]
 fn ngram_draft_tokens(history: &[i32], config: &SpeculativeConfig) -> Vec<i32> {
-    if history.len() < 2 || config.num_speculative_tokens == 0 {
+    ngram_draft_tokens_chained(history, &[], config)
+}
+
+/// Zero-copy reverse n-gram lookup over the logical concatenation `prompt || generated`.
+fn ngram_draft_tokens_chained(
+    prompt: &[i32],
+    generated: &[i32],
+    config: &SpeculativeConfig,
+) -> Vec<i32> {
+    let total_len = prompt.len() + generated.len();
+    if total_len < 2 || config.num_speculative_tokens == 0 {
         return Vec::new();
     }
-    let max_n = config.prompt_lookup_max.min(history.len() - 1);
+    let p_len = prompt.len();
+    let tok_at = |idx: usize| -> i32 {
+        if idx < p_len {
+            prompt[idx]
+        } else {
+            generated[idx - p_len]
+        }
+    };
+    let max_n = config.prompt_lookup_max.min(total_len - 1);
     for n in (config.prompt_lookup_min..=max_n).rev() {
-        let suffix = &history[history.len() - n..];
-        for start in (0..=history.len() - n - 1).rev() {
-            if &history[start..start + n] == suffix {
+        let suffix_start = total_len - n;
+        for start in (0..=total_len - n - 1).rev() {
+            if (0..n).all(|k| tok_at(start + k) == tok_at(suffix_start + k)) {
                 let draft_start = start + n;
-                let draft_end = (draft_start + config.num_speculative_tokens).min(history.len());
-                return history[draft_start..draft_end].to_vec();
+                let draft_end = (draft_start + config.num_speculative_tokens).min(total_len);
+                let mut out = Vec::with_capacity(draft_end - draft_start);
+                for idx in draft_start..draft_end {
+                    out.push(tok_at(idx));
+                }
+                return out;
             }
         }
     }
@@ -981,11 +999,12 @@ fn peek_request_admission(
     )
 }
 
-fn peek_request_admission_with_mode(
+fn peek_request_admission_with_snapshot(
     prompt_tokens: &[i32],
     target_output_len: usize,
     page_block_tokens: usize,
-    kv_pool: &BlockPool,
+    free_kv_pages: usize,
+    evictable_kv_pages: usize,
     prefix_tree: Option<&PrefixTree>,
     optimistic_kv_admission: bool,
 ) -> (usize, usize, usize, usize) {
@@ -1004,7 +1023,7 @@ fn peek_request_admission_with_mode(
         let matched_pages = matched_nodes * pages_per_node;
         let newly_pinned_pages = unpinned_matched_nodes * pages_per_node;
         let reclaimable_after_pin =
-            kv_pool.available() + tree.evictable_kv_pages().saturating_sub(newly_pinned_pages);
+            free_kv_pages + evictable_kv_pages.saturating_sub(newly_pinned_pages);
         let extra_demand = demand_pages.saturating_sub(matched_pages);
         (
             demand_pages,
@@ -1013,8 +1032,29 @@ fn peek_request_admission_with_mode(
             reclaimable_after_pin,
         )
     } else {
-        (demand_pages, 0, demand_pages, kv_pool.available())
+        (demand_pages, 0, demand_pages, free_kv_pages)
     }
+}
+
+fn peek_request_admission_with_mode(
+    prompt_tokens: &[i32],
+    target_output_len: usize,
+    page_block_tokens: usize,
+    kv_pool: &BlockPool,
+    prefix_tree: Option<&PrefixTree>,
+    optimistic_kv_admission: bool,
+) -> (usize, usize, usize, usize) {
+    let free_kv_pages = kv_pool.available();
+    let evictable_kv_pages = prefix_tree.map_or(0, PrefixTree::evictable_kv_pages);
+    peek_request_admission_with_snapshot(
+        prompt_tokens,
+        target_output_len,
+        page_block_tokens,
+        free_kv_pages,
+        evictable_kv_pages,
+        prefix_tree,
+        optimistic_kv_admission,
+    )
 }
 
 /// Admit `req` into `ActiveSequence`, pinning any matched prefix nodes in `prefix_tree`.
@@ -1264,15 +1304,16 @@ fn promote_completed_prefixes_in_batch_with_l2(
             )
             .map_err(|err| EngineError::Protocol(err.to_string()))?;
         let canonical_pages = new_prefix_lease.block_ids();
+        let already_promoted_pages = already_promoted_nodes * pages_per_node;
         if let Some(l) = ledger.as_deref_mut() {
             for &old_pid in new_prefix_lease.replaced_block_ids() {
                 l.release_shared_ref(old_pid).map_err(ledger_err)?;
             }
-            for pid in promoted_private_ids {
+            for (offset, pid) in promoted_private_ids.into_iter().enumerate() {
                 if new_prefix_lease.has_retained_block(pid) {
                     // Sequence-exclusive retained page (concurrently pinned node): stays private
                     // in XeLedger until this sequence retires and drops `prefix_lease`.
-                } else if canonical_pages.contains(&pid) {
+                } else if canonical_pages.get(already_promoted_pages + offset) == Some(&pid) {
                     l.promote_to_shared(pid, seq.request_id as u64)
                         .map_err(ledger_err)?;
                 } else {
@@ -1688,14 +1729,18 @@ fn select_next_waiting_candidate(
 
     // SRPT: pick the admissible waiting request with the fewest remaining uncached prompt tokens,
     // tie-breaking by `(submit_time, request_id)` (exact FIFO for equal effective lengths).
+    // Snapshot pool availability once outside the candidate loop to avoid repeated lock traffic.
+    let free_kv_pages = kv_pool.available();
+    let evictable_kv_pages = prefix_tree.map_or(0, PrefixTree::evictable_kv_pages);
     let mut best: Option<((usize, Instant, usize), WaitingSelection)> = None;
     for (idx, req) in waiting_permitted.iter().enumerate() {
         let (demand_pages, cached_tokens, extra_demand, reclaimable_after_pin) =
-            peek_request_admission_with_mode(
+            peek_request_admission_with_snapshot(
                 req.apc_key_tokens(),
                 req.target_output_len,
                 page_block_tokens,
-                kv_pool,
+                free_kv_pages,
+                evictable_kv_pages,
                 prefix_tree,
                 optimistic_kv_admission,
             );
@@ -3039,12 +3084,12 @@ impl ServingEngine {
             None,
         ) {
             let req_id = waiting_permitted[sel.index].request_id;
-            let prompt = waiting_permitted[sel.index].apc_key_tokens().to_vec();
+            let prompt = waiting_permitted[sel.index].apc_key_tokens();
             let target_output_len = waiting_permitted[sel.index].target_output_len;
-            let _ = self.reload_dram_prefix_into_hbm(&prompt)?;
-            let _ = self.pull_shared_l2_prefix_into_hbm(req_id, &prompt)?;
+            let _ = self.reload_dram_prefix_into_hbm(prompt)?;
+            let _ = self.pull_shared_l2_prefix_into_hbm(req_id, prompt)?;
             let (_, _, extra_demand, _) = peek_request_admission_with_mode(
-                &prompt,
+                prompt,
                 target_output_len,
                 page_block_tokens,
                 &self.kv_pool,

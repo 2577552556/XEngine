@@ -24,6 +24,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::retention::{SharedKvRetentionTable, hash_key_u64, now_unix_ms};
@@ -228,6 +229,7 @@ struct PrefixTreeInner {
     nodes: Vec<PrefixNode>,
     free_node_slots: Vec<usize>,
     cached_blocks: usize,
+    evictable_blocks: usize,
     access_clock: u64,
     alias_table: HybridBlockAliasTable,
     event_sink: Option<KvCacheEventSink>,
@@ -306,9 +308,32 @@ impl PrefixTreeInner {
         path
     }
 
+    #[inline]
+    fn pin_node(&mut self, idx: usize) {
+        debug_assert!(idx != 0);
+        let node = &mut self.nodes[idx];
+        if !node.evicted && node.pin_count == 0 {
+            self.evictable_blocks = self.evictable_blocks.saturating_sub(1);
+        }
+        node.pin_count += 1;
+    }
+
+    #[inline]
+    fn unpin_node(&mut self, idx: usize) {
+        debug_assert!(idx != 0);
+        let node = &mut self.nodes[idx];
+        if node.pin_count > 0 {
+            node.pin_count -= 1;
+            if !node.evicted && node.pin_count == 0 {
+                self.evictable_blocks += 1;
+            }
+        }
+    }
+
     fn evict_lru_victims_inner(
         &mut self,
         target_blocks: usize,
+        include_token_paths: bool,
     ) -> (Vec<PrefixVictim>, Vec<[u8; 8]>) {
         let mut victims = Vec::with_capacity(target_blocks.min(self.cached_blocks));
         let mut removed_hashes = Vec::new();
@@ -357,9 +382,13 @@ impl PrefixTreeInner {
                 break;
             };
 
-            let token_path = self.reconstruct_token_path(victim_idx);
+            let token_path = if include_token_paths {
+                self.reconstruct_token_path(victim_idx)
+            } else {
+                Vec::new()
+            };
             let parent_idx = self.nodes[victim_idx].parent;
-            let key = self.nodes[victim_idx].token_key.clone();
+            let key = std::mem::take(&mut self.nodes[victim_idx].token_key);
             let victim_hash = self.nodes[victim_idx].block_hash;
             let depth_tokens = self.nodes[victim_idx]
                 .depth_blocks
@@ -377,6 +406,7 @@ impl PrefixTreeInner {
             self.nodes[victim_idx].evicted = true;
             self.free_node_slots.push(victim_idx);
             self.cached_blocks = self.cached_blocks.saturating_sub(1);
+            self.evictable_blocks = self.evictable_blocks.saturating_sub(1);
             if let Some(lease) = lease {
                 if victim_hit_count == 0 {
                     self.eviction_stats.unhit_leaves =
@@ -431,6 +461,7 @@ impl PrefixVictim {
 #[derive(Clone)]
 pub struct PrefixTree {
     inner: Arc<Mutex<PrefixTreeInner>>,
+    has_swa_lru: Arc<AtomicBool>,
 }
 
 impl PrefixTree {
@@ -490,6 +521,7 @@ impl PrefixTree {
                 nodes: vec![root],
                 free_node_slots: Vec::new(),
                 cached_blocks: 0,
+                evictable_blocks: 0,
                 access_clock: 0,
                 alias_table: HybridBlockAliasTable::new(),
                 event_sink: None,
@@ -502,6 +534,7 @@ impl PrefixTree {
                 internal_aux_reclaims: 0,
                 retention: None,
             })),
+            has_swa_lru: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -604,11 +637,13 @@ impl PrefixTree {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.swa_safe_lru = capacity.filter(|&c| c > 0).map(SwaSafeLru::new);
+        self.has_swa_lru
+            .store(guard.swa_safe_lru.is_some(), Ordering::Release);
     }
 
     /// Record physical MLA page IDs (0-based) whose SWA windows were touched on the latest step.
     pub fn touch_swa_pages(&self, page_ids: &[i32]) {
-        if page_ids.is_empty() {
+        if page_ids.is_empty() || !self.has_swa_lru.load(Ordering::Acquire) {
             return;
         }
         let mut guard = self
@@ -665,33 +700,22 @@ impl PrefixTree {
         guard.cached_blocks * guard.pages_per_node
     }
 
-    /// Number of currently unpinned nodes eligible for LRU eviction.
+    /// Number of currently unpinned nodes eligible for LRU eviction (`O(1)`).
     pub fn evictable_blocks(&self) -> usize {
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .nodes
-            .iter()
-            .skip(1)
-            .filter(|node| !node.evicted && node.pin_count == 0)
-            .count()
+        guard.evictable_blocks
     }
 
-    /// Number of physical KV pages held by currently unpinned nodes (`evictable_blocks * pages_per_node`).
+    /// Number of physical KV pages held by currently unpinned nodes (`evictable_blocks * pages_per_node`, `O(1)`).
     pub fn evictable_kv_pages(&self) -> usize {
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let unpinned_nodes = guard
-            .nodes
-            .iter()
-            .skip(1)
-            .filter(|node| !node.evicted && node.pin_count == 0)
-            .count();
-        unpinned_nodes * guard.pages_per_node
+        guard.evictable_blocks * guard.pages_per_node
     }
 
     /// Inspect raw FULL-KV matched node count (ignoring SWA-window trim) so Host DRAM
@@ -835,8 +859,8 @@ impl PrefixTree {
                 break;
             };
             let tick = guard.next_tick();
+            guard.pin_node(child_idx);
             let child = &mut guard.nodes[child_idx];
-            child.pin_count += 1;
             child.hit_count = child.hit_count.saturating_add(1);
             child.last_access_tick = tick;
             if now_ms > 0 {
@@ -882,7 +906,7 @@ impl PrefixTree {
                         let drop_n = guard.swa_branch_replay_blocks.min(matched_chain.len());
                         for _ in 0..drop_n {
                             if let Some((idx, n_ids)) = matched_chain.pop() {
-                                guard.nodes[idx].pin_count -= 1;
+                                guard.unpin_node(idx);
                                 block_ids.truncate(block_ids.len() - n_ids);
                                 matched_nodes -= 1;
                             }
@@ -892,7 +916,7 @@ impl PrefixTree {
                             if guard.node_has_valid_swa(&guard.nodes[idx]) {
                                 break;
                             }
-                            guard.nodes[idx].pin_count -= 1;
+                            guard.unpin_node(idx);
                             matched_chain.pop();
                             block_ids.truncate(block_ids.len() - n_ids);
                             matched_nodes -= 1;
@@ -920,7 +944,7 @@ impl PrefixTree {
                 if guard.nodes[idx].aux_lease.is_some() {
                     break;
                 }
-                guard.nodes[idx].pin_count -= 1;
+                guard.unpin_node(idx);
                 matched_chain.pop();
                 block_ids.truncate(block_ids.len() - n_ids);
                 matched_nodes -= 1;
@@ -1161,8 +1185,8 @@ impl PrefixTree {
                     }
                 }
                 let tick = guard.next_tick();
+                guard.pin_node(child_idx);
                 let child = &mut guard.nodes[child_idx];
-                child.pin_count += 1;
                 child.hit_count = child.hit_count.saturating_add(1);
                 child.last_access_tick = tick;
                 let tree_ids = child
@@ -1357,20 +1381,31 @@ impl PrefixTree {
         reclaimed
     }
 
-    /// Evict up to `target_blocks` unpinned leaf nodes in strict LRU order.
+    /// Evict up to `target_blocks` unpinned leaf nodes in strict LRU order without allocating
+    /// unused token paths.
     pub fn evict_lru(&self, target_blocks: usize) -> usize {
-        self.evict_lru_victims(target_blocks).len()
+        self.evict_lru_victims_with_paths(target_blocks, false)
+            .len()
     }
 
     /// Evict up to `target_blocks` unpinned leaf nodes in strict LRU order, returning each
     /// victim's full token path and live HBM [`BlockLease`] so callers can safely offload
     /// KV bytes to Host DRAM before dropping the lease back to the HBM pool.
     pub fn evict_lru_victims(&self, target_blocks: usize) -> Vec<PrefixVictim> {
+        self.evict_lru_victims_with_paths(target_blocks, true)
+    }
+
+    fn evict_lru_victims_with_paths(
+        &self,
+        target_blocks: usize,
+        include_token_paths: bool,
+    ) -> Vec<PrefixVictim> {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (victims, removed_hashes) = guard.evict_lru_victims_inner(target_blocks);
+        let (victims, removed_hashes) =
+            guard.evict_lru_victims_inner(target_blocks, include_token_paths);
         let sink = guard.event_sink.clone();
         drop(guard);
         if !removed_hashes.is_empty() {
@@ -1462,9 +1497,8 @@ impl Drop for PrefixLease {
         while cursor != 0 {
             let tick = guard.next_tick();
             let parent = guard.nodes[cursor].parent;
-            let node = &mut guard.nodes[cursor];
-            node.pin_count = node.pin_count.saturating_sub(1);
-            node.last_access_tick = tick;
+            guard.unpin_node(cursor);
+            guard.nodes[cursor].last_access_tick = tick;
             cursor = parent;
         }
         self.leaf_node = 0;
@@ -2768,5 +2802,77 @@ mod swa_safe_lru_tests {
                 "policy {policy:?}: TTL-expired branch B must demote and evict before newer fresh leaf C"
             );
         }
+    }
+
+    #[test]
+    fn evictable_blocks_o1_counter_matches_scan_across_lifecycle() {
+        let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 32);
+        let tree = PrefixTree::new(4).expect("tree");
+
+        let assert_parity = |t: &PrefixTree, label: &str| {
+            let scanned = {
+                let g = t.inner.lock().unwrap_or_else(|p| p.into_inner());
+                g.nodes
+                    .iter()
+                    .skip(1)
+                    .filter(|n| !n.evicted && n.pin_count == 0)
+                    .count()
+            };
+            assert_eq!(
+                t.evictable_blocks(),
+                scanned,
+                "O(1) evictable_blocks mismatch at {label}"
+            );
+        };
+
+        assert_parity(&tree, "empty");
+        let toks_a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let lease_a = tree
+            .extend_prefix(
+                tree.match_prefix(&toks_a),
+                &toks_a,
+                vec![
+                    pool.allocate(1).expect("a1"),
+                    pool.allocate(1).expect("a2"),
+                    pool.allocate(1).expect("a3"),
+                ],
+            )
+            .expect("extend a");
+        assert_eq!(tree.evictable_blocks(), 0);
+        assert_parity(&tree, "pinned a");
+
+        // Grab physical page IDs before dropping so we can exercise SWA-safe LRU trimming.
+        let pids = lease_a.block_ids().to_vec();
+        // Second reader pins the same chain.
+        let lease_a2 = tree.match_prefix(&toks_a);
+        assert_eq!(tree.evictable_blocks(), 0);
+        assert_parity(&tree, "double pinned a");
+
+        // Drop one lease: still pinned by lease_a2.
+        drop(lease_a);
+        assert_eq!(tree.evictable_blocks(), 0);
+        assert_parity(&tree, "single pinned a");
+
+        // Drop second lease: all 3 blocks become evictable.
+        drop(lease_a2);
+        assert_eq!(tree.evictable_blocks(), 3);
+        assert_parity(&tree, "unpinned a");
+
+        // Enable SWA safe LRU to test trim-unpin accounting (only pids[0] is SWA-resident,
+        // so matching `toks_a` pins all 3 nodes then trims blocks 1 and 2 back to unpinned).
+        tree.set_swa_safe_capacity(Some(1));
+        tree.touch_swa_pages(&[pids[0]]);
+        let trimmed = tree.match_prefix(&toks_a);
+        assert_eq!(trimmed.matched_nodes(), 1);
+        assert_eq!(tree.evictable_blocks(), 2);
+        assert_parity(&tree, "swa trimmed match");
+        drop(trimmed);
+        assert_eq!(tree.evictable_blocks(), 3);
+        assert_parity(&tree, "after trimmed drop");
+
+        // Evict 2 blocks via fast `evict_lru`.
+        assert_eq!(tree.evict_lru(2), 2);
+        assert_eq!(tree.evictable_blocks(), 1);
+        assert_parity(&tree, "after evict_lru(2)");
     }
 }

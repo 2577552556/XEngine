@@ -22,53 +22,44 @@ pub fn env_kv_hash_seed() -> String {
         .unwrap_or_else(|| DEFAULT_KV_HASH_SEED.to_owned())
 }
 
-fn put_uint(out: &mut Vec<u8>, n: u64) {
+fn update_uint(h: &mut Sha256, n: u64) {
     match n {
-        0..=23 => out.push(n as u8),
-        24..=255 => {
-            out.push(24);
-            out.push(n as u8);
-        }
+        0..=23 => h.update([n as u8]),
+        24..=255 => h.update([24, n as u8]),
         256..=65535 => {
-            out.push(25);
-            out.extend_from_slice(&(n as u16).to_be_bytes());
+            let b = (n as u16).to_be_bytes();
+            h.update([25, b[0], b[1]]);
         }
         65536..=4_294_967_295 => {
-            out.push(26);
-            out.extend_from_slice(&(n as u32).to_be_bytes());
+            let b = (n as u32).to_be_bytes();
+            h.update([26, b[0], b[1], b[2], b[3]]);
         }
         _ => {
-            out.push(27);
-            out.extend_from_slice(&n.to_be_bytes());
+            let b = n.to_be_bytes();
+            h.update([27, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
         }
     }
 }
 
-fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+fn update_bytes(h: &mut Sha256, b: &[u8]) {
     match b.len() {
-        0..=23 => out.push(0x40 | b.len() as u8),
-        24..=255 => {
-            out.push(0x58);
-            out.push(b.len() as u8);
-        }
+        0..=23 => h.update([0x40 | b.len() as u8]),
+        24..=255 => h.update([0x58, b.len() as u8]),
         _ => {
-            out.push(0x59);
-            out.extend_from_slice(&(b.len() as u16).to_be_bytes());
+            let len = (b.len() as u16).to_be_bytes();
+            h.update([0x59, len[0], len[1]]);
         }
     }
-    out.extend_from_slice(b);
+    h.update(b);
 }
 
-fn put_array_header(out: &mut Vec<u8>, n: usize) {
+fn update_array_header(h: &mut Sha256, n: usize) {
     match n {
-        0..=23 => out.push(0x80 | n as u8),
-        24..=255 => {
-            out.push(0x98);
-            out.push(n as u8);
-        }
+        0..=23 => h.update([0x80 | n as u8]),
+        24..=255 => h.update([0x98, n as u8]),
         _ => {
-            out.push(0x99);
-            out.extend_from_slice(&(n as u16).to_be_bytes());
+            let len = (n as u16).to_be_bytes();
+            h.update([0x99, len[0], len[1]]);
         }
     }
 }
@@ -76,21 +67,16 @@ fn put_array_header(out: &mut Vec<u8>, n: usize) {
 /// Root `NONE_HASH = sha256(cbor_canonical_text(seed))`.
 pub fn none_hash_for_seed(seed: &str) -> [u8; 32] {
     let b = seed.as_bytes();
-    let mut buf = Vec::with_capacity(b.len() + 3);
+    let mut h = Sha256::new();
     match b.len() {
-        0..=23 => buf.push(0x60 | b.len() as u8),
-        24..=255 => {
-            buf.push(0x78);
-            buf.push(b.len() as u8);
-        }
+        0..=23 => h.update([0x60 | b.len() as u8]),
+        24..=255 => h.update([0x78, b.len() as u8]),
         _ => {
-            buf.push(0x79);
-            buf.extend_from_slice(&(b.len() as u16).to_be_bytes());
+            let len = (b.len() as u16).to_be_bytes();
+            h.update([0x79, len[0], len[1]]);
         }
     }
-    buf.extend_from_slice(b);
-    let mut h = Sha256::new();
-    h.update(&buf);
+    h.update(b);
     let mut out = [0u8; 32];
     out.copy_from_slice(&h.finalize());
     out
@@ -98,16 +84,14 @@ pub fn none_hash_for_seed(seed: &str) -> [u8; 32] {
 
 /// Chain one block: `sha256(cbor_canonical([parent_32B, [tok_0..tok_{B-1}], null]))`.
 pub fn block_hash(parent: &[u8; 32], tokens: &[i32]) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(8 + 32 + tokens.len() * 3);
-    put_array_header(&mut buf, 3);
-    put_bytes(&mut buf, parent);
-    put_array_header(&mut buf, tokens.len());
-    for &t in tokens {
-        put_uint(&mut buf, t.max(0) as u64);
-    }
-    buf.push(0xf6); // extra_keys = null
     let mut h = Sha256::new();
-    h.update(&buf);
+    update_array_header(&mut h, 3);
+    update_bytes(&mut h, parent);
+    update_array_header(&mut h, tokens.len());
+    for &t in tokens {
+        update_uint(&mut h, t.max(0) as u64);
+    }
+    h.update([0xf6]); // extra_keys = null
     let mut out = [0u8; 32];
     out.copy_from_slice(&h.finalize());
     out

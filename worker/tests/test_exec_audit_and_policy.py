@@ -390,3 +390,29 @@ def test_sm120_runners_wire_exec_auditor_lifecycle_and_routes():
                 assert len(node.args) + len(node.keywords) == 1, (
                     f"{filename}:{node.lineno} must pass default_numel to {node.func.attr}"
                 )
+
+
+def test_disabled_exec_auditor_short_circuits_without_allocating_records():
+    auditor = ExecutionPathAuditor(out_path="", rank=0, world_size=1)
+    assert auditor.enabled is False
+    auditor.record_route("gemm", "auto", "cutlass", phase="decode", bucket=8)
+    auditor.record_graph_step(phase="decode", num_tokens=1, bucket=1, used_graph=True)
+    auditor.record_collective(
+        "allreduce", algo_configured="auto", algo_executed="pxb", payload_bytes=4096
+    )
+    auditor.record_policy_resolution(
+        "moe",
+        phase="decode",
+        regime="m1",
+        rule_matched=True,
+        resolved_backend="b12x",
+        default_backend="triton",
+        executed_backend="b12x",
+    )
+    report = auditor.build_report()
+    assert report["kernel_routes"] == []
+    assert report["collective_routes"] == []
+    assert report["policy_resolutions"] == []
+    assert report["graph_audit"]["total_steps"] == 0
+    assert report["graph_audit"]["graph_hits"] == 0
+    assert report["graph_audit"]["eager_fallbacks"] == 0
