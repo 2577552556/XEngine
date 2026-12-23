@@ -2716,10 +2716,20 @@ def test_qwen4_sort32_prefill_router_and_cube_idx_score_contracts() -> None:
     ops_src = (worker_root / "kernels_ascend" / "qwen4_ascend_ops.py").read_text(encoding="utf-8")
     runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
 
+    # Verify FP32 bit-mask+shift (logI32 & 0x7FFF0000) >> 7 == mag16 * 512 across all 65,536 BF16 bits.
+    for bf16_u16 in range(0x10000):
+        f32_u32 = bf16_u16 << 16
+        assert ((f32_u32 & 0x7FFF0000) >> 7) == ((bf16_u16 & 0x7FFF) * 512)
+
     assert "qwen4_router_softmax_topk8_shared_prefill" in k_src
+    assert "Q4RouterPrefillRun<8, true>(" in k_src
+    assert "Q4RouterPrefillRun<4, false>(" in k_src
     assert "AscendC::Sort32(" in k_src
     assert "AscendC::MrgSort<float>(" in k_src
     assert "AscendC::Extract(" in k_src
+    assert "AscendC::Gather(topMaxBcast, topLogit, maxBcastOff" in k_src
+    assert "AscendC::WholeReduceSum(" in k_src
+    assert "AscendC::Gather(invWBcast, invW, invWBcastOff" in k_src
     assert "aclrtlaunch_qwen4_router_softmax_topk8_shared_prefill.h" in bridge_src
     assert "num_rows > 512 && num_experts == 512" in bridge_src
     assert "should_use_qwen4_qsa_cube_idx_score(" in ops_src
