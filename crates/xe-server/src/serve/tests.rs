@@ -80,6 +80,7 @@ fn test_state(phase: EngineState, handle: Option<ServeLoopHandle>) -> Arc<AppSta
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
+        identity: RuntimeIdentity::default_for_test(),
     })
 }
 
@@ -1096,6 +1097,7 @@ async fn startup_publication_and_drain_during_starting_plus_early_stream_fault()
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
+        identity: RuntimeIdentity::default_for_test(),
     });
     publish_launched_handle(&ready_state, fail0_handle.clone());
     assert_eq!(ready_state.phase(), EngineState::Ready);
@@ -1511,6 +1513,7 @@ async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
+        identity: RuntimeIdentity::default_for_test(),
     });
     let address = spawn_server(apc_state).await;
     let (status, _, prom) =
@@ -1857,6 +1860,7 @@ fn metrics_exposes_spec_decode_three_state_contract() {
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
+        identity: RuntimeIdentity::default_for_test(),
     };
     let prom_idle = render_metrics(&idle_spec_state);
     assert!(
@@ -2017,6 +2021,7 @@ async fn bearer_auth_protects_v1_admin_and_metrics_while_keeping_probes_open() {
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
+        identity: RuntimeIdentity::default_for_test(),
     });
     let address = spawn_server(state).await;
 
@@ -2168,6 +2173,7 @@ async fn separate_admin_port_and_remote_peer_guard_block_unauthenticated_lan_dra
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
+        identity: RuntimeIdentity::default_for_test(),
     });
     let mut remote_metrics_locked = Request::builder()
         .method("GET")
@@ -2249,6 +2255,7 @@ async fn separate_admin_port_and_remote_peer_guard_block_unauthenticated_lan_dra
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
+        identity: RuntimeIdentity::default_for_test(),
     });
     let keyed_adm_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -2642,6 +2649,7 @@ async fn tool_calling_non_streaming_and_streaming_deepseek_dsml() {
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
+        identity: RuntimeIdentity::default_for_test(),
     });
     let address = spawn_server(state).await;
 
@@ -2802,6 +2810,7 @@ fn json_test_state(handle: ServeLoopHandle) -> Arc<AppState> {
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
+        identity: RuntimeIdentity::default_for_test(),
     })
 }
 
@@ -3735,6 +3744,7 @@ fn vision_test_state(
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
+        identity: RuntimeIdentity::default_for_test(),
     })
 }
 
@@ -4178,6 +4188,7 @@ async fn admin_hot_reload_enforces_opt_in_validation_and_roundtrip() {
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
+        identity: RuntimeIdentity::default_for_test(),
     });
     let enabled_addr = spawn_server(state).await;
 
@@ -4294,6 +4305,7 @@ async fn admin_pd_role_hot_switches_node_scoped_ep_lut_via_serve_loop() {
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::with_ep_config("node", 4)),
+        identity: RuntimeIdentity::default_for_test(),
     });
     let addr = spawn_server(state).await;
 
@@ -4698,4 +4710,695 @@ async fn async_submit_disconnect_before_admission_auto_cancels_request() {
         "CancelGuard dropped inside unconsumed oneshot must record cancellation"
     );
     handle.shutdown();
+}
+
+fn header_value<'a>(raw_headers: &'a str, name: &str) -> Option<&'a str> {
+    let target = name.to_ascii_lowercase();
+    for line in raw_headers.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case(&target)
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+fn test_state_with_identity(
+    phase: EngineState,
+    handle: Option<ServeLoopHandle>,
+    api_key: Option<&str>,
+    identity: RuntimeIdentity,
+) -> Arc<AppState> {
+    let phase_arc = if let Some(ref h) = handle {
+        h.set_state(phase);
+        h.state_arc()
+    } else {
+        Arc::new(AtomicU8::new(phase as u8))
+    };
+    Arc::new(AppState {
+        phase: phase_arc,
+        handle: Mutex::new(handle),
+        shutdown_requested: Arc::new(AtomicBool::new(false)),
+        api_key: api_key.map(|k| SecretToken::new(k.to_owned())),
+        enable_hot_reload: false,
+        allow_remote_metrics: true,
+        tokenizer: test_tokenizer(),
+        served_model_name: "xengine-test".to_owned(),
+        tokenizer_mode: "auto".to_owned(),
+        enable_prefix_caching: false,
+        speculative_enabled: false,
+        max_model_len: 4096,
+        page_block_tokens: 16,
+        max_pages_per_seq: 256,
+        num_kv_pages: AtomicUsize::new(4096),
+        created_at: 0,
+        started: Instant::now(),
+        request_counter: AtomicU64::new(0),
+        kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        retention: KvRetentionTable::new_shared(),
+        pd_role: Mutex::new(PdRoleState::default()),
+        identity,
+    })
+}
+
+#[test]
+fn runtime_identity_validation_rejects_unknown_and_leaky_values() {
+    use super::version::{InstanceId, VerifiedCommitSha, VerifiedImageDigest};
+
+    // Valid commits normalize to lowercase hex.
+    assert_eq!(
+        VerifiedCommitSha::parse("2D4FB9AC0").map(|v| v.as_str().to_owned()),
+        Some("2d4fb9ac0".to_owned())
+    );
+    let sha40 = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+    assert_eq!(
+        VerifiedCommitSha::parse(sha40).map(|v| v.as_str().to_owned()),
+        Some(sha40.to_owned())
+    );
+
+    // Invalid / unknown / host-leaking commit values are rejected.
+    for bad_commit in [
+        "",
+        "   ",
+        "unknown",
+        "UNKNOWN",
+        "0000000",
+        "0000000000000000000000000000000000000000",
+        "abc123",
+        "g123456",
+        "v1.7.5",
+        "/home/user/XEngine",
+        "node-01.internal:43537",
+    ] {
+        assert!(
+            VerifiedCommitSha::parse(bad_commit).is_none(),
+            "commit `{bad_commit}` must be rejected as unverifiable"
+        );
+    }
+
+    // Valid OCI digests normalize to lowercase `<algo>:<hex>`.
+    let sha256_valid = format!("SHA256:{}", "AB".repeat(32));
+    assert_eq!(
+        VerifiedImageDigest::parse(&sha256_valid).map(|v| v.as_str().to_owned()),
+        Some(format!("sha256:{}", "ab".repeat(32)))
+    );
+    let sha512_valid = format!("sha512:{}", "cd".repeat(64));
+    assert_eq!(
+        VerifiedImageDigest::parse(&sha512_valid).map(|v| v.as_str().to_owned()),
+        Some(sha512_valid.clone())
+    );
+
+    // Registry URLs, tags, unknown, and all-zero digests are rejected (prevents host leakage).
+    for bad_digest in [
+        "",
+        "unknown",
+        "xengine:v1.7.5",
+        &format!("registry.internal:5000/xengine@sha256:{}", "ab".repeat(32)),
+        &format!("sha256:{}", "00".repeat(32)),
+        "sha256:abcd",
+        &format!("md5:{}", "ab".repeat(16)),
+    ] {
+        assert!(
+            VerifiedImageDigest::parse(bad_digest).is_none(),
+            "digest `{bad_digest}` must be rejected"
+        );
+    }
+
+    // Opaque instance ID format contains zero host/IP/path/PID information.
+    let id_a = InstanceId::generate();
+    let id_b = InstanceId::generate();
+    assert_ne!(id_a, id_b);
+    for id in [&id_a, &id_b] {
+        let s = id.as_str();
+        assert_eq!(s.len(), 35);
+        assert!(s.starts_with("xe-"));
+        assert!(
+            s[3..]
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+    }
+
+    // `unknown` is never treated as a verifiable version.
+    let unverified = RuntimeIdentity::from_raw_provenance(
+        Some("unknown"),
+        Some("unknown"),
+        InstanceId::from_test_seed(42),
+    );
+    assert!(!unverified.is_verifiable());
+    assert_eq!(unverified.version_status(), "unverifiable");
+    assert_eq!(unverified.commit_sha(), None);
+    assert_eq!(unverified.image_digest(), None);
+
+    // Digest-only provenance is verifiable even without a git commit SHA.
+    let digest_only = RuntimeIdentity::from_raw_provenance(
+        Some("unknown"),
+        Some(&sha256_valid),
+        InstanceId::from_test_seed(43),
+    );
+    assert!(digest_only.is_verifiable());
+    assert_eq!(digest_only.version_status(), "verified");
+    assert_eq!(digest_only.commit_sha(), None);
+    assert_eq!(
+        digest_only.image_digest(),
+        Some(format!("sha256:{}", "ab".repeat(32)).as_str())
+    );
+}
+
+#[tokio::test]
+async fn version_endpoint_and_chat_headers_cover_valid_missing_auth_streaming_and_non_streaming() {
+    use super::version::InstanceId;
+
+    let commit = "2d4fb9ac0123456789abcdef0123456789abcdef";
+    let digest = format!("sha256:{}", "1a".repeat(32));
+    let instance = InstanceId::from_test_seed(1001);
+    let expected_instance = instance.as_str().to_owned();
+    let identity = RuntimeIdentity::from_raw_provenance(Some(commit), Some(&digest), instance);
+
+    let handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+    let state = test_state_with_identity(
+        EngineState::Ready,
+        Some(handle.clone()),
+        Some("secret-evolith-key"),
+        identity,
+    );
+    let addr = spawn_server(Arc::clone(&state)).await;
+
+    // 1. Access control: unauthenticated `/version` and `/v1/chat/completions` return 401
+    //    without leaking version or instance identity headers.
+    let (status_unauth, hdrs_unauth, _) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/version", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(status_unauth, 401);
+    assert!(header_value(&hdrs_unauth, "x-evolith-engine").is_none());
+    assert!(header_value(&hdrs_unauth, "x-xengine-commit").is_none());
+    assert!(header_value(&hdrs_unauth, "x-xengine-instance-id").is_none());
+
+    let body_non_stream = chat_body("hello", false, "");
+    let body_unauth = body_non_stream.clone();
+    let (chat_unauth, chat_unauth_hdrs, _) = tokio::task::spawn_blocking(move || {
+        http(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(&body_unauth),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(chat_unauth, 401);
+    assert!(header_value(&chat_unauth_hdrs, "x-xengine-commit").is_none());
+    assert!(header_value(&chat_unauth_hdrs, "x-xengine-instance-id").is_none());
+
+    // 2. Existing `/health` and `/ready` contracts stay unchanged.
+    let (h_status, _, h_body) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/health", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(h_status, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&h_body).expect("health json"),
+        json!({"status": "ok"})
+    );
+
+    let auth_hdr = [("Authorization", "Bearer secret-evolith-key")];
+
+    // 3. Authenticated `GET /version` returns verified build metadata and matching headers.
+    let (v_status, v_hdrs, v_body) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/version", None, &auth_hdr))
+            .await
+            .expect("join");
+    assert_eq!(v_status, 200);
+    let v_json: Value = serde_json::from_str(&v_body).expect("version json");
+    assert_eq!(v_json["engine"], "xengine");
+    assert_eq!(v_json["engine_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v_json["commit_sha"], commit);
+    assert_eq!(v_json["image_digest"], digest);
+    assert_eq!(v_json["instance_id"], expected_instance);
+    assert_eq!(v_json["verifiable"], true);
+    assert_eq!(v_json["version_status"], "verified");
+    assert_eq!(header_value(&v_hdrs, "x-evolith-engine"), Some("xengine"));
+    assert_eq!(header_value(&v_hdrs, "x-xengine-commit"), Some(commit));
+    assert_eq!(
+        header_value(&v_hdrs, "x-xengine-image-digest"),
+        Some(digest.as_str())
+    );
+    assert_eq!(
+        header_value(&v_hdrs, "x-xengine-instance-id"),
+        Some(expected_instance.as_str())
+    );
+    assert_eq!(
+        header_value(&v_hdrs, "x-xengine-version-status"),
+        Some("verified")
+    );
+
+    // 4. Non-streaming Chat Completions keeps OpenAI body intact and exposes identical headers.
+    let (ns_status, ns_hdrs, ns_body) = tokio::task::spawn_blocking(move || {
+        http(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(&body_non_stream),
+            &auth_hdr,
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(ns_status, 200);
+    let ns_json: Value = serde_json::from_str(&ns_body).expect("chat json");
+    assert_eq!(ns_json["object"], "chat.completion");
+    assert!(ns_json.get("instance_id").is_none());
+    assert_eq!(header_value(&ns_hdrs, "x-evolith-engine"), Some("xengine"));
+    assert_eq!(header_value(&ns_hdrs, "x-xengine-commit"), Some(commit));
+    assert_eq!(
+        header_value(&ns_hdrs, "x-xengine-image-digest"),
+        Some(digest.as_str())
+    );
+    assert_eq!(
+        header_value(&ns_hdrs, "x-xengine-instance-id"),
+        Some(expected_instance.as_str())
+    );
+    assert_eq!(
+        header_value(&ns_hdrs, "x-xengine-version-status"),
+        Some("verified")
+    );
+
+    // 5. Streaming SSE Chat Completions keeps SSE format intact and exposes identical headers.
+    let body_stream = chat_body("hello", true, "");
+    let (st_status, st_hdrs, st_body) = tokio::task::spawn_blocking(move || {
+        http(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(&body_stream),
+            &auth_hdr,
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(st_status, 200);
+    assert_eq!(
+        header_value(&st_hdrs, "content-type"),
+        Some("text/event-stream")
+    );
+    assert_eq!(st_body.matches("data: [DONE]\n\n").count(), 1);
+    assert_eq!(header_value(&st_hdrs, "x-evolith-engine"), Some("xengine"));
+    assert_eq!(header_value(&st_hdrs, "x-xengine-commit"), Some(commit));
+    assert_eq!(
+        header_value(&st_hdrs, "x-xengine-image-digest"),
+        Some(digest.as_str())
+    );
+    assert_eq!(
+        header_value(&st_hdrs, "x-xengine-instance-id"),
+        Some(expected_instance.as_str())
+    );
+    assert_eq!(
+        header_value(&st_hdrs, "x-xengine-version-status"),
+        Some("verified")
+    );
+
+    // 6. Admin loopback router also serves `GET /version` with the same auth check.
+    let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind admin");
+    let admin_addr = admin_listener.local_addr().expect("admin addr");
+    let admin_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let svc =
+            admin_loopback_router(admin_state).into_make_service_with_connect_info::<SocketAddr>();
+        let _ = axum::serve(admin_listener, svc).await;
+    });
+    let (adm_status, _, adm_body) =
+        tokio::task::spawn_blocking(move || http(admin_addr, "GET", "/version", None, &auth_hdr))
+            .await
+            .expect("join");
+    assert_eq!(adm_status, 200);
+    let adm_json: Value = serde_json::from_str(&adm_body).expect("admin version json");
+    assert_eq!(adm_json["instance_id"], expected_instance);
+
+    handle.shutdown();
+
+    // 7. Missing / `unknown` build version is explicitly marked unverifiable and never emits
+    //    `unknown` as a valid commit or digest on `/version` or chat completions.
+    let unv_instance = InstanceId::from_test_seed(2002);
+    let unv_expected_id = unv_instance.as_str().to_owned();
+    let unv_identity = RuntimeIdentity::from_raw_provenance(Some("unknown"), None, unv_instance);
+    let unv_handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+    let unv_state = test_state_with_identity(
+        EngineState::Ready,
+        Some(unv_handle.clone()),
+        None,
+        unv_identity,
+    );
+    let unv_addr = spawn_server(unv_state).await;
+
+    let (uv_status, uv_hdrs, uv_body) =
+        tokio::task::spawn_blocking(move || http(unv_addr, "GET", "/version", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(uv_status, 200);
+    assert!(!uv_body.to_ascii_lowercase().contains("unknown"));
+    assert!(!uv_hdrs.to_ascii_lowercase().contains("unknown"));
+    let uv_json: Value = serde_json::from_str(&uv_body).expect("unverified json");
+    assert_eq!(uv_json["engine"], "xengine");
+    assert_eq!(uv_json["commit_sha"], Value::Null);
+    assert_eq!(uv_json["image_digest"], Value::Null);
+    assert_eq!(uv_json["instance_id"], unv_expected_id);
+    assert_eq!(uv_json["verifiable"], false);
+    assert_eq!(uv_json["version_status"], "unverifiable");
+    assert_eq!(header_value(&uv_hdrs, "x-evolith-engine"), Some("xengine"));
+    assert!(header_value(&uv_hdrs, "x-xengine-commit").is_none());
+    assert!(header_value(&uv_hdrs, "x-xengine-image-digest").is_none());
+    assert_eq!(
+        header_value(&uv_hdrs, "x-xengine-instance-id"),
+        Some(unv_expected_id.as_str())
+    );
+    assert_eq!(
+        header_value(&uv_hdrs, "x-xengine-version-status"),
+        Some("unverifiable")
+    );
+
+    for stream_flag in [false, true] {
+        let req_body = chat_body("hello", stream_flag, "");
+        let (c_status, c_hdrs, _) = tokio::task::spawn_blocking(move || {
+            http(
+                unv_addr,
+                "POST",
+                "/v1/chat/completions",
+                Some(&req_body),
+                &[],
+            )
+        })
+        .await
+        .expect("join");
+        assert_eq!(c_status, 200);
+        assert!(header_value(&c_hdrs, "x-xengine-commit").is_none());
+        assert!(header_value(&c_hdrs, "x-xengine-image-digest").is_none());
+        assert_eq!(
+            header_value(&c_hdrs, "x-xengine-instance-id"),
+            Some(unv_expected_id.as_str())
+        );
+        assert_eq!(
+            header_value(&c_hdrs, "x-xengine-version-status"),
+            Some("unverifiable")
+        );
+    }
+
+    unv_handle.shutdown();
+}
+
+#[tokio::test]
+async fn isolated_two_replica_cutover_and_rollback_identifies_active_version_and_rejects_unknown() {
+    use super::version::InstanceId;
+
+    let v1_commit = "1111111111111111111111111111111111111111";
+    let v2_commit = "2222222222222222222222222222222222222222";
+    let v2_digest = format!("sha256:{}", "2b".repeat(32));
+
+    let v1_id = InstanceId::from_test_seed(3001);
+    let v2_id = InstanceId::from_test_seed(3002);
+    let unk_id = InstanceId::from_test_seed(3003);
+    let v1_id_str = v1_id.as_str().to_owned();
+    let v2_id_str = v2_id.as_str().to_owned();
+    let unk_id_str = unk_id.as_str().to_owned();
+    assert_ne!(v1_id_str, v2_id_str);
+
+    let h_v1 = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+    let h_v2 = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+    let h_unk = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+
+    let addr_v1 = spawn_server(test_state_with_identity(
+        EngineState::Ready,
+        Some(h_v1.clone()),
+        None,
+        RuntimeIdentity::from_raw_provenance(Some(v1_commit), None, v1_id),
+    ))
+    .await;
+    let addr_v2 = spawn_server(test_state_with_identity(
+        EngineState::Ready,
+        Some(h_v2.clone()),
+        None,
+        RuntimeIdentity::from_raw_provenance(Some(v2_commit), Some(&v2_digest), v2_id),
+    ))
+    .await;
+    let addr_unk = spawn_server(test_state_with_identity(
+        EngineState::Ready,
+        Some(h_unk.clone()),
+        None,
+        RuntimeIdentity::from_raw_provenance(Some("unknown"), None, unk_id),
+    ))
+    .await;
+
+    let probe_replica = |target: SocketAddr,
+                         expected_commit: Option<&'static str>,
+                         expected_digest: Option<String>,
+                         expected_instance: String,
+                         expected_verifiable: bool| async move {
+        let (vs, vhdr, vbody) =
+            tokio::task::spawn_blocking(move || http(target, "GET", "/version", None, &[]))
+                .await
+                .expect("join");
+        assert_eq!(vs, 200);
+        let vj: Value = serde_json::from_str(&vbody).expect("version json");
+        let expected_status = if expected_verifiable {
+            "verified"
+        } else {
+            "unverifiable"
+        };
+        assert_eq!(vj["verifiable"], expected_verifiable);
+        assert_eq!(vj["version_status"], expected_status);
+        assert_eq!(vj["instance_id"], expected_instance);
+        assert_eq!(vj["commit_sha"].as_str(), expected_commit);
+        assert_eq!(vj["image_digest"].as_str(), expected_digest.as_deref());
+        assert_eq!(
+            header_value(&vhdr, "x-xengine-version-status"),
+            Some(expected_status)
+        );
+
+        for stream in [false, true] {
+            let payload = chat_body("hello", stream, "");
+            let (cs, chdr, _) = tokio::task::spawn_blocking(move || {
+                http(target, "POST", "/v1/chat/completions", Some(&payload), &[])
+            })
+            .await
+            .expect("join");
+            assert_eq!(cs, 200);
+            assert_eq!(header_value(&chdr, "x-evolith-engine"), Some("xengine"));
+            assert_eq!(header_value(&chdr, "x-xengine-commit"), expected_commit);
+            assert_eq!(
+                header_value(&chdr, "x-xengine-image-digest"),
+                expected_digest.as_deref()
+            );
+            assert_eq!(
+                header_value(&chdr, "x-xengine-instance-id"),
+                Some(expected_instance.as_str())
+            );
+            assert_eq!(
+                header_value(&chdr, "x-xengine-version-status"),
+                Some(expected_status)
+            );
+        }
+    };
+
+    // Phase 1: Baseline traffic routed to v1 incumbent.
+    let mut active_route = addr_v1;
+    probe_replica(active_route, Some(v1_commit), None, v1_id_str.clone(), true).await;
+
+    // Phase 2: Canary cutover to v2 candidate.
+    active_route = addr_v2;
+    probe_replica(
+        active_route,
+        Some(v2_commit),
+        Some(v2_digest.clone()),
+        v2_id_str.clone(),
+        true,
+    )
+    .await;
+
+    // Phase 3: Rollback back to v1 incumbent.
+    active_route = addr_v1;
+    probe_replica(active_route, Some(v1_commit), None, v1_id_str, true).await;
+
+    // Phase 4: Unverifiable replica (`unknown`) is never treated as a valid version.
+    active_route = addr_unk;
+    probe_replica(active_route, None, None, unk_id_str, false).await;
+
+    h_v1.shutdown();
+    h_v2.shutdown();
+    h_unk.shutdown();
+}
+
+#[test]
+fn child_probe_runtime_identity_in_foreign_cwd() {
+    if std::env::var_os("XENGINE_RUN_CWD_IDENTITY_PROBE").is_none() {
+        return;
+    }
+    let identity = RuntimeIdentity::from_runtime();
+    println!("IDENTITY_JSON={}", identity.json_body());
+}
+
+#[tokio::test]
+async fn runtime_identity_ignores_launch_cwd_git_head_and_missing_build_info() {
+    use super::version::{InstanceId, VerifiedCommitSha, VerifiedImageDigest};
+    use std::process::Command;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let foreign_repo = TempModelDir(std::env::temp_dir().join(format!(
+        "xengine_foreign_cwd_{}_{}",
+        std::process::id(),
+        unique
+    )));
+    std::fs::create_dir_all(&foreign_repo.0).expect("mkdir foreign repo");
+
+    let run_git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&foreign_repo.0)
+            .env("GIT_AUTHOR_NAME", "xengine-test")
+            .env("GIT_AUTHOR_EMAIL", "test@xengine.invalid")
+            .env("GIT_COMMITTER_NAME", "xengine-test")
+            .env("GIT_COMMITTER_EMAIL", "test@xengine.invalid")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .expect("utf8")
+            .trim()
+            .to_owned()
+    };
+
+    run_git(&["init", "-b", "main"]);
+    run_git(&["commit", "--allow-empty", "-m", "foreign commit B"]);
+    let sha_b = run_git(&["rev-parse", "HEAD"]);
+    assert_eq!(sha_b.len(), 40);
+    // Sanity-check: `resolve_git_revision_in` WOULD pick up commit B from the launch directory.
+    assert_eq!(
+        xe_wire::resolve_git_revision_in(&foreign_repo.0, None, xe_wire::BUILD_GIT_SHA, false)
+            .expect("resolve in foreign repo"),
+        sha_b
+    );
+
+    // 1. Binary A launched from foreign checkout B (even with runtime `XENGINE_GIT_SHA=B`)
+    //    must report compile-time `BUILD_GIT_SHA`, NEVER foreign checkout B.
+    let child = Command::new(std::env::current_exe().expect("test exe"))
+        .args([
+            "--exact",
+            "serve::tests::child_probe_runtime_identity_in_foreign_cwd",
+            "--nocapture",
+        ])
+        .current_dir(&foreign_repo.0)
+        .env("XENGINE_RUN_CWD_IDENTITY_PROBE", "1")
+        .env("XENGINE_GIT_SHA", &sha_b)
+        .env_remove("XENGINE_IMAGE_DIGEST")
+        .output()
+        .expect("spawn child probe");
+    assert!(
+        child.status.success(),
+        "child probe failed: {}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let stdout = String::from_utf8(child.stdout).expect("utf8 stdout");
+    let json_line = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("IDENTITY_JSON="))
+        .expect("missing IDENTITY_JSON line");
+    let child_json: Value = serde_json::from_str(json_line).expect("parse child identity");
+
+    let expected_build_sha = xe_wire::BUILD_GIT_SHA
+        .and_then(VerifiedCommitSha::parse)
+        .map(|s| s.as_str().to_owned());
+    let expected_build_digest = xe_wire::BUILD_IMAGE_DIGEST
+        .and_then(VerifiedImageDigest::parse)
+        .map(|d| d.as_str().to_owned());
+    assert_ne!(
+        child_json["commit_sha"].as_str(),
+        Some(sha_b.as_str()),
+        "from_runtime() must never misreport launch cwd's Git HEAD B as binary version"
+    );
+    assert_eq!(
+        child_json["commit_sha"].as_str(),
+        expected_build_sha.as_deref()
+    );
+    assert_eq!(
+        child_json["image_digest"].as_str(),
+        expected_build_digest.as_deref()
+    );
+    assert_eq!(
+        child_json["verifiable"].as_bool(),
+        Some(expected_build_sha.is_some() || expected_build_digest.is_some())
+    );
+
+    // 2. Binary built without build SHA/digest launched from a checkout that HAS Git HEAD B
+    //    must report `unverifiable` (and null commit_sha), never adopting checkout B.
+    let missing_build = RuntimeIdentity::resolve_from_build_inputs(
+        None,
+        None,
+        None,
+        InstanceId::from_test_seed(4001),
+    );
+    assert!(!missing_build.is_verifiable());
+    assert_eq!(missing_build.version_status(), "unverifiable");
+    assert_eq!(missing_build.commit_sha(), None);
+    assert_eq!(missing_build.image_digest(), None);
+
+    // Verify end-to-end HTTP `/version` and Chat Completions for missing build provenance.
+    let handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+    let addr = spawn_server(test_state_with_identity(
+        EngineState::Ready,
+        Some(handle.clone()),
+        None,
+        missing_build,
+    ))
+    .await;
+    let (vs, vhdr, vbody) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/version", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(vs, 200);
+    let vj: Value = serde_json::from_str(&vbody).expect("version json");
+    assert_eq!(vj["commit_sha"], Value::Null);
+    assert_eq!(vj["verifiable"], false);
+    assert_eq!(vj["version_status"], "unverifiable");
+    assert!(header_value(&vhdr, "x-xengine-commit").is_none());
+    assert_eq!(
+        header_value(&vhdr, "x-xengine-version-status"),
+        Some("unverifiable")
+    );
+    handle.shutdown();
+
+    // 3. Build-bound digest takes precedence over runtime env digest; runtime env digest is used
+    //    only when no build-bound digest is embedded.
+    let build_digest = format!("sha256:{}", "aa".repeat(32));
+    let runtime_digest = format!("sha256:{}", "bb".repeat(32));
+    let prefer_build = RuntimeIdentity::resolve_from_build_inputs(
+        None,
+        Some(&build_digest),
+        Some(&runtime_digest),
+        InstanceId::from_test_seed(4002),
+    );
+    assert_eq!(prefer_build.image_digest(), Some(build_digest.as_str()));
+    assert!(prefer_build.is_verifiable());
+
+    let fallback_runtime = RuntimeIdentity::resolve_from_build_inputs(
+        None,
+        None,
+        Some(&runtime_digest),
+        InstanceId::from_test_seed(4003),
+    );
+    assert_eq!(
+        fallback_runtime.image_digest(),
+        Some(runtime_digest.as_str())
+    );
+    assert!(fallback_runtime.is_verifiable());
 }

@@ -18,39 +18,36 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-use std::path::Path;
-use std::process::Command;
+use std::path::PathBuf;
 
-fn valid_hex_sha(candidate: &str) -> Option<String> {
-    let trimmed = candidate.trim();
-    if (7..=40).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(trimmed.to_ascii_lowercase())
-    } else {
-        None
-    }
-}
+#[path = "src/git_watch.rs"]
+mod git_watch;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=XENGINE_GIT_SHA");
-    let git_head = Path::new("../../.git/HEAD");
-    if git_head.exists() {
-        println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-env-changed=XENGINE_BUILD_IMAGE_DIGEST");
+
+    let manifest_dir =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| ".".into()));
+    let repo_dir = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(&manifest_dir);
+
+    for path in git_watch::resolve_git_watch_paths(repo_dir) {
+        println!("cargo:rerun-if-changed={}", path.display());
     }
 
-    let env_sha = std::env::var("XENGINE_GIT_SHA")
+    let env_sha = std::env::var("XENGINE_GIT_SHA").ok();
+    let resolved_sha =
+        git_watch::resolve_build_git_sha_in(repo_dir, env_sha.as_deref()).unwrap_or_default();
+    // Always emit `XENGINE_BUILD_GIT_SHA` (empty when unresolved) so Cargo shadows any stale
+    // ambient `XENGINE_BUILD_GIT_SHA` variable inherited from the build environment.
+    println!("cargo:rustc-env=XENGINE_BUILD_GIT_SHA={resolved_sha}");
+
+    let resolved_digest = std::env::var("XENGINE_BUILD_IMAGE_DIGEST")
         .ok()
-        .and_then(|raw| valid_hex_sha(&raw));
-    let git_sha = env_sha.or_else(|| {
-        Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| String::from_utf8(out.stdout).ok())
-            .and_then(|raw| valid_hex_sha(&raw))
-    });
-
-    if let Some(sha) = git_sha {
-        println!("cargo:rustc-env=XENGINE_BUILD_GIT_SHA={sha}");
-    }
+        .map(|raw| raw.trim().to_owned())
+        .unwrap_or_default();
+    println!("cargo:rustc-env=XENGINE_BUILD_IMAGE_DIGEST={resolved_digest}");
 }
