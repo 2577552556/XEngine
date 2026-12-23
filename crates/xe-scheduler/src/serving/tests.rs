@@ -1,7 +1,10 @@
 // Copyright (c) 2026 xengine Contributors
 // SPDX-License-Identifier: MIT
 
+use xe_wire::{DECODE_GRAPH_BUCKETS, LOGIT_MASK_WORDS};
+
 use super::*;
+use crate::select_graph_bucket;
 
 #[test]
 fn dirty_pt_mask_detects_every_row() {
