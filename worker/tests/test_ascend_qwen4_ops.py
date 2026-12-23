@@ -1254,12 +1254,13 @@ def test_qwen4_ascend_modelslim_and_910b4_contracts(tmp_path: Path) -> None:
     assert "pipe.InitBuffer(ub, 184 * 1024);" not in ascend_k_src
     assert "pipe.InitBuffer(ub, 148 * 1024);" in ascend_k_src
 
-    # 3. ModelSlim index + W8A8_DYNAMIC wiring present in runner & vision
+    # 3. ModelSlim index + W8A8_DYNAMIC wiring present in runner, weights module, & vision
     runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    weights_src = (worker_root / "models" / "_qwen4_ascend_weights.py").read_text(encoding="utf-8")
     vision_src = (worker_root / "multimodal" / "qwen4_vision.py").read_text(encoding="utf-8")
-    assert "quant_model_weights.safetensors.index.json" in runner_src
+    assert "quant_model_weights.safetensors.index.json" in weights_src
     assert "quant_model_weights.safetensors.index.json" in vision_src
-    assert "pack_qwen4_prequant_w8a8_nz" in runner_src
+    assert "pack_qwen4_prequant_w8a8_nz" in weights_src
     assert "_load_linear_bf16" in runner_src
 
 
@@ -1765,8 +1766,8 @@ def test_qwen4_ascend_prefill_graph_policy_and_contracts() -> None:
     assert "select_qwen4_prefill_bucket(" in runner_src
     assert "select_qwen4_longctx_prefill_bucket(" in runner_src
     assert "classify_qwen4_fused_prefill_mtp_regime(" in runner_src
-    assert "self.prefill_graphs.clear()" in runner_src
-    assert "self.longctx_prefill_graphs.clear()" in runner_src
+    assert 'reg.register_stage("prefill", [self.prefill_graphs])' in runner_src
+    assert 'reg.register_stage("longctx_prefill", [self.longctx_prefill_graphs])' in runner_src
     assert "mtp_prefill_full_graphs" in mtp_src
     assert "longctx_mtp_prefill_full_graphs" in mtp_src
     assert "mtp_prefill_full_graphs" in runner_src
@@ -2808,6 +2809,7 @@ def test_qwen4_dense_gemm_transb_nz_and_static_out_contracts() -> None:
         encoding="utf-8"
     )
     runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    weights_src = (worker_root / "models" / "_qwen4_ascend_weights.py").read_text(encoding="utf-8")
     mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
 
     # Ratchet: 2D dense_bf16_gemm dispatches directly via torch.mm (including transB views),
@@ -2815,7 +2817,7 @@ def test_qwen4_dense_gemm_transb_nz_and_static_out_contracts() -> None:
     # pre-allocated static out= workspaces.
     assert "elif a.dim() == 2 and b.dim() == 2:" in dsv_ops_src
     assert "cast_weight_nz(w_down.contiguous(), enable=nz).t()" in runner_src
-    assert "cast_weight_nz(w_rs, enable=nz).t()" in runner_src
+    assert "cast_weight_nz(w_rs, enable=nz).t()" in weights_src
     assert "align_qwen4_hc_down_rows(" in runner_src
     assert "self.hc_down_buf =" in runner_src
     assert "self.hc_up_buf =" in runner_src

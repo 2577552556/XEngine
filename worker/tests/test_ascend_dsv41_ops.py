@@ -3563,14 +3563,15 @@ def test_ascend950_wo_a_mxfp8_groups_guard() -> None:
     """Verify Wave 14B native A5 MXFP8 wo_a_mxfp8_groups path is wired."""
     from pathlib import Path
 
-    model_src = (
-        Path(__file__).resolve().parents[1] / "xengine_worker" / "models" / "deepseek_v41_ascend.py"
-    ).read_text(encoding="utf-8")
-    assert "wo_a_mxfp8_groups" in model_src
-    assert "pack_mxfp8_dense_weight(wo_a_3d[g].contiguous())" in model_src
-    assert "wo_b_mxfp8" in model_src
-    assert "m_wq_kv_mxfp8" in model_src
-    assert "m_wq_b_mxfp8" in model_src
+    models_dir = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
+    model_src = (models_dir / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    weights_src = (models_dir / "_deepseek_v41_ascend_weights.py").read_text(encoding="utf-8")
+    combined_src = model_src + "\n" + weights_src
+    assert "wo_a_mxfp8_groups" in combined_src
+    assert "pack_mxfp8_dense_weight(wo_a_3d[g].contiguous())" in weights_src
+    assert "wo_b_mxfp8" in combined_src
+    assert "m_wq_kv_mxfp8" in combined_src
+    assert "m_wq_b_mxfp8" in combined_src
 
 
 def test_ascend950_moe_dp2_rs_then_tp4_ar_order_guard() -> None:
@@ -4757,9 +4758,13 @@ def test_ascend_950pr_wave22_hier_sys_shared_reduction_and_fallback_contracts() 
     expected = routed_dp_reduced + 10.0
     assert np.allclose(moe_red, expected, rtol=0.0, atol=1e-12)
 
-    # 2. Source contract checks on `deepseek_v41_ascend.py`, `triton_mhc.py`, and `dsv41_ascend_ops.py`
+    # 2. Source contract checks on `deepseek_v41_ascend.py`, `_deepseek_v41_ascend_weights.py`,
+    #    `triton_mhc.py`, and `dsv41_ascend_ops.py`
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
     model_src = (worker_root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    weights_src = (worker_root / "models" / "_deepseek_v41_ascend_weights.py").read_text(
+        encoding="utf-8"
+    )
     dspark_src = (worker_root / "models" / "deepseek_v41_ascend_dspark.py").read_text(
         encoding="utf-8"
     )
@@ -4769,7 +4774,7 @@ def test_ascend_950pr_wave22_hier_sys_shared_reduction_and_fallback_contracts() 
     assert "rs_dp_out.add_(sh_out.view(-1)[t_idx * e_q" not in model_src
     assert "and is_triton_mhc_available()" in model_src
     assert "and is_triton_mhc_available()" in dspark_src
-    assert "experts_w13_mxfp4_nz=w13_mxfp4_nz" in model_src
+    assert "experts_w13_mxfp4_nz=w13_mxfp4_nz" in weights_src
     assert "n_progs: tl.constexpr" not in triton_src
 
     import ast
@@ -4845,47 +4850,63 @@ def test_ascend_950pr_wave23_ccu_auto_default_and_source_contracts(
 
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
     model_src = (worker_root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    weights_src = (worker_root / "models" / "_deepseek_v41_ascend_weights.py").read_text(
+        encoding="utf-8"
+    )
     dspark_src = (worker_root / "models" / "deepseek_v41_ascend_dspark.py").read_text(
         encoding="utf-8"
     )
     assert "1 <= int(seq_swa_rel_i32.shape[0]) <= 16" not in model_src
     assert "ascend_ops.dsv41_router_topk_pack_mxfp8(" in model_src
-    assert "self.dspark_main_proj_mxfp8" in model_src
-    assert "self.mtp_wkv_fused_mxfp8" in model_src
+    assert "self.dspark_main_proj_mxfp8" in (model_src + "\n" + weights_src)
+    assert "self.mtp_wkv_fused_mxfp8" in (model_src + "\n" + weights_src)
     assert "runner.mtp_wkv_fused_mxfp8" in dspark_src
     assert "ctx_cap = runner._local_max_r" in dspark_src
 
     # Deterministic AST guard: every `self.<attr>` read inside `DeepSeekV41AscendStepRunner`
-    # must be defined as a method/attribute on the class so weight-loader typos fail <1s on CPU.
+    # and its extracted weight loaders must be defined on `self` so typos fail <1s on CPU.
     import ast
 
     model_tree = ast.parse(model_src)
+    weights_tree = ast.parse(weights_src)
     runner_cls = next(
         n
         for n in model_tree.body
         if isinstance(n, ast.ClassDef) and n.name == "DeepSeekV41AscendStepRunner"
     )
+    loader_fns = [
+        n
+        for n in weights_tree.body
+        if isinstance(n, ast.FunctionDef)
+        and n.name
+        in {
+            "init_deepseek_v41_ascend_synthetic_weights",
+            "load_deepseek_v41_ascend_safetensors_weights",
+        }
+    ]
+    assert len(loader_fns) == 2
     defined_attrs: set[str] = {
         n.name for n in runner_cls.body if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
     }
     read_attrs: set[str] = set()
-    for node in ast.walk(runner_cls):
-        if (
-            isinstance(node, ast.Attribute)
-            and isinstance(node.value, ast.Name)
-            and node.value.id == "self"
-        ):
-            if isinstance(node.ctx, ast.Store):
-                defined_attrs.add(node.attr)
-            elif isinstance(node.ctx, ast.Load):
-                read_attrs.add(node.attr)
-        elif (
-            isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Attribute)
-            and isinstance(node.target.value, ast.Name)
-            and node.target.value.id == "self"
-        ):
-            defined_attrs.add(node.target.attr)
+    for root_node in (runner_cls, *loader_fns):
+        for node in ast.walk(root_node):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "self"
+            ):
+                if isinstance(node.ctx, ast.Store):
+                    defined_attrs.add(node.attr)
+                elif isinstance(node.ctx, ast.Load):
+                    read_attrs.add(node.attr)
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Attribute)
+                and isinstance(node.target.value, ast.Name)
+                and node.target.value.id == "self"
+            ):
+                defined_attrs.add(node.target.attr)
     missing_attrs = sorted(read_attrs - defined_attrs)
     assert not missing_attrs, (
         f"[Ascend-Runner-Attr] Undefined self attributes {missing_attrs} read in "

@@ -1074,10 +1074,15 @@ def _classify_backend_owner(rel_path: str) -> str | None:
         return "dcu"
     if rel_path.startswith("kernels_sm120/") or (
         rel_path.startswith("models/")
-        and not Path(rel_path).stem.startswith("_")
-        and "_sail" not in Path(rel_path).stem
-        and "_ascend" not in Path(rel_path).stem
-        and "_dcu" not in Path(rel_path).stem
+        and (
+            "_sm120" in Path(rel_path).stem
+            or (
+                not Path(rel_path).stem.startswith("_")
+                and "_sail" not in Path(rel_path).stem
+                and "_ascend" not in Path(rel_path).stem
+                and "_dcu" not in Path(rel_path).stem
+            )
+        )
     ):
         return "sm120"
     return None
@@ -1168,6 +1173,12 @@ def test_cross_backend_import_guard_catches_synthetic_leak() -> None:
     )
     hits4 = scan_cross_backend_imports(bad_cross_model, "models/deepseek_v41_sm120.py")
     assert len(hits4) == 1 and "[XEngine-Arch-01]" in hits4[0] and "_deepseek_v41_sail_helpers" in hits4[0]
+
+    bad_cross_sm120_helper = (
+        "from xengine_worker.models._qwen4_sm120_weights import Qwen4MoeTextConfig\n"
+    )
+    hits5 = scan_cross_backend_imports(bad_cross_sm120_helper, "models/qwen4_ascend.py")
+    assert len(hits5) == 1 and "[XEngine-Arch-01]" in hits5[0] and "_qwen4_sm120_weights" in hits5[0]
 
     good_common = "from xengine_worker.models._deepseek_v41_common import _SwaPagePool\n"
     assert scan_cross_backend_imports(good_common, "models/deepseek_v41_sm120.py") == []
