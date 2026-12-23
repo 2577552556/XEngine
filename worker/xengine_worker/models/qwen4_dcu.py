@@ -310,6 +310,8 @@ class _SafetensorSliceReader:
 class Qwen4DcuStepRunner:
     """Explicit TP=1/2/4/8 BF16 Hygon DCU BW1000 (`gfx936`) runner for Qwen4-35B-A3B."""
 
+    backend_name: str = "dcu"
+
     def __init__(
         self,
         *,

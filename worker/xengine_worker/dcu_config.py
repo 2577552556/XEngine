@@ -309,12 +309,14 @@ def should_use_dcu_skinny_gemv(
         return m_rows <= 16
     if is_quantized_weight:
         return m_rows <= cfg.skinny_gemv_max_m
+    if m_rows == 1 and k_in >= 2048:
+        return True
     if n_out * k_in < 16_777_216:
         return False
     if n_out >= 65_536:
         effective_max_m = min(2, cfg.skinny_gemv_max_m) if k_in < 2048 else min(4, cfg.skinny_gemv_max_m)
         return m_rows <= effective_max_m
-    return m_rows == 1 and k_in >= 2048
+    return False
 
 
 def clamp_mtp_avail_k(

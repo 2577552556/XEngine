@@ -188,6 +188,8 @@ def _build_rope_cos_sin(
 class Qwen35DenseDcuStepRunner:
     """Explicit TP=1/2/4/8 BF16 Hygon DCU BW1000 (`gfx936`) runner for Qwen3.5 dense models."""
 
+    backend_name: str = "dcu"
+
     def __init__(
         self,
         *,
@@ -1270,6 +1272,8 @@ class Qwen35DenseDcuStepRunner:
         return_local_logits: bool = False,
         skip_argmax: bool = False,
     ) -> torch.Tensor | None:
+        if num_sample <= 0:
+            return None
         h_sel = hidden[:num_sample] if sample_rows is None else hidden.index_select(0, sample_rows)
         if num_sample <= self.local_logits_buf.shape[0]:
             local_logits = dcu_linear_bf16(
@@ -1596,31 +1600,32 @@ class Qwen35DenseDcuStepRunner:
                 prefill_uniform_len=prefill_uniform_len,
                 prefill_all_fresh=prefill_all_fresh,
             )
-            sr_gpu: torch.Tensor | None = None
-            if not (is_decode and num_sample == total_tokens):
-                self.sample_rows_cpu[:num_sample].numpy()[:] = sample_rows_np
-                self.sample_rows_gpu[:num_sample].copy_(
-                    self.sample_rows_cpu[:num_sample], non_blocking=True
-                )
-                sr_gpu = self.sample_rows_gpu[:num_sample]
-            if need_stochastic:
-                local_logits = self._sample_rows_into_argmax(
-                    final_hidden, sr_gpu, num_sample, return_local_logits=True, skip_argmax=True
-                )
-                assert local_logits is not None
-                sample_slots_arr = np.asarray(
-                    [int(slot_np[int(r_i)]) for r_i in sample_rows_np], dtype=np.int32
-                )
-                self._apply_stochastic_sampling(
-                    plan=plan,
-                    local_logits=local_logits,
-                    num_sample=num_sample,
-                    use_penalty=is_penalty,
-                    use_logit_mask=is_logit_mask,
-                    sample_slots_np=sample_slots_arr,
-                )
-            else:
-                self._sample_rows_into_argmax(final_hidden, sr_gpu, num_sample)
+            if num_sample > 0:
+                sr_gpu: torch.Tensor | None = None
+                if not (is_decode and num_sample == total_tokens):
+                    self.sample_rows_cpu[:num_sample].numpy()[:] = sample_rows_np
+                    self.sample_rows_gpu[:num_sample].copy_(
+                        self.sample_rows_cpu[:num_sample], non_blocking=True
+                    )
+                    sr_gpu = self.sample_rows_gpu[:num_sample]
+                if need_stochastic:
+                    local_logits = self._sample_rows_into_argmax(
+                        final_hidden, sr_gpu, num_sample, return_local_logits=True, skip_argmax=True
+                    )
+                    assert local_logits is not None
+                    sample_slots_arr = np.asarray(
+                        [int(slot_np[int(r_i)]) for r_i in sample_rows_np], dtype=np.int32
+                    )
+                    self._apply_stochastic_sampling(
+                        plan=plan,
+                        local_logits=local_logits,
+                        num_sample=num_sample,
+                        use_penalty=is_penalty,
+                        use_logit_mask=is_logit_mask,
+                        sample_slots_np=sample_slots_arr,
+                    )
+                else:
+                    self._sample_rows_into_argmax(final_hidden, sr_gpu, num_sample)
 
         sample_slots_out = [int(slot_np[int(r_i)]) for r_i in sample_rows_np]
         if num_sample > 0:
