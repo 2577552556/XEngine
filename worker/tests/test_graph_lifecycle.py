@@ -82,23 +82,78 @@ def test_graph_lifecycle_registry_recapture_order_and_active_stages() -> None:
     assert drafter_flag["cleared"] == 2
 
 
-def test_graph_lifecycle_registry_propagates_capture_failure_cleanly() -> None:
-    decode_graphs: dict[int, str] = {1: "stale"}
+def test_graph_lifecycle_registry_cleans_partial_capture_on_failure() -> None:
+    """Mid-capture failure (e.g. OOM after decode graphs were populated) must wipe all
+    partially captured graphs, auxiliary state, and flush allocator memory."""
+    decode_graphs: dict[int, str] = {1: "stale_decode"}
+    verify_graphs: dict[int, str] = {2: "stale_verify"}
+    aux_meta: set[int] = {99}
+    drafter_clears = 0
+    empty_cache_calls = 0
+
+    def _clear_drafter() -> None:
+        nonlocal drafter_clears
+        drafter_clears += 1
+
+    def _empty_cache() -> None:
+        nonlocal empty_cache_calls
+        empty_cache_calls += 1
+
+    reg = GraphLifecycleRegistry()
+    reg.register_auxiliary([aux_meta])
+    reg.register_stage("decode", [decode_graphs])
+    reg.register_stage("verify", [verify_graphs])
+    reg.register_stage("drafter", on_clear=_clear_drafter, is_active=lambda: False)
+
+    def _partial_oom() -> None:
+        decode_graphs[1] = "new_decode_before_oom"
+        aux_meta.add(7)
+        raise RuntimeError("CUDA out of memory while capturing verify stage")
+
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        reg.recapture(
+            sync_fn=lambda: None,
+            empty_cache_fn=_empty_cache,
+            capture_fn=_partial_oom,
+        )
+
+    assert decode_graphs == {}
+    assert verify_graphs == {}
+    assert aux_meta == set()
+    assert reg.active_stages() == []
+    # Pre-capture clear + rollback clear; pre-capture flush + rollback flush.
+    assert drafter_clears == 2
+    assert empty_cache_calls == 2
+
+
+def test_graph_lifecycle_registry_preserves_original_error_if_rollback_cleanup_fails() -> None:
+    """A secondary error during rollback empty_cache() must not mask the root capture failure."""
+    decode_graphs: dict[int, str] = {}
+    calls = 0
+
+    def _flaky_empty_cache() -> None:
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise RuntimeError("sticky CUDA device error in empty_cache")
+
     reg = GraphLifecycleRegistry()
     reg.register_stage("decode", [decode_graphs])
 
-    def _boom() -> None:
-        raise RuntimeError("capture OOM")
+    def _partial_fail() -> None:
+        decode_graphs[1] = "partial"
+        raise ValueError("root capture error")
 
-    with pytest.raises(RuntimeError, match="capture OOM"):
+    with pytest.raises(ValueError, match="root capture error"):
         reg.recapture(
             sync_fn=lambda: None,
-            empty_cache_fn=lambda: None,
-            capture_fn=_boom,
+            empty_cache_fn=_flaky_empty_cache,
+            capture_fn=_partial_fail,
         )
-    # Stale graph must not remain after capture failure.
+
     assert decode_graphs == {}
     assert reg.active_stages() == []
+    assert calls == 2
 
 
 def test_clear_named_graph_dicts_handles_missing_and_non_containers() -> None:

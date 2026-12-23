@@ -14,7 +14,10 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import gc
+import logging
 from typing import Any
+
+_LOG = logging.getLogger(__name__)
 
 
 def select_graph_bucket(active_rows: int, sorted_buckets: Sequence[int]) -> int | None:
@@ -128,16 +131,40 @@ class GraphLifecycleRegistry:
         pre_capture_fn: Callable[[], None] | None = None,
         post_barrier_fn: Callable[[], None] | None = None,
     ) -> list[str]:
-        """Execute canonical graph teardown, GC/allocator flush, and recapture in order."""
+        """Execute canonical graph teardown, GC/allocator flush, and recapture in order.
+
+        Guarantees all-or-nothing cache hygiene: if ``pre_capture_fn``, ``capture_fn``,
+        or ``post_barrier_fn`` raises after partially populating graph caches, every
+        registered cache is cleared and allocator memory is flushed before re-raising
+        the original exception.
+        """
         sync_fn()
         if barrier_fn is not None:
             barrier_fn()
         self.clear_all()
         gc.collect()
         empty_cache_fn()
-        if pre_capture_fn is not None:
-            pre_capture_fn()
-        capture_fn()
-        if post_barrier_fn is not None:
-            post_barrier_fn()
+        try:
+            if pre_capture_fn is not None:
+                pre_capture_fn()
+            capture_fn()
+            if post_barrier_fn is not None:
+                post_barrier_fn()
+        except BaseException:
+            try:
+                self.clear_all()
+            except Exception:
+                _LOG.warning(
+                    "GraphLifecycleRegistry.clear_all() failed during recapture rollback",
+                    exc_info=True,
+                )
+            gc.collect()
+            try:
+                empty_cache_fn()
+            except Exception:
+                _LOG.warning(
+                    "GraphLifecycleRegistry empty_cache_fn() failed during recapture rollback",
+                    exc_info=True,
+                )
+            raise
         return self.active_stages()
