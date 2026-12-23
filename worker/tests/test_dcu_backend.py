@@ -658,3 +658,30 @@ def test_dcu_policy_file_loads_via_env_config(tmp_path) -> None:
     assert w_cfg.dcu.ar_blocks == 24
     assert w_cfg.dcu.moe_w8a16 is True
     assert w_cfg.dcu_moe_w8a16 is True
+
+
+def test_query_dcu_pci_bus_id_filters_hygon_accelerators(tmp_path: Path) -> None:
+    """`_query_dcu_pci_bus_id` must enumerate only Hygon DCU accelerators (vendor 0x1d94)."""
+    from xengine_worker.numa_pin import _query_dcu_pci_bus_id
+
+    pci_root = tmp_path / "devices"
+    pci_root.mkdir()
+
+    def _add_dev(bdf: str, vendor: str, dev_class: str) -> None:
+        d = pci_root / bdf
+        d.mkdir()
+        (d / "vendor").write_text(f"{vendor}\n", encoding="utf-8")
+        (d / "class").write_text(f"{dev_class}\n", encoding="utf-8")
+
+    # Non-Hygon GPU (NVIDIA) and non-accelerator Hygon bridge must be skipped.
+    _add_dev("0000:01:00.0", "0x10de", "0x030200")
+    _add_dev("0000:02:00.0", "0x1d94", "0x060400")
+    # Valid Hygon DCU accelerator entries (0x03xxxx and 0x12xxxx) in sorted BDF order.
+    _add_dev("0000:05:00.0", "0x1d94", "0x120000")
+    _add_dev("0000:85:00.0", "0x1d94", "0x038000")
+
+    assert _query_dcu_pci_bus_id(0, pci_root=pci_root) == "0000:05:00.0"
+    assert _query_dcu_pci_bus_id(1, pci_root=pci_root) == "0000:85:00.0"
+    assert _query_dcu_pci_bus_id(2, pci_root=pci_root) is None
+    assert _query_dcu_pci_bus_id(-1, pci_root=pci_root) is None
+    assert _query_dcu_pci_bus_id(0, pci_root=tmp_path / "missing") is None

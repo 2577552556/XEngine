@@ -345,46 +345,86 @@ def scan_direct_xengine_environ_reads(source: str, rel_path: str) -> list[str]:
     if rel_path == "env_config.py":
         return []
     tree = ast.parse(source, filename=rel_path)
+
+    # Resolve module-level string constants so `KEY = "XENGINE_..."` indirection cannot bypass the guard.
+    str_consts: dict[str, str] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant) and isinstance(
+            stmt.value.value, str
+        ):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name):
+                    str_consts[tgt.id] = stmt.value.value
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            str_consts[stmt.target.id] = stmt.value.value
+
+    def _resolve_xengine_str(expr: ast.AST) -> str | None:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return expr.value if expr.value.startswith("XENGINE_") else None
+        if isinstance(expr, ast.Name):
+            val = str_consts.get(expr.id)
+            if val is not None and val.startswith("XENGINE_"):
+                return val
+        return None
+
     violations: list[str] = []
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Call)
             and _attr_chain(node.func) in {"os.environ.get", "os.environ.pop", "os.getenv"}
             and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)
-            and node.args[0].value.startswith("XENGINE_")
         ):
-            call_name = _attr_chain(node.func)
-            violations.append(
-                f"[XEngine-AST-08] {rel_path}:{node.lineno}: direct `{call_name}({node.args[0].value!r})` outside `env_config.py` "
-                "| fragments runtime configuration and breaks SystemIdentity determinism "
-                "| Fix: declare the knob in `xengine_worker/env_config.py` and read it through the typed config object."
-            )
-        elif (
-            isinstance(node, ast.Subscript)
-            and _attr_chain(node.value) == "os.environ"
-            and isinstance(node.slice, ast.Constant)
-            and isinstance(node.slice.value, str)
-            and node.slice.value.startswith("XENGINE_")
-        ):
-            violations.append(
-                f"[XEngine-AST-08] {rel_path}:{node.lineno}: direct `os.environ[{node.slice.value!r}]` outside `env_config.py` "
-                "| fragments runtime configuration and breaks SystemIdentity determinism "
-                "| Fix: declare the knob in `xengine_worker/env_config.py` and read it through the typed config object."
-            )
+            resolved = _resolve_xengine_str(node.args[0])
+            if resolved is not None:
+                call_name = _attr_chain(node.func)
+                violations.append(
+                    f"[XEngine-AST-08] {rel_path}:{node.lineno}: direct `{call_name}({resolved!r})` outside `env_config.py` "
+                    "| fragments runtime configuration and breaks SystemIdentity determinism "
+                    "| Fix: declare the knob in `xengine_worker/env_config.py` and read it through the typed config object."
+                )
+        elif isinstance(node, ast.Subscript) and _attr_chain(node.value) == "os.environ":
+            resolved = _resolve_xengine_str(node.slice)
+            if resolved is not None:
+                violations.append(
+                    f"[XEngine-AST-08] {rel_path}:{node.lineno}: direct `os.environ[{resolved!r}]` outside `env_config.py` "
+                    "| fragments runtime configuration and breaks SystemIdentity determinism "
+                    "| Fix: declare the knob in `xengine_worker/env_config.py` and read it through the typed config object."
+                )
         elif (
             isinstance(node, ast.Compare)
-            and isinstance(node.left, ast.Constant)
-            and isinstance(node.left.value, str)
-            and node.left.value.startswith("XENGINE_")
             and any(isinstance(op, ast.In | ast.NotIn) for op in node.ops)
             and any(_attr_chain(comp) == "os.environ" for comp in node.comparators)
         ):
+            resolved = _resolve_xengine_str(node.left)
+            if resolved is not None:
+                violations.append(
+                    f"[XEngine-AST-08] {rel_path}:{node.lineno}: direct `{resolved!r} in os.environ` check outside `env_config.py` "
+                    "| fragments runtime configuration and breaks SystemIdentity determinism "
+                    "| Fix: declare the knob in `xengine_worker/env_config.py` and read it through the typed config object."
+                )
+    return violations
+
+
+def scan_multimodal_sync_hazards(source: str, rel_path: str) -> list[str]:
+    """Forbid `torch.nonzero(...)` / `.nonzero()` in multimodal prefill vision modules."""
+    tree = ast.parse(source, filename=rel_path)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        chain = _attr_chain(node.func)
+        func_attr = node.func.attr if isinstance(node.func, ast.Attribute) else ""
+        if chain == "torch.nonzero" or func_attr == "nonzero":
             violations.append(
-                f"[XEngine-AST-08] {rel_path}:{node.lineno}: direct `{node.left.value!r} in os.environ` check outside `env_config.py` "
-                "| fragments runtime configuration and breaks SystemIdentity determinism "
-                "| Fix: declare the knob in `xengine_worker/env_config.py` and read it through the typed config object."
+                f"[XEngine-AST-09] {rel_path}:{node.lineno}: forbidden `nonzero()` in multimodal vision path "
+                "| forces implicit host-device synchronization during prefill merge "
+                "| Fix: precompute sorted CPU token positions (`token_positions_cpu`) and slice via `np.searchsorted`, "
+                "or use a sync-free `torch.where` fallback."
             )
     return violations
 
@@ -492,15 +532,36 @@ buf.index_copy_(0, slots.to(torch.int32), src)
 
     bad_env = """
 import os
+ENV_INDIRECT: str = "XENGINE_INDIRECT_KEY"
 x = os.environ.get("XENGINE_FOO", "1")
 y = os.environ["XENGINE_BAR"]
 z = os.getenv("XENGINE_BAZ")
 w = os.environ.pop("XENGINE_QUX", None)
 flag = "XENGINE_CORGE" in os.environ
+indirect = os.environ.get(ENV_INDIRECT)
 """
     e_hits = scan_direct_xengine_environ_reads(bad_env, "models/synthetic.py")
-    assert len(e_hits) == 5
+    assert len(e_hits) == 6
+    assert any("XENGINE_INDIRECT_KEY" in h for h in e_hits)
     assert scan_direct_xengine_environ_reads(bad_env, "env_config.py") == []
+
+    bad_mm = """
+idx = torch.nonzero(mask, as_tuple=False)
+idx2 = mask.nonzero()
+"""
+    mm_hits = scan_multimodal_sync_hazards(bad_mm, "multimodal/synthetic_vision.py")
+    assert len(mm_hits) == 2
+    assert all("[XEngine-AST-09]" in h for h in mm_hits)
+
+
+def test_multimodal_vision_modules_have_zero_nonzero_syncs() -> None:
+    vision_files = sorted((WORKER_PKG / "multimodal").glob("*_vision.py"))
+    assert vision_files, "expected multimodal *_vision.py modules"
+    violations: list[str] = []
+    for path in vision_files:
+        rel = path.relative_to(WORKER_PKG).as_posix()
+        violations.extend(scan_multimodal_sync_hazards(path.read_text(encoding="utf-8"), rel))
+    assert not violations, "Multimodal vision sync hazards:\n" + "\n".join(violations)
 
 
 def _extract_load_inline_functions(py_path: Path) -> list[str]:
@@ -1023,7 +1084,7 @@ def _classify_backend_owner(rel_path: str) -> str | None:
 
 
 def scan_cross_backend_imports(source: str, rel_path: str) -> list[str]:
-    """Enforce physical isolation between SM120, SAIL, and Ascend hardware backends."""
+    """Enforce physical isolation between SM120, SAIL, Ascend, and DCU hardware backends."""
     owner = _classify_backend_owner(rel_path)
     if owner is None:
         return []
@@ -1032,19 +1093,33 @@ def scan_cross_backend_imports(source: str, rel_path: str) -> list[str]:
     violations: list[str] = []
     for node in ast.walk(tree):
         imported_roots: list[str] = []
+        imported_model_stems: list[str] = []
         if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "evokernels":
             imported_roots.append("kernels_sm120")
-        if isinstance(node, ast.Import) and any(a.name.split(".")[0] == "evokernels" for a in node.names):
+        if isinstance(node, ast.Import) and any(
+            a.name.split(".")[0] == "evokernels" for a in node.names
+        ):
             imported_roots.append("kernels_sm120")
         if isinstance(node, ast.ImportFrom) and node.module:
             if node.module == "xengine_worker":
                 for alias in node.names:
                     imported_roots.append(alias.name.split(".")[0])
+            elif node.module == "xengine_worker.models":
+                for alias in node.names:
+                    imported_model_stems.append(alias.name.split(".")[0])
+            elif node.module.startswith("xengine_worker.models."):
+                imported_model_stems.append(
+                    node.module.removeprefix("xengine_worker.models.").split(".")[0]
+                )
             elif node.module.startswith("xengine_worker."):
                 imported_roots.append(node.module.removeprefix("xengine_worker.").split(".")[0])
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name.startswith("xengine_worker."):
+                if alias.name.startswith("xengine_worker.models."):
+                    imported_model_stems.append(
+                        alias.name.removeprefix("xengine_worker.models.").split(".")[0]
+                    )
+                elif alias.name.startswith("xengine_worker."):
                     imported_roots.append(alias.name.removeprefix("xengine_worker.").split(".")[0])
         for target_root in imported_roots:
             if target_root in forbidden:
@@ -1053,6 +1128,15 @@ def scan_cross_backend_imports(source: str, rel_path: str) -> list[str]:
                     f"foreign backend module `xengine_worker.{target_root}` "
                     "| breaks hardware backend isolation and fails on non-matching container stacks "
                     f"| Fix: move shared helpers into `xengine_worker/models/_*_common.py` or a `{owner}`-specific kernel module."
+                )
+        for model_stem in imported_model_stems:
+            target_owner = _classify_backend_owner(f"models/{model_stem}.py")
+            if target_owner is not None and target_owner != owner:
+                violations.append(
+                    f"[XEngine-Arch-01] {rel_path}:{node.lineno}: `{owner}` backend module imports "
+                    f"foreign `{target_owner}` model module `xengine_worker.models.{model_stem}` "
+                    "| breaks hardware backend isolation and couples backend helpers across stacks "
+                    f"| Fix: extract shared helpers into `xengine_worker/models/_*_common.py` instead of importing `{model_stem}`."
                 )
     return violations
 
@@ -1078,6 +1162,15 @@ def test_cross_backend_import_guard_catches_synthetic_leak() -> None:
     bad_dcu = "from xengine_worker import cuda_driver\n"
     hits3 = scan_cross_backend_imports(bad_dcu, "models/qwen4_dcu.py")
     assert len(hits3) == 1 and "[XEngine-Arch-01]" in hits3[0] and "cuda_driver" in hits3[0]
+
+    bad_cross_model = (
+        "from xengine_worker.models._deepseek_v41_sail_helpers import _SwaPagePool\n"
+    )
+    hits4 = scan_cross_backend_imports(bad_cross_model, "models/deepseek_v41_sm120.py")
+    assert len(hits4) == 1 and "[XEngine-Arch-01]" in hits4[0] and "_deepseek_v41_sail_helpers" in hits4[0]
+
+    good_common = "from xengine_worker.models._deepseek_v41_common import _SwaPagePool\n"
+    assert scan_cross_backend_imports(good_common, "models/deepseek_v41_sm120.py") == []
 
     good_sail = "from xengine_worker.kernels_sail.ppu_collectives import PpuAllReduce\n"
     assert scan_cross_backend_imports(good_sail, "models/deepseek_v41_sail.py") == []

@@ -252,3 +252,80 @@ def test_host_dram_kv_tier_int8_symm_codec_roundtrip() -> None:
     assert cos_swa > 0.9999
     assert cos_idx > 0.9999
     tier.close()
+
+
+def test_host_dram_kv_tier_rans_gpu_batched_multilayer_roundtrip_sm120() -> None:
+    """Verify batched multi-layer SM120 GPU rANS encode/decode roundtrips 0-ULP bit-exact."""
+    if (
+        not torch.cuda.is_available()
+        or getattr(torch.version, "hip", None) is not None
+        or torch.cuda.get_device_capability(0) != (12, 0)
+    ):
+        pytest.skip("SM120 CUDA device required for batched GPU rANS codec test")
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(20261223)
+
+    # 3 heterogeneous layer layouts exercising 584B split, 576B split, and raw passthrough.
+    mla_584 = torch.zeros((4, 128, 584), dtype=torch.uint8, device=device)
+    mla_584[:, :, :512] = (
+        (torch.randn((4, 128, 512), dtype=torch.bfloat16, device=device) * 0.25)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    mla_584[:, :, 512:520] = 125
+    mla_584[:, :, 520:584] = (
+        (torch.randn((4, 128, 32), dtype=torch.bfloat16, device=device) * 0.5).view(torch.uint8)
+    )
+
+    mla_576 = torch.zeros((4, 128, 576), dtype=torch.uint8, device=device)
+    mla_576[:, :, :512] = mla_584[:, :, :512]
+    mla_576[:, :, 512:576] = mla_584[:, :, 520:584]
+
+    raw_small = torch.randint(0, 256, (4, 16384), dtype=torch.uint8, device=device)
+
+    exp_584 = mla_584[1].clone()
+    exp_576 = mla_576[1].clone()
+    exp_raw = raw_small[1].clone()
+
+    tier = HostDramKvTier(
+        [mla_584, mla_576, raw_small],
+        total_hbm_blocks=4,
+        num_dram_blocks=2,
+        device=device,
+        codec="rans_gpu",
+    )
+    try:
+        tier.execute_transfers(
+            np.array([1], dtype=np.int32),
+            np.array([0], dtype=np.int32),
+            np.array([KV_TRANSFER_DIR_D2H], dtype=np.int32),
+            1,
+        )
+        assert tier.last_batch_mode == "rans_gpu"
+        assert tier.offload_ops == 1
+        assert tier.gpu_rans_chunks_encoded == 3
+        assert tier.compression_ratio > 1.1
+
+        mla_584[1].zero_()
+        mla_576[1].zero_()
+        raw_small[1].zero_()
+        mla_584[3].zero_()
+        mla_576[3].zero_()
+        raw_small[3].zero_()
+
+        tier.execute_transfers(
+            np.array([3], dtype=np.int32),
+            np.array([0], dtype=np.int32),
+            np.array([KV_TRANSFER_DIR_H2D], dtype=np.int32),
+            1,
+        )
+        torch.cuda.synchronize(device)
+        assert tier.reload_ops == 1
+        assert tier.gpu_rans_chunks_decoded == 3
+        assert tier.crc32_verified_blocks == 1
+        assert torch.equal(mla_584[3], exp_584)
+        assert torch.equal(mla_576[3], exp_576)
+        assert torch.equal(raw_small[3], exp_raw)
+    finally:
+        tier.close()

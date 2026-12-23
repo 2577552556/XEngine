@@ -55,6 +55,9 @@ class SlotMultimodalState:
     # Sorted 1D prompt token indices (`[N_mm]` int64) and corresponding embeddings (`[N_mm, H]` bf16).
     token_positions_gpu: torch.Tensor | None
     vision_embeds_gpu: torch.Tensor | None
+    # Host-side sorted copy of `token_positions_gpu` (`[N_mm]` int64) enabling O(log N) CPU
+    # `np.searchsorted` chunk slicing with zero GPU->CPU `torch.nonzero` synchronization.
+    token_positions_cpu: np.ndarray | None = None
     # Optional Qwen4/Qwen3-VL DeepStack features (`[L_ds, N_mm, H]` bf16) for early LLM layers.
     deepstack_embeds_gpu: torch.Tensor | None = None
     # Optional Qwen4/Qwen3-VL 3D mRoPE positions (`[3, prompt_len]` int32) on GPU.

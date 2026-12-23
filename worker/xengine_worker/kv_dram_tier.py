@@ -224,20 +224,30 @@ class HostDramKvTier:
         self._rans_gpu_split_buf: torch.Tensor | None = None
         self._rans_gpu_lens: torch.Tensor | None = None
         self._rans_gpu_crc: torch.Tensor | None = None
+        self._rans_cpu_lens: torch.Tensor | None = None
+        self._rans_cpu_crc: torch.Tensor | None = None
         self._rans_gpu_err: torch.Tensor | None = None
-        if self.codec == "rans_gpu" and is_cuda:
+        is_sm120_cuda = (
+            is_cuda
+            and not bool(getattr(getattr(torch, "version", None), "hip", None))
+            and torch.cuda.get_device_capability(device) == (12, 0)
+        )
+        if self.codec == "rans_gpu" and is_sm120_cuda:
             from evokernels.sm120.kv_rans_codec import get_kv_rans_codec_extension
 
             ext = get_kv_rans_codec_extension()
             slot_stride = int(ext.kv_rans_slot_stride())
+            n_layers = max(1, len(self._layers))
             self._rans_ext = ext
             self._rans_gpu_slot_buf = torch.empty(
-                (slot_stride,), dtype=torch.uint8, device=device
+                (n_layers, slot_stride), dtype=torch.uint8, device=device
             )
             self._rans_gpu_chunk_buf = torch.empty((74752,), dtype=torch.uint8, device=device)
             self._rans_gpu_split_buf = torch.empty((74752,), dtype=torch.uint8, device=device)
-            self._rans_gpu_lens = torch.empty((1,), dtype=torch.int32, device=device)
-            self._rans_gpu_crc = torch.empty((1,), dtype=torch.int32, device=device)
+            self._rans_gpu_lens = torch.empty((n_layers,), dtype=torch.int32, device=device)
+            self._rans_gpu_crc = torch.empty((n_layers,), dtype=torch.int32, device=device)
+            self._rans_cpu_lens = torch.empty((n_layers,), dtype=torch.int32, pin_memory=True)
+            self._rans_cpu_crc = torch.empty((n_layers,), dtype=torch.int32, pin_memory=True)
             self._rans_gpu_err = torch.zeros((1,), dtype=torch.int32, device=device)
         _LOG.info(
             "Initialized HostDramKvTier: blocks=%d, layers=%d, bytes_per_block=%d "
@@ -551,16 +561,16 @@ class HostDramKvTier:
         assert self._rans_gpu_slot_buf is not None and self._rans_gpu_chunk_buf is not None
         assert self._rans_gpu_split_buf is not None and self._rans_gpu_lens is not None
         assert self._rans_gpu_crc is not None and self._rans_gpu_err is not None
+        assert self._rans_cpu_lens is not None and self._rans_cpu_crc is not None
         ext: Any = self._rans_ext
         stream_ptr = int(self._copy_stream.cuda_stream)
+        n_layers = len(self._layers)
 
         with torch.cuda.stream(self._copy_stream):
             if direction == KV_TRANSFER_DIR_D2H:
-                blobs: list[bytes] = []
-                lens_list: list[int] = []
-                crc_list: list[int] = []
-                total_comp = 0
-                for layer in self._layers:
+                # Enqueue all layers' split + rANS encode on `_copy_stream` before a single
+                # stream synchronization and metadata readback (60x fewer sync stalls).
+                for li, layer in enumerate(self._layers):
                     bpb = layer.bytes_per_block
                     src_gpu = layer.gpu_flat[hbm_id]
                     if bpb in (37376, 74752):
@@ -578,23 +588,49 @@ class HostDramKvTier:
                     ext.launch_kv_rans32_encode(
                         enc_in,
                         bpb,
-                        self._rans_gpu_slot_buf,
-                        self._rans_gpu_lens,
-                        self._rans_gpu_crc,
+                        self._rans_gpu_slot_buf[li],
+                        self._rans_gpu_lens[li : li + 1],
+                        self._rans_gpu_crc[li : li + 1],
                         1,
                         stream_ptr,
                     )
+                self._rans_cpu_lens[:n_layers].copy_(
+                    self._rans_gpu_lens[:n_layers], non_blocking=True
+                )
+                self._rans_cpu_crc[:n_layers].copy_(
+                    self._rans_gpu_crc[:n_layers], non_blocking=True
+                )
+                self._copy_stream.synchronize()
+
+                # Bit 31 (`0x8000_0000`) is `RAW_FLAG` for incompressible chunks; preserve the
+                # tagged int32 word for decode while masking to get actual payload byte lengths.
+                lens_words = [int(v) for v in self._rans_cpu_lens[:n_layers].tolist()]
+                payload_lens = [w & 0x7FFF_FFFF for w in lens_words]
+                crc_list = [int(v) for v in self._rans_cpu_crc[:n_layers].tolist()]
+                total_comp = sum(payload_lens)
+                # Copy compressed payloads D2H asynchronously into pinned arena slices, then one sync.
+                arena_row = self.dram_arena[dram_id]
+                offsets: list[tuple[int, int]] = []
+                blobs: list[bytes] = []
+                if total_comp <= int(arena_row.numel()):
+                    cursor = 0
+                    for li, plen in enumerate(payload_lens):
+                        arena_row[cursor : cursor + plen].copy_(
+                            self._rans_gpu_slot_buf[li, :plen], non_blocking=True
+                        )
+                        offsets.append((cursor, cursor + plen))
+                        cursor += plen
                     self._copy_stream.synchronize()
-                    clen = int(self._rans_gpu_lens[0].item())
-                    crc_val = int(self._rans_gpu_crc[0].item())
-                    host_slice = self.dram_arena[dram_id, :clen]
-                    host_slice.copy_(self._rans_gpu_slot_buf[:clen], non_blocking=False)
-                    blobs.append(bytes(host_slice.numpy().tobytes()))
-                    lens_list.append(clen)
-                    crc_list.append(crc_val)
-                    total_comp += clen
-                    self.gpu_rans_chunks_encoded += 1
-                self._gpu_rans_slots[dram_id] = (blobs, lens_list, crc_list)
+                    raw_np = arena_row[:total_comp].numpy()
+                    for lo, hi in offsets:
+                        blobs.append(raw_np[lo:hi].tobytes())
+                else:
+                    for li, plen in enumerate(payload_lens):
+                        host_slice = arena_row[:plen]
+                        host_slice.copy_(self._rans_gpu_slot_buf[li, :plen], non_blocking=False)
+                        blobs.append(bytes(host_slice.numpy().tobytes()))
+                self.gpu_rans_chunks_encoded += n_layers
+                self._gpu_rans_slots[dram_id] = (blobs, lens_words, crc_list)
                 self.raw_bytes_offloaded += self.bytes_per_block
                 self.compressed_bytes_offloaded += total_comp
                 self.offload_ops += 1
@@ -603,19 +639,43 @@ class HostDramKvTier:
                 slot_entry = self._gpu_rans_slots[dram_id]
                 if slot_entry is None:
                     raise ValueError(f"DRAM slot {dram_id} has no encoded rANS payload")
-                blobs, lens_list, crc_list = slot_entry
+                blobs, lens_words, crc_list = slot_entry
+                payload_lens = [w & 0x7FFF_FFFF for w in lens_words]
                 self._rans_gpu_err.zero_()
-                for layer, blob, clen, crc_val in zip(
-                    self._layers, blobs, lens_list, crc_list, strict=True
+                for li, (blob, raw_word, plen, crc_val) in enumerate(
+                    zip(blobs, lens_words, payload_lens, crc_list, strict=True)
                 ):
-                    bpb = layer.bytes_per_block
-                    if len(blob) != clen:
+                    if len(blob) != plen:
                         raise ValueError("Corrupted rANS slot payload length")
-                    host_slice = self.dram_arena[dram_id, :clen]
-                    host_slice.copy_(torch.frombuffer(bytearray(blob), dtype=torch.uint8))
-                    self._rans_gpu_slot_buf[:clen].copy_(host_slice, non_blocking=False)
-                    self._rans_gpu_lens[0] = clen
-                    self._rans_gpu_crc[0] = crc_val
+                    self._rans_cpu_lens[li] = raw_word
+                    self._rans_cpu_crc[li] = crc_val
+                self._rans_gpu_lens[:n_layers].copy_(
+                    self._rans_cpu_lens[:n_layers], non_blocking=True
+                )
+                self._rans_gpu_crc[:n_layers].copy_(
+                    self._rans_cpu_crc[:n_layers], non_blocking=True
+                )
+                arena_row = self.dram_arena[dram_id]
+                total_comp = sum(payload_lens)
+                if total_comp <= int(arena_row.numel()):
+                    packed = b"".join(blobs)
+                    arena_row[:total_comp].copy_(
+                        torch.frombuffer(bytearray(packed), dtype=torch.uint8)
+                    )
+                    cursor = 0
+                    for li, plen in enumerate(payload_lens):
+                        self._rans_gpu_slot_buf[li, :plen].copy_(
+                            arena_row[cursor : cursor + plen], non_blocking=True
+                        )
+                        cursor += plen
+                else:
+                    for li, (blob, plen) in enumerate(zip(blobs, payload_lens, strict=True)):
+                        host_slice = arena_row[:plen]
+                        host_slice.copy_(torch.frombuffer(bytearray(blob), dtype=torch.uint8))
+                        self._rans_gpu_slot_buf[li, :plen].copy_(host_slice, non_blocking=False)
+
+                for li, layer in enumerate(self._layers):
+                    bpb = layer.bytes_per_block
                     if bpb in (37376, 74752):
                         rows, stride = bpb // 584, 584
                         dec_out = self._rans_gpu_split_buf[:bpb]
@@ -626,9 +686,9 @@ class HostDramKvTier:
                         rows, stride = 0, 0
                         dec_out = layer.gpu_flat[hbm_id]
                     ext.launch_kv_rans32_decode(
-                        self._rans_gpu_slot_buf,
-                        self._rans_gpu_lens,
-                        self._rans_gpu_crc,
+                        self._rans_gpu_slot_buf[li],
+                        self._rans_gpu_lens[li : li + 1],
+                        self._rans_gpu_crc[li : li + 1],
                         dec_out,
                         bpb,
                         1,
