@@ -723,14 +723,14 @@ class Qwen4VisionTower:
             if len(ds_parts) == len(emb_parts) and ds_parts
             else None
         )
-        token_pos_gpu = torch.from_numpy(
-            np.ascontiguousarray(np.concatenate(pos_parts, axis=0), dtype=np.int64)
-        ).to(device=self.device, non_blocking=True)
+        token_pos_cpu = np.ascontiguousarray(np.concatenate(pos_parts, axis=0), dtype=np.int64)
+        token_pos_gpu = torch.from_numpy(token_pos_cpu).to(device=self.device, non_blocking=True)
         return SlotMultimodalState(
             prompt_len=manifest.prompt_len,
             mrope_position_delta=delta,
             token_positions_gpu=token_pos_gpu,
             vision_embeds_gpu=vision_embeds,
+            token_positions_cpu=token_pos_cpu,
             deepstack_embeds_gpu=ds_gpu,
             mrope_positions_gpu=mrope_pos_gpu,
         )
@@ -854,20 +854,43 @@ def merge_qwen4_multimodal_prefill(
 
         if st.token_positions_gpu is not None and st.vision_embeds_gpu is not None:
             if p_beg < st.prompt_len:
-                # Vectorized slice of pre-encoded vision tokens overlapping `[p_beg, p_end)`.
+                # Zero-sync O(log N) slice of pre-encoded vision tokens overlapping `[p_beg, p_end)`.
                 tok_pos = st.token_positions_gpu
-                mask = (tok_pos >= p_beg) & (tok_pos < p_end)
-                matched_idx = torch.nonzero(mask, as_tuple=False).squeeze(-1)
-                if matched_idx.numel() > 0:
-                    dst_rows = (tok_pos.index_select(0, matched_idx) - p_beg + beg).to(torch.int64)
-                    src_emb = st.vision_embeds_gpu.index_select(0, matched_idx).to(emb.dtype)
-                    emb.index_copy_(0, dst_rows, src_emb)
+                tok_pos_cpu = st.token_positions_cpu
+                if tok_pos_cpu is not None:
+                    lo = int(np.searchsorted(tok_pos_cpu, p_beg, side="left"))
+                    hi = int(np.searchsorted(tok_pos_cpu, p_end, side="left"))
+                    if hi > lo:
+                        dst_rows = (tok_pos[lo:hi] - p_beg + beg).to(torch.int64)
+                        src_emb = st.vision_embeds_gpu[lo:hi].to(emb.dtype)
+                        emb.index_copy_(0, dst_rows, src_emb)
+                        if deepstack_buf is not None and st.deepstack_embeds_gpu is not None:
+                            for lvl in range(st.deepstack_embeds_gpu.shape[0]):
+                                ds_src = st.deepstack_embeds_gpu[lvl, lo:hi].to(emb.dtype)
+                                deepstack_buf[lvl].index_copy_(0, dst_rows, ds_src)
+                else:
+                    # Sync-free fallback when `token_positions_cpu` is absent:
+                    # route masked-out indices to an extra throwaway row so valid rows never collide.
+                    chunk_len = end - beg
+                    mask = (tok_pos >= p_beg) & (tok_pos < p_end)
+                    rel_dst = torch.where(
+                        mask,
+                        (tok_pos - p_beg).to(torch.int64),
+                        torch.full_like(tok_pos, chunk_len, dtype=torch.int64),
+                    )
+                    chunk_pad = torch.empty(
+                        (chunk_len + 1, emb.shape[1]), dtype=emb.dtype, device=emb.device
+                    )
+                    chunk_pad[:chunk_len].copy_(emb[beg:end])
+                    chunk_pad.index_copy_(0, rel_dst, st.vision_embeds_gpu.to(emb.dtype))
+                    emb[beg:end].copy_(chunk_pad[:chunk_len])
                     if deepstack_buf is not None and st.deepstack_embeds_gpu is not None:
                         for lvl in range(st.deepstack_embeds_gpu.shape[0]):
-                            ds_src = st.deepstack_embeds_gpu[lvl].index_select(0, matched_idx).to(
-                                emb.dtype
+                            chunk_pad[:chunk_len].copy_(deepstack_buf[lvl][beg:end])
+                            chunk_pad.index_copy_(
+                                0, rel_dst, st.deepstack_embeds_gpu[lvl].to(emb.dtype)
                             )
-                            deepstack_buf[lvl].index_copy_(0, dst_rows, ds_src)
+                            deepstack_buf[lvl][beg:end].copy_(chunk_pad[:chunk_len])
 
     if not any_mrope:
         return None, None, None

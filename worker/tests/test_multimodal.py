@@ -616,3 +616,110 @@ def test_vision_feature_cache_lru_eviction_and_cross_request_reuse() -> None:
     assert torch.equal(q4_a.deepstack_embeds_gpu, q4_b.deepstack_embeds_gpu)
     assert q4_b.token_positions_gpu is not None
     assert q4_b.token_positions_gpu.tolist() == [6, 7, 8, 9]
+    assert q4_b.token_positions_cpu is not None
+    assert q4_b.token_positions_cpu.tolist() == [6, 7, 8, 9]
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not installed in CPU CI venv")
+def test_zero_sync_multimodal_prefill_merge_chunked_boundary_parity() -> None:
+    """Verify `merge_deepseek_multimodal_prefill` and `merge_qwen4_multimodal_prefill`
+    produce identical results with `token_positions_cpu` and with the `None` fallback,
+    including chunk boundaries where masked-out and valid tokens both border row 0."""
+    import numpy as np
+    import torch
+
+    from xengine_worker.multimodal import (
+        SlotMultimodalState,
+        merge_deepseek_multimodal_prefill,
+        merge_qwen4_multimodal_prefill,
+    )
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    hidden = 8
+    tok_pos_cpu = np.array([1, 2, 3, 4, 8, 9], dtype=np.int64)
+    tok_pos_gpu = torch.from_numpy(tok_pos_cpu).to(device=device)
+    vis_emb = (
+        torch.arange(1, 1 + len(tok_pos_cpu) * hidden, dtype=torch.float32, device=device)
+        .view(len(tok_pos_cpu), hidden)
+        .to(torch.bfloat16)
+    )
+    ds_emb = (vis_emb.float() * 2.0).to(torch.bfloat16).unsqueeze(0).repeat(2, 1, 1)
+
+    # Chunk covers positions [3, 4, 5, 6, 7, 8] -> overlaps tok_pos 3 (at row 0!), 4 (row 1), 8 (row 5),
+    # while tok_pos 1, 2 (< p_beg) and 9 (>= p_end) must NOT overwrite row 0 or row 5!
+    pos_np = np.array([3, 4, 5, 6, 7, 8], dtype=np.int32)
+    q_start_np = np.array([0, len(pos_np)], dtype=np.int32)
+    slot_np = np.zeros(len(pos_np), dtype=np.int32)
+
+    base_emb = torch.full((len(pos_np), hidden), -1.0, dtype=torch.bfloat16, device=device)
+
+    st_fast = SlotMultimodalState(
+        prompt_len=12,
+        mrope_position_delta=0,
+        token_positions_gpu=tok_pos_gpu,
+        vision_embeds_gpu=vis_emb,
+        token_positions_cpu=tok_pos_cpu,
+        deepstack_embeds_gpu=ds_emb,
+    )
+    st_fallback = SlotMultimodalState(
+        prompt_len=12,
+        mrope_position_delta=0,
+        token_positions_gpu=tok_pos_gpu,
+        vision_embeds_gpu=vis_emb,
+        token_positions_cpu=None,
+        deepstack_embeds_gpu=ds_emb,
+    )
+
+    # 1. DeepSeek-V4.1 prefill merge
+    ds_emb_fast = base_emb.clone()
+    ds_emb_fb = base_emb.clone()
+    merge_deepseek_multimodal_prefill(
+        slot_states={0: st_fast}, emb=ds_emb_fast, q_start_np=q_start_np, slot_np=slot_np, pos_np=pos_np
+    )
+    merge_deepseek_multimodal_prefill(
+        slot_states={0: st_fallback}, emb=ds_emb_fb, q_start_np=q_start_np, slot_np=slot_np, pos_np=pos_np
+    )
+    assert torch.equal(ds_emb_fast, ds_emb_fb)
+    assert torch.equal(ds_emb_fast[0], vis_emb[2])  # pos 3
+    assert torch.equal(ds_emb_fast[1], vis_emb[3])  # pos 4
+    assert torch.equal(ds_emb_fast[2], base_emb[2])  # pos 5 (text)
+    assert torch.equal(ds_emb_fast[5], vis_emb[4])  # pos 8
+
+    # 2. Qwen4 prefill merge (embeddings + deepstack buffers)
+    q4_emb_fast = base_emb.clone()
+    q4_emb_fb = base_emb.clone()
+    pos_gpu = torch.from_numpy(pos_np).to(device=device)
+    cos_t = torch.ones((32, 64), dtype=torch.float32, device=device)
+    sin_t = torch.zeros((32, 64), dtype=torch.float32, device=device)
+    _, _, ds_out_fast = merge_qwen4_multimodal_prefill(
+        slot_states={0: st_fast},
+        emb=q4_emb_fast,
+        positions_gpu=pos_gpu,
+        q_start_np=q_start_np,
+        slot_np=slot_np,
+        pos_np=pos_np,
+        cos_table=cos_t,
+        sin_table=sin_t,
+        mrope_section=(11, 11, 10),
+        mrope_interleaved=True,
+    )
+    _, _, ds_out_fb = merge_qwen4_multimodal_prefill(
+        slot_states={0: st_fallback},
+        emb=q4_emb_fb,
+        positions_gpu=pos_gpu,
+        q_start_np=q_start_np,
+        slot_np=slot_np,
+        pos_np=pos_np,
+        cos_table=cos_t,
+        sin_table=sin_t,
+        mrope_section=(11, 11, 10),
+        mrope_interleaved=True,
+    )
+    assert torch.equal(q4_emb_fast, ds_emb_fast)
+    assert torch.equal(q4_emb_fast, q4_emb_fb)
+    assert ds_out_fast is not None and ds_out_fb is not None
+    for lvl in range(2):
+        assert torch.equal(ds_out_fast[lvl], ds_out_fb[lvl])
+        assert torch.equal(ds_out_fast[lvl][0], ds_emb[lvl, 2])
+        assert torch.equal(ds_out_fast[lvl][5], ds_emb[lvl, 4])
+        assert torch.equal(ds_out_fast[lvl][2], torch.zeros(hidden, dtype=torch.bfloat16, device=device))

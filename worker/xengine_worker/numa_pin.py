@@ -127,6 +127,29 @@ def _query_ascend_pci_bus_id(device_index: int) -> str | None:
     return None
 
 
+def _query_dcu_pci_bus_id(device_index: int, pci_root: Path = Path("/sys/bus/pci/devices")) -> str | None:
+    """Discover Hygon DCU BW1000 PCIe BDF from `/sys/bus/pci/devices` (vendor 0x1d94)."""
+    if not pci_root.is_dir():
+        return None
+    bdfs: list[str] = []
+    for entry in sorted(pci_root.iterdir()):
+        vendor_file = entry / "vendor"
+        class_file = entry / "class"
+        if not vendor_file.is_file() or not class_file.is_file():
+            continue
+        try:
+            vendor = vendor_file.read_text(encoding="utf-8").strip().lower()
+            dev_class = class_file.read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            continue
+        # Hygon vendor 0x1d94, display/processing accelerator class 0x03xxxx or 0x12xxxx.
+        if vendor == "0x1d94" and (dev_class.startswith("0x03") or dev_class.startswith("0x12")):
+            bdfs.append(entry.name.lower())
+    if 0 <= device_index < len(bdfs):
+        return bdfs[device_index]
+    return None
+
+
 def pin_process_to_device_numa(device_index: int) -> DeviceNumaTopology:
     """Discover `device_index`'s PCIe NUMA domain and pin the calling process's CPU affinity."""
     cache_key = (os.getpid(), int(device_index))
@@ -136,8 +159,8 @@ def pin_process_to_device_numa(device_index: int) -> DeviceNumaTopology:
     try:
         pci_bus_id = _query_cuda_pci_bus_id(device_index)
     except RuntimeError:
-        ascend_bdf = _query_ascend_pci_bus_id(device_index)
-        if ascend_bdf is None:
+        alt_bdf = _query_ascend_pci_bus_id(device_index) or _query_dcu_pci_bus_id(device_index)
+        if alt_bdf is None:
             allowed_cpus = tuple(sorted(os.sched_getaffinity(0)))
             topo = DeviceNumaTopology(
                 device_index=device_index,
@@ -147,7 +170,7 @@ def pin_process_to_device_numa(device_index: int) -> DeviceNumaTopology:
             )
             _PINNED_CACHE[cache_key] = topo
             return topo
-        pci_bus_id = ascend_bdf
+        pci_bus_id = alt_bdf
     sysfs_dir = Path("/sys/bus/pci/devices") / pci_bus_id
     numa_node = -1
     numa_file = sysfs_dir / "numa_node"

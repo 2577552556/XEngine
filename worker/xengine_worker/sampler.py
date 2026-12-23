@@ -260,6 +260,28 @@ def _deterministic_greedy_top2(
     return top1_ids, top1_vals, ru_ids, ru_vals
 
 
+_ARANGE_CACHE: dict[tuple[torch.device, int, torch.dtype], torch.Tensor] = {}
+_INV_ID_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
+def _get_cached_arange(width: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (device, width, dtype)
+    cached = _ARANGE_CACHE.get(key)
+    if cached is None:
+        cached = torch.arange(width, device=device, dtype=dtype).unsqueeze(0)
+        _ARANGE_CACHE[key] = cached
+    return cached
+
+
+def _get_cached_inv_id(width: int, device: torch.device) -> torch.Tensor:
+    key = (device, width)
+    cached = _INV_ID_CACHE.get(key)
+    if cached is None:
+        cached = (0x3FFF_FFFF - torch.arange(width, dtype=torch.int64, device=device)).unsqueeze(0)
+        _INV_ID_CACHE[key] = cached
+    return cached
+
+
 def _deterministic_topk_with_ids(
     vals_f32: torch.Tensor,
     ids_i64: torch.Tensor | None,
@@ -283,7 +305,7 @@ def _deterministic_topk_with_ids(
     ordered_f32 = torch.where(bits >= 0, bits, bits ^ 0x7FFF_FFFF)
     if ids_i64 is None:
         width = int(vals_f32.shape[-1])
-        inv_id = (0x3FFF_FFFF - torch.arange(width, dtype=torch.int64, device=vals_f32.device)).unsqueeze(0)
+        inv_id = _get_cached_inv_id(width, vals_f32.device)
         packed = (ordered_f32 << 30) + inv_id
         _, top_pos = torch.topk(packed, k=k, dim=-1, largest=True, sorted=True)
         top_vals = torch.gather(clean, dim=-1, index=top_pos)
@@ -294,6 +316,54 @@ def _deterministic_topk_with_ids(
     top_vals = torch.gather(clean, dim=-1, index=top_pos)
     top_ids = torch.gather(ids_i64, dim=-1, index=top_pos)
     return top_vals, top_ids
+
+
+def _sample_from_sorted_topk(
+    top_raw: torch.Tensor,
+    sorted_indices: torch.Tensor,
+    *,
+    safe_temp: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    rng_seeds: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Apply top-k / top-p truncation and inverse-CDF sampling on sorted candidate logits.
+
+    Returns ``(picked_rank, sampled_tokens, total_prob)`` without host synchronization.
+    """
+    sort_dim = int(top_raw.shape[-1])
+    sorted_logits = top_raw / safe_temp
+    rank_idx = _get_cached_arange(sort_dim, top_raw.device, torch.int32)
+    eff_top_k = torch.where(
+        top_k > 0,
+        top_k.to(torch.int32),
+        torch.full_like(top_k, sort_dim, dtype=torch.int32),
+    )
+    keep_k = rank_idx < eff_top_k.unsqueeze(-1)
+    masked_logits = sorted_logits.masked_fill(~keep_k, float("-inf"))
+    probs = torch.softmax(masked_logits, dim=-1)
+    cumprobs = torch.cumsum(probs, dim=-1)
+    prior_cumprobs = cumprobs - probs
+    keep_p = (prior_cumprobs < top_p.float().unsqueeze(-1)) | (rank_idx == 0)
+    filtered_probs = torch.where(keep_p, probs, torch.zeros_like(probs))
+    # Search directly on unnormalized `raw_cdf` with `u * raw_cdf[:, -1:]` and `right=False`:
+    # since `raw_cdf[:, k_last] == raw_cdf[:, -1] >= threshold`, searchsorted is mathematically
+    # guaranteed to land in `0..=k_last` and never select a zero-probability masked-out token.
+    raw_cdf = torch.cumsum(filtered_probs, dim=-1)
+    total_prob = raw_cdf[:, -1:]
+    u = splitmix64_uniform_f32(rng_seeds).unsqueeze(-1)
+    threshold = u * total_prob
+    picked_rank = (
+        torch.searchsorted(raw_cdf, threshold, right=False)
+        .squeeze(-1)
+        .clamp(max=sort_dim - 1)
+    )
+    sampled_tokens = torch.gather(
+        sorted_indices,
+        dim=-1,
+        index=picked_rank.unsqueeze(-1),
+    ).squeeze(-1)
+    return picked_rank, sampled_tokens, total_prob
 
 
 def sample_tp8_logits(
@@ -417,37 +487,14 @@ def sample_tp8_logits(
         second_raw = top_raw[:, 1]
 
         safe_temp = torch.clamp(temperatures.float(), min=1e-6).unsqueeze(-1)
-        sorted_logits = top_raw / safe_temp
-
-        rank_idx = torch.arange(
-            sort_dim, device=local_logits.device, dtype=torch.int32
-        ).unsqueeze(0)
-        eff_top_k = torch.where(
-            top_k > 0,
-            top_k.to(torch.int32),
-            torch.full_like(top_k, sort_dim, dtype=torch.int32),
-        )
-        keep_k = rank_idx < eff_top_k.unsqueeze(-1)
-        masked_logits = sorted_logits.masked_fill(~keep_k, float("-inf"))
-        probs = torch.softmax(masked_logits, dim=-1)
-        cumprobs = torch.cumsum(probs, dim=-1)
-        prior_cumprobs = cumprobs - probs
-        keep_p = (prior_cumprobs < top_p.float().unsqueeze(-1)) | (rank_idx == 0)
-        filtered_probs = torch.where(keep_p, probs, torch.zeros_like(probs))
-        raw_cdf = torch.cumsum(filtered_probs, dim=-1)
-        total_prob = raw_cdf[:, -1:]
-        u = splitmix64_uniform_f32(rng_seeds).unsqueeze(-1)
-        threshold = u * total_prob
-        picked_rank = (
-            torch.searchsorted(raw_cdf, threshold, right=False)
-            .squeeze(-1)
-            .clamp(max=sort_dim - 1)
-        )
-        sampled_tokens = torch.gather(
+        picked_rank, sampled_tokens, total_prob = _sample_from_sorted_topk(
+            top_raw,
             sorted_indices,
-            dim=-1,
-            index=picked_rank.unsqueeze(-1),
-        ).squeeze(-1)
+            safe_temp=safe_temp,
+            top_k=top_k,
+            top_p=top_p,
+            rng_seeds=rng_seeds,
+        )
         total_prob_flat = total_prob.squeeze(-1)
         valid_stochastic = (
             (temperatures > 0.0) & torch.isfinite(total_prob_flat) & (total_prob_flat > 0.0)
@@ -526,9 +573,6 @@ def sample_tp8_logits(
             logits_f32, return_top2=return_top2
         )
     else:
-        greedy_tokens, _, second_greedy_tokens, _ = _deterministic_greedy_top2(
-            logits_f32, return_top2=return_top2
-        )
         # Match distributed Top-K tie-breaking strictly: sort raw logits by (-logit, +global_id)
         # before scaling by temperature so every row's prefix `[:top_k[i]]` is bit-identical
         # across distributed (`<=128`), fallback finite Top-K (`>128`), and full-vocab (`top_k=0`).
@@ -548,38 +592,20 @@ def sample_tp8_logits(
             top_raw, sorted_indices = torch.sort(
                 clean_logits, dim=-1, descending=True, stable=True
             )
-        sorted_logits = top_raw / safe_temp
-        rank_idx = torch.arange(sort_dim, device=logits_f32.device, dtype=torch.int32).unsqueeze(0)
-
-        eff_top_k = torch.where(
-            top_k > 0,
-            top_k.to(torch.int32),
-            torch.full_like(top_k, sort_dim, dtype=torch.int32),
+        # Reuse the already-sorted deterministic top-1 and runner-up indices instead of
+        # cloning the full `[M, V]` FP32 logits tensor for a redundant argmax pass.
+        greedy_tokens = sorted_indices[:, 0]
+        second_greedy_tokens = (
+            sorted_indices[:, 1] if sort_dim >= 2 else greedy_tokens
         )
-        keep_k = rank_idx < eff_top_k.unsqueeze(-1)
-        masked_logits = sorted_logits.masked_fill(~keep_k, float("-inf"))
-
-        probs = torch.softmax(masked_logits, dim=-1)
-        cumprobs = torch.cumsum(probs, dim=-1)
-        prior_cumprobs = cumprobs - probs
-        keep_p = (prior_cumprobs < top_p.float().unsqueeze(-1)) | (rank_idx == 0)
-        filtered_probs = torch.where(keep_p, probs, torch.zeros_like(probs))
-
-        # Search directly on unnormalized `raw_cdf` with `u * raw_cdf[:, -1:]` and `right=False`:
-        # since `raw_cdf[:, k_last] == raw_cdf[:, -1] >= threshold`, searchsorted is mathematically
-        # guaranteed to land in `0..=k_last` and never select a zero-probability masked-out token.
-        raw_cdf = torch.cumsum(filtered_probs, dim=-1)
-        total_prob = raw_cdf[:, -1:]
-        u = splitmix64_uniform_f32(rng_seeds).unsqueeze(-1)
-        threshold = u * total_prob
-        picked_rank = (
-            torch.searchsorted(raw_cdf, threshold, right=False).squeeze(-1).clamp(max=sort_dim - 1)
-        )
-        sampled_tokens = torch.gather(
+        _, sampled_tokens, total_prob = _sample_from_sorted_topk(
+            top_raw,
             sorted_indices,
-            dim=-1,
-            index=picked_rank.unsqueeze(-1),
-        ).squeeze(-1)
+            safe_temp=safe_temp,
+            top_k=top_k,
+            top_p=top_p,
+            rng_seeds=rng_seeds,
+        )
 
     total_prob_flat = total_prob.squeeze(-1)
     valid_stochastic = (

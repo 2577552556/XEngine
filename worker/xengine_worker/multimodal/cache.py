@@ -17,17 +17,17 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
-import os
 import threading
 from typing import TYPE_CHECKING
 
+from xengine_worker.env_config import (
+    DEFAULT_VISION_CACHE_MAX_MIB,
+    parse_vision_cache_max_mib,
+)
 from xengine_worker.multimodal.payload import MultimodalManifestItem
 
 if TYPE_CHECKING:
     import torch
-
-DEFAULT_VISION_CACHE_MAX_MIB: int = 256
-ENV_VISION_CACHE_MAX_MIB: str = "XENGINE_VISION_CACHE_MAX_MIB"
 
 VisionCacheKey = tuple[str, str, int, tuple[int, int, int], tuple[int, int]]
 
@@ -83,14 +83,7 @@ class VisionFeatureCache:
 
     @classmethod
     def from_env(cls) -> VisionFeatureCache:
-        raw = os.environ.get(ENV_VISION_CACHE_MAX_MIB)
-        if raw is None or not raw.strip():
-            mib = DEFAULT_VISION_CACHE_MAX_MIB
-        else:
-            try:
-                mib = max(0, int(raw.strip()))
-            except ValueError:
-                mib = DEFAULT_VISION_CACHE_MAX_MIB
+        mib = parse_vision_cache_max_mib()
         return cls(max_bytes=mib * 1024 * 1024)
 
     @property

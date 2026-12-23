@@ -446,14 +446,16 @@ class DeepSeekV41VisionTower:
             )
 
         vision_embeds_gpu = torch.cat(embed_parts, dim=0).contiguous()
-        token_positions_gpu = torch.from_numpy(
-            np.ascontiguousarray(np.concatenate(pos_parts, axis=0), dtype=np.int64)
-        ).to(device=self.device, non_blocking=True)
+        token_positions_cpu = np.ascontiguousarray(np.concatenate(pos_parts, axis=0), dtype=np.int64)
+        token_positions_gpu = torch.from_numpy(token_positions_cpu).to(
+            device=self.device, non_blocking=True
+        )
         return SlotMultimodalState(
             prompt_len=manifest.prompt_len,
             mrope_position_delta=0,
             token_positions_gpu=token_positions_gpu,
             vision_embeds_gpu=vision_embeds_gpu,
+            token_positions_cpu=token_positions_cpu,
         )
 
 
@@ -483,9 +485,27 @@ def merge_deepseek_multimodal_prefill(
         if p_beg >= st.prompt_len:
             continue
         tok_pos = st.token_positions_gpu
-        mask = (tok_pos >= p_beg) & (tok_pos < p_end)
-        matched_idx = torch.nonzero(mask, as_tuple=False).squeeze(-1)
-        if matched_idx.numel() > 0:
-            dst_rows = (tok_pos.index_select(0, matched_idx) - p_beg + beg).to(torch.int64)
-            src_emb = st.vision_embeds_gpu.index_select(0, matched_idx).to(emb.dtype)
-            emb.index_copy_(0, dst_rows, src_emb)
+        tok_pos_cpu = st.token_positions_cpu
+        if tok_pos_cpu is not None:
+            lo = int(np.searchsorted(tok_pos_cpu, p_beg, side="left"))
+            hi = int(np.searchsorted(tok_pos_cpu, p_end, side="left"))
+            if hi > lo:
+                dst_rows = (tok_pos[lo:hi] - p_beg + beg).to(torch.int64)
+                src_emb = st.vision_embeds_gpu[lo:hi].to(emb.dtype)
+                emb.index_copy_(0, dst_rows, src_emb)
+        else:
+            # Sync-free fallback if a caller constructed `SlotMultimodalState` without CPU positions:
+            # route masked-out indices to an extra throwaway row so valid rows never collide.
+            chunk_len = end - beg
+            mask = (tok_pos >= p_beg) & (tok_pos < p_end)
+            rel_dst = torch.where(
+                mask,
+                (tok_pos - p_beg).to(torch.int64),
+                torch.full_like(tok_pos, chunk_len, dtype=torch.int64),
+            )
+            chunk_pad = torch.empty(
+                (chunk_len + 1, emb.shape[1]), dtype=emb.dtype, device=emb.device
+            )
+            chunk_pad[:chunk_len].copy_(emb[beg:end])
+            chunk_pad.index_copy_(0, rel_dst, st.vision_embeds_gpu.to(emb.dtype))
+            emb[beg:end].copy_(chunk_pad[:chunk_len])

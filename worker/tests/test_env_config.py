@@ -785,3 +785,20 @@ def test_sm120_and_dcu_runtime_config_roundtrip_all_fields() -> None:
     assert cfg.enable_keyed_spec_sampling is True
     assert cfg.dcu.moe_w8a16 is True
     assert cfg.dcu_moe_w8a16 is True
+
+
+def test_parse_vision_cache_max_mib() -> None:
+    from xengine_worker.env_config import (
+        DEFAULT_VISION_CACHE_MAX_MIB,
+        parse_vision_cache_max_mib,
+    )
+
+    assert parse_vision_cache_max_mib({}) == DEFAULT_VISION_CACHE_MAX_MIB
+    assert parse_vision_cache_max_mib({"XENGINE_VISION_CACHE_MAX_MIB": ""}) == DEFAULT_VISION_CACHE_MAX_MIB
+    assert parse_vision_cache_max_mib({"XENGINE_VISION_CACHE_MAX_MIB": "512"}) == 512
+    assert parse_vision_cache_max_mib({"XENGINE_VISION_CACHE_MAX_MIB": "0"}) == 0
+    assert parse_vision_cache_max_mib({"XENGINE_VISION_CACHE_MAX_MIB": "-8"}) == 0
+    assert (
+        parse_vision_cache_max_mib({"XENGINE_VISION_CACHE_MAX_MIB": "not_an_int"})
+        == DEFAULT_VISION_CACHE_MAX_MIB
+    )

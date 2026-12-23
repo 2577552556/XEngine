@@ -101,13 +101,11 @@ from xengine_worker.shared_l2 import (
     SharedL2KvClient,
 )
 from xengine_worker.models._deepseek_v41_common import (
-    can_use_ragged_verify_graph,
-    stage_and_sample_stochastic_logits,
-)
-from xengine_worker.models._deepseek_v41_sail_helpers import (
     _SwaPagePool,
     _build_engram_tables,
     _precompute_cos_sin_np,
+    can_use_ragged_verify_graph,
+    stage_and_sample_stochastic_logits,
 )
 from xengine_worker.models.deepseek_v41_sm120_dspark import DeepSeekV41Sm120DSparkDrafter
 from xengine_worker.models._fp8_scale_utils import (

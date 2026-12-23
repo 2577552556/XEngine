@@ -48,13 +48,11 @@ from xengine_worker.kv_dram_tier import (
     HostDramKvTier,
 )
 from xengine_worker.models._deepseek_v41_common import (
-    can_use_ragged_verify_graph,
-    stage_and_sample_stochastic_logits,
-)
-from xengine_worker.models._deepseek_v41_sail_helpers import (
     _SwaPagePool,
     _build_engram_tables,
     _precompute_cos_sin_np,
+    can_use_ragged_verify_graph,
+    stage_and_sample_stochastic_logits,
 )
 from xengine_worker.models._fp8_scale_utils import (
     dequant_fp8_float_tensors as _dequant_fp8_float_tensors,

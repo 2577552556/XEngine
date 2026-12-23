@@ -66,6 +66,19 @@ VALID_P2P_MODES: frozenset[str] = frozenset(
 VALID_KV_DRAM_CODECS: frozenset[str] = frozenset({"none", "rans_gpu", "lossless", "int8"})
 VALID_EP_PLACEMENT_SCOPES: frozenset[str] = frozenset({"group", "node"})
 DEFAULT_MIN_PXB_BI_GBPS: float = 25.0
+DEFAULT_VISION_CACHE_MAX_MIB: int = 256
+
+
+def parse_vision_cache_max_mib(environ: Mapping[str, str] | None = None) -> int:
+    """Parse `XENGINE_VISION_CACHE_MAX_MIB` (`>= 0`; `0` disables host vision caching)."""
+    env = os.environ if environ is None else environ
+    raw = env.get("XENGINE_VISION_CACHE_MAX_MIB")
+    if raw is None or not raw.strip():
+        return DEFAULT_VISION_CACHE_MAX_MIB
+    try:
+        return max(0, int(raw.strip()))
+    except ValueError:
+        return DEFAULT_VISION_CACHE_MAX_MIB
 
 
 def env_flag(
