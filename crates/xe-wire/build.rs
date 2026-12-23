@@ -32,9 +32,18 @@ fn valid_hex_sha(candidate: &str) -> Option<String> {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=XENGINE_GIT_SHA");
-    let git_head = Path::new("../../.git/HEAD");
-    if git_head.exists() {
+    let git_dir = Path::new("../../.git");
+    let git_head = git_dir.join("HEAD");
+    if git_head.is_file() {
         println!("cargo:rerun-if-changed=../../.git/HEAD");
+        if let Ok(head_contents) = std::fs::read_to_string(&git_head)
+            && let Some(reference) = head_contents.trim().strip_prefix("ref: ")
+        {
+            let ref_path = git_dir.join(reference.trim());
+            if ref_path.is_file() {
+                println!("cargo:rerun-if-changed={}", ref_path.display());
+            }
+        }
     }
 
     let env_sha = std::env::var("XENGINE_GIT_SHA")

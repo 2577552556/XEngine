@@ -54,12 +54,14 @@ mod auth;
 pub(crate) mod cli;
 mod kv_events;
 mod metrics;
+mod version;
 
 use self::auth::{authorize_bearer, authorize_ops_request};
 use self::cli::is_deepseek_v41_dir;
 pub use self::cli::{SERVE_USAGE, SecretToken, ServeArgs};
 use self::kv_events::KvEventPublisher;
 use self::metrics::render_metrics;
+use self::version::RuntimeIdentity;
 
 // ---------------------------------------------------------------------------
 // Shared state
@@ -155,6 +157,7 @@ struct AppState {
     kv_events_dropped: Arc<AtomicU64>,
     retention: SharedKvRetentionTable,
     pd_role: Mutex<PdRoleState>,
+    identity: RuntimeIdentity,
 }
 
 impl AppState {
@@ -209,6 +212,11 @@ fn with_request_id(mut response: Response, request_id: &str) -> Response {
     response
 }
 
+fn with_identity_headers(mut response: Response, identity: &RuntimeIdentity) -> Response {
+    identity.apply_headers(response.headers_mut());
+    response
+}
+
 fn unavailable_code(state: EngineState) -> &'static str {
     match state {
         EngineState::Starting | EngineState::Ready => "engine_starting",
@@ -243,6 +251,7 @@ fn router_with_ops(state: Arc<AppState>, include_ops: bool) -> Router {
         .route("/livez", get(livez))
         .route("/health", get(health))
         .route("/ready", get(ready))
+        .route("/version", get(version))
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions));
     if include_ops {
@@ -266,6 +275,7 @@ fn admin_loopback_router(state: Arc<AppState>) -> Router {
         .route("/livez", get(livez))
         .route("/health", get(health))
         .route("/ready", get(ready))
+        .route("/version", get(version))
         .route("/metrics", get(metrics))
         .route("/admin/drain", post(admin_drain))
         .route("/admin/hot-reload", post(admin_hot_reload))
@@ -353,6 +363,14 @@ async fn ready(State(state): State<Arc<AppState>>) -> Response {
         )
             .into_response(),
     }
+}
+
+async fn version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(response) = authorize_bearer(&headers, &state) {
+        return response;
+    }
+    let response = (StatusCode::OK, Json(state.identity.json_body())).into_response();
+    with_identity_headers(response, &state.identity)
 }
 
 async fn list_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -1767,6 +1785,17 @@ async fn chat_completions(
     if let Some(response) = authorize_bearer(&headers, &state) {
         return with_request_id(response, &request_id);
     }
+    let identity = state.identity.clone();
+    let response = chat_completions_authorized(state, headers, body, request_id).await;
+    with_identity_headers(response, &identity)
+}
+
+async fn chat_completions_authorized(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    body: Body,
+    request_id: String,
+) -> Response {
     let traceparent = extract_traceparent(&headers).map(str::to_owned);
     let kv_pull_hint_tokens = extract_kv_pull_hint_tokens(&headers);
 
@@ -2775,7 +2804,8 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.disable_vision {
         tokenizer.disable_multimodal();
     }
-    let git_sha = xe_wire::resolve_git_sha(false).unwrap_or_else(|_| "unknown".to_owned());
+    let identity = RuntimeIdentity::from_runtime();
+    let git_sha = identity.commit_sha().unwrap_or("unknown").to_owned();
     let num_kv_pages = args.resolved_num_kv_pages() as usize;
     let max_pages_per_seq = args.resolved_max_pages_per_seq() as usize;
 
@@ -2804,6 +2834,7 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             &args.ep_placement_scope,
             args.ep_active_extra_replicas,
         )),
+        identity,
     });
 
     // Cap HTTP worker threads to avoid scattering lightweight SSE framing across dozens
@@ -2831,7 +2862,9 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             None => None,
         };
         println!(
-            "xengine_serve git_sha={git_sha} listening={bound} admin_listening={admin_bound:?} auth_enabled={} model={} model_dir={} world_size={} page_block_tokens={} kv_page_limit={num_kv_pages} max_model_len={} max_seqs={} max_step_tokens={} kv_cache_dtype={} enable_prefix_caching={}",
+            "xengine_serve git_sha={git_sha} instance_id={} version_status={} listening={bound} admin_listening={admin_bound:?} auth_enabled={} model={} model_dir={} world_size={} page_block_tokens={} kv_page_limit={num_kv_pages} max_model_len={} max_seqs={} max_step_tokens={} kv_cache_dtype={} enable_prefix_caching={}",
+            state.identity.instance_id(),
+            state.identity.version_status(),
             args.api_key.is_some(),
             args.served_model_name,
             args.model_dir.display(),
