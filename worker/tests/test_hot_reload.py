@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 import types
 import unittest
+import unittest.mock
 
 from xengine_worker.hot_reload import (
     TIER_COLD_RESTART,
@@ -273,6 +274,166 @@ class HotReloadManagerTests(unittest.TestCase):
         )
         self.assertFalse(res2["ok"])
         self.assertTrue(res2["cold_reload_required"])
+
+    def test_failed_nonfatal_recapture_restores_and_recaptures_baseline_graph(self) -> None:
+        mod_name = "xengine_worker._test_hr_graph_rb"
+        orig = "def compute():\n    return 1\n"
+        cand = "def compute():\n    return 99\n"
+        mod = self._register_module(mod_name, orig)
+
+        class _StatefulGraphRunner:
+            def __init__(self) -> None:
+                self.simulated_graph = mod.compute()
+                self.recapture_calls = 0
+
+            def recapture_graphs(self) -> list[str]:
+                self.recapture_calls += 1
+                self.simulated_graph = mod.compute()
+                if self.simulated_graph == 99:
+                    raise RuntimeError("transient capture mismatch")
+                return ["decode"]
+
+        runner = _StatefulGraphRunner()
+        mgr = HotReloadManager()
+        res = mgr.handle_command(
+            {
+                "action": "apply",
+                "modules": [
+                    {
+                        "module_name": mod_name,
+                        "original_source": orig,
+                        "new_source": cand,
+                    }
+                ],
+                "recapture_graphs": True,
+            },
+            runner=runner,
+        )
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["dirty"])
+        self.assertFalse(res["cold_reload_required"])
+        self.assertTrue(res["rolled_back"])
+        self.assertEqual(mod.compute(), 1)
+        self.assertEqual(runner.simulated_graph, 1)
+        self.assertEqual(runner.recapture_calls, 2)
+
+    def test_failed_rollback_recapture_marks_dirty_and_requires_cold_reload(self) -> None:
+        mod_name = "xengine_worker._test_hr_double_fail"
+        orig = "def compute():\n    return 1\n"
+        cand = "def compute():\n    return 99\n"
+        mod = self._register_module(mod_name, orig)
+        runner = _FakeRunner(fail_recapture=RuntimeError("graph pool corrupted"))
+        mgr = HotReloadManager()
+
+        res = mgr.handle_command(
+            {
+                "action": "apply",
+                "modules": [
+                    {
+                        "module_name": mod_name,
+                        "original_source": orig,
+                        "new_source": cand,
+                    }
+                ],
+                "recapture_graphs": True,
+            },
+            runner=runner,
+        )
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["dirty"])
+        self.assertTrue(res["cold_reload_required"])
+        self.assertFalse(res["rolled_back"])
+        self.assertEqual(mod.compute(), 1)
+        self.assertEqual(runner.recapture_calls, 2)
+
+    def test_rebind_consensus_runs_before_recapture_preventing_multirank_deadlock(self) -> None:
+        mod_name = "xengine_worker._test_hr_two_phase"
+        orig = "def compute():\n    return 1\n"
+        cand = "def compute():\n    return 2\n"
+        mod = self._register_module(mod_name, orig)
+        runner = _FakeRunner()
+        mgr = HotReloadManager()
+
+        # Simulate remote rank failing during Phase-1 rebind while local rank succeeded.
+        with unittest.mock.patch.object(
+            mgr, "_consensus_ok", return_value=(False, "remote rank rebind failed")
+        ):
+            res = mgr.handle_command(
+                {
+                    "action": "apply",
+                    "modules": [
+                        {
+                            "module_name": mod_name,
+                            "original_source": orig,
+                            "new_source": cand,
+                        }
+                    ],
+                    "recapture_graphs": True,
+                },
+                runner=runner,
+                world_size=8,
+            )
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["dirty"])
+        self.assertEqual(runner.recapture_calls, 0)
+        self.assertEqual(mod.compute(), 1)
+
+    def test_overwriting_active_patch_restores_baseline_graph_on_rebind_failure(self) -> None:
+        mod_name = "xengine_worker._test_hr_overwrite_fail"
+        orig = "def compute():\n    return 1\n"
+        cand_a = "def compute():\n    return 50\n"
+        cand_bad = "def compute(:\n    return 99\n"
+        mod = self._register_module(mod_name, orig)
+
+        class _TrackingRunner:
+            def __init__(self) -> None:
+                self.simulated_graph = mod.compute()
+                self.recapture_calls = 0
+
+            def recapture_graphs(self) -> list[str]:
+                self.recapture_calls += 1
+                self.simulated_graph = mod.compute()
+                return ["decode"]
+
+        runner = _TrackingRunner()
+        mgr = HotReloadManager()
+        res_a = mgr.handle_command(
+            {
+                "action": "apply",
+                "modules": [
+                    {
+                        "module_name": mod_name,
+                        "original_source": orig,
+                        "new_source": cand_a,
+                    }
+                ],
+                "recapture_graphs": True,
+            },
+            runner=runner,
+        )
+        self.assertTrue(res_a["ok"])
+        self.assertEqual(runner.simulated_graph, 50)
+
+        res_bad = mgr.handle_command(
+            {
+                "action": "apply",
+                "modules": [
+                    {
+                        "module_name": mod_name,
+                        "original_source": orig,
+                        "new_source": cand_bad,
+                    }
+                ],
+                "recapture_graphs": True,
+            },
+            runner=runner,
+        )
+        self.assertFalse(res_bad["ok"])
+        self.assertFalse(res_bad["dirty"])
+        self.assertTrue(res_bad["rolled_back"])
+        self.assertEqual(mod.compute(), 1)
+        self.assertEqual(runner.simulated_graph, 1)
+        self.assertEqual(runner.recapture_calls, 2)
 
     def test_execute_manifest_writes_rank0_status(self) -> None:
         import tempfile

@@ -11,7 +11,7 @@ values can be logged once at startup and audited without scattered `os.environ` 
 from __future__ import annotations
 
 from collections.abc import Mapping, MutableMapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import os
 
 from xengine_worker.ascend_config import (
@@ -377,6 +377,13 @@ class WorkerRuntimeConfig:
     dcu_allow_synthetic_weights: bool = False
     dcu_observe_path: str = ""
     dcu_policy_load_result: PolicyLoadResult | None = None
+
+    # Canonical structured backend configs (stored directly so fields are never dropped
+    # and hot-path `.sm120` / `.sail` / `.ascend` / `.dcu` access does zero allocation).
+    sm120: Sm120RuntimeConfig = field(default_factory=Sm120RuntimeConfig)
+    sail: SailRuntimeConfig = field(default_factory=SailRuntimeConfig)
+    ascend: AscendRuntimeConfig = field(default_factory=AscendRuntimeConfig)
+    dcu: DcuRuntimeConfig = field(default_factory=DcuRuntimeConfig)
 
     @classmethod
     def from_env(
@@ -750,136 +757,39 @@ class WorkerRuntimeConfig:
             dcu_allow_synthetic_weights=dcu.allow_synthetic_weights,
             dcu_observe_path=dcu.observe_path,
             dcu_policy_load_result=dcu.policy_load_result,
+            sm120=sm120,
+            sail=sail,
+            ascend=ascend,
+            dcu=dcu,
         )
 
     @property
-    def sm120(self) -> Sm120RuntimeConfig:
-        """Structured view of SM120 backend runtime settings."""
-        return Sm120RuntimeConfig(
-            policy_path=self.sm120_policy_path,
-            enable_b12x=self.enable_b12x,
-            explicit_enable_b12x=self.explicit_enable_b12x,
-            require_b12x=self.require_b12x,
-            require_sm120_exp=self.require_sm120_exp,
-            enable_sm120_dsa_decode=self.enable_sm120_dsa_decode,
-            enable_sm120_candidate_mqa=self.enable_sm120_candidate_mqa,
-            enable_topk_canon=self.enable_topk_canon,
-            enable_sm12x_mega_gate=self.enable_sm12x_mega_gate,
-            mega_gate_min_tokens=self.mega_gate_min_tokens,
-            mega_gate_enable_pdl=self.mega_gate_enable_pdl,
-            enable_sm120_mhc_overlap=self.enable_sm120_mhc_overlap,
-            enable_sm120_fuse_mhc_ar=self.enable_sm120_fuse_mhc_ar,
-            enable_sm120_mla_rope_prefetch=self.enable_sm120_mla_rope_prefetch,
-            prefill_tbo_min_tokens=self.prefill_tbo_min_tokens,
-            explicit_prefill_tbo_min_tokens=self.explicit_prefill_tbo_min_tokens,
-            prefill_tbo_min_ctx=self.prefill_tbo_min_ctx,
-            prefill_tbo_ar_blocks=self.prefill_tbo_ar_blocks,
-            b12x_compat_dir=self.b12x_compat_dir,
-            b12x_cache_dir=self.b12x_cache_dir,
-            b12x_autotune=self.b12x_autotune,
-            nvfp4_act_mode=self.nvfp4_act_mode,
-            qwen_enable_fused_gdn=self.qwen_enable_fused_gdn,
-            qwen_gdn_decode_mode=self.qwen_gdn_decode_mode,
-            fp8_fmha_zero_c_qk=self.sm120_fp8_fmha_zero_c_qk,
-            fp8_fmha_score_recycling=self.sm120_fp8_fmha_score_recycling,
-            nvfp4_legacy_preprocess=self.sm120_nvfp4_legacy_preprocess,
-            policy_load_result=self.sm120_policy_load_result,
-        )
+    def qwen_gdn_prefill_mode(self) -> str:
+        return self.sm120.qwen_gdn_prefill_mode
 
     @property
-    def sail(self) -> SailRuntimeConfig:
-        """Structured view of SAIL backend runtime settings."""
-        return SailRuntimeConfig(
-            policy_path=self.sail_policy_path,
-            ar_blocks=self.sail_ar_blocks,
-            ar_threads=self.sail_ar_threads,
-            ar_oneshot_max_bytes=self.sail_ar_oneshot_max_bytes,
-            ar_pccl_min_bytes=self.sail_ar_pccl_min_bytes,
-            moe_gemv_max_rows=self.sail_moe_gemv_max_rows,
-            moe_gemv_threads=self.sail_moe_gemv_threads,
-            moe_block_m=self.sail_moe_block_m,
-            moe_num_warps=self.sail_moe_num_warps,
-            moe_prefill_backend=self.sail_moe_prefill_backend,
-            sparse_attn_backend=self.sail_sparse_attn_backend,
-            mhc_split_k=self.sail_mhc_split_k,
-            mhc_fused_max_rows=self.sail_mhc_fused_max_rows,
-            qkv_fusion_mode=self.sail_qkv_fusion_mode,
-            engram_indexer_backend=self.sail_engram_indexer_backend,
-            lm_head_dtype=self.sail_lm_head_dtype,
-            ar_fuse_mhc_post=self.sail_ar_fuse_mhc_post,
-            moe_router_mode=self.sail_moe_router_mode,
-            mhc_backend=self.sail_mhc_backend,
-            longctx_graphs=self.sail_longctx_graphs,
-            ar_algo=self.sail_ar_algo,
-            indexer_candidate_sparse=self.sail_indexer_candidate_sparse,
-            gdn_state_dtype=self.sail_gdn_state_dtype,
-            observe_path=self.sail_observe_path,
-            policy_load_result=self.sail_policy_load_result,
-        )
+    def qwen_gdn_state_dtype(self) -> str:
+        return self.sm120.qwen_gdn_state_dtype
 
     @property
-    def ascend(self) -> AscendRuntimeConfig:
-        """Structured view of Ascend 910C backend runtime settings."""
-        return AscendRuntimeConfig(
-            enable_npugraph=self.ascend_enable_npugraph,
-            hccl_op_expansion_mode=self.ascend_hccl_op_expansion_mode,
-            sparse_attn_backend=self.ascend_sparse_attn_backend,
-            moe_backend=self.ascend_moe_backend,
-            use_nz_weights=self.ascend_use_nz_weights,
-            w8a8_attn=self.ascend_w8a8_attn,
-            enable_ascendc_ops=self.ascend_enable_ascendc_ops,
-            enable_mix_mla=self.ascend_enable_mix_mla,
-            enable_mix_sparse_prefill=self.ascend_enable_mix_sparse_prefill,
-            enable_indexer_topk=self.ascend_enable_indexer_topk,
-            enable_dp_attn=self.ascend_enable_dp_attn,
-            dp_size=self.ascend_dp_size,
-            enable_mega_moe=self.ascend_enable_mega_moe,
-            enable_mega_w4a8=self.ascend_enable_mega_w4a8,
-            enable_mega_shared_fusion=self.ascend_enable_mega_shared_fusion,
-            enable_mxfp8_dense=self.ascend_enable_mxfp8_dense,
-            enable_mxfp4_gmm=self.ascend_enable_mxfp4_gmm,
-            enable_ep8_sp_moe=self.ascend_enable_ep8_sp_moe,
-            ep8_sp_moe_min_rows=self.ascend_ep8_sp_moe_min_rows,
-            enable_kv_fp8=self.ascend_enable_kv_fp8,
-            enable_engram_cpu_offload=self.ascend_enable_engram_cpu_offload,
-            aux_aiv_cap=self.ascend_aux_aiv_cap,
-            enable_cube_moe=self.ascend_enable_cube_moe,
-            enable_cube_w4a8_moe=self.ascend_enable_cube_w4a8_moe,
-            ep_size=self.ascend_ep_size,
-            flash_offload_hot_pages=self.ascend_flash_offload_hot_pages,
-            allow_synthetic_weights=self.ascend_allow_synthetic_weights,
-            observe_path=self.ascend_observe_path,
-            graph_tiers=self.ascend_graph_tiers,
-            no_aclnn=self.ascend_no_aclnn,
-            aot_ops_lib=self.ascend_aot_ops_lib,
-            p2p_bootstrap_mode=self.ascend_p2p_bootstrap_mode,
-            scheduler_attention_dp_width=self.ascend_scheduler_attention_dp_width,
-        )
+    def enable_certified_lm_head(self) -> bool:
+        return self.sm120.enable_certified_lm_head
 
     @property
-    def dcu(self) -> DcuRuntimeConfig:
-        """Structured view of Hygon DCU BW1000 backend runtime settings."""
-        return DcuRuntimeConfig(
-            policy_path=self.dcu_policy_path,
-            gfx_arch=self.dcu_gfx_arch,
-            ar_algo=self.dcu_ar_algo,
-            ar_blocks=self.dcu_ar_blocks,
-            ar_threads=self.dcu_ar_threads,
-            ar_oneshot_max_bytes=self.dcu_ar_oneshot_max_bytes,
-            ar_twoshot_max_bytes=self.dcu_ar_twoshot_max_bytes,
-            ar_fuse_rmsnorm_min_rows=self.dcu_ar_fuse_rmsnorm_min_rows,
-            gemm_backend=self.dcu_gemm_backend,
-            skinny_gemv_max_m=self.dcu_skinny_gemv_max_m,
-            fp8_dequant_mode=self.dcu_fp8_dequant_mode,
-            moe_backend=self.dcu_moe_backend,
-            attn_backend=self.dcu_attn_backend,
-            enable_hip_graph=self.dcu_enable_hip_graph,
-            enable_tilelang=self.dcu_enable_tilelang,
-            enable_dushmem=self.dcu_enable_dushmem,
-            allow_synthetic_weights=self.dcu_allow_synthetic_weights,
-            observe_path=self.dcu_observe_path,
-            policy_load_result=self.dcu_policy_load_result,
-        )
+    def enable_tree_gdn_wy(self) -> bool:
+        return self.sm120.enable_tree_gdn_wy
+
+    @property
+    def dspark_tree_width(self) -> int:
+        return self.sm120.dspark_tree_width
+
+    @property
+    def enable_keyed_spec_sampling(self) -> bool:
+        return self.sm120.enable_keyed_spec_sampling
+
+    @property
+    def dcu_moe_w8a16(self) -> bool:
+        return self.dcu.moe_w8a16
 
     def is_dcu_backend(self, *, hip_available: bool | None = None) -> bool:
         """Resolve whether the worker targets Hygon DCU BW1000 (`True`)."""
@@ -949,6 +859,7 @@ class WorkerRuntimeConfig:
             self,
             sail_ar_blocks=eff_blocks,
             sail_ar_threads=eff_threads,
+            sail=replace(self.sail, ar_blocks=eff_blocks, ar_threads=eff_threads),
         )
 
     def format_log_line(self) -> str:

@@ -607,3 +607,54 @@ def test_dcu_nebula131_ratchets_backend_name_chunked_prefill_and_m1_skinny() -> 
             "_sample_rows_into_argmax | why: partial prefill chunks have num_sample=0 and trigger "
             "hipErrorInvalidValue (hipError_t=1) in top2_argmax | Fix: early-return None."
         )
+
+
+def test_dcu_policy_file_loads_via_env_config(tmp_path) -> None:
+    """Setting XENGINE_DCU_POLICY_PATH must load cleanly without TypeError/AttributeError."""
+    import json
+
+    from xengine_worker.dcu_config import DcuRuntimeConfig
+    from xengine_worker.env_config import WorkerRuntimeConfig
+
+    policy_file = tmp_path / "dcu_policy.json"
+    policy_file.write_text(
+        json.dumps(
+            {
+                "schema_version": "xengine.policy.v1",
+                "policy_id": "dcu-test-policy",
+                "target_backend": "dcu",
+                "fingerprint": {
+                    "model": "",
+                    "precision": "",
+                    "device": "",
+                    "topology": {},
+                    "runtime": {},
+                    "source_fingerprint": "",
+                },
+                "policy": {
+                    "ar_blocks": 24,
+                    "moe_w8a16": True,
+                    "skinny_gemv_max_m": 12,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    env = {
+        "XENGINE_BACKEND": "dcu",
+        "XENGINE_DCU_POLICY_PATH": str(policy_file),
+        "XENGINE_POLICY_STRICT_SOURCE": "0",
+    }
+    dcu_cfg = DcuRuntimeConfig.from_env(env, strict_source=False)
+    assert dcu_cfg.policy_load_result is not None
+    assert dcu_cfg.policy_load_result.applied is True
+    assert dcu_cfg.ar_blocks == 24
+    assert dcu_cfg.moe_w8a16 is True
+    assert dcu_cfg.skinny_gemv_max_m == 12
+
+    w_cfg = WorkerRuntimeConfig.from_env(env)
+    assert w_cfg.dcu.policy_load_result is not None
+    assert w_cfg.dcu.policy_load_result.applied is True
+    assert w_cfg.dcu.ar_blocks == 24
+    assert w_cfg.dcu.moe_w8a16 is True
+    assert w_cfg.dcu_moe_w8a16 is True

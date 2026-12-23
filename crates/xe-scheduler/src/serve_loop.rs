@@ -946,13 +946,18 @@ fn run_loop(
             max_pages_per_seq,
             dummy_page,
         );
-        if reclaim_stopped_and_cancelled(
+        match reclaim_stopped_and_cancelled(
             &mut page_table,
             Some(&mut engine.ledger),
             &mut online,
             &metrics,
         ) {
-            update_gauges(&engine, &online, &metrics);
+            Ok(true) => update_gauges(&engine, &online, &metrics),
+            Ok(false) => {}
+            Err(err) => {
+                fault = Some(err.to_string());
+                break;
+            }
         }
 
         if shutting_down
@@ -1226,15 +1231,16 @@ fn rewind_post_eos_pages(
     seq: &mut ActiveSequence,
     ledger: Option<&mut xe_kv::XeLedger>,
     page_table: &mut ShadowPageTableHandle<'_>,
-) {
+) -> Result<()> {
     if seq.prefilled_tokens < seq.prompt_tokens.len() {
-        return;
+        return Ok(());
     }
     let committed_len = seq.prefilled_tokens + seq.generated_tokens.len().saturating_sub(1);
     if seq.current_seq_len > committed_len {
         seq.current_seq_len = committed_len;
-        let _ = rewind_rejected_suffix_pages(seq, committed_len, ledger, page_table);
+        rewind_rejected_suffix_pages(seq, committed_len, ledger, page_table)?;
     }
+    Ok(())
 }
 
 fn retire_active_at(
@@ -1243,7 +1249,7 @@ fn retire_active_at(
     slot_to_active: &mut [usize],
     page_table: &mut ShadowPageTableHandle<'_>,
     ledger: Option<&mut xe_kv::XeLedger>,
-) {
+) -> Result<()> {
     let finished = active.swap_remove(index);
     let slot_id = finished.slot_lease.id() as usize;
     slot_to_active[slot_id] = usize::MAX;
@@ -1256,16 +1262,17 @@ fn retire_active_at(
         let req_id = finished.request_id as u64;
         for lease in &finished.kv_leases {
             for &pid in lease.ids() {
-                let _ = l.cancel_private_page(pid, req_id);
+                l.cancel_private_page(pid, req_id).map_err(ledger_err)?;
             }
         }
         if let Some(pl) = finished.prefix_lease.as_ref() {
             for pid in pl.retained_block_ids() {
-                let _ = l.cancel_private_page(pid, req_id);
+                l.cancel_private_page(pid, req_id).map_err(ledger_err)?;
             }
         }
     }
     drop(finished);
+    Ok(())
 }
 
 /// Reclaim cancelled or stop-string-completed sequences at a step boundary.
@@ -1276,12 +1283,12 @@ fn reclaim_stopped_and_cancelled(
     mut ledger: Option<&mut xe_kv::XeLedger>,
     online: &mut OnlineState,
     metrics: &OnlineMetrics,
-) -> bool {
+) -> Result<bool> {
     if online.cancelled.is_empty()
         && online.completed_stops.is_empty()
         && (online.published_ahead.is_some() || online.draining_finished.is_empty())
     {
-        return false;
+        return Ok(false);
     }
     let mut changed = false;
     let mut active_changed = false;
@@ -1333,7 +1340,7 @@ fn reclaim_stopped_and_cancelled(
         online.pre_staged = None;
         online.cancelled.clear();
         online.completed_stops.clear();
-        return changed;
+        return Ok(changed);
     }
 
     let mut index = 0;
@@ -1344,14 +1351,14 @@ fn reclaim_stopped_and_cancelled(
         let drained = online.draining_finished.remove(&id);
         if is_stop || is_cancel || drained.is_some() {
             let cached_tokens = online.active[index].cached_prefix_tokens;
-            rewind_post_eos_pages(&mut online.active[index], ledger.as_deref_mut(), page_table);
+            rewind_post_eos_pages(&mut online.active[index], ledger.as_deref_mut(), page_table)?;
             retire_active_at(
                 index,
                 &mut online.active,
                 &mut online.slot_to_active,
                 page_table,
                 ledger.as_deref_mut(),
-            );
+            )?;
             let reason = if let Some(prev) = drained {
                 if prev == LoopFinishReason::Cancelled {
                     metrics.cancelled.fetch_add(1, Ordering::Relaxed);
@@ -1387,7 +1394,7 @@ fn reclaim_stopped_and_cancelled(
     }
     online.cancelled.clear();
     online.completed_stops.clear();
-    changed
+    Ok(changed)
 }
 
 /// Retire active sequences that reached `target_output_len`, emitted an EOS token, or finished
@@ -1398,7 +1405,7 @@ fn retire_completed_sequences(
     mut ledger: Option<&mut xe_kv::XeLedger>,
     online: &mut OnlineState,
     metrics: &OnlineMetrics,
-) -> bool {
+) -> Result<bool> {
     if online.published_ahead.is_some() {
         for seq in &online.active {
             let request_id = seq.request_id as u64;
@@ -1417,7 +1424,7 @@ fn retire_completed_sequences(
                 online.draining_finished.entry(request_id).or_insert(reason);
             }
         }
-        return false;
+        return Ok(false);
     }
 
     let mut any_retired = false;
@@ -1441,14 +1448,14 @@ fn retire_completed_sequences(
             && generated > 0
             && online.eos_tokens.contains(&(last_token as u32));
         if drained.is_some() || generated >= target || eos {
-            rewind_post_eos_pages(&mut online.active[index], ledger.as_deref_mut(), page_table);
+            rewind_post_eos_pages(&mut online.active[index], ledger.as_deref_mut(), page_table)?;
             retire_active_at(
                 index,
                 &mut online.active,
                 &mut online.slot_to_active,
                 page_table,
                 ledger.as_deref_mut(),
-            );
+            )?;
             let reason = drained.unwrap_or(if eos {
                 LoopFinishReason::StopToken
             } else {
@@ -1476,7 +1483,7 @@ fn retire_completed_sequences(
     if any_retired {
         online.pre_staged = None;
     }
-    any_retired
+    Ok(any_retired)
 }
 
 /// Execute at most one GPU step (`Ok(false)` when no sequence is currently runnable).
@@ -2013,7 +2020,7 @@ fn online_step(
         max_pages_per_seq,
         dummy_page,
     );
-    let _ = retire_completed_sequences(&mut page_table, Some(&mut engine.ledger), online, metrics);
+    let _ = retire_completed_sequences(&mut page_table, Some(&mut engine.ledger), online, metrics)?;
     Ok(true)
 }
 
@@ -2747,7 +2754,8 @@ mod tests {
                 max_pages_per_seq,
                 dummy_page,
             );
-            reclaim_stopped_and_cancelled(&mut page_table, None, &mut online, &metrics);
+            reclaim_stopped_and_cancelled(&mut page_table, None, &mut online, &metrics)
+                .expect("reclaim");
             if had_active_cancel {
                 assert!(
                     online.pre_staged.is_none(),
@@ -2755,7 +2763,8 @@ mod tests {
                 );
             }
 
-            retire_completed_sequences(&mut page_table, None, &mut online, &metrics);
+            retire_completed_sequences(&mut page_table, None, &mut online, &metrics)
+                .expect("retire");
         }
 
         // Cancel everything left and verify 100% of slots, KV pages, and page-table cells return.
@@ -2772,7 +2781,8 @@ mod tests {
             max_pages_per_seq,
             dummy_page,
         );
-        reclaim_stopped_and_cancelled(&mut page_table, None, &mut online, &metrics);
+        reclaim_stopped_and_cancelled(&mut page_table, None, &mut online, &metrics)
+            .expect("reclaim all");
 
         assert!(online.active.is_empty());
         assert!(online.waiting.is_empty());
@@ -2862,7 +2872,8 @@ mod tests {
         });
 
         let mut page_table = ShadowPageTableHandle::new(&mut shadow_pt, &mut dirty, 16, 4, 16);
-        let retired = retire_completed_sequences(&mut page_table, None, &mut online, &metrics);
+        let retired = retire_completed_sequences(&mut page_table, None, &mut online, &metrics)
+            .expect("retire");
         assert!(retired);
         assert!(online.pre_staged.is_none());
         assert!(online.active.is_empty());
@@ -3003,19 +3014,15 @@ mod tests {
         });
 
         let mut page_table = ShadowPageTableHandle::new(&mut shadow_pt, &mut dirty, 16, 4, 16);
-        assert!(retire_completed_sequences(
-            &mut page_table,
-            None,
-            &mut online,
-            &metrics
-        ));
+        assert!(
+            retire_completed_sequences(&mut page_table, None, &mut online, &metrics)
+                .expect("retire")
+        );
         online.completed_stops.insert(2);
-        assert!(reclaim_stopped_and_cancelled(
-            &mut page_table,
-            None,
-            &mut online,
-            &metrics
-        ));
+        assert!(
+            reclaim_stopped_and_cancelled(&mut page_table, None, &mut online, &metrics)
+                .expect("reclaim")
+        );
 
         let recorded = events.lock().expect("lock");
         assert!(matches!(
@@ -3293,8 +3300,10 @@ mod tests {
                 Some(&mut ledger),
                 &mut online,
                 &metrics,
-            );
-            retire_completed_sequences(&mut page_table, Some(&mut ledger), &mut online, &metrics);
+            )
+            .expect("reclaim fuzz step");
+            retire_completed_sequences(&mut page_table, Some(&mut ledger), &mut online, &metrics)
+                .expect("retire fuzz step");
             ledger
                 .verify_full_conservation()
                 .expect("ledger conservation each fuzz step");
@@ -3313,7 +3322,8 @@ mod tests {
             max_pages_per_seq,
             dummy_page,
         );
-        reclaim_stopped_and_cancelled(&mut page_table, Some(&mut ledger), &mut online, &metrics);
+        reclaim_stopped_and_cancelled(&mut page_table, Some(&mut ledger), &mut online, &metrics)
+            .expect("reclaim fuzz end");
 
         assert!(online.active.is_empty());
         assert!(online.waiting.is_empty());
@@ -3473,18 +3483,14 @@ mod tests {
 
         // While `published_ahead` is Some, neither EOS nor Cancel may drop leases prematurely.
         let mut page_table = ShadowPageTableHandle::new(&mut shadow_pt, &mut dirty, 16, 4, 16);
-        assert!(!reclaim_stopped_and_cancelled(
-            &mut page_table,
-            None,
-            &mut online,
-            &metrics,
-        ));
-        assert!(!retire_completed_sequences(
-            &mut page_table,
-            None,
-            &mut online,
-            &metrics,
-        ));
+        assert!(
+            !reclaim_stopped_and_cancelled(&mut page_table, None, &mut online, &metrics)
+                .expect("reclaim deferred")
+        );
+        assert!(
+            !retire_completed_sequences(&mut page_table, None, &mut online, &metrics)
+                .expect("retire deferred")
+        );
         assert_eq!(online.active.len(), 2);
         assert_eq!(slot_pool.available(), 2);
         assert_eq!(kv_pool.available(), 13);
@@ -3500,12 +3506,10 @@ mod tests {
 
         // Once step 9 finishes (`published_ahead` becomes None), both sequences rewind & retire cleanly.
         online.published_ahead = None;
-        assert!(retire_completed_sequences(
-            &mut page_table,
-            None,
-            &mut online,
-            &metrics,
-        ));
+        assert!(
+            retire_completed_sequences(&mut page_table, None, &mut online, &metrics)
+                .expect("retire after drain")
+        );
         assert!(online.active.is_empty());
         assert!(online.draining_finished.is_empty());
         assert_eq!(slot_pool.available(), 4);
@@ -3980,6 +3984,109 @@ mod tests {
                 ..base
             }),
             None
+        );
+    }
+
+    #[test]
+    fn retire_and_reclaim_propagate_ledger_violations_instead_of_swallowing() {
+        let slot_pool = SlotPool::new(4);
+        let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 8);
+        let mut ledger = xe_kv::XeLedger::new(8, 2, false).expect("ledger");
+
+        let slot_lease = slot_pool.allocate().expect("slot");
+        let kv_lease = kv_pool.allocate(2).expect("2 pages");
+        let page_ids = kv_lease.ids().to_vec();
+        // Deliberately register pages under a mismatched owner (999) instead of seq request_id (1)
+        // so both speculative rewind and retirement encounter real `LedgerViolation::OwnerMismatch`.
+        ledger
+            .sync_allocate_private(999, &page_ids)
+            .expect("sync alloc under wrong owner");
+
+        let mut shadow_pt = vec![8i32; 4 * 4];
+        let mut dirty = EMPTY_DIRTY_PT_SLOTS;
+        let mut page_table = ShadowPageTableHandle::new(&mut shadow_pt, &mut dirty, 16, 4, 8);
+
+        let mut seq = ActiveSequence {
+            request_id: 1,
+            slot_lease,
+            prefix_lease: None,
+            kv_leases: kv_lease.split_individual(),
+            page_ids,
+            prompt_tokens: vec![1; 16],
+            prefilled_tokens: 16,
+            computed_prompt_tokens: 16,
+            cache_key_tokens: None,
+            multimodal: None,
+            cached_prefix_tokens: 0,
+            initial_uncached_prompt_tokens: 16,
+            chunk_share_ceded_tokens: 0,
+            restore_checkpoint_id: -1,
+            pending_checkpoints: Vec::new(),
+            checkpoint_alloc_stopped: false,
+            current_seq_len: 20,
+            last_token: 5,
+            generated_tokens: vec![5],
+            generated_top2: Vec::new(),
+            pending_draft_tokens: Vec::new(),
+            dspark_ctx_valid: true,
+            staged_verify: None,
+            sampling: SamplingParams::default(),
+            constraint: None,
+            target_output_len: 2,
+            reserved_pages: 2,
+            permit_time: Instant::now(),
+            submit_time: Instant::now(),
+            first_token_time: Some(Instant::now()),
+            last_token_time: Some(Instant::now()),
+        };
+
+        // 1) Post-EOS suffix rewind must propagate `LedgerViolation`.
+        let rewind_err = rewind_post_eos_pages(&mut seq, Some(&mut ledger), &mut page_table)
+            .expect_err("rewind_post_eos_pages must propagate ledger violation");
+        assert!(
+            rewind_err.to_string().contains("XeLedger"),
+            "unexpected error: {rewind_err}"
+        );
+
+        // 2) Active retirement via `reclaim_stopped_and_cancelled` must propagate `LedgerViolation`.
+        let mut online = OnlineState {
+            waiting: VecDeque::new(),
+            active: Vec::new(),
+            slot_to_active: vec![usize::MAX; 4],
+            meta: HashMap::new(),
+            cancelled: HashSet::new(),
+            completed_stops: HashSet::new(),
+            draining_finished: HashMap::new(),
+            eos_tokens: vec![5],
+            next_request_id: 2,
+            max_waiting: 8,
+            pre_staged: None,
+            published_ahead: None,
+            pp_1f1b_split: None,
+            consecutive_prefills: 0,
+            steps: 1,
+            prev_l2_restored_tokens: 0,
+            ep_update_pending: false,
+            pending: Arc::new(AtomicU64::new(1)),
+            harvest_scratch: Vec::new(),
+        };
+        online.slot_to_active[seq.slot_lease.id() as usize] = 0;
+        // Align `current_seq_len` so `rewind_post_eos_pages` is a no-op and `retire_active_at` runs.
+        seq.current_seq_len = 16;
+        online.active.push(seq);
+        online.cancelled.insert(1);
+        let metrics = OnlineMetrics::default();
+
+        let reclaim_err = reclaim_stopped_and_cancelled(
+            &mut page_table,
+            Some(&mut ledger),
+            &mut online,
+            &metrics,
+        )
+        .expect_err("reclaim_stopped_and_cancelled must propagate ledger violation");
+        assert!(
+            reclaim_err.to_string().contains("XeLedger"),
+            "unexpected error: {reclaim_err}"
         );
     }
 }

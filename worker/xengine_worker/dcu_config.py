@@ -134,14 +134,18 @@ class DcuRuntimeConfig:
         if policy_path:
             policy_res = load_policy_file(
                 policy_path,
-                env_map=cls.policy_env_map(),
                 current_env=current_env,
                 strict_source=strict_source,
             )
             if policy_res.applied:
-                for env_key, env_val in policy_res.resolved_env.items():
-                    if not effective.get(env_key, "").strip():
-                        effective[env_key] = env_val
+                policy_defaults = policy_res.effective_policy
+                for p_key, env_key in cls.policy_env_map().items():
+                    if not effective.get(env_key, "").strip() and p_key in policy_defaults:
+                        val = policy_defaults[p_key]
+                        if val is not None:
+                            effective[env_key] = (
+                                str(int(val)) if isinstance(val, bool) else str(val)
+                            )
 
         gfx_arch = (effective.get("XENGINE_DCU_GFX_ARCH", "gfx936").strip().lower() or "gfx936")
         if gfx_arch not in VALID_DCU_GFX_ARCHES:

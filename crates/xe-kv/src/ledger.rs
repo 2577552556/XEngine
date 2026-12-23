@@ -262,6 +262,7 @@ impl LedgerTraceEvent {
 pub struct XeLedger {
     pages: Vec<KvPageState>,
     free_queue: VecDeque<i32>,
+    in_free_queue: Vec<bool>,
     counts: LedgerCounts,
     slots: Vec<SlotState>,
     slot_bound_pages: Vec<Vec<i32>>,
@@ -288,6 +289,7 @@ impl XeLedger {
         }
         let pages = vec![KvPageState::Free; capacity];
         let free_queue: VecDeque<i32> = (0..capacity as i32).collect();
+        let in_free_queue = vec![true; capacity];
         let slots = vec![SlotState::Free { last_generation: 0 }; num_slots];
         let slot_bound_pages = vec![Vec::new(); num_slots];
         let counts = LedgerCounts {
@@ -301,6 +303,7 @@ impl XeLedger {
         Ok(Self {
             pages,
             free_queue,
+            in_free_queue,
             counts,
             slots,
             slot_bound_pages,
@@ -326,6 +329,18 @@ impl XeLedger {
 
     pub fn capacity(&self) -> usize {
         self.pages.len()
+    }
+
+    pub fn free_queue_len(&self) -> usize {
+        self.free_queue.len()
+    }
+
+    #[inline]
+    fn push_free_queue(&mut self, page_id: i32, idx: usize) {
+        if !self.in_free_queue[idx] {
+            self.in_free_queue[idx] = true;
+            self.free_queue.push_back(page_id);
+        }
     }
 
     pub fn num_slots(&self) -> usize {
@@ -529,7 +544,7 @@ impl XeLedger {
                 }
                 KvPageState::Draining { fence } if fence == token => {
                     self.set_page_state(pid_usize, KvPageState::Free);
-                    self.free_queue.push_back(pid);
+                    self.push_free_queue(pid, pid_usize);
                     drained_pages.push(pid);
                 }
                 _ => {}
@@ -567,6 +582,7 @@ impl XeLedger {
                     actual: allocated.len(),
                 })?;
             let idx = self.page_index(pid)?;
+            self.in_free_queue[idx] = false;
             if !matches!(self.pages[idx], KvPageState::Free) {
                 continue;
             }
@@ -759,7 +775,7 @@ impl XeLedger {
                 let next_readers = inflight_readers - 1;
                 if ref_count == 0 && next_readers == 0 {
                     self.set_page_state(idx, KvPageState::Free);
-                    self.free_queue.push_back(page_id);
+                    self.push_free_queue(page_id, idx);
                 } else {
                     self.set_page_state(
                         idx,
@@ -795,7 +811,7 @@ impl XeLedger {
                 let next_ref = ref_count - 1;
                 if next_ref == 0 && inflight_readers == 0 {
                     self.set_page_state(idx, KvPageState::Free);
-                    self.free_queue.push_back(page_id);
+                    self.push_free_queue(page_id, idx);
                 } else {
                     self.set_page_state(
                         idx,
@@ -838,7 +854,7 @@ impl XeLedger {
                 inflight_fence: None,
             } if owner_req == req_id => {
                 self.set_page_state(idx, KvPageState::Free);
-                self.free_queue.push_back(page_id);
+                self.push_free_queue(page_id, idx);
                 (KvPageState::Free, "cancel_quiescent", None)
             }
             KvPageState::Private {
@@ -1502,5 +1518,44 @@ mod tests {
         ledger
             .allocate_private_page(2, 12)
             .expect("realloc after finish_slot");
+    }
+
+    #[test]
+    fn sync_allocate_private_and_cancel_never_leaks_free_queue() {
+        let cap = 8usize;
+        let mut ledger = XeLedger::new(cap, 2, true).expect("ledger");
+        for round in 0..2_000u64 {
+            let req_id = round + 1;
+            let pid = (round % cap as u64) as i32;
+            ledger
+                .sync_allocate_private(req_id, &[pid])
+                .expect("sync alloc");
+            if round % 3 == 0 {
+                let tok = ledger.acquire_slot().expect("slot");
+                ledger
+                    .bind_private_to_fence(pid, req_id, tok)
+                    .expect("bind");
+                ledger.cancel_private_page(pid, req_id).expect("cancel");
+                ledger.mark_gpu_done(tok).expect("done");
+                ledger.finish_slot(tok).expect("finish");
+            } else {
+                ledger.cancel_private_page(pid, req_id).expect("cancel");
+            }
+            assert!(
+                ledger.free_queue_len() <= cap,
+                "free_queue leaked to {} > capacity {} at round {round}",
+                ledger.free_queue_len(),
+                cap
+            );
+        }
+        // Interleaved internal `allocate_private` still works cleanly after thousands of external cycles.
+        let pages = ledger.allocate_private(99_999, cap).expect("alloc all");
+        assert_eq!(pages.len(), cap);
+        assert_eq!(ledger.free_queue_len(), 0);
+        for pid in pages {
+            ledger.cancel_private_page(pid, 99_999).expect("cancel");
+        }
+        assert_eq!(ledger.free_queue_len(), cap);
+        ledger.verify_full_conservation().expect("conservation");
     }
 }
