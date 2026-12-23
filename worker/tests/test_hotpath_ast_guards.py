@@ -1424,7 +1424,7 @@ def test_qwen4_sm120_forwards_reserved_slot() -> None:
 
 
 def test_qwen4_mtp_wires_certified_argmax_head_for_tp1() -> None:
-    """Single-GPU Qwen4 MTP drafting should use CertifiedArgmaxHead on both sample paths."""
+    """Qwen4 MTP drafting should use CertifiedArgmaxHead + reduce_local_argmax on both sample paths."""
     source = (WORKER_PKG / "models" / "qwen4_mtp.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
     methods = {
@@ -1437,7 +1437,10 @@ def test_qwen4_mtp_wires_certified_argmax_head_for_tp1() -> None:
     for name, fn in methods.items():
         calls = [ast.unparse(c.func) for c in ast.walk(fn) if isinstance(c, ast.Call)]
         assert any(c.endswith("._certified_head.forward_local_argmax") for c in calls), (
-            f"[SM120-MTP] {name} must route TP1 greedy drafting through CertifiedArgmaxHead"
+            f"[SM120-MTP] {name} must route greedy drafting through CertifiedArgmaxHead"
+        )
+        assert any(c.endswith(".argmax_channel.reduce_local_argmax") for c in calls), (
+            f"[SM120-MTP] {name} must reduce certified local argmax across TP ranks via reduce_local_argmax"
         )
 
 
@@ -1448,4 +1451,5 @@ def test_qwen4_sm120_includes_verify_bucket_3_and_shares_certified_head() -> Non
     assert "3 not in self.verify_buckets" in sm120_src
     assert "use_certified=not is_sampling" in sm120_src
     assert "not is_sampling or self._certified_head is None" in sm120_src
+    assert "self.argmax_channel.reduce_local_argmax(" in sm120_src
     assert 'getattr(runner, "_certified_head", None)' in mtp_src

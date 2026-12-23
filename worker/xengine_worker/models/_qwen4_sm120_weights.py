@@ -379,6 +379,22 @@ class _SingleGpuArgmaxChannel:
             stream_handle,
         )
 
+    def reduce_local_argmax(
+        self,
+        local_vals: torch.Tensor,
+        local_ids: torch.Tensor,
+        *,
+        local_top2_vals: torch.Tensor,
+        local_top2_ids: torch.Tensor,
+        out_tokens: torch.Tensor,
+        out_logprob_bits: torch.Tensor,
+        vocab_per_rank: int,
+    ) -> None:
+        """Write single-GPU certified exact argmax `(vals, ids)` into output slots."""
+        del local_top2_vals, local_top2_ids, vocab_per_rank
+        out_tokens[:, 0].copy_(local_ids)
+        out_logprob_bits[:, 0].copy_(local_vals.float().view(torch.int32))
+
     def signal_abort(self) -> None:
         pass
 

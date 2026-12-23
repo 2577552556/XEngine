@@ -152,73 +152,224 @@ def _hc_up_gate_mean_kernel(
 
 
 @triton.jit
-def _qwen4_projection8_kernel(
-    x, weight, out, K: tl.constexpr, N: tl.constexpr,
-    BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+def _qwen4_projection_kernel(
+    x,
+    weight,
+    out,
+    M,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    BM: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
 ):
-    # Pad only the tensor-core M tile. Both selected shapes have full N and K tiles.
-    m = tl.arange(0, 16)
+    m = tl.program_id(1) * BM + tl.arange(0, BM)
     n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
-    acc = tl.zeros((16, BLOCK_N), tl.float32)
+    mm = m < M
+    acc = tl.zeros((BM, BLOCK_N), tl.float32)
     for start in range(0, K, BLOCK_K):
         k = start + tl.arange(0, BLOCK_K)
-        a = tl.load(x + m[:, None] * K + k[None, :], mask=m[:, None] < 8, other=0.0)
+        a = tl.load(x + m[:, None] * K + k[None, :], mask=mm[:, None], other=0.0)
         b = tl.load(weight + n[:, None] * K + k[None, :])
         acc = tl.dot(a, tl.trans(b), acc)
-    tl.store(out + m[:, None] * N + n[None, :], acc.to(tl.bfloat16), mask=m[:, None] < 8)
+    tl.store(out + m[:, None] * N + n[None, :], acc.to(tl.bfloat16), mask=mm[:, None])
 
 
 def qwen4_projection(x: torch.Tensor, weight: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
-    """Project eight BF16 rows for Qwen4 HC up or TP8 attention output on SM120.
+    """Project BF16 rows for Qwen4 HC up (`256->8192`) or attention output (`512/1024/2048->2048`).
 
     Inference only. The caller supplies a separate output buffer.
     """
-    if x.ndim == 2 and x.shape[0] == 8 and weight.ndim == 2:
-        n, k = weight.shape
+    if x.ndim == 2 and weight.ndim == 2:
+        rows = int(x.shape[0])
+        n, k = int(weight.shape[0]), int(weight.shape[1])
+        is_hc_up = (k, n) == (256, 8192) and 1 <= rows <= 64
+        is_attn_out = n == 2048 and k in (512, 1024, 2048) and 1 <= rows <= 32
         if (
-            (k, n) in ((256, 8192), (512, 2048))
+            (is_hc_up or is_attn_out)
             and x.shape[1] == k
-            and out.shape == (8, n)
+            and out.shape == (rows, n)
             and x.is_cuda
             and x.device == weight.device == out.device
             and all(t.dtype == torch.bfloat16 and t.is_contiguous() for t in (x, weight, out))
         ):
-            bn, bk = (64, 64) if k == 256 else (16, 128)
-            _qwen4_projection8_kernel[(n // bn,)](
-                x, weight, out, K=k, N=n, BLOCK_N=bn, BLOCK_K=bk, num_warps=2, num_stages=3,
+            bm = 16 if rows <= 16 else (32 if rows <= 32 else 64)
+            if is_hc_up:
+                bn, bk, nw = 64, 64, 2
+            else:
+                bn, bk, nw = 16, 128, (2 if k == 512 else 4)
+            _qwen4_projection_kernel[(n // bn, triton.cdiv(rows, bm))](
+                x,
+                weight,
+                out,
+                rows,
+                K=k,
+                N=n,
+                BM=bm,
+                BLOCK_N=bn,
+                BLOCK_K=bk,
+                num_warps=nw,
+                num_stages=3,
             )
             return out
     return torch.matmul(x, weight.t(), out=out)
 
 
 @triton.jit
-def _hc_fused8(x, weight, h, out, D: tl.constexpr, BK: tl.constexpr):
-    m = tl.arange(0, 16)
+def _hc_down_gemv_260cta_kernel(
+    h_ptr,
+    w_ptr,
+    di_ptr,
+    low_ptr,
+    inj_ptr,
+    M,
+    stride_h,
+    stride_w,
+    stride_di,
+    stride_low,
+    stride_inj,
+    HAS_INJECT: tl.constexpr,
+    MAX_M: tl.constexpr,
+    BK: tl.constexpr = 1024,
+):
+    n = tl.program_id(0)
+    w_row = w_ptr + n.to(tl.int64) * stride_w
+    acc0 = tl.zeros((BK,), dtype=tl.float32)
+    acc1 = tl.zeros((BK,), dtype=tl.float32)
+    acc2 = tl.zeros((BK,), dtype=tl.float32)
+    acc3 = tl.zeros((BK,), dtype=tl.float32)
+    for k0 in tl.static_range(0, 8192, BK):
+        rk = k0 + tl.arange(0, BK)
+        w = tl.load(w_row + rk).to(tl.float32)
+        acc0 += w * tl.load(h_ptr + rk).to(tl.float32)
+        if MAX_M >= 2:
+            acc1 += w * tl.load(h_ptr + stride_h + rk, mask=(1 < M), other=0.0).to(tl.float32)
+        if MAX_M >= 4:
+            acc2 += w * tl.load(h_ptr + 2 * stride_h + rk, mask=(2 < M), other=0.0).to(tl.float32)
+            acc3 += w * tl.load(h_ptr + 3 * stride_h + rk, mask=(3 < M), other=0.0).to(tl.float32)
+    for m_i in tl.static_range(0, MAX_M):
+        if m_i < M:
+            dot = tl.sum(
+                acc0 if m_i == 0 else (acc1 if m_i == 1 else (acc2 if m_i == 2 else acc3)),
+                axis=0,
+            )
+            if n < 256:
+                d_bf16 = dot.to(tl.bfloat16).to(tl.float32)
+                scaled = (d_bf16 * 0.25).to(tl.bfloat16).to(tl.float32)
+                tl.store(
+                    low_ptr + m_i * stride_low + n,
+                    (scaled * tl.sigmoid(scaled)).to(tl.bfloat16),
+                )
+            elif HAS_INJECT:
+                v = dot.to(tl.bfloat16)
+                tl.store(inj_ptr + m_i * stride_inj + (n - 256), v)
+                tl.store(di_ptr + m_i * stride_di + n, v)
+
+
+@triton.jit
+def _hc_down_splitk_kernel(
+    h_ptr,
+    w_ptr,
+    part_ptr,
+    M,
+    N,
+    stride_h,
+    stride_w,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    K_DIM: tl.constexpr = 8192,
+):
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    pid_m = tl.program_id(2)
+    rm = pid_m * BM + tl.arange(0, BM)
+    rn = pid_n * BN + tl.arange(0, BN)
+    mm = rm < M
+    nm = rn < N
+    k_chunk = K_DIM // SPLIT_K
+    k_start = pid_k * k_chunk
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(0, k_chunk, BK):
+        rk = k_start + k0 + tl.arange(0, BK)
+        a = tl.load(h_ptr + rm[:, None] * stride_h + rk[None, :], mask=mm[:, None], other=0.0)
+        b = tl.load(w_ptr + rn[:, None] * stride_w + rk[None, :], mask=nm[:, None], other=0.0)
+        acc = tl.dot(a, tl.trans(b), acc)
+    off = (pid_k.to(tl.int64) * M + rm[:, None]) * N + rn[None, :]
+    tl.store(part_ptr + off, acc, mask=mm[:, None] & nm[None, :])
+
+
+@triton.jit
+def _hc_down_splitk_reduce_silu_kernel(
+    part_ptr,
+    di_ptr,
+    low_ptr,
+    inj_ptr,
+    M,
+    N,
+    stride_di,
+    stride_low,
+    stride_inj,
+    HAS_INJECT: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    LR: tl.constexpr = 256,
+):
+    row = tl.program_id(0).to(tl.int64)
+    c = tl.arange(0, LR)
+    acc = tl.zeros((LR,), dtype=tl.float32)
+    for sk in tl.static_range(0, SPLIT_K):
+        acc += tl.load(part_ptr + (sk * M + row) * N + c)
+    d_bf16 = acc.to(tl.bfloat16).to(tl.float32)
+    scaled = (d_bf16 * 0.25).to(tl.bfloat16).to(tl.float32)
+    low = (scaled * tl.sigmoid(scaled)).to(tl.bfloat16)
+    tl.store(low_ptr + row * stride_low + c, low)
+    if HAS_INJECT:
+        c4 = tl.arange(0, 4)
+        acc_inj = tl.zeros((4,), dtype=tl.float32)
+        for sk in tl.static_range(0, SPLIT_K):
+            acc_inj += tl.load(part_ptr + (sk * M + row) * N + LR + c4)
+        v = acc_inj.to(tl.bfloat16)
+        tl.store(inj_ptr + row * stride_inj + c4, v)
+        tl.store(di_ptr + row * stride_di + LR + c4, v)
+
+
+@triton.jit
+def _hc_fused_up_kernel(
+    x,
+    weight,
+    h,
+    out,
+    M,
+    BM: tl.constexpr,
+    D: tl.constexpr,
+    BK: tl.constexpr,
+):
+    m = tl.program_id(1) * BM + tl.arange(0, BM)
+    mm = m < M
     i = tl.arange(0, 4 * D)
     # Each CTA projects D adjacent columns from each of the four streams.
     n = (i // D) * 2048 + tl.program_id(0) * D + i % D
-    acc = tl.zeros((16, 4 * D), tl.float32)
+    acc = tl.zeros((BM, 4 * D), tl.float32)
     for start in range(0, 256, BK):
         k = start + tl.arange(0, BK)
-        a = tl.load(x + m[:, None] * 256 + k[None, :], mask=m[:, None] < 8, other=0.0)
+        a = tl.load(x + m[:, None] * 256 + k[None, :], mask=mm[:, None], other=0.0)
         b = tl.load(weight + n[:, None] * 256 + k[None, :])
         acc = tl.dot(a, tl.trans(b), acc)
     # Preserve rounding at the original projection, gate and product boundaries.
     u = acc.to(tl.bfloat16).to(tl.float32)
     gate = tl.sigmoid(u).to(tl.bfloat16).to(tl.float32)
-    v = tl.load(h + m[:, None] * 8192 + n[None, :], mask=m[:, None] < 8, other=0.0).to(
-        tl.float32
-    )
+    v = tl.load(h + m[:, None] * 8192 + n[None, :], mask=mm[:, None], other=0.0).to(tl.float32)
     prod = (gate * v).to(tl.bfloat16).to(tl.float32)
     # Split the low stream bit first and accumulate in stream order.
-    left, right = tl.split(tl.permute(tl.reshape(prod, (16, 2, 2, D)), (0, 3, 1, 2)))
+    left, right = tl.split(tl.permute(tl.reshape(prod, (BM, 2, 2, D)), (0, 3, 1, 2)))
     p0, p2 = tl.split(left)
     p1, p3 = tl.split(right)
     col = tl.program_id(0) * D + tl.arange(0, D)
     tl.store(
         out + m[:, None] * 2048 + col[None, :],
         (((p0 + p1) + p2 + p3) * 0.25).to(tl.bfloat16),
-        mask=m[:, None] < 8,
+        mask=mm[:, None],
     )
 
 
@@ -235,7 +386,8 @@ def hc_mix_from_normed(
 ) -> torch.Tensor:
     """Compute `GatedResidual.mix` given pre-normalized `h_norm [rows, 4 * hidden]`.
 
-    Supply separate buffers. The up_buf scratch space may remain untouched.
+    Supply separate buffers. The up_buf scratch space may remain untouched or hold
+    intermediate Split-K partials.
     """
     rows = h_norm.shape[0]
     if rows == 0:
@@ -262,36 +414,123 @@ def hc_mix_from_normed(
             stream_handle,
         )
         return mixed_out
-    block_lr = triton.next_power_of_2(hc_lowrank)
-    di_slice = down_inj_buf[:rows, : w_down_inj.shape[0]]
-    torch.matmul(h_norm, w_down_inj.t(), out=di_slice)
+
     has_inject = inj_out is not None
     dummy_inj = low_buf if inj_out is None else inj_out
-    _hc_down_silu_split_kernel[(rows,)](
-        di_slice,
-        low_buf,
-        dummy_inj,
-        di_slice.stride(0),
-        low_buf.stride(0),
-        dummy_inj.stride(0),
-        HAS_INJECT=has_inject,
-        HC_LOWRANK=hc_lowrank,
-        BLOCK_LR=block_lr,
-        num_warps=4,
+    di_slice = down_inj_buf[:rows, : w_down_inj.shape[0]]
+    down_n = int(w_down_inj.shape[0])
+    fast_2048_down = (
+        1 <= rows <= 64
+        and hidden == 2048
+        and hc_lowrank == 256
+        and h_norm.shape == (rows, 8192)
+        and w_down_inj.shape == (260 if has_inject else 256, 8192)
+        and h_norm.is_cuda
+        and all(
+            t.device == h_norm.device and t.dtype == torch.bfloat16 and t.is_contiguous()
+            for t in (h_norm, w_down_inj, low_buf, dummy_inj)
+        )
     )
+    if fast_2048_down and rows <= 3:
+        max_m = 1 if rows == 1 else (2 if rows == 2 else 4)
+        _hc_down_gemv_260cta_kernel[(down_n,)](
+            h_norm,
+            w_down_inj,
+            di_slice,
+            low_buf,
+            dummy_inj,
+            rows,
+            h_norm.stride(0),
+            w_down_inj.stride(0),
+            di_slice.stride(0),
+            low_buf.stride(0),
+            dummy_inj.stride(0),
+            HAS_INJECT=has_inject,
+            MAX_M=max_m,
+            BK=1024,
+            num_warps=8,
+        )
+    elif (
+        fast_2048_down
+        and up_buf.device == h_norm.device
+        and up_buf.dtype == torch.bfloat16
+        and up_buf.is_contiguous()
+        and up_buf.shape[0] >= rows
+        and up_buf.shape[1] >= 8192
+    ):
+        bm = 16 if rows <= 16 else (32 if rows <= 32 else 64)
+        split_k = 8
+        # Reuse caller's `[>=rows, >=8192]` BF16 scratch (`16384*rows` bytes >= `8320*rows` bytes).
+        part_buf = up_buf[:rows].reshape(-1).view(torch.float32)[: split_k * rows * down_n]
+        _hc_down_splitk_kernel[(triton.cdiv(down_n, 16), split_k, triton.cdiv(rows, bm))](
+            h_norm,
+            w_down_inj,
+            part_buf,
+            rows,
+            down_n,
+            h_norm.stride(0),
+            w_down_inj.stride(0),
+            BM=bm,
+            BN=16,
+            BK=128,
+            SPLIT_K=split_k,
+            num_warps=4,
+            num_stages=3,
+        )
+        _hc_down_splitk_reduce_silu_kernel[(rows,)](
+            part_buf,
+            di_slice,
+            low_buf,
+            dummy_inj,
+            rows,
+            down_n,
+            di_slice.stride(0),
+            low_buf.stride(0),
+            dummy_inj.stride(0),
+            HAS_INJECT=has_inject,
+            SPLIT_K=split_k,
+            num_warps=4,
+        )
+    else:
+        block_lr = triton.next_power_of_2(hc_lowrank)
+        torch.matmul(h_norm, w_down_inj.t(), out=di_slice)
+        _hc_down_silu_split_kernel[(rows,)](
+            di_slice,
+            low_buf,
+            dummy_inj,
+            di_slice.stride(0),
+            low_buf.stride(0),
+            dummy_inj.stride(0),
+            HAS_INJECT=has_inject,
+            HC_LOWRANK=hc_lowrank,
+            BLOCK_LR=block_lr,
+            num_warps=4,
+        )
+
     if (
-        h_norm.shape == (8, 8192)
+        1 <= rows <= 64
+        and h_norm.shape == (rows, 8192)
         and hc_lowrank == 256
         and w_up.shape == (8192, 256)
-        and mixed_out.shape == (8, 2048)
+        and mixed_out.shape == (rows, 2048)
         and h_norm.is_cuda
         and all(
             t.device == h_norm.device and t.dtype == torch.bfloat16 and t.is_contiguous()
             for t in (h_norm, low_buf, w_up, mixed_out)
         )
     ):
-        _hc_fused8[(256,)](
-            low_buf, w_up, h_norm, mixed_out, D=8, BK=64, num_warps=4, num_stages=2,
+        bm = 16 if rows <= 16 else (32 if rows <= 32 else 64)
+        _hc_fused_up_kernel[(256, triton.cdiv(rows, bm))](
+            low_buf,
+            w_up,
+            h_norm,
+            mixed_out,
+            rows,
+            BM=bm,
+            D=8,
+            BK=64,
+            num_warps=4,
+            num_stages=2,
         )
         return mixed_out
     qwen4_projection(low_buf[:rows], w_up, out=up_buf[:rows])
