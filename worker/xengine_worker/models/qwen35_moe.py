@@ -302,7 +302,12 @@ class _Tp8ArgmaxShmChannel:
         out_logprob_bits: torch.Tensor,
         vocab_per_rank: int,
     ) -> None:
-        """Merge precomputed per-rank exact argmax `(vals, local_ids)` across TP ranks via SHM."""
+        """Merge precomputed per-rank Top-1 `(vals, local_ids)` across TP ranks via SHM.
+
+        Top-1 exact argmax only: slot 1 is explicitly cleared to `(-1, 0)` so callers
+        can never observe a synthetic cross-rank runner-up when global Top-1 and Top-2
+        reside on the same rank. Never use on paths that emit Top-2 `SeqResult.runner_up_token`.
+        """
         rows = int(local_ids.shape[0])
         local_top2_vals[:, 0].copy_(local_vals)
         local_top2_vals[:, 1].fill_(-float("inf"))
@@ -324,6 +329,8 @@ class _Tp8ArgmaxShmChannel:
             vocab_per_rank,
             stream_handle,
         )
+        out_tokens[:, 1].fill_(-1)
+        out_logprob_bits[:, 1].zero_()
 
     def signal_abort(self) -> None:
         mm = getattr(self, "_mapping", None)

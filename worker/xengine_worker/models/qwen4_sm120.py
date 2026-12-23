@@ -2328,8 +2328,12 @@ class Qwen4StepRunner:
                 torch.index_select(
                     mixed, 0, self.sample_rows_gpu[:num_sample_rows], out=sampled_hidden
                 )
+            # CertifiedArgmaxHead produces Top-1 only; restrict to speculative verify
+            # (which never emits SeqResult.runner_up_token) so non-speculative steps
+            # preserve exact global Top-2 for compute_step_logprob().
             if (
                 use_certified
+                and is_spec_verify
                 and self._certified_head is not None
                 and num_sample_rows <= self._certified_head.max_rows
             ):
