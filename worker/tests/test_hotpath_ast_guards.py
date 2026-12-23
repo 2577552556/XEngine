@@ -1036,12 +1036,12 @@ def scan_cross_backend_imports(source: str, rel_path: str) -> list[str]:
             imported_roots.append("kernels_sm120")
         if isinstance(node, ast.Import) and any(a.name.split(".")[0] == "evokernels" for a in node.names):
             imported_roots.append("kernels_sm120")
-        if (
-            isinstance(node, ast.ImportFrom)
-            and node.module
-            and node.module.startswith("xengine_worker.")
-        ):
-            imported_roots.append(node.module.removeprefix("xengine_worker.").split(".")[0])
+        if isinstance(node, ast.ImportFrom) and node.module:
+            if node.module == "xengine_worker":
+                for alias in node.names:
+                    imported_roots.append(alias.name.split(".")[0])
+            elif node.module.startswith("xengine_worker."):
+                imported_roots.append(node.module.removeprefix("xengine_worker.").split(".")[0])
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name.startswith("xengine_worker."):
@@ -1074,6 +1074,10 @@ def test_cross_backend_import_guard_catches_synthetic_leak() -> None:
     bad_ascend = "import xengine_worker.cuda_driver\n"
     hits2 = scan_cross_backend_imports(bad_ascend, "kernels_ascend/dsv41_ascend_ops.py")
     assert len(hits2) == 1 and "[XEngine-Arch-01]" in hits2[0] and "cuda_driver" in hits2[0]
+
+    bad_dcu = "from xengine_worker import cuda_driver\n"
+    hits3 = scan_cross_backend_imports(bad_dcu, "models/qwen4_dcu.py")
+    assert len(hits3) == 1 and "[XEngine-Arch-01]" in hits3[0] and "cuda_driver" in hits3[0]
 
     good_sail = "from xengine_worker.kernels_sail.ppu_collectives import PpuAllReduce\n"
     assert scan_cross_backend_imports(good_sail, "models/deepseek_v41_sail.py") == []

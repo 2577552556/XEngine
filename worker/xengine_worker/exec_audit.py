@@ -132,8 +132,8 @@ class ExecutionPathAuditor:
         )
         self.policy_result = policy_result
         self._captured_buckets: list[int] = []
-        self._routes: dict[tuple[str, str, str, str, str], _RouteRecord] = {}
-        self._collectives: dict[tuple[str, str, str, str], _CollectiveRecord] = {}
+        self._routes: dict[tuple[str, str, str, str, str, str], _RouteRecord] = {}
+        self._collectives: dict[tuple[str, str, str, str, str], _CollectiveRecord] = {}
         self._graph_hits: int = 0
         self._eager_fallbacks: int = 0
         self._graph_hits_by_bucket: dict[int, int] = {}
@@ -180,6 +180,8 @@ class ExecutionPathAuditor:
         calls: int = 1,
     ) -> None:
         """Record an operator dispatch route (configured vs actually executed)."""
+        if not self.enabled:
+            return
         cfg = str(configured_tactic or "default").strip()
         exe = str(executed_tactic or "default").strip()
         ph = str(phase or "decode").strip().lower()
@@ -222,6 +224,8 @@ class ExecutionPathAuditor:
         fallback_reason: str = "",
     ) -> None:
         """Record whether a step executed via captured CUDA Graph or fell back to eager."""
+        if not self.enabled:
+            return
         ph = str(phase or "decode").strip().lower()
         self._steps_by_phase[ph] = self._steps_by_phase.get(ph, 0) + 1
         self._steps_by_stage[self._stage] = self._steps_by_stage.get(self._stage, 0) + 1
@@ -249,6 +253,8 @@ class ExecutionPathAuditor:
         calls: int = 1,
     ) -> None:
         """Record a collective invocation's configured vs executed algorithm and size bucket."""
+        if not self.enabled:
+            return
         cfg = str(algo_configured or "auto").strip()
         exe = str(algo_executed or "unknown").strip()
         reason = str(fallback_reason or "").strip()
@@ -296,6 +302,8 @@ class ExecutionPathAuditor:
         execution: a rule that restates the incumbent backend is indistinguishable
         from a fallback on the request path.
         """
+        if not self.enabled:
+            return
         ph = str(phase or "").strip().lower()
         policy_applied = bool(self.policy_result is not None and self.policy_result.applied)
         policy_id = (

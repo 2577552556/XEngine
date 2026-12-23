@@ -103,6 +103,7 @@ MAX_DECODE_GRAPH_SEQS: int = 512
 
 _WORKER_STATE_TAIL_STRUCT = struct.Struct("<IIIiII")
 _WORKER_STATE_MID_STRUCT = struct.Struct("<QII")
+_STEP_HEADER_STRUCT = struct.Struct("<12I")
 _STEP_RESULT_HEADER_STRUCT = struct.Struct("<QIII11I")
 _SEQ_STEP_OUTPUT_STRUCT = struct.Struct("<II8i8i8I")
 _STEP_RESULT_HEADER_ZEROS = (0,) * 11
@@ -411,7 +412,7 @@ def compute_layout_hash(layout: StepPlanLayout, result_slot_stride: int) -> int:
     return fnv_hash
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StepHeader:
     step_id: int
     opcode: int
@@ -425,7 +426,7 @@ class StepHeader:
     flags: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class WorkerState:
     ready_step_id: int
     status_code: int
@@ -436,7 +437,7 @@ class WorkerState:
     numa_node: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SeqResult:
     req_slot: int
     accepted_token: int
@@ -547,6 +548,30 @@ class ShmBridge:
             or self.superblock.total_shm_bytes != expected_total_bytes
         ):
             raise RuntimeError("SHM region offsets or total_shm_bytes failed validation")
+        self._plan_views: tuple[StepPlanView, ...] = (
+            StepPlanView(
+                bridge=self,
+                base=self.superblock.plan_slot_offsets[0],
+                layout=self.layout,
+            ),
+            StepPlanView(
+                bridge=self,
+                base=self.superblock.plan_slot_offsets[1],
+                layout=self.layout,
+            ),
+        )
+        self._result_views: tuple[StepResultView, ...] = (
+            StepResultView(
+                bridge=self,
+                base=self.superblock.result_slot_offsets[0],
+                max_seqs=self.superblock.geometry.max_seqs,
+            ),
+            StepResultView(
+                bridge=self,
+                base=self.superblock.result_slot_offsets[1],
+                max_seqs=self.superblock.geometry.max_seqs,
+            ),
+        )
 
     @staticmethod
     def _parse_superblock(prefix: bytes) -> ShmSuperblock:
@@ -610,20 +635,10 @@ class ShmBridge:
         self._atomic_store_4(self._address(offset), value & 0xFFFF_FFFF, ATOMIC_RELEASE)
 
     def plan(self, step_id: int) -> StepPlanView:
-        slot = step_id & 1
-        return StepPlanView(
-            bridge=self,
-            base=self.superblock.plan_slot_offsets[slot],
-            layout=self.layout,
-        )
+        return self._plan_views[step_id & 1]
 
     def result(self, step_id: int) -> StepResultView:
-        slot = step_id & 1
-        return StepResultView(
-            bridge=self,
-            base=self.superblock.result_slot_offsets[slot],
-            max_seqs=self.superblock.geometry.max_seqs,
-        )
+        return self._result_views[step_id & 1]
 
     def is_aborted(self) -> bool:
         return self.load_u32(SUPERBLOCK_ABORT_OFFSET) != 0
@@ -676,6 +691,10 @@ class ShmBridge:
 
     def close(self) -> None:
         if not self._closed:
+            for view in self._plan_views:
+                view._release()
+            self._plan_views = ()
+            self._result_views = ()
             self._mapping.close()
             self._closed = True
 
@@ -685,11 +704,110 @@ class StepPlanView:
         self.bridge = bridge
         self.base = base
         self.layout = layout
+        geom = bridge.superblock.geometry
+        max_t = geom.max_step_tokens
+        max_dec = geom.max_decoder_rows
+        max_b = geom.max_seqs
+        max_p = geom.max_pages_per_seq
+        i32 = np.dtype(np.int32)
+        u8 = np.dtype(np.uint8)
+        u32 = np.dtype(np.uint32)
+        u64 = np.dtype(np.uint64)
+        f32 = np.dtype(np.float32)
+        self._token_ids: np.ndarray | None = bridge.array(
+            offset=base + layout.token_ids_offset, count=max_t, dtype=i32
+        )
+        self._positions: np.ndarray | None = bridge.array(
+            offset=base + layout.positions_offset, count=max_t, dtype=i32
+        )
+        self._req_slot_ids: np.ndarray | None = bridge.array(
+            offset=base + layout.req_slot_ids_offset, count=max_t, dtype=i32
+        )
+        self._replay_mask: np.ndarray | None = bridge.array(
+            offset=base + layout.replay_mask_offset, count=max_t, dtype=u8
+        )
+        self._engram_prev_window: np.ndarray | None = bridge.array(
+            offset=base + layout.engram_prev_window_offset, count=max_t * 3, dtype=i32
+        ).reshape(max_t, 3)
+        self._narrow_keep_indices: np.ndarray | None = bridge.array(
+            offset=base + layout.narrow_keep_indices_offset, count=max_dec, dtype=i32
+        )
+        self._sample_row_indices: np.ndarray | None = bridge.array(
+            offset=base + layout.sample_row_indices_offset, count=max_dec, dtype=i32
+        )
+        self._seq_lens: np.ndarray | None = bridge.array(
+            offset=base + layout.seq_lens_offset, count=max_b, dtype=i32
+        )
+        self._query_start_loc: np.ndarray | None = bridge.array(
+            offset=base + layout.query_start_loc_offset, count=max_b + 1, dtype=i32
+        )
+        self._global_kv_page_table: np.ndarray | None = bridge.array(
+            offset=base + layout.global_kv_page_table_offset, count=max_b * max_p, dtype=i32
+        ).reshape(max_b, max_p)
+        self._swa_page_table: np.ndarray | None = bridge.array(
+            offset=base + layout.swa_page_table_offset, count=max_b * 4, dtype=i32
+        ).reshape(max_b, 4)
+        self._compressor_slot_ids: np.ndarray | None = bridge.array(
+            offset=base + layout.compressor_slot_ids_offset, count=max_b, dtype=i32
+        )
+        self._temperatures: np.ndarray | None = bridge.array(
+            offset=base + layout.temperatures_offset, count=max_b, dtype=f32
+        )
+        self._top_p: np.ndarray | None = bridge.array(
+            offset=base + layout.top_p_offset, count=max_b, dtype=f32
+        )
+        self._top_k: np.ndarray | None = bridge.array(
+            offset=base + layout.top_k_offset, count=max_b, dtype=i32
+        )
+        self._rng_seeds: np.ndarray | None = bridge.array(
+            offset=base + layout.rng_seeds_offset, count=max_b, dtype=u64
+        )
+        self._presence_penalties: np.ndarray | None = bridge.array(
+            offset=base + layout.presence_penalties_offset, count=max_b, dtype=f32
+        )
+        self._frequency_penalties: np.ndarray | None = bridge.array(
+            offset=base + layout.frequency_penalties_offset, count=max_b, dtype=f32
+        )
+        self._penalty_reset_mask: np.ndarray | None = bridge.array(
+            offset=base + layout.penalty_reset_mask_offset, count=max_b, dtype=u8
+        )
+        self._logit_mask_row_flags: np.ndarray | None = bridge.array(
+            offset=base + layout.logit_mask_row_flags_offset, count=max_b, dtype=u8
+        )
+        self._logit_mask_bits: np.ndarray | None = bridge.array(
+            offset=base + layout.logit_mask_bits_offset,
+            count=max_b * LOGIT_MASK_WORDS,
+            dtype=u32,
+        ).reshape(max_b, LOGIT_MASK_WORDS)
+
+    def _release(self) -> None:
+        """Drop exported mmap buffer views before `mmap.close()`."""
+        self._token_ids = None
+        self._positions = None
+        self._req_slot_ids = None
+        self._replay_mask = None
+        self._engram_prev_window = None
+        self._narrow_keep_indices = None
+        self._sample_row_indices = None
+        self._seq_lens = None
+        self._query_start_loc = None
+        self._global_kv_page_table = None
+        self._swa_page_table = None
+        self._compressor_slot_ids = None
+        self._temperatures = None
+        self._top_p = None
+        self._top_k = None
+        self._rng_seeds = None
+        self._presence_penalties = None
+        self._frequency_penalties = None
+        self._penalty_reset_mask = None
+        self._logit_mask_row_flags = None
+        self._logit_mask_bits = None
 
     def header(self) -> StepHeader:
         # C11 Acquire load paired with the Rust master's Release store in `StepPlanSlotMut::publish`.
         step_id = self.bridge.load_u64(self.base)
-        fields = struct.unpack_from("<12I", self.bridge._mapping, self.base + 8)
+        fields = _STEP_HEADER_STRUCT.unpack_from(self.bridge._mapping, self.base + 8)
         if self.bridge.load_u64(self.base) != step_id:
             raise RuntimeError("StepHeader slot was overwritten while being acquired")
         return StepHeader(
@@ -706,156 +824,88 @@ class StepPlanView:
         )
 
     def token_ids(self, count: int) -> np.ndarray:
-        return self.bridge.array(
-            offset=self.base + self.layout.token_ids_offset,
-            count=count,
-            dtype=np.dtype(np.int32),
-        )
+        assert self._token_ids is not None
+        return self._token_ids[:count]
 
     def positions(self, count: int) -> np.ndarray:
-        return self.bridge.array(
-            offset=self.base + self.layout.positions_offset,
-            count=count,
-            dtype=np.dtype(np.int32),
-        )
+        assert self._positions is not None
+        return self._positions[:count]
 
     def req_slot_ids(self, count: int) -> np.ndarray:
-        return self.bridge.array(
-            offset=self.base + self.layout.req_slot_ids_offset,
-            count=count,
-            dtype=np.dtype(np.int32),
-        )
+        assert self._req_slot_ids is not None
+        return self._req_slot_ids[:count]
 
     def replay_mask(self, count: int) -> np.ndarray:
-        return self.bridge.array(
-            offset=self.base + self.layout.replay_mask_offset,
-            count=count,
-            dtype=np.dtype(np.uint8),
-        )
+        assert self._replay_mask is not None
+        return self._replay_mask[:count]
 
     def engram_prev_window(self, num_seqs: int) -> np.ndarray:
-        flat = self.bridge.array(
-            offset=self.base + self.layout.engram_prev_window_offset,
-            count=num_seqs * 3,
-            dtype=np.dtype(np.int32),
-        )
-        return flat.reshape(num_seqs, 3)
+        assert self._engram_prev_window is not None
+        return self._engram_prev_window[:num_seqs]
 
     def narrow_keep_indices(self, count: int) -> np.ndarray:
-        return self.bridge.array(
-            offset=self.base + self.layout.narrow_keep_indices_offset,
-            count=count,
-            dtype=np.dtype(np.int32),
-        )
+        assert self._narrow_keep_indices is not None
+        return self._narrow_keep_indices[:count]
 
     def sample_row_indices(self, count: int) -> np.ndarray:
-        return self.bridge.array(
-            offset=self.base + self.layout.sample_row_indices_offset,
-            count=count,
-            dtype=np.dtype(np.int32),
-        )
+        assert self._sample_row_indices is not None
+        return self._sample_row_indices[:count]
 
     def seq_lens(self, count: int) -> np.ndarray:
-        return self.bridge.array(
-            offset=self.base + self.layout.seq_lens_offset,
-            count=count,
-            dtype=np.dtype(np.int32),
-        )
+        assert self._seq_lens is not None
+        return self._seq_lens[:count]
 
     def query_start_loc(self, count: int) -> np.ndarray:
-        return self.bridge.array(
-            offset=self.base + self.layout.query_start_loc_offset,
-            count=count,
-            dtype=np.dtype(np.int32),
-        )
+        assert self._query_start_loc is not None
+        return self._query_start_loc[:count]
 
     def global_kv_page_table(self, num_seqs: int) -> np.ndarray:
-        max_p = self.bridge.superblock.geometry.max_pages_per_seq
-        flat = self.bridge.array(
-            offset=self.base + self.layout.global_kv_page_table_offset,
-            count=num_seqs * max_p,
-            dtype=np.dtype(np.int32),
-        )
-        return flat.reshape(num_seqs, max_p)
+        assert self._global_kv_page_table is not None
+        return self._global_kv_page_table[:num_seqs]
 
     def swa_page_table(self, num_seqs: int) -> np.ndarray:
-        flat = self.bridge.array(
-            offset=self.base + self.layout.swa_page_table_offset,
-            count=num_seqs * 4,
-            dtype=np.dtype(np.int32),
-        )
-        return flat.reshape(num_seqs, 4)
+        assert self._swa_page_table is not None
+        return self._swa_page_table[:num_seqs]
 
     def compressor_slot_ids(self, num_seqs: int) -> np.ndarray:
-        return self.bridge.array(
-            offset=self.base + self.layout.compressor_slot_ids_offset,
-            count=num_seqs,
-            dtype=np.dtype(np.int32),
-        )
+        assert self._compressor_slot_ids is not None
+        return self._compressor_slot_ids[:num_seqs]
 
     def temperatures(self, num_seqs: int) -> np.ndarray:
-        return self.bridge.array(
-            offset=self.base + self.layout.temperatures_offset,
-            count=num_seqs,
-            dtype=np.dtype(np.float32),
-        )
+        assert self._temperatures is not None
+        return self._temperatures[:num_seqs]
 
     def top_p(self, num_seqs: int) -> np.ndarray:
-        return self.bridge.array(
-            offset=self.base + self.layout.top_p_offset,
-            count=num_seqs,
-            dtype=np.dtype(np.float32),
-        )
+        assert self._top_p is not None
+        return self._top_p[:num_seqs]
 
     def top_k(self, num_seqs: int) -> np.ndarray:
-        return self.bridge.array(
-            offset=self.base + self.layout.top_k_offset,
-            count=num_seqs,
-            dtype=np.dtype(np.int32),
-        )
+        assert self._top_k is not None
+        return self._top_k[:num_seqs]
 
     def rng_seeds(self, num_seqs: int) -> np.ndarray:
-        return self.bridge.array(
-            offset=self.base + self.layout.rng_seeds_offset,
-            count=num_seqs,
-            dtype=np.dtype(np.uint64),
-        )
+        assert self._rng_seeds is not None
+        return self._rng_seeds[:num_seqs]
 
     def presence_penalties(self, num_seqs: int) -> np.ndarray:
-        return self.bridge.array(
-            offset=self.base + self.layout.presence_penalties_offset,
-            count=num_seqs,
-            dtype=np.dtype(np.float32),
-        )
+        assert self._presence_penalties is not None
+        return self._presence_penalties[:num_seqs]
 
     def frequency_penalties(self, num_seqs: int) -> np.ndarray:
-        return self.bridge.array(
-            offset=self.base + self.layout.frequency_penalties_offset,
-            count=num_seqs,
-            dtype=np.dtype(np.float32),
-        )
+        assert self._frequency_penalties is not None
+        return self._frequency_penalties[:num_seqs]
 
     def penalty_reset_mask(self, num_seqs: int) -> np.ndarray:
-        return self.bridge.array(
-            offset=self.base + self.layout.penalty_reset_mask_offset,
-            count=num_seqs,
-            dtype=np.dtype(np.uint8),
-        )
+        assert self._penalty_reset_mask is not None
+        return self._penalty_reset_mask[:num_seqs]
 
     def logit_mask_row_flags(self, num_seqs: int) -> np.ndarray:
-        return self.bridge.array(
-            offset=self.base + self.layout.logit_mask_row_flags_offset,
-            count=num_seqs,
-            dtype=np.dtype(np.uint8),
-        )
+        assert self._logit_mask_row_flags is not None
+        return self._logit_mask_row_flags[:num_seqs]
 
     def logit_mask_bits(self, num_seqs: int) -> np.ndarray:
-        flat = self.bridge.array(
-            offset=self.base + self.layout.logit_mask_bits_offset,
-            count=num_seqs * LOGIT_MASK_WORDS,
-            dtype=np.dtype(np.uint32),
-        )
-        return flat.reshape(num_seqs, LOGIT_MASK_WORDS)
+        assert self._logit_mask_bits is not None
+        return self._logit_mask_bits[:num_seqs]
 
     def mm_manifest_path(self, length: int) -> str:
         if length < 0 or length > MM_MANIFEST_PATH_BYTES:

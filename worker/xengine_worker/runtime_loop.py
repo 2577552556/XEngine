@@ -448,11 +448,12 @@ class RuntimeLoop:
             )
         self._result_rank: int = (pp_size - 1) * (ws // pp_size)
         self._is_result_rank: bool = args.rank == self._result_rank
-        self._step_tracer = StepTracer(
+        tracer = StepTracer(
             self.runtime_config.step_trace_path,
             rank=args.rank,
             enabled_rank=self._is_result_rank,
         )
+        self._step_tracer: StepTracer | None = tracer if tracer.enabled else None
         self.runner: object | None = None
         self._kv_report = (0, 0)
         self._watchdog_stop = threading.Event()
@@ -753,6 +754,8 @@ class RuntimeLoop:
                 pipelined = callable(getattr(self.runner, "launch", None)) and callable(
                     getattr(self.runner, "finish", None)
                 )
+                pp_size = int(getattr(self.runner, "pp_size", 1))
+                is_first_pp = bool(getattr(self.runner, "is_first_pp", True))
                 # A step launched under STEP_FLAG_NEXT_PREPUBLISHED and not yet completed.
                 pending: tuple[int, object] | None = None
                 while True:
@@ -894,8 +897,6 @@ class RuntimeLoop:
                             self._prefill_runahead.after_launch()
                         self._complete_step(header.step_id, outputs, gpu_exec_us, watched_count)
                         continue
-                    pp_size = int(getattr(self.runner, "pp_size", 1))
-                    is_first_pp = bool(getattr(self.runner, "is_first_pp", True))
                     pp_1f1b_step = (
                         pp_size > 1
                         and (header.flags & STEP_FLAG_DEVICE_TOKENS) == 0
