@@ -80,6 +80,7 @@ from xengine_worker.models._qwen4_common import (
     QWEN4_PREFILL_GRAPH_BUCKETS,
     QWEN4_SHORT_KV_GQA_MAX_LEN,
     QWEN4_VERIFY_GRAPH_BUCKETS,
+    Qwen4AscendPipelineSyncState,
     align_qwen4_hc_down_rows,
     build_qwen4_fused_spec_results,
     choose_qwen4_gdn_v_splits,
@@ -730,7 +731,12 @@ class Qwen4AscendStepRunner:
         self.graph_pool = torch.npu.graph_pool_handle()
         self.fia_update_stream = torch.npu.Stream()
         self.fia_lse_empty = torch.empty((0,), dtype=torch.float32, device=self.device)
-        self._fia_prev_done = torch.npu.Event(enable_timing=False)
+        self._pipeline_sync = Qwen4AscendPipelineSyncState(
+            (
+                torch.npu.Event(enable_timing=False),
+                torch.npu.Event(enable_timing=False),
+            )
+        )
         self._fia_has_prev = False
         self.decode_fia_ws: dict[int, torch.Tensor] = {}
         self.decode_fia_tasks: dict[
@@ -1605,7 +1611,6 @@ class Qwen4AscendStepRunner:
         self._d2h_pack_np = [self._d2h_pack_cpu[0].numpy(), self._d2h_pack_cpu[1].numpy()]
         self._d2h_pack_npu = torch.zeros(d2h_pack_cap, dtype=torch.int32, device=dev)
         self._default_stream_ptr = int(torch.npu.default_stream(dev).npu_stream)
-        self._queue_drained = False
 
         # Forward activation workspaces (reused across layers & NPUGraph captures)
         mt_pad = ((mt + self.world_size - 1) // self.world_size) * self.world_size
@@ -3634,6 +3639,7 @@ class Qwen4AscendStepRunner:
             if tasks_b and ws_b is not None:
                 self._update_decode_fia_tasks(tasks_b, ws_b, [fia_cap_kv] * b)
             torch.npu.synchronize()
+            self._pipeline_sync.mark_device_drained()
             self._fia_has_prev = False
             self.decode_graphs[b] = g
             if tasks_b:
@@ -3714,6 +3720,7 @@ class Qwen4AscendStepRunner:
                 if lc_tasks and ws_lc is not None:
                     self._update_sparse_fia_tasks(lc_tasks, ws_lc, [self.cfg.indexer_budget] * b)
                 torch.npu.synchronize()
+                self._pipeline_sync.mark_device_drained()
                 self._fia_has_prev = False
                 self.longctx_decode_graphs[(tier, b)] = g_lc
                 if lc_tasks:
@@ -3892,6 +3899,7 @@ class Qwen4AscendStepRunner:
                 if tasks_b and ws_v is not None:
                     self._update_tnd_fia_tasks(tasks_b, ws_v, cu_cap_b, [fia_cap_kv] * b)
                 torch.npu.synchronize()
+                self._pipeline_sync.mark_device_drained()
                 self._fia_has_prev = False
                 graphs_out[b] = g
                 if tasks_b:
@@ -4038,6 +4046,7 @@ class Qwen4AscendStepRunner:
                             vlc_tasks, ws_vlc, [self.cfg.indexer_budget] * rows
                         )
                     torch.npu.synchronize()
+                    self._pipeline_sync.mark_device_drained()
                     self._fia_has_prev = False
                     lc_graphs_out[(tier, b)] = g_vlc
                     if vlc_tasks:
@@ -4189,6 +4198,7 @@ class Qwen4AscendStepRunner:
             if pf_tasks:
                 self._update_tnd_fia_tasks(pf_tasks, ws_p, cu_unif, [fia_cap_kv] * seq_b)
             torch.npu.synchronize()
+            self._pipeline_sync.mark_device_drained()
             self._fia_has_prev = False
             self.prefill_graphs[(rows_b, seq_b)] = g_pf
             if pf_tasks:
@@ -4332,6 +4342,7 @@ class Qwen4AscendStepRunner:
                         [self.cfg.indexer_budget] * n_tiles,
                     )
                 torch.npu.synchronize()
+                self._pipeline_sync.mark_device_drained()
                 self._fia_has_prev = False
                 self.longctx_prefill_graphs[(tier, rows_b, 1)] = g_lcp
                 if can_lcp_apc:
@@ -4339,6 +4350,13 @@ class Qwen4AscendStepRunner:
                 if lcp_tasks:
                     self.longctx_prefill_fia_tasks[(tier, rows_b, 1)] = lcp_tasks
         self._zero_dummy_states()
+
+    def _wait_fia_prev_done(self, us: Any) -> None:
+        self._pipeline_sync.wait_fia_prev_done(us)
+
+    def _record_fia_prev_done(self) -> None:
+        self._pipeline_sync.record_fia_prev_done()
+        self._fia_has_prev = self._pipeline_sync.fia_has_prev
 
     def _update_decode_fia_tasks(
         self,
@@ -4358,8 +4376,7 @@ class Qwen4AscendStepRunner:
     ) -> None:
         us = self.fia_update_stream
         with torch.npu.stream(us):
-            if self._fia_has_prev:
-                us.wait_event(self._fia_prev_done)
+            self._wait_fia_prev_done(us)
             for handle, ev, q_4d, k_3d, v_3d, bt_view, out_4d in tasks:
                 torch.npu.graph_task_update_begin(us, handle)
                 torch.ops.npu.npu_fused_infer_attention_score.out(
@@ -4378,8 +4395,7 @@ class Qwen4AscendStepRunner:
                 )
                 torch.npu.graph_task_update_end(us)
                 ev.record(us)
-        self._fia_prev_done.record()
-        self._fia_has_prev = True
+        self._record_fia_prev_done()
 
     def _update_tnd_fia_tasks(
         self,
@@ -4403,8 +4419,8 @@ class Qwen4AscendStepRunner:
     ) -> None:
         us = self.fia_update_stream
         with torch.npu.stream(us):
-            if wait_prev and self._fia_has_prev:
-                us.wait_event(self._fia_prev_done)
+            if wait_prev:
+                self._wait_fia_prev_done(us)
             for handle, ev, q_t, k_3d, v_3d, bt_view, out_t in tasks:
                 torch.npu.graph_task_update_begin(us, handle)
                 torch.ops.npu.npu_fused_infer_attention_score.out(
@@ -4427,8 +4443,7 @@ class Qwen4AscendStepRunner:
                 torch.npu.graph_task_update_end(us)
                 ev.record(us)
         if record_done:
-            self._fia_prev_done.record()
-            self._fia_has_prev = True
+            self._record_fia_prev_done()
 
     def _update_sparse_fia_tasks(
         self,
@@ -4441,8 +4456,8 @@ class Qwen4AscendStepRunner:
     ) -> None:
         us = self.fia_update_stream
         with torch.npu.stream(us):
-            if wait_prev and self._fia_has_prev:
-                us.wait_event(self._fia_prev_done)
+            if wait_prev:
+                self._wait_fia_prev_done(us)
             for handle, ev, q_4d, k_sp, v_sp, out_4d in tasks:
                 torch.npu.graph_task_update_begin(us, handle)
                 torch.ops.npu.npu_fused_infer_attention_score.out(
@@ -4460,8 +4475,7 @@ class Qwen4AscendStepRunner:
                 torch.npu.graph_task_update_end(us)
                 ev.record(us)
         if record_done:
-            self._fia_prev_done.record()
-            self._fia_has_prev = True
+            self._record_fia_prev_done()
 
     def _update_tiled_sparse_fia_tasks(
         self,
@@ -4475,8 +4489,8 @@ class Qwen4AscendStepRunner:
     ) -> None:
         us = self.fia_update_stream
         with torch.npu.stream(us):
-            if wait_prev and self._fia_has_prev:
-                us.wait_event(self._fia_prev_done)
+            if wait_prev:
+                self._wait_fia_prev_done(us)
             for handle, ev, q_4d, k_sp, v_sp, out_4d in tasks:
                 torch.npu.graph_task_update_begin(us, handle)
                 torch.ops.npu.npu_fused_infer_attention_score.out(
@@ -4497,8 +4511,7 @@ class Qwen4AscendStepRunner:
                 torch.npu.graph_task_update_end(us)
                 ev.record(us)
         if record_done:
-            self._fia_prev_done.record()
-            self._fia_has_prev = True
+            self._record_fia_prev_done()
 
     def _zero_dummy_states(self) -> None:
         self.gdn_ssm_states[:, self.dummy_slot].zero_()
@@ -4510,7 +4523,8 @@ class Qwen4AscendStepRunner:
         self.v_caches[..., self.dummy_kv_page, :, :].zero_()
         self.idx_k_comp_caches[:, self.dummy_kv_page].zero_()
         torch.npu.synchronize()
-        self._queue_drained = True
+        self._pipeline_sync.mark_device_drained()
+        self._fia_has_prev = False
 
     def _apply_stochastic_sampling(
         self,
@@ -4606,8 +4620,7 @@ class Qwen4AscendStepRunner:
             return None
 
         parity = int(header.step_id) & 1
-        was_drained = self._queue_drained
-        self._queue_drained = False
+        was_drained = self._pipeline_sync.begin_launch()
         launch_ns = time.perf_counter_ns()
         if self._use_event_timing:
             self.start_events[parity].record()
@@ -6033,6 +6046,7 @@ class Qwen4AscendStepRunner:
                             )
 
         self.end_events[parity].record()
+        self._pipeline_sync.complete_launch()
         keep_host_spec = is_speculative and (
             fused_verify_mtp_num_seqs == 0 or self.is_result_rank
         )
@@ -6096,8 +6110,8 @@ class Qwen4AscendStepRunner:
             return [], 1
         p = step.parity
         self.end_events[p].synchronize()
-        self._queue_drained = True
-        self._fia_has_prev = False
+        self._pipeline_sync.on_step_finished()
+        self._fia_has_prev = self._pipeline_sync.fia_has_prev
 
         if step.is_speculative:
             if step.fused_verify_mtp_num_seqs > 0:

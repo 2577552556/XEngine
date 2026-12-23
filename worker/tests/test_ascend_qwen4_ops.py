@@ -3345,3 +3345,85 @@ def test_qwen4_gdn_wy128_cube_block_scan_vny_and_prep_schur_contracts() -> None:
     assert "_ops.gdn_wy128_mb_blk_reduce_cube(" in ops_src
     assert "_ops.gdn_wy128_blk_scan_cube(" in ops_src
     assert "_ops.gdn_wy128_prop_vny_cube(" in ops_src
+
+
+def test_qwen4_ascend_pipelined_fia_sync_and_queue_drained_ratchet() -> None:
+    """Regression ratchet for #136: depth-1 pipelining must preserve FIA ordering and queue state."""
+    from pathlib import Path
+
+    from xengine_worker.models._qwen4_common import Qwen4AscendPipelineSyncState
+
+    class _FakeEvent:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.records = 0
+
+        def record(self) -> None:
+            self.records += 1
+
+    class _FakeStream:
+        def __init__(self) -> None:
+            self.waited: list[int] = []
+
+        def wait_event(self, ev: _FakeEvent) -> None:
+            self.waited.append(ev.idx)
+
+    ev0, ev1 = _FakeEvent(0), _FakeEvent(1)
+    sync = Qwen4AscendPipelineSyncState((ev0, ev1))
+    sync.mark_device_drained()
+    us = _FakeStream()
+
+    # Step 1 (prepublished, pending=None): drained on entry, no prior FIA wait, records slot 1
+    assert sync.begin_launch() is True
+    assert sync.queue_drained is False
+    sync.wait_fia_prev_done(us)
+    assert us.waited == []
+    sync.record_fia_prev_done()
+    sync.complete_launch()
+    assert sync.fia_has_prev is True
+    assert sync.in_flight_steps == 1
+    assert ev1.records == 1 and ev0.records == 0
+
+    # Step 2 (prepublished, pending=step 1): waits on slot 1, records slot 0 (no event reuse hazard)
+    assert sync.begin_launch() is False
+    sync.wait_fia_prev_done(us)
+    assert us.waited == [1]
+    sync.record_fia_prev_done()
+    sync.complete_launch()
+    assert sync.in_flight_steps == 2
+    assert ev0.records == 1 and ev1.records == 1
+
+    # finish(step 1) while step 2 is still in flight: MUST keep fia_has_prev=True & queue_drained=False
+    assert sync.on_step_finished() is False
+    assert sync.in_flight_steps == 1
+    assert sync.queue_drained is False
+    assert sync.fia_has_prev is True
+
+    # Step 3 (terminal step, pending=step 2): MUST NOT bypass TaskQueue and MUST wait on slot 0
+    assert sync.begin_launch() is False
+    sync.wait_fia_prev_done(us)
+    assert us.waited == [1, 0]
+    sync.record_fia_prev_done()
+    sync.complete_launch()
+    assert sync.in_flight_steps == 2
+    assert ev1.records == 2
+
+    # finish(step 2): step 3 still in flight
+    assert sync.on_step_finished() is False
+    assert sync.in_flight_steps == 1
+    assert sync.queue_drained is False
+    assert sync.fia_has_prev is True
+
+    # finish(step 3): all in-flight steps drained -> safe to reset both flags
+    assert sync.on_step_finished() is True
+    assert sync.in_flight_steps == 0
+    assert sync.queue_drained is True
+    assert sync.fia_has_prev is False
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    assert "Qwen4AscendPipelineSyncState" in runner_src
+    assert "self._pipeline_sync.wait_fia_prev_done(" in runner_src
+    assert "self._pipeline_sync.record_fia_prev_done()" in runner_src
+    assert "self._pipeline_sync.on_step_finished()" in runner_src
+    assert "self._fia_prev_done = " not in runner_src
