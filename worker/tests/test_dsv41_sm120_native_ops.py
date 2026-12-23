@@ -913,3 +913,151 @@ def test_fused_mhc_and_tc_stable_mm_batch_invariance() -> None:
     mhc_post_collapse_rmsnorm_sm120(sub_full[:8], h_po, post8, comb8, post_only=True)
     mhc_post_sm120(sub_full[:8], h_full[:8], post8, comb8, out=h_ref_po)
     assert torch.equal(h_po.view(torch.uint16), h_ref_po.view(torch.uint16))
+
+
+def test_fp8_candidate_indexed_lightning_indexer_parity_and_invariance() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip("requires SM120 GPU")
+    from evokernels.sm120.dsv41_native_ops import (
+        apply_rope_inplace_sm120,
+        fused_indexer_k_norm_rope_fp8_store_sm120,
+        fused_indexer_q_rope_fp8_scale_sm120,
+        indexer_paged_score_fp8_sm120,
+        indexer_paged_score_sm120,
+        indexer_select_topk_and_candidates_sm120,
+        rmsnorm_bf16_sm120,
+    )
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(4107)
+
+    # 1. Fused K norm + RoPE-64 + FP8 store vs separate BF16 ops + quant.
+    num_pages, lat_pp, head_dim = 260, 128, 128
+    eff_c = 32768
+    k_lat = torch.randn((eff_c, head_dim), dtype=torch.bfloat16, device=device) * 0.2
+    k_nw = torch.randn((head_dim,), dtype=torch.bfloat16, device=device) * 0.2 + 1.0
+    angles = torch.randn((eff_c + 64, 32), dtype=torch.float32, device=device)
+    cs = torch.empty((eff_c + 64, 64), dtype=torch.float32, device=device)
+    cs[:, 0::2] = torch.cos(angles)
+    cs[:, 1::2] = torch.sin(angles)
+    k_pos = torch.arange(eff_c, dtype=torch.int32, device=device)
+    dst_slots = torch.arange(lat_pp, lat_pp + eff_c, dtype=torch.int64, device=device)
+
+    k_fp8 = torch.zeros((num_pages, lat_pp, head_dim), dtype=torch.float8_e4m3fn, device=device)
+    k_sc = torch.zeros((num_pages, lat_pp), dtype=torch.float32, device=device)
+    fused_indexer_k_norm_rope_fp8_store_sm120(
+        k_lat, k_nw, cs, k_pos, dst_slots, k_cache_fp8=k_fp8, k_cache_scale=k_sc, rope_dim=64
+    )
+
+    k_ref_bf16 = rmsnorm_bf16_sm120(k_lat, k_nw, eps=1.0e-20, out=torch.empty_like(k_lat))
+    apply_rope_inplace_sm120(k_ref_bf16.unsqueeze(1), cs, k_pos, rope_dim=64, inverse=False)
+    k_cache_bf16 = torch.zeros((num_pages, lat_pp, head_dim), dtype=torch.bfloat16, device=device)
+    k_cache_bf16.view(-1, head_dim).index_copy_(0, dst_slots, k_ref_bf16)
+
+    k_deq = k_fp8.view(-1, head_dim)[dst_slots[:256]].float() * k_sc.view(-1)[dst_slots[:256], None]
+    assert (k_deq - k_ref_bf16[:256].float()).abs().mean() / k_ref_bf16[:256].float().abs().mean() < 0.04
+
+    # 2. Fused Q RoPE + FP8 quant + scale folding + full score + fused blk_max + 2-stage topk.
+    rows, n_heads = 128, 32
+    q_bf16 = torch.randn((rows, n_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.2
+    w_bf16 = torch.randn((rows, n_heads), dtype=torch.bfloat16, device=device).abs() * 0.2
+    q_pos = torch.arange(eff_c - rows, eff_c, dtype=torch.int32, device=device)
+    rseq = torch.zeros((rows,), dtype=torch.int32, device=device)
+    mla_bt = torch.arange(1, 257, dtype=torch.int32, device=device).unsqueeze(0)
+    ws = float((head_dim**-0.5) * (n_heads**-0.5))
+
+    q_fp8 = torch.empty((rows, n_heads, head_dim), dtype=torch.float8_e4m3fn, device=device)
+    w_scaled = torch.empty((rows, n_heads), dtype=torch.float32, device=device)
+    fused_indexer_q_rope_fp8_scale_sm120(
+        q_bf16, w_bf16, cs, q_pos, q_fp8_out=q_fp8, w_scaled_out=w_scaled, weight_scale=ws
+    )
+
+    q_ref = q_bf16.clone()
+    apply_rope_inplace_sm120(q_ref, cs, q_pos, rope_dim=64, inverse=False)
+    sc_bf16 = torch.empty((rows, eff_c), dtype=torch.float32, device=device)
+    indexer_paged_score_sm120(
+        q_ref, w_bf16, k_cache_bf16, mla_bt, rseq, q_pos,
+        scores_out=sc_bf16, weight_scale=ws, compress_ratio=1,
+        lat_pp=lat_pp, bt_width=256, eff_max_c=eff_c,
+    )
+
+    sc_fp8 = torch.empty((rows, eff_c), dtype=torch.float32, device=device)
+    bm_fp8 = torch.empty((rows, eff_c // 8), dtype=torch.float32, device=device)
+    indexer_paged_score_fp8_sm120(
+        q_fp8, w_scaled, k_fp8, k_sc, mla_bt, rseq, q_pos,
+        scores_out=sc_fp8, compress_ratio=1, lat_pp=lat_pp, bt_width=256,
+        eff_max_c=eff_c, blk_max_out=bm_fp8, candidate_block_size=8,
+    )
+    valid = sc_bf16 > -1.0e20
+    assert (sc_fp8[valid] - sc_bf16[valid]).abs().mean() / sc_bf16[valid].abs().mean() < 0.03
+    assert torch.equal(bm_fp8, sc_fp8.view(rows, eff_c // 8, 8).amax(dim=-1))
+
+    # Exact batch-invariance between rows=1 (C_ITERS=1) and rows=128 (C_ITERS=8).
+    sc_fp8_r1 = torch.empty((1, eff_c), dtype=torch.float32, device=device)
+    bm_fp8_r1 = torch.empty((1, eff_c // 8), dtype=torch.float32, device=device)
+    indexer_paged_score_fp8_sm120(
+        q_fp8[:1], w_scaled[:1], k_fp8, k_sc, mla_bt, rseq[:1], q_pos[:1],
+        scores_out=sc_fp8_r1, compress_ratio=1, lat_pp=lat_pp, bt_width=256,
+        eff_max_c=eff_c, blk_max_out=bm_fp8_r1, candidate_block_size=8,
+    )
+    assert torch.equal(sc_fp8_r1[0], sc_fp8[0])
+    assert torch.equal(bm_fp8_r1[0], bm_fp8[0])
+
+    # 3. Candidate-block-indexed scoring matches dense boolean mask + full score bit-for-bit.
+    topk_l20 = torch.full((rows, 640), -1, dtype=torch.int32, device=device)
+    cand_out = torch.empty((rows, 2048), dtype=torch.int32, device=device)
+    cand_blks = indexer_select_topk_and_candidates_sm120(
+        sc_fp8, mla_bt, rseq, q_pos,
+        shared_full_topk_buf=topk_l20, compress_ratio=1, lat_pp=lat_pp,
+        mla_arena_base=1000, index_topk=512, is_candidate_source=True,
+        candidate_block_size=8, candidate_topk_blocks=2048,
+        scores_already_masked=True, blk_max=bm_fp8,
+        return_cand_blk_ids=True, cand_blk_ids_out=cand_out,
+    )
+    assert cand_blks is not None and cand_blks.shape == (rows, 2048)
+
+    # Check exact Top-512 equivalence between 2-stage blk_max and direct topk on layer 20.
+    topk_direct = torch.full((rows, 640), -1, dtype=torch.int32, device=device)
+    indexer_select_topk_and_candidates_sm120(
+        sc_fp8, mla_bt, rseq, q_pos,
+        shared_full_topk_buf=topk_direct, compress_ratio=1, lat_pp=lat_pp,
+        mla_arena_base=1000, index_topk=512, is_candidate_source=False,
+        scores_already_masked=True, blk_max=None,
+    )
+    assert torch.equal(topk_l20[:, 128:].sort(dim=-1).values, topk_direct[:, 128:].sort(dim=-1).values)
+
+    # Score using compact candidate block IDs and compare exact Top-512 slots vs dense masked score.
+    sc_cand = torch.empty((rows, 2048 * 8), dtype=torch.float32, device=device)
+    bm_cand = torch.empty((rows, 2048), dtype=torch.float32, device=device)
+    indexer_paged_score_fp8_sm120(
+        q_fp8, w_scaled, k_fp8, k_sc, mla_bt, rseq, q_pos,
+        scores_out=sc_cand, compress_ratio=1, lat_pp=lat_pp, bt_width=256,
+        eff_max_c=eff_c, blk_max_out=bm_cand, cand_blk_ids=cand_blks, candidate_block_size=8,
+    )
+    # Batch-invariance check for candidate-indexed kernel across rows=1 (CB=8,CI=1) vs rows=128 (CB=16,CI=4).
+    sc_cand_r1 = torch.empty((1, 2048 * 8), dtype=torch.float32, device=device)
+    indexer_paged_score_fp8_sm120(
+        q_fp8[:1], w_scaled[:1], k_fp8, k_sc, mla_bt, rseq[:1], q_pos[:1],
+        scores_out=sc_cand_r1, compress_ratio=1, lat_pp=lat_pp, bt_width=256,
+        eff_max_c=eff_c, cand_blk_ids=cand_blks[:1], candidate_block_size=8,
+    )
+    assert torch.equal(sc_cand_r1[0], sc_cand[0])
+
+    topk_cand = torch.full((rows, 640), -1, dtype=torch.int32, device=device)
+    indexer_select_topk_and_candidates_sm120(
+        sc_cand, mla_bt, rseq, q_pos,
+        shared_full_topk_buf=topk_cand, compress_ratio=1, lat_pp=lat_pp,
+        mla_arena_base=1000, index_topk=512, scores_already_masked=True,
+        blk_max=bm_cand, cand_blk_ids=cand_blks, candidate_block_size=8,
+    )
+    dense_mask = torch.zeros((rows, eff_c // 8), dtype=torch.bool, device=device)
+    dense_mask.scatter_(1, cand_blks.to(torch.int64), True)
+    topk_dense = torch.full((rows, 640), -1, dtype=torch.int32, device=device)
+    indexer_select_topk_and_candidates_sm120(
+        sc_fp8, mla_bt, rseq, q_pos,
+        shared_full_topk_buf=topk_dense, compress_ratio=1, lat_pp=lat_pp,
+        mla_arena_base=1000, index_topk=512, candidates_mask=dense_mask,
+        candidate_block_size=8, scores_already_masked=True,
+    )
+    assert torch.equal(topk_cand[:, 128:].sort(dim=-1).values, topk_dense[:, 128:].sort(dim=-1).values)

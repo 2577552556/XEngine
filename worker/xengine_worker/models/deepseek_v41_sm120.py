@@ -67,8 +67,10 @@ from evokernels.sm120.dsv41_native_ops import (
     engram_gated_residual_sm120,
     engram_lookup_dequant_sm120,
     ep_remap_topk_sm120,
+    fused_indexer_k_norm_rope_fp8_store_sm120,
+    fused_indexer_q_rope_fp8_scale_sm120,
     fused_qkv_norm_rope_kvstore_swa_sm120,
-    indexer_paged_score_sm120,
+    indexer_paged_score_fp8_sm120,
     indexer_select_topk_and_candidates_sm120,
     mhc_mixes_sinkhorn_sm120,
     mhc_post_collapse_rmsnorm_sm120,
@@ -1666,7 +1668,15 @@ class DeepSeekV41Sm120StepRunner:
 
         self.kv_arena = torch.zeros((cursor, self.head_dim), dtype=torch.bfloat16, device=self.device)
         self.indexer_k_cache: list[torch.Tensor] = [
-            torch.zeros((total_mla_pages, lat_pp, self.index_head_dim), dtype=torch.bfloat16, device=self.device)
+            torch.zeros(
+                (total_mla_pages, lat_pp, self.index_head_dim),
+                dtype=torch.float8_e4m3fn,
+                device=self.device,
+            )
+            for lat_pp in self.mla_lat_per_page
+        ]
+        self.indexer_k_scale: list[torch.Tensor] = [
+            torch.zeros((total_mla_pages, lat_pp), dtype=torch.float32, device=self.device)
             for lat_pp in self.mla_lat_per_page
         ]
 
@@ -1686,6 +1696,8 @@ class DeepSeekV41Sm120StepRunner:
                 )
             for kc in self.indexer_k_cache:
                 kv_raw_bufs.append(kc[1 : 1 + live_pgs])
+            for ks in self.indexer_k_scale:
+                kv_raw_bufs.append(ks[1 : 1 + live_pgs])
             if (
                 self.runtime_config.dram_kv_blocks > 0
                 and not self.runtime_config.dram_skip_swa
@@ -1709,7 +1721,9 @@ class DeepSeekV41Sm120StepRunner:
                 )
             if shared_l2_cfg.is_enabled:
                 # Shared L2 always skips SWA (MLA + Indexer only, -57% bytes, 1-page SWA replay).
-                l2_bufs = kv_raw_bufs[: len(mla_page_spans) + len(self.indexer_k_cache)]
+                l2_bufs = kv_raw_bufs[
+                    : len(mla_page_spans) + len(self.indexer_k_cache) + len(self.indexer_k_scale)
+                ]
                 self.shared_l2_client = SharedL2KvClient(
                     l2_bufs,
                     total_hbm_blocks=live_pgs,
@@ -1746,8 +1760,20 @@ class DeepSeekV41Sm120StepRunner:
             256 * max(self.decode_graph_max_seq_len, 4096),
         )
         score_tile_elems = max(min_graph_elems, min(max_rows * max_c_cap, 32 * 1024 * 1024))
-        self.workspace_arena = Sm120WorkspaceArena(score_tile_elems * 4 + 4 * 1024 * 1024, self.device)
-        self.idx_scores_buf = self.workspace_arena.view((score_tile_elems,), torch.float32, offset_bytes=0)
+        blk_max_elems = max(
+            1,
+            (score_tile_elems + self.candidate_block_size - 1) // self.candidate_block_size
+            + max_rows,
+        )
+        self.workspace_arena = Sm120WorkspaceArena(
+            score_tile_elems * 4 + blk_max_elems * 4 + 4 * 1024 * 1024, self.device
+        )
+        self.idx_scores_buf = self.workspace_arena.view(
+            (score_tile_elems,), torch.float32, offset_bytes=0
+        )
+        self.idx_blk_max_buf = self.workspace_arena.view(
+            (blk_max_elems,), torch.float32, offset_bytes=score_tile_elems * 4
+        )
 
         # Activation buffers (static, CUDA-Graph safe)
         self.h_stream_buf = (
@@ -1791,7 +1817,10 @@ class DeepSeekV41Sm120StepRunner:
         self.engram_red_buf = torch.empty((max_rows, 24 * self.engram_head_dim), dtype=torch.bfloat16, device=self.device)
         self.engram_kv_buf = torch.empty((max_rows, 5 * self.hidden_size), dtype=torch.bfloat16, device=self.device)
         self.idx_q_buf = torch.empty((max_rows, self.index_n_heads, self.index_head_dim), dtype=torch.bfloat16, device=self.device)
+        self.idx_q_fp8_buf = torch.empty((max_rows, self.index_n_heads, self.index_head_dim), dtype=torch.float8_e4m3fn, device=self.device)
         self.idx_weights_buf = torch.empty((max_rows, self.index_n_heads), dtype=torch.bfloat16, device=self.device)
+        self.idx_w_scaled_buf = torch.empty((max_rows, self.index_n_heads), dtype=torch.float32, device=self.device)
+        self.idx_cand_blks_buf = torch.empty((max_rows, self.candidate_topk_blocks), dtype=torch.int32, device=self.device)
         self.comp_kv_gate_buf = torch.empty((max_rows, 2 * self.head_dim), dtype=torch.float32, device=self.device)
 
         self.swa_only_topk_buf = torch.full((max_rows, 128), -1, dtype=torch.int32, device=self.device)
@@ -2171,12 +2200,16 @@ class DeepSeekV41Sm120StepRunner:
             assert idx.wk_bf16 is not None and idx.k_norm_weight is not None
             assert group_pos_i32 is not None and mla_in_page_slots is not None
             k_lat = torch.matmul(latent, idx.wk_bf16.t())
-            rmsnorm_bf16_sm120(k_lat, idx.k_norm_weight, eps=self.norm_eps, out=k_lat)
-            apply_rope_inplace_sm120(
-                k_lat.unsqueeze(1), self.comp_cos_sin_gpu, group_pos_i32, rope_dim=64, inverse=False
-            )
-            self.indexer_k_cache[kv_src].view(-1, self.index_head_dim).index_copy_(
-                0, mla_in_page_slots, k_lat
+            fused_indexer_k_norm_rope_fp8_store_sm120(
+                k_lat,
+                idx.k_norm_weight,
+                self.comp_cos_sin_gpu,
+                group_pos_i32,
+                mla_in_page_slots,
+                k_cache_fp8=self.indexer_k_cache[kv_src],
+                k_cache_scale=self.indexer_k_scale[kv_src],
+                rope_dim=64,
+                eps=self.norm_eps,
             )
 
         if comp is not None and latent is not None:
@@ -2208,33 +2241,71 @@ class DeepSeekV41Sm120StepRunner:
         q_idx_flat = self.idx_q_buf[:rows].view(rows, -1)
         mxfp8_linear_from_quant(qr_fp8, qr_sf, idx.wq_b, out=q_idx_flat)
         q_idx = q_idx_flat.view(rows, self.index_n_heads, self.index_head_dim)
-        apply_rope_inplace_sm120(q_idx, self.comp_cos_sin_gpu, pos_i32, rope_dim=64, inverse=False)
-
         w_idx = self.idx_weights_buf[:rows]
         torch.matmul(x_norm, idx.weights_proj_bf16.t(), out=w_idx)
+        q_fp8 = self.idx_q_fp8_buf[:rows]
+        w_scaled = self.idx_w_scaled_buf[:rows]
+        fused_indexer_q_rope_fp8_scale_sm120(
+            q_idx,
+            w_idx,
+            self.comp_cos_sin_gpu,
+            pos_i32,
+            q_fp8_out=q_fp8,
+            w_scaled_out=w_scaled,
+            weight_scale=self.index_weight_scale,
+            rope_dim=64,
+        )
 
         pages_needed = min(self.bt_width, (max_c + lat_pp - 1) // lat_pp)
         eff_max_c = min(max_c, pages_needed * lat_pp)
+        cand_blks_all = candidates_mask if (idx.uses_candidates and candidates_mask is not None) else None
+        score_cols = (
+            int(cand_blks_all.shape[1]) * self.candidate_block_size
+            if cand_blks_all is not None
+            else eff_max_c
+        )
+        num_blk_cols = (score_cols + self.candidate_block_size - 1) // self.candidate_block_size
+        need_blk_max = (
+            (idx.is_candidate_source and num_blk_cols > self.candidate_topk_blocks)
+            or (
+                rows >= 64
+                and score_cols >= 16384
+                and score_cols % self.candidate_block_size == 0
+                and num_blk_cols > self.index_topk
+            )
+        )
+
         max_elems = self.idx_scores_buf.numel()
-        row_tile = min(rows, max(1, max_elems // max(1, eff_max_c)))
+        row_tile = min(rows, max(1, max_elems // max(1, score_cols)))
+        if need_blk_max:
+            bm_row_cap = max(1, self.idx_blk_max_buf.numel() // max(1, num_blk_cols))
+            row_tile = min(row_tile, bm_row_cap)
         if row_tile < rows and row_tile >= 16:
             row_tile = (row_tile // 16) * 16
 
         if row_tile >= rows:
-            sc_buf = self.idx_scores_buf[: rows * eff_max_c].view(rows, eff_max_c)
-            indexer_paged_score_sm120(
-                q_idx,
-                w_idx,
+            sc_buf = self.idx_scores_buf[: rows * score_cols].view(rows, score_cols)
+            bm_buf = (
+                self.idx_blk_max_buf[: rows * num_blk_cols].view(rows, num_blk_cols)
+                if need_blk_max
+                else None
+            )
+            indexer_paged_score_fp8_sm120(
+                q_fp8,
+                w_scaled,
                 self.indexer_k_cache[kv_src],
+                self.indexer_k_scale[kv_src],
                 self.mla_bt_gpu,
                 self.row_seq_ids_gpu[:rows],
                 pos_i32,
                 scores_out=sc_buf,
-                weight_scale=self.index_weight_scale,
                 compress_ratio=cr,
                 lat_pp=lat_pp,
                 bt_width=self.bt_width,
                 eff_max_c=eff_max_c,
+                blk_max_out=bm_buf,
+                cand_blk_ids=cand_blks_all,
+                candidate_block_size=self.candidate_block_size,
             )
             return indexer_select_topk_and_candidates_sm120(
                 sc_buf,
@@ -2247,36 +2318,44 @@ class DeepSeekV41Sm120StepRunner:
                 mla_arena_base=self.mla_arena_base[kv_src],
                 index_topk=self.index_topk,
                 is_candidate_source=idx.is_candidate_source,
-                candidates_mask=candidates_mask if idx.uses_candidates else None,
+                candidates_mask=None,
                 candidate_block_size=self.candidate_block_size,
                 candidate_topk_blocks=self.candidate_topk_blocks,
                 scores_already_masked=True,
+                blk_max=bm_buf,
+                cand_blk_ids=cand_blks_all,
+                return_cand_blk_ids=True,
+                cand_blk_ids_out=self.idx_cand_blks_buf[:rows] if idx.is_candidate_source else None,
             )
 
         # Row-tiled streaming for very long contexts (stays strictly inside `Sm120WorkspaceArena`!)
-        cand_chunks: list[torch.Tensor] = []
+        has_cands = False
         for lo in range(0, rows, row_tile):
             hi = min(rows, lo + row_tile)
             t_rows = hi - lo
-            sc_buf = self.idx_scores_buf[: t_rows * eff_max_c].view(t_rows, eff_max_c)
-            indexer_paged_score_sm120(
-                q_idx[lo:hi],
-                w_idx[lo:hi],
+            sc_buf = self.idx_scores_buf[: t_rows * score_cols].view(t_rows, score_cols)
+            bm_buf = (
+                self.idx_blk_max_buf[: t_rows * num_blk_cols].view(t_rows, num_blk_cols)
+                if need_blk_max
+                else None
+            )
+            tile_cb = cand_blks_all[lo:hi] if cand_blks_all is not None else None
+            indexer_paged_score_fp8_sm120(
+                q_fp8[lo:hi],
+                w_scaled[lo:hi],
                 self.indexer_k_cache[kv_src],
+                self.indexer_k_scale[kv_src],
                 self.mla_bt_gpu,
                 self.row_seq_ids_gpu[lo:hi],
                 pos_i32[lo:hi],
                 scores_out=sc_buf,
-                weight_scale=self.index_weight_scale,
                 compress_ratio=cr,
                 lat_pp=lat_pp,
                 bt_width=self.bt_width,
                 eff_max_c=eff_max_c,
-            )
-            tile_cm = (
-                candidates_mask[lo:hi]
-                if (idx.uses_candidates and candidates_mask is not None)
-                else None
+                blk_max_out=bm_buf,
+                cand_blk_ids=tile_cb,
+                candidate_block_size=self.candidate_block_size,
             )
             cm_out = indexer_select_topk_and_candidates_sm120(
                 sc_buf,
@@ -2289,15 +2368,19 @@ class DeepSeekV41Sm120StepRunner:
                 mla_arena_base=self.mla_arena_base[kv_src],
                 index_topk=self.index_topk,
                 is_candidate_source=idx.is_candidate_source,
-                candidates_mask=tile_cm,
+                candidates_mask=None,
                 candidate_block_size=self.candidate_block_size,
                 candidate_topk_blocks=self.candidate_topk_blocks,
                 scores_already_masked=True,
+                blk_max=bm_buf,
+                cand_blk_ids=tile_cb,
+                return_cand_blk_ids=True,
+                cand_blk_ids_out=self.idx_cand_blks_buf[lo:hi] if idx.is_candidate_source else None,
             )
             if idx.is_candidate_source and cm_out is not None:
-                cand_chunks.append(cm_out)
+                has_cands = True
         if idx.is_candidate_source:
-            return torch.cat(cand_chunks, dim=0) if cand_chunks else None
+            return self.idx_cand_blks_buf[:rows] if has_cands else None
         return candidates_mask
 
     def _forward_backbone(
@@ -2780,6 +2863,8 @@ class DeepSeekV41Sm120StepRunner:
             self.kv_arena[d0 : d0 + self._dspark_scratch_stride].zero_()
         for kc in self.indexer_k_cache:
             kc[0].zero_()
+        for ks in self.indexer_k_scale:
+            ks[0].zero_()
         self.comp_even_state[:, 0].zero_()
         self.comp_even_state[:, 0, :, 1, :].fill_(-1.0e30)
         self.mla_bt_gpu[self._dummy_seq_id].zero_()
