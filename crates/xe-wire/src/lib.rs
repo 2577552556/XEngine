@@ -1090,6 +1090,45 @@ mod tests {
         run_git(&main_repo, &["commit", "--allow-empty", "-m", "commit A"]);
         let sha_a = run_git(&main_repo, &["rev-parse", "HEAD"]);
 
+        // 1) Normal repository root: watches HEAD + branch ref and resolves commit A.
+        let main_watch = git_watch::resolve_git_watch_paths(&main_repo);
+        assert!(
+            main_watch.iter().any(|p| p.ends_with("refs/heads/main")),
+            "normal repo branch ref must be watched: {main_watch:?}"
+        );
+        assert_eq!(
+            git_watch::resolve_build_git_sha_in(&main_repo, None).as_deref(),
+            Some(sha_a.as_str())
+        );
+
+        // 2) Nested source archive inside an outer Git repo (no `.git` at nested root):
+        //    must NOT inherit outer repo's SHA or watch outer repo's `.git` files,
+        //    while an explicit `XENGINE_GIT_SHA` override still works.
+        let nested_sdist = main_repo.join("tmp").join("extracted-sdist");
+        std::fs::create_dir_all(&nested_sdist).expect("mkdir nested sdist");
+        assert!(!nested_sdist.join(".git").exists());
+        assert!(
+            git_watch::resolve_git_watch_paths(&nested_sdist).is_empty(),
+            "nested sdist without `.git` must not watch enclosing repo metadata"
+        );
+        assert_eq!(
+            git_watch::resolve_build_git_sha_in(&nested_sdist, None),
+            None,
+            "nested sdist without explicit XENGINE_GIT_SHA must not inherit outer repo HEAD"
+        );
+        let explicit_sha = "abcdef1234567890abcdef1234567890abcdef12";
+        assert_eq!(
+            git_watch::resolve_build_git_sha_in(&nested_sdist, Some(explicit_sha)).as_deref(),
+            Some(explicit_sha),
+            "explicit XENGINE_GIT_SHA must still apply to nested source archives"
+        );
+        assert_eq!(
+            git_watch::resolve_build_git_sha_in(&nested_sdist, Some("unknown")),
+            None,
+            "`unknown` explicit env SHA must be rejected"
+        );
+
+        // 3) Linked worktree (where `.git` is a `gitdir:` pointer file, NOT a directory).
         run_git(
             &main_repo,
             &[

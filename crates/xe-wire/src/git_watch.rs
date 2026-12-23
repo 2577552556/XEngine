@@ -10,17 +10,54 @@ use std::process::Command;
 
 pub(crate) fn valid_hex_sha(candidate: &str) -> Option<String> {
     let trimmed = candidate.trim();
-    if (7..=40).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if (7..=40).contains(&trimmed.len())
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && !trimmed.bytes().all(|b| b == b'0')
+    {
         Some(trimmed.to_ascii_lowercase())
     } else {
         None
     }
 }
 
+fn git_command(repo_dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE");
+    cmd
+}
+
+/// Verify that `repo_dir` itself is the Git repository or linked-worktree root, preventing
+/// auto-discovery from walking upward into an enclosing parent repository when building an
+/// extracted source archive (sdist / `git archive`) nested inside another Git checkout.
+fn is_verified_repo_root(repo_dir: &Path) -> bool {
+    if !repo_dir.join(".git").exists() {
+        return false;
+    }
+    let Ok(canon_repo) = std::fs::canonicalize(repo_dir) else {
+        return false;
+    };
+    match git_command(repo_dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let Ok(raw) = String::from_utf8(out.stdout) else {
+                return false;
+            };
+            let toplevel = PathBuf::from(raw.trim());
+            std::fs::canonicalize(toplevel).ok().as_deref() == Some(canon_repo.as_path())
+        }
+        // Fallback when `git` CLI is absent: require a valid local `.git` dir or `gitdir:` file.
+        Err(_) => resolve_git_dirs_from_fs(repo_dir).is_some(),
+        Ok(_) => false,
+    }
+}
+
 fn git_path(repo_dir: &Path, spec: &str) -> Option<PathBuf> {
-    let output = Command::new("git")
+    let output = git_command(repo_dir)
         .args(["rev-parse", "--git-path", spec])
-        .current_dir(repo_dir)
         .output()
         .ok()?;
     if !output.status.success() {
@@ -82,6 +119,9 @@ fn push_unique(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
 /// linked `git worktree` checkouts.
 pub(crate) fn resolve_git_watch_paths(repo_dir: &Path) -> Vec<PathBuf> {
     let mut watch = Vec::new();
+    if !is_verified_repo_root(repo_dir) {
+        return watch;
+    }
     let fs_dirs = resolve_git_dirs_from_fs(repo_dir);
 
     let head_path = git_path(repo_dir, "HEAD").or_else(|| {
@@ -138,14 +178,18 @@ pub(crate) fn resolve_git_watch_paths(repo_dir: &Path) -> Vec<PathBuf> {
     watch
 }
 
-/// Resolve the HEAD commit SHA for `repo_dir` at build time (supporting linked worktrees).
+/// Resolve the HEAD commit SHA for `repo_dir` at build time (supporting normal clones and
+/// linked worktrees, while refusing to inherit an enclosing parent repository's SHA for
+/// nested source archives without their own `.git` root).
 pub(crate) fn resolve_build_git_sha_in(repo_dir: &Path, env_sha: Option<&str>) -> Option<String> {
     if let Some(sha) = env_sha.and_then(valid_hex_sha) {
         return Some(sha);
     }
-    Command::new("git")
+    if !is_verified_repo_root(repo_dir) {
+        return None;
+    }
+    git_command(repo_dir)
         .args(["rev-parse", "HEAD"])
-        .current_dir(repo_dir)
         .output()
         .ok()
         .filter(|out| out.status.success())
