@@ -42,34 +42,42 @@ Matched configuration on both engines: `8-Die TP=8 / EP=8`, `max_model_len=4096`
 | **`c=64` Latency (`TTFT` / `TPOT` / `P99 ITL`)** | `2350ms` / `186.60ms` / `376.0ms` | **`1561ms` / `41.81ms` / `312.6ms`** | TTFT **`-33.6%`**, TPOT **`-77.6%`** | `1038ms` / `33.22ms` / `209.7ms` | TTFT `-33.5%`, TPOT `-20.5%` |
 | **Total Measured Requests (`ok/fail`)** | `210/0` (`usage`, `128.0` tok) | `210/0` (`usage`, `128.0` tok) | `0` failures | `210/0` (`usage`, `128.0` tok) | `0` failures |
 
-### 2.2 Same-Precision `BF16` vs `BF16` — With `MTP-3`
+### 2.2 Same-Precision `BF16` vs `BF16` — Strictly Matched `MTP-3` (`max_model_len=2048`, `max_seqs=32`)
 
-`vllm-ascend 0.34.0` BF16 + MTP-3 and `xengine` online `mix_w8a8` + MTP-3 run at `max_model_len=16384`, `max_seqs=128`. Because BF16 weights leave less HBM headroom alongside `xengine`'s `max_seqs × 4` FP32 GDN MTP save slots and pre-captured NPUGraphs, `xengine` `bf16_gmm` + MTP-3 OOMs 64 GiB/die at `max_seqs=64` (by ~17 MiB during prefill graph capture) and runs cleanly at `max_seqs=32`, `max_model_len=2048`, `kv_pages=2048` covering `c=1, 8, 32`.
+Because BF16 weights leave less HBM headroom alongside `xengine`'s `max_seqs × 4` FP32 GDN MTP save slots and pre-captured NPUGraphs, `xengine` `bf16_gmm` + MTP-3 OOMs 64 GiB/die at `max_seqs=64` (by ~17 MiB during prefill graph capture). To keep **all three MTP-3 columns strictly matched on `max_model_len`, `max_step_tokens / max_num_batched_tokens`, and `max_seqs`**, every engine below runs `8-Die TP=8 / EP=8`, `max_model_len=2048`, `max_step_tokens / max_num_batched_tokens=2048`, `max_seqs / max_num_seqs=32`, `--no-enable-prefix-caching`, `MTP-3` (and `kv_pages=2048` on both `xengine` columns):
 
-| Concurrency / Metric | `vllm-ascend 0.34.0` (**BF16** + MTP-3 + ACLGraph) | `xengine` `bf16_gmm` (**BF16 MoE** + MTP-3\*, `max_seqs=32`) | **Same-Precision BF16 (`xengine` vs `vllm-ascend`)** | `xengine` Online `mix_w8a8` + MTP-3 *(Cross-Precision, `max_seqs=128`)* | Online `mix_w8a8` vs `xengine` BF16 *(Quant Delta)* |
+| Concurrency / Metric | `vllm-ascend 0.34.0` (**BF16** + MTP-3 + ACLGraph) | `xengine` `bf16_gmm` (**BF16 MoE** + MTP-3\*) | **Same-Precision BF16 (`xengine` vs `vllm-ascend`)** | `xengine` Online `mix_w8a8` + MTP-3 *(Strictly Matched Ablation)* | Online `mix_w8a8` vs `xengine` BF16 *(Quant Delta)* |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | **Weight Precision** | **BF16 (100%)** | **BF16 backbone/MoE** (\*draft `lm_head` W8A8) | **Same backbone & MoE precision (BF16)** | BF16 dense + **online INT8 MoE** | MoE BF16 → INT8 |
-| **Cold Startup** | `267.8 s` | **`63.1 s`** (`56.8 s` internal) | **`4.24×` faster** *(pure engine)* | `35.1 s` (`28.7 s` internal) | **`1.80×` faster** (`-28.0 s`) |
-| **HBM Usage / Die (post-bench)** | **`58.1 GiB`** (`90.7%`, `59,448 MiB`) | `62.7 GiB` (`97.9%`, `64,163 MiB`) | **`+4.6 GiB/die`** (`+7.2 pp`) | `58.8 GiB` (`91.9%`, `60,250 MiB`, `4×` slots + `16k`) | Unlocks `max_seqs=128` + `16k` ctx |
-| **`c=1` Steady (`out_tps` / `per_user`)** | `33.7` / `33.7 tok/s` | **`162.8`** / **`162.8 tok/s`** | **`4.83×`** | `184.4` / `184.4 tok/s` *(5.47× vs vLLM)* | **`+13.3%`** (`1.13×`) |
-| **`c=1` Latency (`TTFT` / `TPOT` / `P99 ITL`)** | `401ms` / `26.76ms` / `88.9ms` | **`76ms` / `5.61ms` / `15.5ms`** | TTFT **`-81.0%`**, TPOT **`-79.0%`** | `57ms` / `5.02ms` / `13.5ms` | TTFT `-25.0%`, TPOT `-10.5%` |
-| **`c=8` Steady (`out_tps` / `per_user`)** | `225.8` / `28.2 tok/s` | **`555.7`** / **`69.5 tok/s`** | **`2.46×`** | `738.6` / `92.3 tok/s` *(3.27× vs vLLM)* | **`+32.9%`** (`1.33×`) |
-| **`c=8` Latency (`TTFT` / `TPOT` / `P99 ITL`)** | `481ms` / `28.87ms` / `299.9ms` | **`362ms` / `11.06ms` / `87.0ms`** | TTFT **`-24.7%`**, TPOT **`-61.7%`** | `255ms` / `8.66ms` / `22.7ms` | TTFT `-29.6%`, TPOT `-21.7%` |
-| **`c=32` Steady (`out_tps` / `per_user`)** | `307.5` / `9.6 tok/s` | **`955.5`** / **`29.9 tok/s`** | **`3.11×`** | `1,313.0` / `41.0 tok/s` *(4.27× vs vLLM)* | **`+37.4%`** (`1.37×`) |
-| **`c=32` Latency (`TTFT` / `TPOT` / `P99 ITL`)** | `1318ms` / `85.83ms` / `424.2ms` | **`1054ms` / `23.76ms` / `219.7ms`** | TTFT **`-20.0%`**, TPOT **`-72.3%`** | `690ms` / `17.77ms` / `222.6ms` | TTFT `-34.5%`, TPOT `-25.2%` |
-| **`c=64` Steady (`out_tps` / `per_user`)** | `490.8` / `7.7 tok/s` | *(OOM > 64 GiB/die at `max_seqs=64`)* | — | `1,785.3` / `27.9 tok/s` *(3.64× vs vLLM, cross-precision)* | — |
-| **`c=64` Latency (`TTFT` / `TPOT` / `P99 ITL`)** | `2676ms` / `96.89ms` / `447.7ms` | *(OOM > 64 GiB/die at `max_seqs=64`)* | — | `1148ms` / `24.00ms` / `243.3ms` *(cross-precision)* | — |
-| **Total Measured Requests (`ok/fail`)** | `210/0` (`usage`, `44.5–46.6` SSE/req) | `82/0` (`usage`, `127.4` SSE/req) | `0` failures | `210/0` (`usage`, `127.4` SSE/req) | `0` failures |
+| **Cold Startup** | `230.8 s` | **`63.1 s`** (`56.8 s` internal) | **`3.66×` faster** *(pure engine)* | `24.9 s` (`18.0 s` internal) | **`2.53×` faster** (`-38.2 s`) |
+| **HBM Usage / Die (post-bench)** | **`57.6 GiB`** (`90.0%`, `58,992 MiB`) | `62.7 GiB` (`97.9%`, `64,163 MiB`) | **`+5.0 GiB/die`** (`+7.9 pp`) | **`48.2 GiB`** (`75.2%`, `49,314 MiB`) | **`-14.5 GiB/die`** (`-22.7 pp`) |
+| **`c=1` Steady (`out_tps` / `per_user`)** | `32.9` / `32.9 tok/s` | **`162.8`** / **`162.8 tok/s`** | **`4.95×`** | `214.1` / `214.1 tok/s` *(6.51× vs vLLM)* | **`+31.5%`** (`1.32×`) |
+| **`c=1` Latency (`TTFT` / `TPOT` / `P99 ITL`)** | `402ms` / `27.50ms` / `107.3ms` | **`76ms` / `5.61ms` / `15.5ms`** | TTFT **`-81.1%`**, TPOT **`-79.6%`** | `57ms` / `4.32ms` / `13.1ms` | TTFT `-25.0%`, TPOT `-23.0%` |
+| **`c=8` Steady (`out_tps` / `per_user`)** | `219.4` / `27.4 tok/s` | **`555.7`** / **`69.5 tok/s`** | **`2.53×`** | `726.9` / `90.9 tok/s` *(3.31× vs vLLM)* | **`+30.8%`** (`1.31×`) |
+| **`c=8` Latency (`TTFT` / `TPOT` / `P99 ITL`)** | `796ms` / `28.97ms` / `326.9ms` | **`362ms` / `11.06ms` / `87.0ms`** | TTFT **`-54.5%`**, TPOT **`-61.8%`** | `253ms` / `8.70ms` / `72.1ms` | TTFT `-30.1%`, TPOT `-21.3%` |
+| **`c=32` Steady (`out_tps` / `per_user`)** | `289.5` / `9.0 tok/s` | **`955.5`** / **`29.9 tok/s`** | **`3.30×`** | `1,211.0` / `37.8 tok/s` *(4.18× vs vLLM)* | **`+26.7%`** (`1.27×`) |
+| **`c=32` Latency (`TTFT` / `TPOT` / `P99 ITL`)** | `1990ms` / `85.01ms` / `332.3ms` | **`1054ms` / `23.76ms` / `219.7ms`** | TTFT **`-47.0%`**, TPOT **`-72.1%`** | `756ms` / `18.78ms` / `159.0ms` | TTFT `-28.3%`, TPOT `-21.0%` |
+| **Total Measured Requests (`ok/fail`)** | `82/0` (`usage`, `44.1–45.9` SSE/req) | `82/0` (`usage`, `127.4` SSE/req) | `0` failures | `82/0` (`usage`, `127.3–128.0` SSE/req) | `0` failures |
+
+#### High-Capacity `MTP-3` Capacity Envelope (`max_model_len=16384`, `max_step_tokens=4096`, `max_seqs=128`, Cross-Precision)
+
+At `16k` context and `max_seqs=128` (`c=64` active batching), `xengine` `bf16_gmm` + MTP-3 does not fit in 64 GiB/die, whereas online `mix_w8a8` unlocks `max_seqs=128` + `16k` long-context tiers alongside `vllm-ascend 0.34.0` BF16 + MTP-3. Because weight precision differs here, treat this table strictly as a **cross-precision capacity comparison** (not a single-variable engine or quantization ablation):
+
+| Concurrency / Metric | `vllm-ascend 0.34.0` (**BF16** + MTP-3, `16k / max_seqs=128`) | `xengine` Online **`mix_w8a8`** + MTP-3 (`16k / max_seqs=128`) | Cross-Precision Ratio *(Engine + Online W8A8)* |
+| :--- | ---: | ---: | ---: |
+| **Cold Startup / Post-Bench HBM** | `267.8 s` / `58.1 GiB` (`90.7%`) | `35.1 s` / `58.8 GiB` (`91.9%`, `8192` pages) | `7.64×` startup *(cross-precision)* |
+| **`c=1` / `c=8` / `c=32` / `c=64` Output TPS** | `33.7` / `225.8` / `307.5` / `490.8 tok/s` | `184.4` / `738.6` / `1,313.0` / `1,785.3 tok/s` | `5.47×` / `3.27×` / `4.27×` / `3.64×` *(cross-precision)* |
+| **`c=64` Latency (`TTFT` / `TPOT` / `P99 ITL`)** | `2676ms` / `96.89ms` / `447.7ms` | `1148ms` / `24.00ms` / `243.3ms` | `210/0` vs `210/0` (`usage`, `0` failures) |
 
 ### 2.3 Precision Asymmetry & Attribution Breakdown (Answering `#139`)
 
-Holding the hardware, checkpoint (336 GiB BF16), and `--require-usage` client fixed directly decomposes **pure engine architecture gains** vs **online `mix_w8a8` quantization gains**:
+Holding the hardware, checkpoint (336 GiB BF16), `max_model_len`, `max_step_tokens`, `max_seqs`, and `--require-usage` client identical in Sections 2.1 (`4k / max_seqs=64`, No-MTP) and 2.2 (`2k / max_seqs=32`, MTP-3) directly decomposes **pure engine architecture gains** vs **online `mix_w8a8` quantization gains**:
 
-1. **Per-Die HBM Usage**: **Entirely explained by weight precision, not BF16 memory layout.** In 100% pure BF16 (No-MTP, `max_seqs=64`), `xengine` uses `61.1 GiB/die` (`95.4%`) vs `vllm-ascend`'s `57.8 GiB/die` (`90.4%`), and BF16 + MTP-3 cannot fit `max_seqs=64` within 64 GiB/die. Switching `xengine` to online `mix_w8a8` reclaims **`-14.6 GiB/die`** (`61.1 → 46.5 GiB` at `max_seqs=64` No-MTP), which is what enabled both the lower HBM footprint and `max_seqs=128` + `16k` MTP-3 headroom.
-2. **Cold Startup**: **Both engine architecture and online quantization contribute.** Even when reading the exact same 336 GiB BF16 safetensors with zero quantization, `xengine` BF16 starts **`3.48×` faster** (No-MTP: `64.6 s` vs `224.6 s`) and **`4.24×` faster** (MTP-3: `63.1 s` vs `267.8 s`) than `vllm-ascend 0.34.0` (due to parallel Rust/safetensors loading and zero Python/torch-compile overhead). Online `mix_w8a8` provides a further **`1.80×–2.71×`** startup reduction (`64.6 s → 23.9 s` No-MTP; `63.1 s → 35.1 s` MTP-3) because INT8 packed weights reduce NZ format-conversion and HBM allocation pressure.
-3. **Decode & Prefill Throughput**: **Engine architecture accounts for the majority of the speedup; online `mix_w8a8` adds `+6.6%` to `+37.4%`.**
-   - At **identical pure BF16 precision**, `xengine` leads `vllm-ascend 0.34.0` by **`1.85×–4.64×`** without MTP (`c=1/8/32/64`) and **`2.46×–4.83×`** with MTP-3 (`c=1/8/32`), with `20%–81%` lower TTFT and `48%–79%` lower TPOT.
-   - Switching `xengine` from `bf16_gmm` to online `mix_w8a8` adds **`+6.6%`** (`c=1`) to **`+30.7%`** (`c=64`) without MTP, and **`+13.3%`** (`c=1`) to **`+37.4%`** (`c=32`) with MTP-3, due to halved MoE weight bandwidth and higher Ascend INT8 Cube throughput.
+1. **Per-Die HBM Usage**: **Entirely explained by weight precision, not BF16 memory layout.** In pure BF16, `xengine` uses slightly more HBM than `vllm-ascend` (`61.1` vs `57.8 GiB/die` in No-MTP `4k / max_seqs=64`; `62.7` vs `57.6 GiB/die` in MTP-3 `2k / max_seqs=32`), and BF16 + MTP-3 cannot fit `max_seqs=64` within 64 GiB/die. Switching `xengine` to online `mix_w8a8` at identical topology consistently reclaims **`-14.5` to `-14.6 GiB/die`** (`61.1 → 46.5 GiB` No-MTP; `62.7 → 48.2 GiB` MTP-3), which is what unlocks `max_seqs=128` + `16k` MTP-3 headroom.
+2. **Cold Startup**: **Both engine architecture and online quantization contribute.** Reading the exact same 336 GiB BF16 safetensors with zero quantization, `xengine` BF16 starts **`3.48×` faster** (No-MTP: `64.6 s` vs `224.6 s`) and **`3.66×` faster** (MTP-3 `2k / max_seqs=32`: `63.1 s` vs `230.8 s`) than `vllm-ascend 0.34.0` (parallel Rust/safetensors loading and zero Python/torch-compile overhead). Holding topology fixed, online `mix_w8a8` provides an additional **`2.53×–2.71×`** startup reduction (`64.6 s → 23.9 s` No-MTP; `63.1 s → 24.9 s` MTP-3) because INT8 packed weights reduce NZ format-conversion and HBM allocation pressure.
+3. **Decode & Prefill Throughput**: **Engine architecture accounts for the majority of the speedup; online `mix_w8a8` adds `+6.6%` to `+31.5%` under strictly matched configs.**
+   - At **identical BF16 precision and matched topology**, `xengine` leads `vllm-ascend 0.34.0` by **`1.85×–4.64×`** without MTP (`c=1/8/32/64`, 100% pure BF16) and **`2.53×–4.95×`** with MTP-3 (`c=1/8/32`, `2k / max_seqs=32`), with `32%–81%` lower TTFT and `48%–80%` lower TPOT.
+   - Holding `xengine` and topology strictly fixed, switching from `bf16_gmm` to online `mix_w8a8` adds **`+6.6%`** (`c=1`) to **`+30.7%`** (`c=64`) without MTP (`4k / max_seqs=64`), and **`+26.7%`** (`c=32`) to **`+31.5%`** (`c=1`) with MTP-3 (`2k / max_seqs=32`), due to halved MoE weight bandwidth and higher Ascend INT8 Cube throughput. *(Note: Section 2.1 No-MTP is the strictest 100% pure-BF16 baseline because MTP-3 `bf16_gmm` retains a single online-W8A8 draft `lm_head` matrix.)*
 4. **Numerical Path vs Accuracy Parity**: `mix_w8a8` and `BF16` take distinct numerical paths and are not bit-identical. In addition, the two engines tokenize the chat-formatted benchmark prompt slightly differently (`646` prompt tokens in `vllm-ascend` vs `616` in `xengine`), matching the tokenization difference noted in [`910b-qwen38-flash-next.md`](./910b-qwen38-flash-next.md). Note also that with MTP-3 enabled, `vllm-ascend 0.34.0` emits ~2.7–2.9 tokens per SSE event (`avg_sse_events = 44.5–46.6` for `128.0` `usage.completion_tokens`), confirming why `--require-usage` is mandatory for accurate token accounting.
 5. **Historical 2026-12-08 Cross-Precision Note**: The initial 2026-12-08 run (pre-`#138`/`#140`, different benchmark client) reported `vllm-ascend 0.34.0` BF16+MTP-3 (`232.0 s` startup, `91%` HBM, `c=1/8/32/64` = `68.8 / 76.1 / 644.7 / 878.3 tok/s`) against `xengine#207` online `mix_w8a8`+MTP-3 (`22.2 s` startup, `81%` HBM, `c=1/8/32/64` = `144.9 / 489.3 / 975.5 / 1160.5 tok/s`). Those cross-precision startup (`10.5×`) and HBM (`-6.5 GiB/die`) comparisons are superseded by the same-precision tables in Sections 2.1–2.2 above.
 
@@ -161,7 +169,7 @@ xengine serve --host 127.0.0.1 --port 18920 \
 
 ### `xengine` Online `mix_w8a8` (Precision Ablation)
 
-Same command with `XENGINE_ASCEND_MOE_BACKEND=mix_w8a8` (No-MTP: `--max-model-len 4096 --max-seqs 64 --num-kv-pages 4096`; MTP-3: `--max-model-len 16384 --max-seqs 128 --num-kv-pages 8192`).
+Same commands with `XENGINE_ASCEND_MOE_BACKEND=mix_w8a8` (No-MTP: `--max-model-len 4096 --max-step-tokens 4096 --max-seqs 64 --num-kv-pages 4096`; strictly matched MTP-3: `--max-model-len 2048 --max-step-tokens 2048 --max-seqs 32 --num-kv-pages 2048`; high-capacity MTP-3: `--max-model-len 16384 --max-step-tokens 4096 --max-seqs 128 --num-kv-pages 8192`).
 
 ### `vllm-ascend 0.34.0` Pure BF16
 
@@ -171,15 +179,19 @@ export HCCL_BUFFSIZE=512 TASK_QUEUE_ENABLE=1
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 # Plus read-only PYTHONPATH shim falling back from gbsa_union (blockShapeX=8) to stock qsa_gbsa_attention (blockShapeX=1)
 
-# Pure BF16, No-MTP
+# Pure BF16, No-MTP (c=1/8/32/64)
 vllm serve <MODEL_DIR>/Qwen3.8-Flash-Next --served-model-name qwen38 \
   --host 127.0.0.1 --port 18930 --tensor-parallel-size 8 --enable-expert-parallel \
   --max-model-len 4096 --max-num-batched-tokens 4096 --max-num-seqs 64 \
   --gpu-memory-utilization 0.90 --no-enable-prefix-caching \
   --compilation-config '{"cudagraph_mode":"PIECEWISE","cudagraph_capture_sizes":[1,2,4,8,16,32,64,128,256]}'
 
-# Pure BF16, MTP-3 (add --max-model-len 16384 --max-num-seqs 128 and:)
-# --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
+# Pure BF16, strictly matched MTP-3 (c=1/8/32):
+#   --max-model-len 2048 --max-num-batched-tokens 2048 --max-num-seqs 32
+#   --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
+# Pure BF16, high-capacity MTP-3 (c=1/8/32/64):
+#   --max-model-len 16384 --max-num-batched-tokens 4096 --max-num-seqs 128
+#   --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
 ```
 
 ### Benchmark Client (`--require-usage`)
