@@ -677,6 +677,51 @@ def _row_inv_rms_bf16_kernel(
     tl.store(inv_rms_out_ptr + row, tl.rsqrt(sq / float(dim) + eps))
 
 
+_MHC_PROJ_SPLITS = 32
+
+
+@triton.jit(do_not_specialize=["m"])
+def _mhc_proj_sq_tc_kernel(
+    x_ptr,
+    w_ptr,
+    mul_out_ptr,
+    sqr_out_ptr,
+    m,
+    k: tl.constexpr,
+    BM: tl.constexpr,
+    BK: tl.constexpr,
+    S: tl.constexpr,
+):
+    """Single-pass batch-invariant BF16 Tensor-Core mHC projection + sum-of-squares."""
+    i = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM).to(tl.int64)
+    split = tl.program_id(1).to(tl.int64)
+    j = tl.arange(0, 32).to(tl.int64)
+    j_mask = j < 24
+    i_mask = i < m
+    acc = tl.zeros((BM, 32), dtype=tl.float32)
+    sq = tl.zeros((BM,), dtype=tl.float32)
+    k_slice = k // S
+    base_k = split * k_slice
+    for off in range(0, k_slice, BK):
+        r = base_k + off + tl.arange(0, BK).to(tl.int64)
+        a = tl.load(x_ptr + i[:, None] * k + r[None, :], mask=i_mask[:, None], other=0.0).to(
+            tl.bfloat16
+        )
+        af = a.to(tl.float32)
+        sq += tl.sum(af * af, axis=1)
+        b = tl.load(w_ptr + j[:, None] * k + r[None, :], mask=j_mask[:, None], other=0.0).to(
+            tl.bfloat16
+        )
+        acc = tl.dot(a, tl.trans(b), acc)
+    m64 = m.to(tl.int64)
+    tl.store(
+        mul_out_ptr + (split * m64 + i[:, None]) * 24 + j[None, :],
+        acc,
+        mask=i_mask[:, None] & j_mask[None, :],
+    )
+    tl.store(sqr_out_ptr + split * m64 + i, sq, mask=i_mask)
+
+
 def mhc_mixes_sinkhorn_sm120(
     h_stream: torch.Tensor,
     hc_fn_bf16: torch.Tensor,
@@ -688,16 +733,72 @@ def mhc_mixes_sinkhorn_sm120(
     comb_out: torch.Tensor,
     raw_proj_buf: torch.Tensor,
     inv_rms_buf: torch.Tensor,
+    mul_buf: torch.Tensor | None = None,
+    sqr_buf: torch.Tensor | None = None,
     norm_eps: float = 1.0e-20,
     hc_eps: float = 1.0e-6,
     sinkhorn_iters: int = 20,
 ) -> None:
-    """Compute 4-stream MHC `(pre, post, comb)` using SM120 cuBLAS + Triton Sinkhorn."""
+    """Compute 4-stream MHC `(pre, post, comb)` using batch-invariant SM120 TC + Sinkhorn."""
     rows = int(h_stream.shape[0])
     if rows == 0:
         return
     h_flat = h_stream.view(rows, -1)
     dim = int(h_flat.shape[1])
+    if (
+        dim == 20480
+        and hc_fn_bf16.shape == (24, 20480)
+        and h_flat.dtype == torch.bfloat16
+        and hc_fn_bf16.dtype == torch.bfloat16
+        and h_flat.is_contiguous()
+        and hc_fn_bf16.is_contiguous()
+    ):
+        from xengine_worker.kernels_sm120.shm_allreduce import get_host_mapped_allreduce_extension
+
+        splits = _MHC_PROJ_SPLITS
+        bm = 16 if rows < 512 else 32
+        need_mul = splits * rows * 24
+        need_sqr = splits * rows
+        if mul_buf is not None and mul_buf.numel() >= need_mul:
+            mul_v = mul_buf.view(-1)[:need_mul].view(splits, rows, 24)
+        else:
+            mul_v = torch.empty((splits, rows, 24), dtype=torch.float32, device=h_flat.device)
+        if sqr_buf is not None and sqr_buf.numel() >= need_sqr:
+            sqr_v = sqr_buf.view(-1)[:need_sqr].view(splits, rows)
+        else:
+            sqr_v = torch.empty((splits, rows), dtype=torch.float32, device=h_flat.device)
+        _mhc_proj_sq_tc_kernel[(triton.cdiv(rows, bm), splits)](
+            h_flat,
+            hc_fn_bf16,
+            mul_v,
+            sqr_v,
+            rows,
+            k=dim,
+            BM=bm,
+            BK=64,
+            S=splits,
+            num_warps=2,
+            num_stages=3,
+        )
+        ext = get_host_mapped_allreduce_extension()
+        ext.launch_mhc_sinkhorn_stats(
+            mul_v,
+            sqr_v,
+            hc_scale_f32,
+            hc_base_f32,
+            post_out[:rows],
+            comb_out[:rows],
+            pre_out[:rows],
+            dim,
+            float(norm_eps),
+            float(hc_eps),
+            float(hc_eps),
+            2.0,
+            int(sinkhorn_iters),
+            1,
+            torch.cuda.current_stream(h_flat.device).cuda_stream,
+        )
+        return
     _row_inv_rms_bf16_kernel[(rows,)](
         h_flat, inv_rms_buf[:rows], dim=dim, BLOCK_D=4096, eps=float(norm_eps), num_warps=8
     )
@@ -897,6 +998,84 @@ def mhc_post_sm120(
     return out
 
 
+def mhc_post_collapse_rmsnorm_sm120(
+    sub_out: torch.Tensor,
+    h_stream: torch.Tensor,
+    post_mix: torch.Tensor,
+    comb_mix: torch.Tensor,
+    pre_mix: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    *,
+    out: torch.Tensor | None = None,
+    post_only: bool = False,
+    norm_eps: float = 1.0e-20,
+) -> torch.Tensor | None:
+    """In-place fused 4-stream mHC post update + stream collapse + RMSNorm on SM120."""
+    rows = int(h_stream.shape[0])
+    if rows == 0:
+        return None if out is None else out[:0]
+    hc_mult = int(h_stream.shape[1])
+    hidden_dim = int(h_stream.shape[2])
+    if (
+        hc_mult == 4
+        and hidden_dim == 5120
+        and sub_out.dtype == torch.bfloat16
+        and h_stream.dtype == torch.bfloat16
+        and sub_out.is_contiguous()
+        and h_stream.is_contiguous()
+    ):
+        from xengine_worker.kernels_sm120.shm_allreduce import get_host_mapped_allreduce_extension
+
+        ext = get_host_mapped_allreduce_extension()
+        stream_handle = torch.cuda.current_stream(h_stream.device).cuda_stream
+        if post_only:
+            ext.launch_mhc_post_collapse_rmsnorm(
+                sub_out,
+                h_stream,
+                post_mix,
+                comb_mix,
+                post_mix,
+                sub_out,
+                sub_out,
+                sub_out,
+                float(norm_eps),
+                0,
+                1,
+                0,
+                0,
+                0,
+                stream_handle,
+            )
+            return None
+        assert pre_mix is not None and norm_weight is not None and out is not None
+        ext.launch_mhc_post_collapse_rmsnorm(
+            sub_out,
+            h_stream,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            out,
+            out,
+            float(norm_eps),
+            0,
+            0,
+            0,
+            0,
+            0,
+            stream_handle,
+        )
+        return out
+
+    h_tmp = torch.empty_like(h_stream)
+    mhc_post_sm120(sub_out, h_stream, post_mix, comb_mix, out=h_tmp)
+    h_stream.copy_(h_tmp)
+    if post_only:
+        return None
+    assert pre_mix is not None and norm_weight is not None and out is not None
+    return mhc_pre_rmsnorm_sm120(h_stream, pre_mix, norm_weight, out=out, norm_eps=norm_eps)
+
+
 # ---------------------------------------------------------------------------
 # 5. DeepSeek-V4.1 Router Top-K (`sqrtsoftplus` + `bias` + optional `bias_vl`)
 #    & Fused Shared-Expert Clamped SwiGLU
@@ -1047,7 +1226,8 @@ def dsv41_router_topk_sm120(
     num_experts = int(gate_weight_bf16.shape[0])
     if logits_buf is not None:
         logits = logits_buf[:rows]
-        stable_mm(x_norm, gate_weight_bf16, logits, 16)
+        router_splits = 8 if int(x_norm.shape[1]) % 512 == 0 else 16
+        stable_mm(x_norm, gate_weight_bf16, logits, router_splits)
     else:
         logits = F.linear(x_norm, gate_weight_bf16)
 
@@ -1402,6 +1582,506 @@ def all_causal_slots_sm120(
 
 
 @triton.jit
+def _fused_indexer_k_norm_rope_fp8_store_kernel(
+    k_in_ptr,
+    k_norm_w_ptr,
+    cos_sin_ptr,
+    pos_ptr,
+    dst_slots_ptr,
+    k_fp8_ptr,
+    k_scale_ptr,
+    HEAD_DIM: tl.constexpr,
+    ROPE_DIM: tl.constexpr,
+    NOPE_DIM: tl.constexpr,
+    HALF_R: tl.constexpr,
+    eps: tl.constexpr,
+):
+    """Fused RMSNorm + interleaved RoPE-64 + per-vector E4M3 quant + paged K-cache scatter."""
+    row = tl.program_id(0).to(tl.int64)
+    slot = tl.load(dst_slots_ptr + row).to(tl.int64)
+    if slot <= 0:
+        return
+
+    offs_n = tl.arange(0, NOPE_DIM)
+    pair_k = tl.arange(0, HALF_R)
+    in_base = k_in_ptr + row * HEAD_DIM
+    r_idx0 = NOPE_DIM + 2 * pair_k
+    r_idx1 = r_idx0 + 1
+
+    x_n = tl.load(in_base + offs_n).to(tl.float32)
+    x0 = tl.load(in_base + r_idx0).to(tl.float32)
+    x1 = tl.load(in_base + r_idx1).to(tl.float32)
+
+    sq = tl.sum(x_n * x_n, axis=0) + tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)
+    inv = tl.rsqrt(sq / float(HEAD_DIM) + eps)
+
+    w_n = tl.load(k_norm_w_ptr + offs_n).to(tl.float32)
+    w0 = tl.load(k_norm_w_ptr + r_idx0).to(tl.float32)
+    w1 = tl.load(k_norm_w_ptr + r_idx1).to(tl.float32)
+
+    y_n = (x_n * inv * w_n).to(tl.bfloat16).to(tl.float32)
+    n0 = (x0 * inv * w0).to(tl.bfloat16).to(tl.float32)
+    n1 = (x1 * inv * w1).to(tl.bfloat16).to(tl.float32)
+
+    pos = tl.maximum(tl.load(pos_ptr + row).to(tl.int64), 0)
+    cs_base = cos_sin_ptr + pos * ROPE_DIM
+    c = tl.load(cs_base + 2 * pair_k).to(tl.float32)
+    s = tl.load(cs_base + 2 * pair_k + 1).to(tl.float32)
+    r0 = (n0 * c - n1 * s).to(tl.bfloat16).to(tl.float32)
+    r1 = (n0 * s + n1 * c).to(tl.bfloat16).to(tl.float32)
+
+    amax = tl.maximum(
+        tl.max(tl.abs(y_n), axis=0),
+        tl.maximum(tl.max(tl.abs(r0), axis=0), tl.max(tl.abs(r1), axis=0)),
+    )
+    scale = tl.maximum(amax, 1.0e-12) / 448.0
+    inv_scale = 1.0 / scale
+
+    dst_base = k_fp8_ptr + slot * HEAD_DIM
+    tl.store(dst_base + offs_n, (y_n * inv_scale).to(tl.float8e4nv))
+    tl.store(dst_base + r_idx0, (r0 * inv_scale).to(tl.float8e4nv))
+    tl.store(dst_base + r_idx1, (r1 * inv_scale).to(tl.float8e4nv))
+    tl.store(k_scale_ptr + slot, scale)
+
+
+def fused_indexer_k_norm_rope_fp8_store_sm120(
+    k_lat: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    cos_sin: torch.Tensor,
+    positions_i32: torch.Tensor,
+    dst_slots_i64: torch.Tensor,
+    *,
+    k_cache_fp8: torch.Tensor,
+    k_cache_scale: torch.Tensor,
+    rope_dim: int = 64,
+    eps: float = 1.0e-20,
+) -> None:
+    """Apply RMSNorm, interleaved RoPE, and E4M3 quantization and scatter into paged K-cache."""
+    rows, head_dim = int(k_lat.shape[0]), int(k_lat.shape[1])
+    if rows == 0:
+        return
+    nope_dim = head_dim - int(rope_dim)
+    if nope_dim <= 0 or (nope_dim & (nope_dim - 1)) != 0 or (rope_dim & (rope_dim - 1)) != 0:
+        raise ValueError(f"Unsupported indexer K geometry: head_dim={head_dim}, rope_dim={rope_dim}")
+    _fused_indexer_k_norm_rope_fp8_store_kernel[(rows,)](
+        k_lat,
+        k_norm_weight,
+        cos_sin,
+        positions_i32,
+        dst_slots_i64,
+        k_cache_fp8,
+        k_cache_scale,
+        HEAD_DIM=head_dim,
+        ROPE_DIM=int(rope_dim),
+        NOPE_DIM=nope_dim,
+        HALF_R=int(rope_dim) // 2,
+        eps=float(eps),
+        num_warps=4,
+    )
+
+
+@triton.jit
+def _fused_indexer_q_rope_fp8_scale_kernel(
+    q_in_ptr,
+    w_in_ptr,
+    cos_sin_ptr,
+    pos_ptr,
+    q_fp8_out_ptr,
+    w_scaled_out_ptr,
+    weight_scale,
+    N_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    ROPE_DIM: tl.constexpr,
+    NOPE_DIM: tl.constexpr,
+    HALF_R: tl.constexpr,
+):
+    """Fused interleaved RoPE-64 + per-head E4M3 quant + weight scaling for Lightning Indexer Q."""
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+
+    offs_n = tl.arange(0, NOPE_DIM)
+    pair_k = tl.arange(0, HALF_R)
+    r_idx0 = NOPE_DIM + 2 * pair_k
+    r_idx1 = r_idx0 + 1
+
+    base = (row * N_HEADS + head) * HEAD_DIM
+    x_n = tl.load(q_in_ptr + base + offs_n).to(tl.float32)
+    x0 = tl.load(q_in_ptr + base + r_idx0).to(tl.float32)
+    x1 = tl.load(q_in_ptr + base + r_idx1).to(tl.float32)
+
+    pos = tl.maximum(tl.load(pos_ptr + row).to(tl.int64), 0)
+    cs_base = cos_sin_ptr + pos * ROPE_DIM
+    c = tl.load(cs_base + 2 * pair_k).to(tl.float32)
+    s = tl.load(cs_base + 2 * pair_k + 1).to(tl.float32)
+    r0 = (x0 * c - x1 * s).to(tl.bfloat16).to(tl.float32)
+    r1 = (x0 * s + x1 * c).to(tl.bfloat16).to(tl.float32)
+
+    amax = tl.maximum(
+        tl.max(tl.abs(x_n), axis=0),
+        tl.maximum(tl.max(tl.abs(r0), axis=0), tl.max(tl.abs(r1), axis=0)),
+    )
+    scale = tl.maximum(amax, 1.0e-12) / 448.0
+    inv_scale = 1.0 / scale
+
+    tl.store(q_fp8_out_ptr + base + offs_n, (x_n * inv_scale).to(tl.float8e4nv))
+    tl.store(q_fp8_out_ptr + base + r_idx0, (r0 * inv_scale).to(tl.float8e4nv))
+    tl.store(q_fp8_out_ptr + base + r_idx1, (r1 * inv_scale).to(tl.float8e4nv))
+
+    w = tl.load(w_in_ptr + row * N_HEADS + head).to(tl.float32)
+    tl.store(w_scaled_out_ptr + row * N_HEADS + head, w * weight_scale * scale)
+
+
+def fused_indexer_q_rope_fp8_scale_sm120(
+    q_idx: torch.Tensor,
+    w_idx: torch.Tensor,
+    cos_sin: torch.Tensor,
+    positions_i32: torch.Tensor,
+    *,
+    q_fp8_out: torch.Tensor,
+    w_scaled_out: torch.Tensor,
+    weight_scale: float,
+    rope_dim: int = 64,
+) -> None:
+    """Apply interleaved RoPE, E4M3 quantization, and scale folding to indexer queries."""
+    rows, n_heads, head_dim = int(q_idx.shape[0]), int(q_idx.shape[1]), int(q_idx.shape[2])
+    if rows == 0:
+        return
+    nope_dim = head_dim - int(rope_dim)
+    if nope_dim <= 0 or (nope_dim & (nope_dim - 1)) != 0 or (rope_dim & (rope_dim - 1)) != 0:
+        raise ValueError(f"Unsupported indexer Q geometry: head_dim={head_dim}, rope_dim={rope_dim}")
+    _fused_indexer_q_rope_fp8_scale_kernel[(rows, n_heads)](
+        q_idx,
+        w_idx,
+        cos_sin,
+        positions_i32,
+        q_fp8_out,
+        w_scaled_out,
+        weight_scale=float(weight_scale),
+        N_HEADS=n_heads,
+        HEAD_DIM=head_dim,
+        ROPE_DIM=int(rope_dim),
+        NOPE_DIM=nope_dim,
+        HALF_R=int(rope_dim) // 2,
+        num_warps=2,
+    )
+
+
+@triton.jit(do_not_specialize=["eff_max_c", "num_blk"])
+def _indexer_paged_score_fp8_sm120_kernel(
+    q_fp8_ptr,
+    w_scaled_ptr,
+    k_fp8_ptr,
+    k_scale_ptr,
+    bt_ptr,
+    row_seq_ids_ptr,
+    pos_ptr,
+    scores_out_ptr,
+    blk_max_out_ptr,
+    eff_max_c,
+    num_blk,
+    compress_ratio: tl.constexpr,
+    lat_pp: tl.constexpr,
+    bt_width: tl.constexpr,
+    N_LOCAL_HEADS: tl.constexpr,
+    HEAD_BLOCK: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    C_ITERS: tl.constexpr,
+    EMIT_BLK_MAX: tl.constexpr,
+    CAND_BLK_SIZE: tl.constexpr,
+):
+    """Batch-invariant FP8 E4M3 paged Lightning Indexer score kernel with optional fused block-max."""
+    row = tl.program_id(0).to(tl.int64)
+    c_group = tl.program_id(1).to(tl.int64)
+    pos = tl.load(pos_ptr + row).to(tl.int32)
+    max_valid_c = (pos + 1) // compress_ratio
+    BLKS_PER_TILE: tl.constexpr = BLOCK_C // CAND_BLK_SIZE
+
+    c_start = c_group * (BLOCK_C * C_ITERS)
+    if c_start >= max_valid_c:
+        for it in range(C_ITERS):
+            c_base = c_start + it * BLOCK_C
+            offs_c = c_base + tl.arange(0, BLOCK_C)
+            tl.store(
+                scores_out_ptr + row * eff_max_c + offs_c,
+                tl.full((BLOCK_C,), -1.0e30, dtype=tl.float32),
+                mask=offs_c < eff_max_c,
+            )
+            if EMIT_BLK_MAX:
+                offs_b = (c_base // CAND_BLK_SIZE) + tl.arange(0, BLKS_PER_TILE)
+                tl.store(
+                    blk_max_out_ptr + row * num_blk + offs_b,
+                    tl.full((BLKS_PER_TILE,), -1.0e30, dtype=tl.float32),
+                    mask=offs_b < num_blk,
+                )
+        return
+
+    seq_id = tl.load(row_seq_ids_ptr + row).to(tl.int64)
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_h = tl.arange(0, HEAD_BLOCK)
+    valid_h = offs_h < N_LOCAL_HEADS
+    safe_h = tl.where(valid_h, offs_h, 0)
+    q_tile = tl.load(
+        q_fp8_ptr + (row * N_LOCAL_HEADS + safe_h[:, None]) * HEAD_DIM + offs_d[None, :],
+        mask=valid_h[:, None],
+        other=0.0,
+    )
+    w_vec = tl.where(
+        valid_h,
+        tl.load(w_scaled_ptr + row * N_LOCAL_HEADS + safe_h, mask=valid_h, other=0.0).to(tl.float32),
+        0.0,
+    )
+
+    for it in range(C_ITERS):
+        c_base = c_start + it * BLOCK_C
+        offs_c = c_base + tl.arange(0, BLOCK_C)
+        valid_c_bound = offs_c < eff_max_c
+        if c_base >= max_valid_c:
+            tl.store(
+                scores_out_ptr + row * eff_max_c + offs_c,
+                tl.full((BLOCK_C,), -1.0e30, dtype=tl.float32),
+                mask=valid_c_bound,
+            )
+            if EMIT_BLK_MAX:
+                offs_b = (c_base // CAND_BLK_SIZE) + tl.arange(0, BLKS_PER_TILE)
+                tl.store(
+                    blk_max_out_ptr + row * num_blk + offs_b,
+                    tl.full((BLKS_PER_TILE,), -1.0e30, dtype=tl.float32),
+                    mask=offs_b < num_blk,
+                )
+        else:
+            valid_c = valid_c_bound & (offs_c < max_valid_c)
+            safe_c = tl.where(valid_c, offs_c, 0)
+            pg_col = safe_c // lat_pp
+            in_pg = safe_c % lat_pp
+            phys_pg = tl.load(
+                bt_ptr + seq_id * bt_width + pg_col,
+                mask=valid_c & (pg_col < bt_width),
+                other=0,
+            ).to(tl.int64)
+            valid_slot = valid_c & (phys_pg > 0)
+            k_slots = tl.where(valid_slot, phys_pg * lat_pp + in_pg, 0)
+            k_tile = tl.load(
+                k_fp8_ptr + k_slots[:, None] * HEAD_DIM + offs_d[None, :],
+                mask=valid_slot[:, None],
+                other=0.0,
+            )
+            ks = tl.load(k_scale_ptr + k_slots, mask=valid_slot, other=0.0).to(tl.float32)
+            dots = tl.dot(q_tile, tl.trans(k_tile))
+            score_sum = tl.sum(tl.maximum(dots, 0.0) * w_vec[:, None], axis=0) * ks
+            out_sc = tl.where(valid_slot, score_sum, -1.0e30)
+            tl.store(scores_out_ptr + row * eff_max_c + offs_c, out_sc, mask=valid_c_bound)
+            if EMIT_BLK_MAX:
+                bmax = tl.max(tl.reshape(out_sc, (BLKS_PER_TILE, CAND_BLK_SIZE)), axis=1)
+                offs_b = (c_base // CAND_BLK_SIZE) + tl.arange(0, BLKS_PER_TILE)
+                tl.store(blk_max_out_ptr + row * num_blk + offs_b, bmax, mask=offs_b < num_blk)
+
+
+@triton.jit(do_not_specialize=["eff_max_c", "stride_cb"])
+def _indexer_paged_score_fp8_cand_sm120_kernel(
+    q_fp8_ptr,
+    w_scaled_ptr,
+    k_fp8_ptr,
+    k_scale_ptr,
+    bt_ptr,
+    row_seq_ids_ptr,
+    pos_ptr,
+    cand_blks_ptr,
+    scores_cand_ptr,
+    blk_max_out_ptr,
+    eff_max_c,
+    stride_cb,
+    num_cand_blks: tl.constexpr,
+    cand_blk_size: tl.constexpr,
+    compress_ratio: tl.constexpr,
+    lat_pp: tl.constexpr,
+    bt_width: tl.constexpr,
+    N_LOCAL_HEADS: tl.constexpr,
+    HEAD_BLOCK: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_CB: tl.constexpr,
+    CB_ITERS: tl.constexpr,
+    EMIT_BLK_MAX: tl.constexpr,
+):
+    """Candidate-block-indexed FP8 E4M3 Lightning Indexer score kernel on SM120."""
+    row = tl.program_id(0).to(tl.int64)
+    cb_group = tl.program_id(1).to(tl.int64)
+    pos = tl.load(pos_ptr + row).to(tl.int32)
+    max_valid_c = (pos + 1) // compress_ratio
+    seq_id = tl.load(row_seq_ids_ptr + row).to(tl.int64)
+    cand_max_c = num_cand_blks * cand_blk_size
+
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_h = tl.arange(0, HEAD_BLOCK)
+    valid_h = offs_h < N_LOCAL_HEADS
+    safe_h = tl.where(valid_h, offs_h, 0)
+    q_tile = tl.load(
+        q_fp8_ptr + (row * N_LOCAL_HEADS + safe_h[:, None]) * HEAD_DIM + offs_d[None, :],
+        mask=valid_h[:, None],
+        other=0.0,
+    )
+    w_vec = tl.where(
+        valid_h,
+        tl.load(w_scaled_ptr + row * N_LOCAL_HEADS + safe_h, mask=valid_h, other=0.0).to(tl.float32),
+        0.0,
+    )
+
+    BLOCK_C: tl.constexpr = BLOCK_CB * cand_blk_size
+    offs_local = tl.arange(0, BLOCK_C)
+    cb_sub = offs_local // cand_blk_size
+    in_cb = offs_local % cand_blk_size
+
+    for it in range(CB_ITERS):
+        cb_base = (cb_group * CB_ITERS + it) * BLOCK_CB
+        out_offs = cb_base * cand_blk_size + offs_local
+        cb_idx = cb_base + cb_sub
+        cb_in_range = cb_idx < num_cand_blks
+        blk_id = tl.load(
+            cand_blks_ptr + row * stride_cb + cb_idx,
+            mask=cb_in_range,
+            other=0,
+        ).to(tl.int64)
+        c_pos = blk_id * cand_blk_size + in_cb
+        valid_c = cb_in_range & (c_pos < eff_max_c) & (c_pos < max_valid_c)
+        safe_c = tl.where(valid_c, c_pos, 0)
+        pg_col = safe_c // lat_pp
+        in_pg = safe_c % lat_pp
+        phys_pg = tl.load(
+            bt_ptr + seq_id * bt_width + pg_col,
+            mask=valid_c & (pg_col < bt_width),
+            other=0,
+        ).to(tl.int64)
+        valid_slot = valid_c & (phys_pg > 0)
+        k_slots = tl.where(valid_slot, phys_pg * lat_pp + in_pg, 0)
+        k_tile = tl.load(
+            k_fp8_ptr + k_slots[:, None] * HEAD_DIM + offs_d[None, :],
+            mask=valid_slot[:, None],
+            other=0.0,
+        )
+        ks = tl.load(k_scale_ptr + k_slots, mask=valid_slot, other=0.0).to(tl.float32)
+        dots = tl.dot(q_tile, tl.trans(k_tile))
+        score_sum = tl.sum(tl.maximum(dots, 0.0) * w_vec[:, None], axis=0) * ks
+        out_sc = tl.where(valid_slot, score_sum, -1.0e30)
+        tl.store(
+            scores_cand_ptr + row * cand_max_c + out_offs,
+            out_sc,
+            mask=out_offs < cand_max_c,
+        )
+        if EMIT_BLK_MAX:
+            bmax = tl.max(tl.reshape(out_sc, (BLOCK_CB, cand_blk_size)), axis=1)
+            offs_b = cb_base + tl.arange(0, BLOCK_CB)
+            tl.store(
+                blk_max_out_ptr + row * num_cand_blks + offs_b,
+                bmax,
+                mask=offs_b < num_cand_blks,
+            )
+
+
+def indexer_paged_score_fp8_sm120(
+    q_fp8: torch.Tensor,
+    w_scaled: torch.Tensor,
+    k_cache_fp8: torch.Tensor,
+    k_cache_scale: torch.Tensor,
+    mla_bt_gpu: torch.Tensor,
+    row_seq_ids_gpu: torch.Tensor,
+    pos_i32: torch.Tensor,
+    *,
+    scores_out: torch.Tensor,
+    compress_ratio: int,
+    lat_pp: int,
+    bt_width: int,
+    eff_max_c: int,
+    blk_max_out: torch.Tensor | None = None,
+    cand_blk_ids: torch.Tensor | None = None,
+    candidate_block_size: int = 8,
+) -> torch.Tensor:
+    """Compute batch-invariant FP8 E4M3 paged Lightning Indexer scores (full or candidate-indexed)."""
+    rows = int(q_fp8.shape[0])
+    n_local_heads = int(q_fp8.shape[1])
+    head_dim = int(q_fp8.shape[2])
+    if rows == 0 or eff_max_c <= 0:
+        return scores_out[:rows]
+    head_block = max(16, triton.next_power_of_2(n_local_heads))
+    emit_bm = blk_max_out is not None
+    bm_ptr = blk_max_out if blk_max_out is not None else scores_out
+
+    if cand_blk_ids is not None:
+        num_cand_blks = int(cand_blk_ids.shape[1])
+        if rows <= 16:
+            block_cb, cb_iters = 8, 1
+        elif rows <= 64:
+            block_cb, cb_iters = 8, 4
+        else:
+            block_cb, cb_iters = 16, 4
+        grid = (rows, triton.cdiv(num_cand_blks, block_cb * cb_iters))
+        _indexer_paged_score_fp8_cand_sm120_kernel[grid](
+            q_fp8,
+            w_scaled,
+            k_cache_fp8,
+            k_cache_scale,
+            mla_bt_gpu,
+            row_seq_ids_gpu,
+            pos_i32,
+            cand_blk_ids,
+            scores_out,
+            bm_ptr,
+            eff_max_c=int(eff_max_c),
+            stride_cb=int(cand_blk_ids.stride(0)),
+            num_cand_blks=num_cand_blks,
+            cand_blk_size=int(candidate_block_size),
+            compress_ratio=int(compress_ratio),
+            lat_pp=int(lat_pp),
+            bt_width=int(bt_width),
+            N_LOCAL_HEADS=n_local_heads,
+            HEAD_BLOCK=head_block,
+            HEAD_DIM=head_dim,
+            BLOCK_CB=block_cb,
+            CB_ITERS=cb_iters,
+            EMIT_BLK_MAX=emit_bm,
+            num_warps=4,
+            num_stages=3 if cb_iters > 1 else 2,
+        )
+        return scores_out
+
+    block_c = 128
+    n_tiles = triton.cdiv(eff_max_c, block_c)
+    if (eff_max_c <= 4096 and rows < 128) or rows * n_tiles <= 512:
+        c_iters = 1
+    elif rows * n_tiles <= 4096:
+        c_iters = 4
+    else:
+        c_iters = 8
+    num_blk = triton.cdiv(eff_max_c, int(candidate_block_size))
+    grid = (rows, triton.cdiv(eff_max_c, block_c * c_iters))
+    _indexer_paged_score_fp8_sm120_kernel[grid](
+        q_fp8,
+        w_scaled,
+        k_cache_fp8,
+        k_cache_scale,
+        mla_bt_gpu,
+        row_seq_ids_gpu,
+        pos_i32,
+        scores_out,
+        bm_ptr,
+        eff_max_c=int(eff_max_c),
+        num_blk=int(num_blk),
+        compress_ratio=int(compress_ratio),
+        lat_pp=int(lat_pp),
+        bt_width=int(bt_width),
+        N_LOCAL_HEADS=n_local_heads,
+        HEAD_BLOCK=head_block,
+        HEAD_DIM=head_dim,
+        BLOCK_C=block_c,
+        C_ITERS=c_iters,
+        EMIT_BLK_MAX=emit_bm,
+        CAND_BLK_SIZE=int(candidate_block_size),
+        num_warps=4,
+        num_stages=3 if c_iters > 1 else 2,
+    )
+    return scores_out
+
+
+@triton.jit(do_not_specialize=["eff_max_c"])
 def _indexer_paged_score_sm120_kernel(
     q_ptr,
     w_ptr,
@@ -1536,11 +2216,13 @@ def indexer_paged_score_sm120(
     return scores_out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["stride_top", "k_sel", "stride_cb", "bt_width", "mla_arena_base"])
 def _indexer_map_topk_slots_kernel(
     top_vals_ptr,
     top_c_ptr,
     stride_top,
+    cand_blks_ptr,
+    stride_cb,
     mla_bt_ptr,
     bt_width,
     row_seq_ids_ptr,
@@ -1551,6 +2233,8 @@ def _indexer_map_topk_slots_kernel(
     lat_pp: tl.constexpr,
     index_topk: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    HAS_CAND_BLKS: tl.constexpr,
+    CAND_BLK_SIZE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_K)
@@ -1558,8 +2242,20 @@ def _indexer_map_topk_slots_kernel(
     t_val = tl.load(top_vals_ptr + row * stride_top + offs, mask=in_ksel, other=-1.0e30).to(
         tl.float32
     )
-    t_c = tl.load(top_c_ptr + row * stride_top + offs, mask=in_ksel, other=0).to(tl.int64)
+    t_idx = tl.load(top_c_ptr + row * stride_top + offs, mask=in_ksel, other=0).to(tl.int64)
     valid_top = in_ksel & (t_val > -1.0e29)
+
+    if HAS_CAND_BLKS:
+        cb_idx = t_idx // CAND_BLK_SIZE
+        cb_lane = t_idx % CAND_BLK_SIZE
+        blk_id = tl.load(
+            cand_blks_ptr + row * stride_cb + cb_idx,
+            mask=valid_top,
+            other=0,
+        ).to(tl.int64)
+        t_c = blk_id * CAND_BLK_SIZE + cb_lane
+    else:
+        t_c = t_idx
 
     pg_col = tl.minimum(tl.maximum(t_c // lat_pp, 0), bt_width - 1)
     in_pg = (t_c % lat_pp).to(tl.int32)
@@ -1595,8 +2291,12 @@ def indexer_select_topk_and_candidates_sm120(
     candidate_block_size: int = 8,
     candidate_topk_blocks: int = 2048,
     scores_already_masked: bool = False,
+    blk_max: torch.Tensor | None = None,
+    cand_blk_ids: torch.Tensor | None = None,
+    return_cand_blk_ids: bool = False,
+    cand_blk_ids_out: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Select canonical Top-512 compressed MLA arena slots (and optional candidate mask).
+    """Select canonical Top-512 compressed MLA arena slots (and optional candidate blocks/mask).
 
     Writes directly into `shared_full_topk_buf[:rows, 128 : 128 + index_topk]`.
     100% CUDA-Graph safe (pure device ops, zero host sync).
@@ -1617,34 +2317,72 @@ def indexer_select_topk_and_candidates_sm120(
     if is_candidate_source:
         num_blk = (eff_max_c + candidate_block_size - 1) // candidate_block_size
         if num_blk > candidate_topk_blocks:
-            pad_c = num_blk * candidate_block_size
-            if pad_c > eff_max_c:
-                padded = F.pad(work_scores, (0, pad_c - eff_max_c), value=-1.0e30)
+            if blk_max is not None and int(blk_max.shape[1]) >= num_blk:
+                blk_max_pin = blk_max[:rows, :num_blk].clone()
             else:
-                padded = work_scores
-            blk_max = padded.view(rows, num_blk, candidate_block_size).amax(dim=-1)
+                pad_c = num_blk * candidate_block_size
+                if pad_c > eff_max_c:
+                    padded = F.pad(work_scores, (0, pad_c - eff_max_c), value=-1.0e30)
+                else:
+                    padded = work_scores
+                blk_max_pin = padded.view(rows, num_blk, candidate_block_size).amax(dim=-1)
             # Pin the query's newest partially-filled candidate block (matches `model.py` select_candidate_blocks).
             last_blk = (
                 (((pos_i32 + 1) // compress_ratio) - 1).clamp(min=0) // candidate_block_size
             ).clamp(max=num_blk - 1).to(torch.int64)
-            blk_max.scatter_(1, last_blk.unsqueeze(1), float("inf"))
-            _, top_blks = torch.topk(blk_max, k=candidate_topk_blocks, dim=-1, largest=True, sorted=False)
-            mask_blk = torch.zeros((rows, num_blk), dtype=torch.bool, device=scores_red.device)
-            mask_blk.scatter_(1, top_blks, True)
-            out_cand_mask = mask_blk
+            blk_max_pin.scatter_(1, last_blk.unsqueeze(1), float("inf"))
+            _, top_blks = torch.topk(
+                blk_max_pin, k=candidate_topk_blocks, dim=-1, largest=True, sorted=False
+            )
+            if return_cand_blk_ids:
+                top_blks_i32 = top_blks.to(torch.int32)
+                if cand_blk_ids_out is not None:
+                    cand_blk_ids_out[:rows, :candidate_topk_blocks].copy_(top_blks_i32)
+                    out_cand_mask = cand_blk_ids_out[:rows, :candidate_topk_blocks]
+                else:
+                    out_cand_mask = top_blks_i32
+            else:
+                mask_blk = torch.zeros((rows, num_blk), dtype=torch.bool, device=scores_red.device)
+                mask_blk.scatter_(1, top_blks, True)
+                out_cand_mask = mask_blk
         else:
             out_cand_mask = None
-    elif candidates_mask is not None:
+    elif cand_blk_ids is None and candidates_mask is not None:
         # Apply boolean `[rows, num_blk]` candidate block mask from layer 20
         cand_tok_mask = candidates_mask.repeat_interleave(candidate_block_size, dim=1)[:, :eff_max_c]
         work_scores = torch.where(cand_tok_mask, work_scores, -1.0e30)
 
     k_sel = min(index_topk, eff_max_c)
-    top_vals, top_c = torch.topk(work_scores, k=k_sel, dim=-1, largest=True, sorted=False)
+    use_two_stage = (
+        blk_max is not None
+        and rows >= 64
+        and (cand_blk_ids is not None or candidates_mask is None)
+        and eff_max_c % candidate_block_size == 0
+        and int(blk_max.shape[1]) > index_topk
+        and eff_max_c >= 16384
+    )
+    if use_two_stage:
+        assert blk_max is not None
+        _, top_b = torch.topk(blk_max[:rows], k=index_topk, dim=-1, largest=True, sorted=False)
+        offs_bs = torch.arange(candidate_block_size, dtype=torch.int64, device=work_scores.device)
+        sub_idx = (top_b.unsqueeze(-1) * candidate_block_size + offs_bs).view(
+            rows, index_topk * candidate_block_size
+        )
+        sub_scores = torch.gather(work_scores, 1, sub_idx)
+        top_vals, sub_pos = torch.topk(sub_scores, k=k_sel, dim=-1, largest=True, sorted=False)
+        top_c = torch.gather(sub_idx, 1, sub_pos)
+    else:
+        top_vals, top_c = torch.topk(work_scores, k=k_sel, dim=-1, largest=True, sorted=False)
+
+    has_cand = cand_blk_ids is not None
+    cb_ptr = cand_blk_ids if cand_blk_ids is not None else top_c
+    cb_stride = int(cand_blk_ids.stride(0)) if cand_blk_ids is not None else 1
     _indexer_map_topk_slots_kernel[(rows,)](
         top_vals,
         top_c,
         top_vals.stride(0),
+        cb_ptr,
+        cb_stride,
         mla_bt_gpu,
         int(mla_bt_gpu.shape[1]),
         row_seq_ids_gpu,
@@ -1655,6 +2393,8 @@ def indexer_select_topk_and_candidates_sm120(
         lat_pp=int(lat_pp),
         index_topk=int(index_topk),
         BLOCK_K=triton.next_power_of_2(max(16, index_topk)),
+        HAS_CAND_BLKS=has_cand,
+        CAND_BLK_SIZE=int(candidate_block_size),
         num_warps=4,
     )
     return out_cand_mask
@@ -1665,7 +2405,7 @@ def indexer_select_topk_and_candidates_sm120(
 # ---------------------------------------------------------------------------
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["max_topk"])
 def _sm120_sparse_attn_splitk_stage1(
     q_ptr,
     kv_arena_ptr,
@@ -1713,23 +2453,24 @@ def _sm120_sparse_attn_splitk_stage1(
             other=-1,
         )
         valid_t = in_range & (slots >= 0)
-        safe_slots = tl.where(valid_t, slots, 0).to(tl.int64)
+        if tl.max(valid_t.to(tl.int32), axis=0) != 0:
+            safe_slots = tl.where(valid_t, slots, 0).to(tl.int64)
 
-        kv_tile = tl.load(
-            kv_arena_ptr + safe_slots[:, None] * HEAD_DIM + offs_d[None, :],
-            mask=valid_t[:, None],
-            other=0.0,
-        ).to(tl.bfloat16)
+            kv_tile = tl.load(
+                kv_arena_ptr + safe_slots[:, None] * HEAD_DIM + offs_d[None, :],
+                mask=valid_t[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
 
-        scores = tl.dot(q_tile, tl.trans(kv_tile)) * sm_scale
-        scores = tl.where(valid_t[None, :], scores, -1.0e30)
-        m_ij = tl.max(scores, axis=1)
-        m_new = tl.maximum(m_i, m_ij)
-        alpha = tl.exp(m_i - m_new)
-        p = tl.where(valid_t[None, :], tl.exp(scores - m_new[:, None]), 0.0)
-        l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc_o = acc_o * alpha[:, None] + tl.dot(p.to(tl.bfloat16), kv_tile)
-        m_i = m_new
+            scores = tl.dot(q_tile, tl.trans(kv_tile)) * sm_scale
+            scores = tl.where(valid_t[None, :], scores, -1.0e30)
+            m_ij = tl.max(scores, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(valid_t[None, :], tl.exp(scores - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc_o = acc_o * alpha[:, None] + tl.dot(p.to(tl.bfloat16), kv_tile)
+            m_i = m_new
 
     p_idx = row * NUM_SPLITS + split_id
     tl.store(
@@ -1803,23 +2544,24 @@ def _sm120_sparse_attn_single_stage(
     HEAD_DIM: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    """Single-stage FlashMLA kernel for large prefill batches (`rows >= 64`)."""
+    """Single-stage split-D FlashMLA kernel for large prefill/decode batches (`rows > 64`)."""
     row = tl.program_id(0).to(tl.int64)
     offs_h = tl.arange(0, 16)
     valid_h = offs_h < N_LOCAL_HEADS
     safe_h = tl.where(valid_h, offs_h, 0)
-    offs_d = tl.arange(0, HEAD_DIM)
+    D_HALF: tl.constexpr = HEAD_DIM // 2
+    offs_d0 = tl.arange(0, D_HALF)
+    offs_d1 = D_HALF + tl.arange(0, D_HALF)
 
-    q_tile = tl.load(
-        q_ptr + (row * N_LOCAL_HEADS + safe_h[:, None]) * HEAD_DIM + offs_d[None, :],
-        mask=valid_h[:, None],
-        other=0.0,
-    ).to(tl.bfloat16)
+    q_base = q_ptr + (row * N_LOCAL_HEADS + safe_h[:, None]) * HEAD_DIM
+    q0 = tl.load(q_base + offs_d0[None, :], mask=valid_h[:, None], other=0.0).to(tl.bfloat16)
+    q1 = tl.load(q_base + offs_d1[None, :], mask=valid_h[:, None], other=0.0).to(tl.bfloat16)
     sink = tl.load(attn_sink_ptr + safe_h, mask=valid_h, other=-1.0e30).to(tl.float32)
 
     m_i = sink
     l_i = tl.full((16,), 1.0, dtype=tl.float32)
-    acc_o = tl.zeros((16, HEAD_DIM), dtype=tl.float32)
+    acc0 = tl.zeros((16, D_HALF), dtype=tl.float32)
+    acc1 = tl.zeros((16, D_HALF), dtype=tl.float32)
 
     offs_t = tl.arange(0, BLOCK_K)
     for t_base in range(0, max_topk, BLOCK_K):
@@ -1829,29 +2571,26 @@ def _sm120_sparse_attn_single_stage(
         valid_t = in_range & (slots >= 0)
         if tl.max(valid_t.to(tl.int32), axis=0) != 0:
             safe_slots = tl.where(valid_t, slots, 0).to(tl.int64)
-
-            kv_tile = tl.load(
-                kv_arena_ptr + safe_slots[:, None] * HEAD_DIM + offs_d[None, :],
-                mask=valid_t[:, None],
-                other=0.0,
-            ).to(tl.bfloat16)
-
-            scores = tl.dot(q_tile, tl.trans(kv_tile)) * sm_scale
+            kv_base = kv_arena_ptr + safe_slots[:, None] * HEAD_DIM
+            k0 = tl.load(kv_base + offs_d0[None, :], mask=valid_t[:, None], other=0.0).to(tl.bfloat16)
+            scores = tl.dot(q0, tl.trans(k0))
+            k1 = tl.load(kv_base + offs_d1[None, :], mask=valid_t[:, None], other=0.0).to(tl.bfloat16)
+            scores = tl.dot(q1, tl.trans(k1), scores) * sm_scale
             scores = tl.where(valid_t[None, :], scores, -1.0e30)
             m_ij = tl.max(scores, axis=1)
             m_new = tl.maximum(m_i, m_ij)
             alpha = tl.exp(m_i - m_new)
             p = tl.where(valid_t[None, :], tl.exp(scores - m_new[:, None]), 0.0)
             l_i = l_i * alpha + tl.sum(p, axis=1)
-            acc_o = acc_o * alpha[:, None] + tl.dot(p.to(tl.bfloat16), kv_tile)
+            p_bf16 = p.to(tl.bfloat16)
+            acc0 = acc0 * alpha[:, None] + tl.dot(p_bf16, k0)
+            acc1 = acc1 * alpha[:, None] + tl.dot(p_bf16, k1)
             m_i = m_new
 
-    out_v = acc_o / tl.maximum(l_i, 1.0e-30)[:, None]
-    tl.store(
-        out_ptr + (row * N_LOCAL_HEADS + safe_h[:, None]) * HEAD_DIM + offs_d[None, :],
-        out_v.to(tl.bfloat16),
-        mask=valid_h[:, None],
-    )
+    inv_l = (1.0 / tl.maximum(l_i, 1.0e-30))[:, None]
+    out_base = out_ptr + (row * N_LOCAL_HEADS + safe_h[:, None]) * HEAD_DIM
+    tl.store(out_base + offs_d0[None, :], (acc0 * inv_l).to(tl.bfloat16), mask=valid_h[:, None])
+    tl.store(out_base + offs_d1[None, :], (acc1 * inv_l).to(tl.bfloat16), mask=valid_h[:, None])
 
 
 def sparse_attn_sm120_forward(
@@ -1865,6 +2604,7 @@ def sparse_attn_sm120_forward(
     partial_m: torch.Tensor,
     partial_l: torch.Tensor,
     sm_scale: float,
+    use_splitk: bool = False,
 ) -> torch.Tensor:
     """SM120 unified SWA-128 + Sparse MLA TopK-512 attention with fused `attn_sink`."""
     rows, n_local_heads, head_dim = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
@@ -1872,8 +2612,44 @@ def sparse_attn_sm120_forward(
     if rows == 0:
         return out[:0]
 
-    # Use Split-K (`num_splits=8` for 640 slots, `4` for 128 slots) for low-batch decode/verify
-    # to saturate SM120's 170+ SMs; use single-stage FlashMLA for large prefill batches.
+    # Use fixed Split-K (`num_splits=8` for >=512 slots, `4` for >=128 slots) for low-batch
+    # decode/verify (`rows <= 64`) when enabled, preserving exact batch invariance across `1..64`.
+    if use_splitk and rows <= 64 and max_topk >= 128:
+        num_splits = 8 if max_topk >= 512 else 4
+        if (
+            rows * num_splits <= int(partial_acc.shape[0])
+            and rows * num_splits * n_local_heads <= int(partial_m.numel())
+            and rows * num_splits * n_local_heads <= int(partial_l.numel())
+        ):
+            _sm120_sparse_attn_splitk_stage1[(rows, num_splits)](
+                q,
+                kv_arena,
+                topk_idxs,
+                partial_acc,
+                partial_m,
+                partial_l,
+                max_topk=max_topk,
+                sm_scale=float(sm_scale),
+                N_LOCAL_HEADS=n_local_heads,
+                HEAD_DIM=head_dim,
+                NUM_SPLITS=num_splits,
+                BLOCK_K=32,
+                num_warps=4,
+            )
+            _sm120_sparse_attn_splitk_reduce[(rows, n_local_heads)](
+                partial_acc,
+                partial_m,
+                partial_l,
+                attn_sink_f32,
+                out,
+                N_LOCAL_HEADS=n_local_heads,
+                HEAD_DIM=head_dim,
+                NUM_SPLITS=num_splits,
+                num_warps=4,
+            )
+            return out
+
+    block_k = 64 if head_dim == 512 else 32
     _sm120_sparse_attn_single_stage[(rows,)](
         q,
         kv_arena,
@@ -1884,8 +2660,9 @@ def sparse_attn_sm120_forward(
         sm_scale=float(sm_scale),
         N_LOCAL_HEADS=n_local_heads,
         HEAD_DIM=head_dim,
-        BLOCK_K=32,
+        BLOCK_K=block_k,
         num_warps=4,
+        num_stages=2,
     )
     return out
 
@@ -2090,6 +2867,102 @@ def fused_mtp_ctx_kv_epilogue_sm120(
     )
 
 
+@triton.jit
+def _update_prefill_compressor_ring_gpu_kernel(
+    state_ptr,
+    proj_ptr,
+    slots_ptr,
+    pos_ptr,
+    ring_idx_ptr,
+    valid_ptr,
+    qsl_ptr,
+    prev_kv_ptr,
+    prev_sc_ptr,
+    stride_prev_kv,
+    stride_prev_sc,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """GPU-resident per-sequence cr=2 compressor ring restore + tail update (CUDA-Graph safe)."""
+    seq_id = tl.program_id(0).to(tl.int64)
+    s_beg = tl.load(qsl_ptr + seq_id).to(tl.int64)
+    s_end = tl.load(qsl_ptr + seq_id + 1).to(tl.int64)
+    if s_end <= s_beg:
+        return
+
+    offs = tl.arange(0, BLOCK_D)
+    mask = offs < HEAD_DIM
+
+    # Restore the preceding even pair for the first row of this sequence before overwriting its ring.
+    slot0 = tl.load(slots_ptr + s_beg).to(tl.int64)
+    ridx0 = tl.load(ring_idx_ptr + s_beg).to(tl.int64)
+    st0_base = state_ptr + ((slot0 * 8 + ridx0) * 2) * HEAD_DIM
+    h_kv = tl.load(st0_base + offs, mask=mask, other=0.0)
+    h_sc = tl.load(st0_base + HEAD_DIM + offs, mask=mask, other=-1.0e30)
+    tl.store(prev_kv_ptr + s_beg * stride_prev_kv + offs, h_kv, mask=mask)
+    tl.store(prev_sc_ptr + s_beg * stride_prev_sc + offs, h_sc, mask=mask)
+
+    # At most eight even positions survive in the 8-slot ring; each targets a distinct ring cell.
+    start = tl.maximum(s_beg, s_end - 16)
+    pos_start = tl.load(pos_ptr + start).to(tl.int32)
+    start = start + (pos_start & 1)
+    for k in tl.static_range(8):
+        r = start + 2 * k
+        if r < s_end:
+            is_v = tl.load(valid_ptr + r).to(tl.int1)
+            if is_v:
+                sl = tl.load(slots_ptr + r).to(tl.int64)
+                ri = tl.load(ring_idx_ptr + r).to(tl.int64)
+                st_base = state_ptr + ((sl * 8 + ri) * 2) * HEAD_DIM
+                p_base = proj_ptr + r * (2 * HEAD_DIM)
+                kv_v = tl.load(p_base + offs, mask=mask, other=0.0)
+                sc_v = tl.load(p_base + HEAD_DIM + offs, mask=mask, other=0.0)
+                tl.store(st_base + offs, kv_v, mask=mask)
+                tl.store(st_base + HEAD_DIM + offs, sc_v, mask=mask)
+
+
+def update_prefill_compressor_ring_gpu_sm120(
+    state: torch.Tensor,
+    projections: torch.Tensor,
+    slots: torch.Tensor,
+    positions: torch.Tensor,
+    ring_index: torch.Tensor,
+    valid: torch.Tensor,
+    qsl: torch.Tensor,
+    previous_kv: torch.Tensor,
+    previous_score: torch.Tensor,
+    num_seqs: int,
+) -> None:
+    """Restore per-sequence ring history and write surviving even pairs without host sync."""
+    if num_seqs <= 0:
+        return
+    head_dim = int(state.shape[-1])
+    if (
+        not state.is_contiguous()
+        or not projections.is_contiguous()
+        or int(projections.shape[1]) != 2 * head_dim
+        or int(qsl.numel()) < num_seqs + 1
+    ):
+        raise ValueError("Invalid prefill compressor ring tensor layout")
+    block_d = triton.next_power_of_2(head_dim)
+    _update_prefill_compressor_ring_gpu_kernel[(int(num_seqs),)](
+        state,
+        projections,
+        slots,
+        positions,
+        ring_index,
+        valid,
+        qsl,
+        previous_kv,
+        previous_score,
+        previous_kv.stride(0),
+        previous_score.stride(0),
+        HEAD_DIM=head_dim,
+        BLOCK_D=block_d,
+        num_warps=4,
+    )
+
+
 def update_prefill_compressor_ring(
     state: torch.Tensor,
     projections: torch.Tensor,
@@ -2119,29 +2992,66 @@ def update_prefill_compressor_ring(
     state[dest, ring_index[tail]] = projections[tail].unflatten(1, (2, state.shape[-1]))
 
 @triton.jit(do_not_specialize=["m"])
-def _stable_tile_dot(x,w,z,m,n:tl.constexpr,k:tl.constexpr,B:tl.constexpr,S:tl.constexpr):
-    i=tl.program_id(0)*16+tl.arange(0,16)
-    j=tl.program_id(1)*B+tl.arange(0,B)
-    split=tl.program_id(2)
-    acc=tl.full((16,B),0.0,tl.float32)
-    for off in range(0,k//S,64):
-        r=split*(k//S)+off+tl.arange(0,64)
-        a=tl.load(x+i[:,None]*k+r[None,:],mask=i[:,None]<m,other=0)
-        b=tl.load(w+j[:,None]*k+r[None,:],mask=j[:,None]<n,other=0)
-        acc=tl.dot(a,tl.trans(b),acc,input_precision='ieee')
-    tl.store(z+split*m*n+i[:,None]*n+j[None,:],acc,mask=(i[:,None]<m)&(j[None,:]<n))
+def _stable_tile_dot(
+    x,
+    w,
+    z,
+    m,
+    n: tl.constexpr,
+    k: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    S: tl.constexpr,
+):
+    i = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM).to(tl.int64)
+    j = tl.program_id(1).to(tl.int64) * BN + tl.arange(0, BN).to(tl.int64)
+    split = tl.program_id(2).to(tl.int64)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    k_slice = k // S
+    base_k = split * k_slice
+    for off in range(0, k_slice, BK):
+        r = base_k + off + tl.arange(0, BK).to(tl.int64)
+        a = tl.load(x + i[:, None] * k + r[None, :], mask=i[:, None] < m, other=0)
+        b = tl.load(w + j[:, None] * k + r[None, :], mask=j[:, None] < n, other=0)
+        acc = tl.dot(a, tl.trans(b), acc)
+    m64 = m.to(tl.int64)
+    tl.store(
+        z + split * m64 * n + i[:, None] * n + j[None, :],
+        acc,
+        mask=(i[:, None] < m) & (j[None, :] < n),
+    )
+
+
 @triton.jit(do_not_specialize=["N"])
-def _stable_tile_reduce(x,y,N,S:tl.constexpr,ALIGN:tl.constexpr):
-    N = N * ALIGN
-    offs=tl.program_id(0)*32+tl.arange(0,32)
-    r=tl.arange(0,S)
-    vals=tl.load(x+r[:,None]*N+offs[None,:],mask=offs[None,:]<N,other=0.)
-    tl.store(y+offs,tl.sum(vals,axis=0),mask=offs<N)
-def stable_mm(x,w,y,S,B=32):
-    m,k=x.shape
-    n=w.shape[0]
-    assert k%(64*S)==0 and x.is_contiguous() and w.is_contiguous() and y.is_contiguous()
-    scratch=torch.empty(S,m,n,dtype=torch.float32,device=x.device)
-    _stable_tile_dot[(triton.cdiv(m,16),triton.cdiv(n,B),S)](x,w,scratch,m,n,k,B,S,num_warps=2,num_stages=3)
-    _stable_tile_reduce[(triton.cdiv(m*n,32),)](scratch,y,m,S,n,num_warps=1)
+def _stable_tile_reduce(
+    x,
+    y,
+    N,
+    S: tl.constexpr,
+    ALIGN: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    tot = N.to(tl.int64) * ALIGN
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    r = tl.arange(0, S).to(tl.int64)
+    vals = tl.load(x + r[:, None] * tot + offs[None, :], mask=offs[None, :] < tot, other=0.0)
+    tl.store(y + offs, tl.sum(vals, axis=0), mask=offs < tot)
+
+
+def stable_mm(x, w, y, S, B=32):
+    m, k = x.shape
+    n = w.shape[0]
+    assert k % (64 * S) == 0 and x.is_contiguous() and w.is_contiguous() and y.is_contiguous()
+    use_large_tile = m >= 512 and n >= 64
+    bm = 64 if use_large_tile else 16
+    bn = 64 if use_large_tile else B
+    warps = 4 if use_large_tile else 2
+    scratch = torch.empty(S, m, n, dtype=torch.float32, device=x.device)
+    _stable_tile_dot[(triton.cdiv(m, bm), triton.cdiv(n, bn), S)](
+        x, w, scratch, m, n, k, bm, bn, 64, S, num_warps=warps, num_stages=3
+    )
+    _stable_tile_reduce[(triton.cdiv(m * n, 256),)](
+        scratch, y, m, S, n, 256, num_warps=4
+    )
     return y

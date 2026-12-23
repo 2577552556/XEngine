@@ -18,7 +18,6 @@ from evokernels.sm120.dsv41_native_ops import (
     dsv41_router_topk_sm120,
     fused_mtp_ctx_kv_epilogue_sm120,
     mhc_mixes_sinkhorn_sm120,
-    mhc_post_sm120,
     mhc_pre_rmsnorm_sm120,
     mxfp8_linear,
     mxfp8_linear_from_quant,
@@ -294,10 +293,11 @@ class DeepSeekV41Sm120DSparkDrafter:
 
         pos_i32 = self.draft_positions_gpu[:rows]
         topk_w = self._draft_topk_width
+        h_cur = runner.h_stream_buf[0][:rows]
+        x_norm = runner.normed_buf[:rows]
+        num_mtp = len(runner.mtp_layers)
 
         for stage_idx, stage in enumerate(runner.mtp_layers):
-            h_cur = runner.h_stream_buf[0][:rows]
-            h_mid = runner.h_stream_buf[1][:rows]
             pm_cur = runner.pre_mix_buf[0][:rows]
             pm_nxt = runner.pre_mix_buf[1][:rows]
 
@@ -314,12 +314,16 @@ class DeepSeekV41Sm120DSparkDrafter:
                 comb_out=attn_comb,
                 raw_proj_buf=runner.mhc_proj_buf[:rows],
                 inv_rms_buf=runner.mhc_inv_rms_buf[:rows],
+                mul_buf=runner.mhc_mul_buf,
+                sqr_buf=runner.mhc_sqr_buf,
                 norm_eps=runner.norm_eps,
                 hc_eps=runner.hc_eps,
                 sinkhorn_iters=runner.hc_sinkhorn_iters,
             )
-            x_norm = runner.normed_buf[:rows]
-            mhc_pre_rmsnorm_sm120(h_cur, pm_cur, stage.attn_norm_weight, out=x_norm, norm_eps=runner.norm_eps)
+            if stage_idx == 0:
+                mhc_pre_rmsnorm_sm120(
+                    h_cur, pm_cur, stage.attn_norm_weight, out=x_norm, norm_eps=runner.norm_eps
+                )
 
             wqa_kv_out = runner.wq_a_kv_buf[:rows]
             mxfp8_linear(x_norm, stage.wq_a_kv, out=wqa_kv_out)
@@ -376,6 +380,7 @@ class DeepSeekV41Sm120DSparkDrafter:
                 partial_m=runner.attn_partial_m,
                 partial_l=runner.attn_partial_l,
                 sm_scale=runner.sm_scale,
+                use_splitk=(rows <= 64 and not runner.runtime_config.dsv41_stable_prefill),
             )
 
             apply_rope_inplace_sm120(
@@ -396,15 +401,21 @@ class DeepSeekV41Sm120DSparkDrafter:
 
             attn_local = runner.sub_local_buf[:rows]
             mxfp8_linear(o_lora, stage.wo_b, out=attn_local)
-            attn_red = runner.sub_red_buf[:rows]
-            runner._all_reduce_bf16(attn_local, attn_red)
-            mhc_post_sm120(attn_red, h_cur, attn_post, attn_comb, out=h_mid)
+            runner._all_reduce_mhc_bf16(
+                attn_local,
+                h_cur,
+                attn_post,
+                attn_comb,
+                attn_pre,
+                stage.ffn_norm_weight,
+                out=x_norm,
+            )
 
             # --- MTP FFN / MoE Sub-Block (`128` experts, `top_k=3`) ---
             ffn_post = runner.tmp_post_buf[:rows]
             ffn_comb = runner.tmp_comb_buf[:rows]
             mhc_mixes_sinkhorn_sm120(
-                h_mid,
+                h_cur,
                 stage.hc_ffn_fn_bf16,
                 stage.hc_ffn_scale_f32,
                 stage.hc_ffn_base_f32,
@@ -413,11 +424,12 @@ class DeepSeekV41Sm120DSparkDrafter:
                 comb_out=ffn_comb,
                 raw_proj_buf=runner.mhc_proj_buf[:rows],
                 inv_rms_buf=runner.mhc_inv_rms_buf[:rows],
+                mul_buf=runner.mhc_mul_buf,
+                sqr_buf=runner.mhc_sqr_buf,
                 norm_eps=runner.norm_eps,
                 hc_eps=runner.hc_eps,
                 sinkhorn_iters=runner.hc_sinkhorn_iters,
             )
-            mhc_pre_rmsnorm_sm120(h_mid, attn_pre, stage.ffn_norm_weight, out=x_norm, norm_eps=runner.norm_eps)
 
             sh_w13 = runner.shared_w13_buf[:rows]
             mxfp8_linear(x_norm, stage.shared_w13, out=sh_w13)
@@ -441,20 +453,31 @@ class DeepSeekV41Sm120DSparkDrafter:
 
             moe_local = runner.sub_local_buf[:rows]
             torch.add(shared_out, routed_out, out=moe_local)
-            moe_red = runner.sub_red_buf[:rows]
-            runner._all_reduce_bf16(moe_local, moe_red)
-            mhc_post_sm120(moe_red, h_mid, ffn_post, ffn_comb, out=h_cur)
-            pm_cur.copy_(pm_nxt)
+            next_norm_w = (
+                runner.mtp_layers[stage_idx + 1].attn_norm_weight
+                if stage_idx + 1 < num_mtp
+                else runner.dspark_final_norm_weight
+            )
+            runner._all_reduce_mhc_bf16(
+                moe_local,
+                h_cur,
+                ffn_post,
+                ffn_comb,
+                pm_nxt,
+                next_norm_w,
+                out=x_norm,
+            )
 
-        # Collapse final DSpark stream + norm + base logits + K-step Markov chain
-        head_hidden = runner.normed_buf[:rows]
-        mhc_pre_rmsnorm_sm120(
-            runner.h_stream_buf[0][:rows],
-            runner.pre_mix_buf[0][:rows],
-            runner.dspark_final_norm_weight,
-            out=head_hidden,
-            norm_eps=runner.norm_eps,
-        )
+        # Final DSpark stream collapse + norm already materialized in `x_norm` when `num_mtp > 0`
+        head_hidden = x_norm
+        if num_mtp == 0:
+            mhc_pre_rmsnorm_sm120(
+                h_cur,
+                runner.pre_mix_buf[0][:rows],
+                runner.dspark_final_norm_weight,
+                out=head_hidden,
+                norm_eps=runner.norm_eps,
+            )
         base_bf16 = self.base_logits_bf16_buf[:rows]
         torch.matmul(head_hidden, runner.head_weight_bf16.t(), out=base_bf16)
         base_bf16_3d = base_bf16.view(b, k, self.vpr)

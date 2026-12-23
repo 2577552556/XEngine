@@ -299,6 +299,7 @@ class WorkerRuntimeConfig:
     dsv41_tail_graphs: int = 0
     dsv41_host_embedding: bool = False
     dsv41_sm120_graph_max_len: int = 32768
+    explicit_dsv41_sm120_graph_max_len: bool = False
     ep_placement_scope: str = "group"
     ep_active_extra_replicas: int = 0
     shared_l2_backend: str = ""
@@ -526,6 +527,7 @@ class WorkerRuntimeConfig:
             raise ValueError(
                 f"XENGINE_QWEN4_MTP_MAX_BATCH_SIZE must be >= 0 (got {qwen4_mtp_max_batch_size})"
             )
+        explicit_graph_limit = "XENGINE_DSV41_SM120_GRAPH_MAX_LEN" in env
         graph_limit = env.get("XENGINE_DSV41_SM120_GRAPH_MAX_LEN", "32768").strip()
         if graph_limit not in ("32768", "65536", "131072"):
             raise ValueError("XENGINE_DSV41_SM120_GRAPH_MAX_LEN must be 32768, 65536 or 131072")
@@ -670,6 +672,7 @@ class WorkerRuntimeConfig:
             dsv41_tail_graphs=tail_graphs,
             dsv41_host_embedding=host_embedding == "1",
             dsv41_sm120_graph_max_len=int(graph_limit),
+            explicit_dsv41_sm120_graph_max_len=explicit_graph_limit,
             ep_placement_scope=ep_placement_scope,
             ep_active_extra_replicas=ep_active_extra_replicas,
             hy4_engram_host_offload=env_flag(

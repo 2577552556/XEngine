@@ -36,6 +36,13 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from xengine_worker import dsv41_pxb as pxb
+from xengine_worker.dsv41_capture import (
+    plan_long_decode_tiers,
+    plan_long_verify_tiers,
+    plan_prefill_graph_tiers,
+    select_prefill_graph,
+    select_tiered_graph,
+)
 from xengine_worker.dsv41_kv import ArenaCost, available_bytes
 from xengine_worker.dsv41_tail import TailKey, prefill_tail_key, reserve_tail
 from xengine_worker.env_config import WorkerRuntimeConfig
@@ -60,11 +67,13 @@ from evokernels.sm120.dsv41_native_ops import (
     engram_gated_residual_sm120,
     engram_lookup_dequant_sm120,
     ep_remap_topk_sm120,
+    fused_indexer_k_norm_rope_fp8_store_sm120,
+    fused_indexer_q_rope_fp8_scale_sm120,
     fused_qkv_norm_rope_kvstore_swa_sm120,
-    indexer_paged_score_sm120,
+    indexer_paged_score_fp8_sm120,
     indexer_select_topk_and_candidates_sm120,
     mhc_mixes_sinkhorn_sm120,
-    mhc_post_sm120,
+    mhc_post_collapse_rmsnorm_sm120,
     mhc_pre_rmsnorm_sm120,
     mxfp8_linear,
     mxfp8_linear_from_quant,
@@ -74,13 +83,14 @@ from evokernels.sm120.dsv41_native_ops import (
     rmsnorm_bf16_sm120,
     sparse_attn_sm120_forward,
     stage_local_experts,
-    update_prefill_compressor_ring,
+    update_prefill_compressor_ring_gpu_sm120,
     swiglu_limit_from_fused_w13_sm120,
 )
 from evokernels.sm120.shm_allreduce import (
     HostMappedShmAllGather,
     HostMappedShmAllReduce,
     HostMappedShmArgmax,
+    HostMappedShmArMhc,
 )
 from xengine_worker.p2p_probe import P2pTopologyReport, configure_adaptive_p2p_env
 from xengine_worker.kv_dram_tier import HostDramKvTier
@@ -428,15 +438,29 @@ class DeepSeekV41Sm120StepRunner:
             (self.max_model_len + 127) // 128,
         )
         self.decode_graph_max_seq_len = min(self.max_model_len, 4096)
-        self.long_decode_graph_max_seq_len = min(
-            self.max_model_len, self.runtime_config.dsv41_sm120_graph_max_len
-        )
         self.max_graph_bucket = min(
             self.max_seqs, int(bridge.superblock.max_decode_graph_seqs)
         )
+        self.decode_buckets: tuple[int, ...] = tuple(
+            b for b in DECODE_GRAPH_BUCKETS if 0 < b <= self.max_graph_bucket
+        )
+        self.long_decode_tier_specs: tuple[tuple[int, tuple[int, ...]], ...] = (
+            plan_long_decode_tiers(
+                decode_graph_max_seq_len=self.decode_graph_max_seq_len,
+                base_long_max_seq_len=self.runtime_config.dsv41_sm120_graph_max_len,
+                max_model_len=self.max_model_len,
+                decode_buckets=self.decode_buckets,
+                explicit_graph_max_len=self.runtime_config.explicit_dsv41_sm120_graph_max_len,
+            )
+        )
+        self.long_decode_graph_max_seq_len = (
+            self.long_decode_tier_specs[-1][0]
+            if self.long_decode_tier_specs
+            else min(self.max_model_len, self.runtime_config.dsv41_sm120_graph_max_len)
+        )
 
         # SM120 Host-mapped SHM Collectives + Argmax + AllGather
-        ar_cap = max(self.max_step_tokens, 512) * max(self.hidden_size, 6144)
+        ar_cap = max(self.max_step_tokens, 512) * max(self.hidden_size, pxb.ENGRAM_HIDDEN)
         self.shm_ar = HostMappedShmAllReduce(
             name=allreduce_name,
             rank=self.rank,
@@ -446,12 +470,85 @@ class DeepSeekV41Sm120StepRunner:
             threads=allreduce_threads,
             exchange_group=self.exchange_group,
             enable_pxb_p2p=self.p2p_report.pxb_shm_enabled,
+            pxb_max_elements=ar_cap,
             enable_pxb_bfp=self.runtime_config.shm_pxb_bfp_mode,
         )
-        default_ar_rows = 2048 if self.shm_ar.pxb_enabled else 384
         self.shm_max_ar_numel = self.runtime_config.effective_shm_max_ar_numel(
-            default_ar_rows * self.hidden_size
+            pxb.default_shm_max_ar_numel(
+                pxb_enabled=self.shm_ar.pxb_enabled,
+                max_step_tokens=self.max_step_tokens,
+                hidden_size=self.hidden_size,
+            )
         )
+        self.prefill_ar: HostMappedShmAllReduce | None = None
+        if self.runtime_config.dsv41_pxb_prefill:
+            if not (
+                self.world_size == pxb.OWNERS
+                and self.hidden_size == pxb.HIDDEN
+                and self.shm_ar.blocks == pxb.BASE_BLOCKS
+                and self.shm_ar.pxb_enabled
+                and self.runtime_config.shm_pxb_bfp_mode == 1
+                and self.max_step_tokens >= pxb.MIN_ROWS
+            ):
+                raise ValueError("PXB prefill requires TP8, H=5120, PXB BFP=1 and 8 base blocks")
+            # The pipeline needs independent ring counters for all 56 blocks.
+            self.prefill_ar = HostMappedShmAllReduce(
+                name=f"{allreduce_name}_prefill",
+                rank=self.rank,
+                world_size=self.world_size,
+                capacity_elements=min(self.max_step_tokens, pxb.MAX_ROWS) * pxb.HIDDEN,
+                blocks=pxb.PIPE_BLOCKS,
+                threads=self.shm_ar.threads,
+                exchange_group=self.exchange_group,
+                enable_pxb_p2p=True,
+                enable_pxb_bfp=1,
+            )
+            if not self.prefill_ar.pxb_enabled:
+                self.prefill_ar.close(abort=True)
+                self.prefill_ar = None
+                raise RuntimeError("PXB prefill ring unavailable")
+        elif (
+            not self.runtime_config.dsv41_stable_prefill
+            and self.world_size == pxb.OWNERS
+            and self.shm_ar.pxb_enabled
+            and self.runtime_config.shm_pxb_bfp_mode == 1
+            and self.shm_ar.blocks == pxb.BASE_BLOCKS
+            and self.max_step_tokens > pxb.PIPE_MIN_ROWS
+            and self.shm_max_ar_numel > pxb.PIPE_MIN_ROWS * self.hidden_size
+        ):
+            self.prefill_ar = HostMappedShmAllReduce(
+                name=f"{allreduce_name}_prefill",
+                rank=self.rank,
+                world_size=self.world_size,
+                capacity_elements=ar_cap,
+                blocks=pxb.PIPE_BLOCKS,
+                threads=self.shm_ar.threads,
+                exchange_group=self.exchange_group,
+                enable_pxb_p2p=True,
+                pxb_max_elements=ar_cap,
+                enable_pxb_bfp=1,
+            )
+            if not self.prefill_ar.pxb_enabled:
+                self.prefill_ar.close(abort=True)
+                self.prefill_ar = None
+        self.ar_mhc: HostMappedShmArMhc | None = None
+        if (
+            not self.runtime_config.dsv41_stable_prefill
+            and self.world_size == pxb.OWNERS
+            and self.hidden_size == pxb.HIDDEN
+            and self.shm_ar.pxb_enabled
+            and self.runtime_config.shm_pxb_bfp_mode == 1
+        ):
+            cand_ar_mhc = HostMappedShmArMhc(
+                name=f"{allreduce_name}_armhc",
+                rank=self.rank,
+                world_size=self.world_size,
+                exchange_group=self.exchange_group,
+            )
+            if cand_ar_mhc.pxb_enabled:
+                self.ar_mhc = cand_ar_mhc
+            else:
+                cand_ar_mhc.close(abort=False)
         self.shm_ag = HostMappedShmAllGather(
             name=f"{allreduce_name}_ag",
             rank=self.rank,
@@ -547,20 +644,41 @@ class DeepSeekV41Sm120StepRunner:
         self._allocate_workspaces()
 
         # Prepare shared b12x MXFP4 MoE executor across all 40 layers
-        self.decode_buckets: tuple[int, ...] = tuple(
-            b for b in DECODE_GRAPH_BUCKETS if 0 < b <= self.max_graph_bucket
-        )
         verify_width = self.num_spec_tokens + 1 if self.num_spec_tokens > 0 else 1
         verify_warm_rows = (
             tuple(b * verify_width for b in self.decode_buckets if b * verify_width <= min(256, self.max_step_tokens))
             if self.spec_method in ("dspark", "ngram") and self.num_spec_tokens > 0
             else ()
         )
+        self.all_keys_bound = min(
+            self.index_topk,
+            self.candidate_topk_blocks * self.candidate_block_size,
+            self.decode_graph_max_seq_len,
+        )
+        self.prefill_graph_tier_specs: tuple[tuple[int, tuple[int, ...]], ...] = (
+            ()
+            if (
+                not self.decode_buckets
+                or self.runtime_config.dsv41_stable_prefill
+                or self.runtime_config.dsv41_pxb_prefill
+            )
+            else plan_prefill_graph_tiers(
+                max_step_tokens=self.max_step_tokens,
+                all_keys_bound=self.all_keys_bound,
+                decode_graph_max_seq_len=self.decode_graph_max_seq_len,
+                long_decode_tiers=self.long_decode_tier_specs,
+                dspark_enabled=self.dspark_enabled,
+            )
+        )
+        prefill_warm_rows = tuple(
+            sorted({b for _, bs in self.prefill_graph_tier_specs for b in bs})
+        )
         moe_warmup = tuple(
             sorted(
                 {
                     *self.decode_buckets,
                     *verify_warm_rows,
+                    *prefill_warm_rows,
                     1,
                     2,
                     4,
@@ -617,55 +735,19 @@ class DeepSeekV41Sm120StepRunner:
             self.tail_pool = torch.cuda.graph_pool_handle()
             self.tail_stream = torch.cuda.Stream(device=self.device)
         self.decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self.all_keys_bound = min(
-            self.index_topk, self.candidate_topk_blocks * self.candidate_block_size,
-            self.decode_graph_max_seq_len,
-        )
         self.all_keys_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.long_decode_tiers: list[tuple[int, dict[int, torch.cuda.CUDAGraph]]] = []
         self.long_decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.long_verify_tiers: list[tuple[int, dict[int, torch.cuda.CUDAGraph]]] = []
         self.long_verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.verify_graph_main_x: dict[int, torch.Tensor | None] = {}
-        self.prefill_ar: HostMappedShmAllReduce | None = None
+        self.prefill_graph_tiers: list[tuple[int, dict[int, torch.cuda.CUDAGraph]]] = []
         if self.runtime_config.kv_budget_fraction:
             self._calibrate_kv()
-        if self.runtime_config.dsv41_decode_clusters:
-            from flashinfer.experimental.b12x.moe.fused_moe import _impl
-            from xengine_worker.dsv41_capture import decode_cluster_limit
-
-            with decode_cluster_limit(
-                _impl._MAC_CACHE, torch.cuda.current_device(), self.runtime_config.dsv41_decode_clusters
-            ):
-                self._capture_decode_graphs()
-        else:
-            self._capture_decode_graphs()
+        self._capture_all_graphs()
         self._register_static_audit_routes()
         if self.runtime_config.dsv41_pxb_prefill:
-            if not (
-                self.world_size == pxb.OWNERS
-                and self.hidden_size == pxb.HIDDEN
-                and self.shm_ar.blocks == pxb.BASE_BLOCKS
-                and self.shm_ar.pxb_enabled
-                and self.runtime_config.shm_pxb_bfp_mode == 1
-                and self.max_step_tokens >= pxb.MIN_ROWS
-            ):
-                raise ValueError("PXB prefill requires TP8, H=5120, PXB BFP=1 and 8 base blocks")
-            # The pipeline needs independent ring counters for all 56 blocks.
-            self.prefill_ar = HostMappedShmAllReduce(
-                name=f"{allreduce_name}_prefill",
-                rank=self.rank,
-                world_size=self.world_size,
-                capacity_elements=min(self.max_step_tokens, pxb.MAX_ROWS) * pxb.HIDDEN,
-                blocks=pxb.PIPE_BLOCKS,
-                threads=self.shm_ar.threads,
-                exchange_group=self.exchange_group,
-                enable_pxb_p2p=True,
-                enable_pxb_bfp=1,
-            )
-            if not self.prefill_ar.pxb_enabled:
-                self.prefill_ar.close(abort=True)
-                self.prefill_ar = None
-                raise RuntimeError("PXB prefill ring unavailable")
             from xengine_worker.dsv41_layout import copy_layout
 
             self._layout_copy = copy_layout
@@ -686,13 +768,28 @@ class DeepSeekV41Sm120StepRunner:
                 if self.ep_plan is not None
                 else f"group(tp={self.world_size},inter={self.inter_per_rank})"
             )
+            prefill_ar_desc = (
+                f"owner_pxb{pxb.PIPE_BLOCKS}"
+                if (self.prefill_ar is not None and self.runtime_config.dsv41_pxb_prefill)
+                else (f"pipe_pxb{pxb.PIPE_BLOCKS}" if self.prefill_ar is not None else "off")
+            )
+            long_tiers_desc = [
+                f"{tl}:{list(tg.keys())}" for tl, tg in self.long_decode_tiers
+            ]
+            prefill_tiers_desc = [
+                f"{tl}:{sorted(tg.keys())}" for tl, tg in self.prefill_graph_tiers
+            ]
             print(
                 f"[DeepSeekV41Sm120StepRunner] ready (zero-vLLM, requires_vllm=False): "
                 f"world_size={self.world_size} max_model_len={self.max_model_len} "
                 f"kv_pages={self.num_kv_pages} swa_pages={self.num_swa_pages} "
                 f"dram_blocks={self.runtime_config.dram_kv_blocks} "
-                f"ep_scope={ep_desc} dspark={self.dspark_enabled} "
+                f"ep_scope={ep_desc} prefill_ar={prefill_ar_desc} "
+                f"ar_mhc={'on' if self.ar_mhc is not None else 'off'} "
+                f"shm_max_ar_numel={self.shm_max_ar_numel} dspark={self.dspark_enabled} "
                 f"buckets={list(self.decode_graphs.keys())} "
+                f"long_tiers={long_tiers_desc} "
+                f"prefill_tiers={prefill_tiers_desc} "
                 f"verify_buckets={sorted(self.verify_graphs.keys())} "
                 f"hbm_alloc={alloc_gib:.2f}GiB init_s={time.monotonic() - t0:.1f}s",
                 flush=True,
@@ -1571,7 +1668,15 @@ class DeepSeekV41Sm120StepRunner:
 
         self.kv_arena = torch.zeros((cursor, self.head_dim), dtype=torch.bfloat16, device=self.device)
         self.indexer_k_cache: list[torch.Tensor] = [
-            torch.zeros((total_mla_pages, lat_pp, self.index_head_dim), dtype=torch.bfloat16, device=self.device)
+            torch.zeros(
+                (total_mla_pages, lat_pp, self.index_head_dim),
+                dtype=torch.float8_e4m3fn,
+                device=self.device,
+            )
+            for lat_pp in self.mla_lat_per_page
+        ]
+        self.indexer_k_scale: list[torch.Tensor] = [
+            torch.zeros((total_mla_pages, lat_pp), dtype=torch.float32, device=self.device)
             for lat_pp in self.mla_lat_per_page
         ]
 
@@ -1591,6 +1696,8 @@ class DeepSeekV41Sm120StepRunner:
                 )
             for kc in self.indexer_k_cache:
                 kv_raw_bufs.append(kc[1 : 1 + live_pgs])
+            for ks in self.indexer_k_scale:
+                kv_raw_bufs.append(ks[1 : 1 + live_pgs])
             if (
                 self.runtime_config.dram_kv_blocks > 0
                 and not self.runtime_config.dram_skip_swa
@@ -1614,7 +1721,9 @@ class DeepSeekV41Sm120StepRunner:
                 )
             if shared_l2_cfg.is_enabled:
                 # Shared L2 always skips SWA (MLA + Indexer only, -57% bytes, 1-page SWA replay).
-                l2_bufs = kv_raw_bufs[: len(mla_page_spans) + len(self.indexer_k_cache)]
+                l2_bufs = kv_raw_bufs[
+                    : len(mla_page_spans) + len(self.indexer_k_cache) + len(self.indexer_k_scale)
+                ]
                 self.shared_l2_client = SharedL2KvClient(
                     l2_bufs,
                     total_hbm_blocks=live_pgs,
@@ -1641,13 +1750,30 @@ class DeepSeekV41Sm120StepRunner:
         # Explicit SM120 workspace arena (for replicated 32-head indexer score tiles — replaces vLLM WorkspaceManager)
         max_rows = self.max_step_tokens
         max_c_cap = max(2048, self.max_model_len)
+        max_long_tier_elems = max(
+            (max(tb) * tl for tl, tb in self.long_decode_tier_specs if tb),
+            default=0,
+        )
         min_graph_elems = max(
-            max(self.max_graph_bucket, 48) * max(self.long_decode_graph_max_seq_len, 4096),
+            max_long_tier_elems,
+            max(self.max_graph_bucket, 48) * max(self.decode_graph_max_seq_len, 4096),
             256 * max(self.decode_graph_max_seq_len, 4096),
         )
         score_tile_elems = max(min_graph_elems, min(max_rows * max_c_cap, 32 * 1024 * 1024))
-        self.workspace_arena = Sm120WorkspaceArena(score_tile_elems * 4 + 4 * 1024 * 1024, self.device)
-        self.idx_scores_buf = self.workspace_arena.view((score_tile_elems,), torch.float32, offset_bytes=0)
+        blk_max_elems = max(
+            1,
+            (score_tile_elems + self.candidate_block_size - 1) // self.candidate_block_size
+            + max_rows,
+        )
+        self.workspace_arena = Sm120WorkspaceArena(
+            score_tile_elems * 4 + blk_max_elems * 4 + 4 * 1024 * 1024, self.device
+        )
+        self.idx_scores_buf = self.workspace_arena.view(
+            (score_tile_elems,), torch.float32, offset_bytes=0
+        )
+        self.idx_blk_max_buf = self.workspace_arena.view(
+            (blk_max_elems,), torch.float32, offset_bytes=score_tile_elems * 4
+        )
 
         # Activation buffers (static, CUDA-Graph safe)
         self.h_stream_buf = (
@@ -1663,6 +1789,8 @@ class DeepSeekV41Sm120StepRunner:
         self.tmp_comb_buf = torch.empty((max_rows, 16), dtype=torch.float32, device=self.device)
         self.mhc_proj_buf = torch.empty((max_rows, 24), dtype=torch.bfloat16, device=self.device)
         self.mhc_inv_rms_buf = torch.empty((max_rows,), dtype=torch.float32, device=self.device)
+        self.mhc_mul_buf = torch.empty((32 * max_rows * 24,), dtype=torch.float32, device=self.device)
+        self.mhc_sqr_buf = torch.empty((32 * max_rows,), dtype=torch.float32, device=self.device)
 
         self.normed_buf = torch.empty((max_rows, self.hidden_size), dtype=torch.bfloat16, device=self.device)
         self.wq_a_kv_buf = torch.empty((max_rows, self.q_lora_rank + self.head_dim), dtype=torch.bfloat16, device=self.device)
@@ -1689,7 +1817,10 @@ class DeepSeekV41Sm120StepRunner:
         self.engram_red_buf = torch.empty((max_rows, 24 * self.engram_head_dim), dtype=torch.bfloat16, device=self.device)
         self.engram_kv_buf = torch.empty((max_rows, 5 * self.hidden_size), dtype=torch.bfloat16, device=self.device)
         self.idx_q_buf = torch.empty((max_rows, self.index_n_heads, self.index_head_dim), dtype=torch.bfloat16, device=self.device)
+        self.idx_q_fp8_buf = torch.empty((max_rows, self.index_n_heads, self.index_head_dim), dtype=torch.float8_e4m3fn, device=self.device)
         self.idx_weights_buf = torch.empty((max_rows, self.index_n_heads), dtype=torch.bfloat16, device=self.device)
+        self.idx_w_scaled_buf = torch.empty((max_rows, self.index_n_heads), dtype=torch.float32, device=self.device)
+        self.idx_cand_blks_buf = torch.empty((max_rows, self.candidate_topk_blocks), dtype=torch.int32, device=self.device)
         self.comp_kv_gate_buf = torch.empty((max_rows, 2 * self.head_dim), dtype=torch.float32, device=self.device)
 
         self.swa_only_topk_buf = torch.full((max_rows, 128), -1, dtype=torch.int32, device=self.device)
@@ -1749,7 +1880,9 @@ class DeepSeekV41Sm120StepRunner:
         self.samp_reset_gpu = torch.zeros((max_samp,), dtype=torch.uint8, device=self.device)
 
         # Per-step pinned CPU -> GPU metadata staging
+        # Reserve slot `self._dummy_seq_id = ms` permanently zeroed / `-1` for padded prefill rows.
         ms = self.max_seqs
+        self._dummy_seq_id = ms
         self.token_ids_cpu = torch.zeros((max_rows,), dtype=torch.int32, pin_memory=True)
         self.token_ids_gpu = torch.zeros((max_rows,), dtype=torch.int32, device=self.device)
         self.positions_cpu = torch.zeros((max_rows,), dtype=torch.int32, pin_memory=True)
@@ -1769,12 +1902,12 @@ class DeepSeekV41Sm120StepRunner:
         self.swa_write_slots_gpu = torch.zeros((max_rows,), dtype=torch.int64, device=self.device)
         self.mla_write_pages_cpu = torch.zeros((max_rows,), dtype=torch.int64, pin_memory=True)
         self.mla_write_pages_gpu = torch.zeros((max_rows,), dtype=torch.int64, device=self.device)
-        self.lookback_cpu = torch.full((ms, 3), -1, dtype=torch.int32, pin_memory=True)
-        self.lookback_gpu = torch.full((ms, 3), -1, dtype=torch.int32, device=self.device)
-        self.mla_bt_cpu = torch.zeros((ms, self.bt_width), dtype=torch.int32, pin_memory=True)
-        self.mla_bt_gpu = torch.zeros((ms, self.bt_width), dtype=torch.int32, device=self.device)
-        self.swa_bt_cpu = torch.zeros((ms, self.bt_width), dtype=torch.int32, pin_memory=True)
-        self.swa_bt_gpu = torch.zeros((ms, self.bt_width), dtype=torch.int32, device=self.device)
+        self.lookback_cpu = torch.full((ms + 1, 3), -1, dtype=torch.int32, pin_memory=True)
+        self.lookback_gpu = torch.full((ms + 1, 3), -1, dtype=torch.int32, device=self.device)
+        self.mla_bt_cpu = torch.zeros((ms + 1, self.bt_width), dtype=torch.int32, pin_memory=True)
+        self.mla_bt_gpu = torch.zeros((ms + 1, self.bt_width), dtype=torch.int32, device=self.device)
+        self.swa_bt_cpu = torch.zeros((ms + 1, self.bt_width), dtype=torch.int32, pin_memory=True)
+        self.swa_bt_gpu = torch.zeros((ms + 1, self.bt_width), dtype=torch.int32, device=self.device)
         self.sample_rows_cpu = torch.zeros((max_rows,), dtype=torch.int64, pin_memory=True)
         self.sample_rows_gpu = torch.zeros((max_rows,), dtype=torch.int64, device=self.device)
         self.slots_cpu = torch.zeros((ms,), dtype=torch.int64, pin_memory=True)
@@ -1818,27 +1951,44 @@ class DeepSeekV41Sm120StepRunner:
         return out
 
     def _all_reduce_bf16(self, src: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-        nbytes = int(src.numel()) * int(src.element_size())
-        if src.numel() <= self.shm_max_ar_numel:
-            pipeline = (
-                self.prefill_ar is not None
-                and src.ndim == 2 and src.shape[1] == pxb.HIDDEN
-                and pxb.MIN_ROWS <= src.shape[0] <= min(self.max_step_tokens, pxb.MAX_ROWS)
-                and src.dtype == out.dtype == torch.bfloat16
-                and src.shape == out.shape and src.is_contiguous() and out.is_contiguous()
-                and not torch.cuda.is_current_stream_capturing()
+        numel = int(src.numel())
+        nbytes = numel * int(src.element_size())
+        if numel <= self.shm_max_ar_numel and numel <= self.shm_ar.capacity_elements:
+            route = pxb.select_prefill_ar_route(
+                has_prefill_ar=self.prefill_ar is not None,
+                owner_preserving=self.runtime_config.dsv41_pxb_prefill,
+                prefill_capacity_elements=(
+                    self.prefill_ar.capacity_elements if self.prefill_ar is not None else 0
+                ),
+                max_step_tokens=self.max_step_tokens,
+                hidden_size=self.hidden_size,
+                shape=tuple(src.shape),
+                numel=numel,
+                is_bf16_contiguous=(
+                    src.dtype == out.dtype == torch.bfloat16
+                    and src.shape == out.shape
+                    and src.is_contiguous()
+                    and out.is_contiguous()
+                ),
+                is_capturing=torch.cuda.is_current_stream_capturing(),
             )
-            algo = "shm_pxb" if self.shm_ar.pxb_enabled else "shm_v5"
-            if pipeline:
+            if route == "owner_prefill":
                 algo = "shm_pxb_owner_prefill"
+            elif route == "pipe56":
+                algo = "shm_pxb_pipe56"
+            else:
+                algo = "shm_pxb" if self.shm_ar.pxb_enabled else "shm_v5"
             self.exec_auditor.record_collective(
                 "all_reduce",
                 algo_configured=algo,
                 algo_executed=algo,
                 payload_bytes=nbytes,
             )
-            if pipeline:
+            if route == "owner_prefill":
                 return self._reduce_pxb_prefill(src, out)
+            if route == "pipe56":
+                assert self.prefill_ar is not None
+                return self.prefill_ar.all_reduce(src, output=out)
             return self.shm_ar.all_reduce(src, output=out)
         self.exec_auditor.record_collective(
             "all_reduce",
@@ -1848,6 +1998,57 @@ class DeepSeekV41Sm120StepRunner:
         )
         out.copy_(src)
         dist.all_reduce(out, group=self.nccl_group)
+        return out
+
+    def _all_reduce_mhc_bf16(
+        self,
+        src: torch.Tensor,
+        h_cur: torch.Tensor,
+        post_mix: torch.Tensor,
+        comb_mix: torch.Tensor,
+        pre_mix: torch.Tensor,
+        norm_weight: torch.Tensor,
+        *,
+        out: torch.Tensor,
+        wait_aux: bool = False,
+        main_stream: torch.cuda.Stream | None = None,
+    ) -> torch.Tensor:
+        if self.ar_mhc is not None and self.ar_mhc.can_fuse(src):
+            if wait_aux and main_stream is not None:
+                main_stream.wait_stream(self.aux_stream)
+            rows = int(src.shape[0])
+            algo = self.ar_mhc.route_name(rows)
+            nbytes = int(src.numel()) * int(src.element_size())
+            self.exec_auditor.record_collective(
+                "all_reduce",
+                algo_configured=algo,
+                algo_executed=algo,
+                payload_bytes=nbytes,
+            )
+            return self.ar_mhc.all_reduce_mhc(
+                src,
+                h_cur,
+                post_mix,
+                comb_mix,
+                pre_mix,
+                norm_weight,
+                out=out,
+                norm_eps=self.norm_eps,
+            )
+        red = self.sub_red_buf[: int(src.shape[0])]
+        self._all_reduce_bf16(src, red)
+        if wait_aux and main_stream is not None:
+            main_stream.wait_stream(self.aux_stream)
+        mhc_post_collapse_rmsnorm_sm120(
+            red,
+            h_cur,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            out=out,
+            norm_eps=self.norm_eps,
+        )
         return out
 
     def _run_engram_layer(
@@ -1863,7 +2064,7 @@ class DeepSeekV41Sm120StepRunner:
         loc_emb = self.engram_local_buf[:rows]
         engram_lookup_dequant_sm120(
             self.token_ids_gpu[:rows],
-            self.lookback_gpu[:num_seqs],
+            self.lookback_gpu,
             qsl_gpu[: num_seqs + 1],
             self.row_seq_ids_gpu[:rows],
             self.engram_token_map_gpu,
@@ -1894,6 +2095,7 @@ class DeepSeekV41Sm120StepRunner:
         *,
         rows: int,
         num_seqs: int,
+        qsl_gpu: torch.Tensor,
         max_seq_len_bound: int,
         uniform_width: int,
         qsl_np: np.ndarray | None,
@@ -1961,19 +2163,21 @@ class DeepSeekV41Sm120StepRunner:
                     prev_kv = state[odd_cs, ring_idx, 0]
                     prev_sc = state[odd_cs, ring_idx, 1]
                 else:
-                    assert qsl_np is not None and pos_np is not None
                     prev_rows = (self.arange_rows_i64[:rows] - 1).clamp(min=0)
                     prev_kv = c_kv.index_select(0, prev_rows)
                     prev_sc = c_sc.index_select(0, prev_rows)
-                    for s_i in range(num_seqs):
-                        s_beg = int(qsl_np[s_i])
-                        s_end = int(qsl_np[s_i + 1])
-                        if s_end <= s_beg:
-                            continue
-                        update_prefill_compressor_ring(
-                            state, kv_gate, c_slots, ring_idx, valid_write, prev_kv, prev_sc,
-                            s_beg, s_end, int(pos_np[s_beg]),
-                        )
+                    update_prefill_compressor_ring_gpu_sm120(
+                        state,
+                        kv_gate,
+                        c_slots,
+                        pos_i32,
+                        ring_idx,
+                        valid_write,
+                        qsl_gpu,
+                        prev_kv,
+                        prev_sc,
+                        num_seqs,
+                    )
 
                 m_max = torch.maximum(prev_sc, c_sc)
                 e0 = torch.exp(prev_sc - m_max)
@@ -1996,12 +2200,16 @@ class DeepSeekV41Sm120StepRunner:
             assert idx.wk_bf16 is not None and idx.k_norm_weight is not None
             assert group_pos_i32 is not None and mla_in_page_slots is not None
             k_lat = torch.matmul(latent, idx.wk_bf16.t())
-            rmsnorm_bf16_sm120(k_lat, idx.k_norm_weight, eps=self.norm_eps, out=k_lat)
-            apply_rope_inplace_sm120(
-                k_lat.unsqueeze(1), self.comp_cos_sin_gpu, group_pos_i32, rope_dim=64, inverse=False
-            )
-            self.indexer_k_cache[kv_src].view(-1, self.index_head_dim).index_copy_(
-                0, mla_in_page_slots, k_lat
+            fused_indexer_k_norm_rope_fp8_store_sm120(
+                k_lat,
+                idx.k_norm_weight,
+                self.comp_cos_sin_gpu,
+                group_pos_i32,
+                mla_in_page_slots,
+                k_cache_fp8=self.indexer_k_cache[kv_src],
+                k_cache_scale=self.indexer_k_scale[kv_src],
+                rope_dim=64,
+                eps=self.norm_eps,
             )
 
         if comp is not None and latent is not None:
@@ -2033,35 +2241,75 @@ class DeepSeekV41Sm120StepRunner:
         q_idx_flat = self.idx_q_buf[:rows].view(rows, -1)
         mxfp8_linear_from_quant(qr_fp8, qr_sf, idx.wq_b, out=q_idx_flat)
         q_idx = q_idx_flat.view(rows, self.index_n_heads, self.index_head_dim)
-        apply_rope_inplace_sm120(q_idx, self.comp_cos_sin_gpu, pos_i32, rope_dim=64, inverse=False)
-
         w_idx = self.idx_weights_buf[:rows]
         torch.matmul(x_norm, idx.weights_proj_bf16.t(), out=w_idx)
+        q_fp8 = self.idx_q_fp8_buf[:rows]
+        w_scaled = self.idx_w_scaled_buf[:rows]
+        fused_indexer_q_rope_fp8_scale_sm120(
+            q_idx,
+            w_idx,
+            self.comp_cos_sin_gpu,
+            pos_i32,
+            q_fp8_out=q_fp8,
+            w_scaled_out=w_scaled,
+            weight_scale=self.index_weight_scale,
+            rope_dim=64,
+        )
 
         pages_needed = min(self.bt_width, (max_c + lat_pp - 1) // lat_pp)
         eff_max_c = min(max_c, pages_needed * lat_pp)
+        cand_blks_all = candidates_mask if (idx.uses_candidates and candidates_mask is not None) else None
+        score_cols = (
+            int(cand_blks_all.shape[1]) * self.candidate_block_size
+            if cand_blks_all is not None
+            else eff_max_c
+        )
+        num_blk_cols = (score_cols + self.candidate_block_size - 1) // self.candidate_block_size
+        need_blk_max = (
+            (idx.is_candidate_source and num_blk_cols > self.candidate_topk_blocks)
+            or (
+                rows >= 64
+                and score_cols >= 16384
+                and score_cols % self.candidate_block_size == 0
+                and num_blk_cols > self.index_topk
+            )
+        )
+
         max_elems = self.idx_scores_buf.numel()
-        row_tile = min(rows, max(1, max_elems // max(1, eff_max_c)))
+        row_tile = min(rows, max(1, max_elems // max(1, score_cols)))
+        if need_blk_max:
+            bm_row_cap = max(1, self.idx_blk_max_buf.numel() // max(1, num_blk_cols))
+            row_tile = min(row_tile, bm_row_cap)
+        if row_tile < rows and row_tile >= 16:
+            row_tile = (row_tile // 16) * 16
 
         if row_tile >= rows:
-            sc_buf = self.idx_scores_buf[: rows * eff_max_c].view(rows, eff_max_c)
-            indexer_paged_score_sm120(
-                q_idx,
-                w_idx,
+            sc_buf = self.idx_scores_buf[: rows * score_cols].view(rows, score_cols)
+            bm_buf = (
+                self.idx_blk_max_buf[: rows * num_blk_cols].view(rows, num_blk_cols)
+                if need_blk_max
+                else None
+            )
+            indexer_paged_score_fp8_sm120(
+                q_fp8,
+                w_scaled,
                 self.indexer_k_cache[kv_src],
-                self.mla_bt_gpu[:num_seqs],
+                self.indexer_k_scale[kv_src],
+                self.mla_bt_gpu,
                 self.row_seq_ids_gpu[:rows],
                 pos_i32,
                 scores_out=sc_buf,
-                weight_scale=self.index_weight_scale,
                 compress_ratio=cr,
                 lat_pp=lat_pp,
                 bt_width=self.bt_width,
                 eff_max_c=eff_max_c,
+                blk_max_out=bm_buf,
+                cand_blk_ids=cand_blks_all,
+                candidate_block_size=self.candidate_block_size,
             )
             return indexer_select_topk_and_candidates_sm120(
                 sc_buf,
-                self.mla_bt_gpu[:num_seqs],
+                self.mla_bt_gpu,
                 self.row_seq_ids_gpu[:rows],
                 pos_i32,
                 shared_full_topk_buf=self.shared_full_topk_buf[:rows],
@@ -2070,40 +2318,48 @@ class DeepSeekV41Sm120StepRunner:
                 mla_arena_base=self.mla_arena_base[kv_src],
                 index_topk=self.index_topk,
                 is_candidate_source=idx.is_candidate_source,
-                candidates_mask=candidates_mask if idx.uses_candidates else None,
+                candidates_mask=None,
                 candidate_block_size=self.candidate_block_size,
                 candidate_topk_blocks=self.candidate_topk_blocks,
                 scores_already_masked=True,
+                blk_max=bm_buf,
+                cand_blk_ids=cand_blks_all,
+                return_cand_blk_ids=True,
+                cand_blk_ids_out=self.idx_cand_blks_buf[:rows] if idx.is_candidate_source else None,
             )
 
         # Row-tiled streaming for very long contexts (stays strictly inside `Sm120WorkspaceArena`!)
-        cand_chunks: list[torch.Tensor] = []
+        has_cands = False
         for lo in range(0, rows, row_tile):
             hi = min(rows, lo + row_tile)
             t_rows = hi - lo
-            sc_buf = self.idx_scores_buf[: t_rows * eff_max_c].view(t_rows, eff_max_c)
-            indexer_paged_score_sm120(
-                q_idx[lo:hi],
-                w_idx[lo:hi],
+            sc_buf = self.idx_scores_buf[: t_rows * score_cols].view(t_rows, score_cols)
+            bm_buf = (
+                self.idx_blk_max_buf[: t_rows * num_blk_cols].view(t_rows, num_blk_cols)
+                if need_blk_max
+                else None
+            )
+            tile_cb = cand_blks_all[lo:hi] if cand_blks_all is not None else None
+            indexer_paged_score_fp8_sm120(
+                q_fp8[lo:hi],
+                w_scaled[lo:hi],
                 self.indexer_k_cache[kv_src],
-                self.mla_bt_gpu[:num_seqs],
+                self.indexer_k_scale[kv_src],
+                self.mla_bt_gpu,
                 self.row_seq_ids_gpu[lo:hi],
                 pos_i32[lo:hi],
                 scores_out=sc_buf,
-                weight_scale=self.index_weight_scale,
                 compress_ratio=cr,
                 lat_pp=lat_pp,
                 bt_width=self.bt_width,
                 eff_max_c=eff_max_c,
-            )
-            tile_cm = (
-                candidates_mask[lo:hi]
-                if (idx.uses_candidates and candidates_mask is not None)
-                else None
+                blk_max_out=bm_buf,
+                cand_blk_ids=tile_cb,
+                candidate_block_size=self.candidate_block_size,
             )
             cm_out = indexer_select_topk_and_candidates_sm120(
                 sc_buf,
-                self.mla_bt_gpu[:num_seqs],
+                self.mla_bt_gpu,
                 self.row_seq_ids_gpu[lo:hi],
                 pos_i32[lo:hi],
                 shared_full_topk_buf=self.shared_full_topk_buf[lo:hi],
@@ -2112,15 +2368,19 @@ class DeepSeekV41Sm120StepRunner:
                 mla_arena_base=self.mla_arena_base[kv_src],
                 index_topk=self.index_topk,
                 is_candidate_source=idx.is_candidate_source,
-                candidates_mask=tile_cm,
+                candidates_mask=None,
                 candidate_block_size=self.candidate_block_size,
                 candidate_topk_blocks=self.candidate_topk_blocks,
                 scores_already_masked=True,
+                blk_max=bm_buf,
+                cand_blk_ids=tile_cb,
+                return_cand_blk_ids=True,
+                cand_blk_ids_out=self.idx_cand_blks_buf[lo:hi] if idx.is_candidate_source else None,
             )
             if idx.is_candidate_source and cm_out is not None:
-                cand_chunks.append(cm_out)
+                has_cands = True
         if idx.is_candidate_source:
-            return torch.cat(cand_chunks, dim=0) if cand_chunks else None
+            return self.idx_cand_blks_buf[:rows] if has_cands else None
         return candidates_mask
 
     def _forward_backbone(
@@ -2189,11 +2449,19 @@ class DeepSeekV41Sm120StepRunner:
             and self.runtime_config.enable_sm120_mhc_overlap
             and not self.dspark_enabled
         )
+        use_sparse_splitk = (
+            uniform_width > 0
+            and rows <= 64
+            and not self.runtime_config.dsv41_stable_prefill
+        )
         main_stream = torch.cuda.current_stream(self.device)
+        h_cur = self.h_stream_buf[0][:rows]
+        x_norm = self.normed_buf[:rows]
+        final_h = self.decode_hidden_gpu[:rows]
+        num_layers = len(self.layers)
+        x_norm_ready = False
 
         for lid, lw in enumerate(self.layers):
-            h_cur = self.h_stream_buf[0][:rows]
-            h_mid = self.h_stream_buf[1][:rows]
             pm_cur = self.pre_mix_buf[lid & 1][:rows]
             pm_nxt = self.pre_mix_buf[(lid + 1) & 1][:rows]
 
@@ -2206,6 +2474,7 @@ class DeepSeekV41Sm120StepRunner:
                     qsl_gpu=qsl_gpu,
                     is_image_mask=is_image_mask,
                 )
+                x_norm_ready = False
 
             if self.dspark_enabled and lid in self.dspark_target_layers:
                 assert self.dspark_aux_cat_buf is not None
@@ -2220,7 +2489,6 @@ class DeepSeekV41Sm120StepRunner:
             attn_pre = self.tmp_pre_buf[:rows]
             attn_post = self.tmp_post_buf[:rows]
             attn_comb = self.tmp_comb_buf[:rows]
-            x_norm = self.normed_buf[:rows]
             if use_aux_overlap:
                 self.aux_stream.wait_stream(main_stream)
             with torch.cuda.stream(self.aux_stream if use_aux_overlap else None):
@@ -2234,18 +2502,21 @@ class DeepSeekV41Sm120StepRunner:
                     comb_out=attn_comb,
                     raw_proj_buf=self.mhc_proj_buf[:rows],
                     inv_rms_buf=self.mhc_inv_rms_buf[:rows],
+                    mul_buf=self.mhc_mul_buf,
+                    sqr_buf=self.mhc_sqr_buf,
                     norm_eps=self.norm_eps,
                     hc_eps=self.hc_eps,
                     sinkhorn_iters=self.hc_sinkhorn_iters,
                 )
 
-            mhc_pre_rmsnorm_sm120(
-                h_cur,
-                pm_cur,
-                lw.attn_norm_weight,
-                out=x_norm,
-                norm_eps=self.norm_eps,
-            )
+            if not x_norm_ready:
+                mhc_pre_rmsnorm_sm120(
+                    h_cur,
+                    pm_cur,
+                    lw.attn_norm_weight,
+                    out=x_norm,
+                    norm_eps=self.norm_eps,
+                )
 
             cos_sin = self.comp_cos_sin_gpu if lw.compress_ratio > 0 else self.swa_cos_sin_gpu
             layer_swa_base = self.swa_arena_base[lw.arena_swa_layer_idx]
@@ -2291,6 +2562,7 @@ class DeepSeekV41Sm120StepRunner:
                     qr_sf,
                     rows=rows,
                     num_seqs=num_seqs,
+                    qsl_gpu=qsl_gpu,
                     max_seq_len_bound=max_seq_len_bound,
                     uniform_width=uniform_width,
                     qsl_np=qsl_np,
@@ -2309,6 +2581,7 @@ class DeepSeekV41Sm120StepRunner:
                 partial_m=self.attn_partial_m,
                 partial_l=self.attn_partial_l,
                 sm_scale=self.sm_scale,
+                use_splitk=use_sparse_splitk,
             )
 
             apply_rope_inplace_sm120(attn_o, cos_sin, pos_i32, rope_dim=64, inverse=True)
@@ -2323,27 +2596,26 @@ class DeepSeekV41Sm120StepRunner:
 
             attn_local = self.sub_local_buf[:rows]
             mxfp8_linear(o_lora, lw.wo_b, out=attn_local)
-            attn_red = self.sub_red_buf[:rows]
-            self._all_reduce_bf16(attn_local, attn_red)
-            if use_aux_overlap:
-                main_stream.wait_stream(self.aux_stream)
-            mhc_post_sm120(attn_red, h_cur, attn_post, attn_comb, out=h_mid)
+            self._all_reduce_mhc_bf16(
+                attn_local,
+                h_cur,
+                attn_post,
+                attn_comb,
+                attn_pre,
+                lw.ffn_norm_weight,
+                out=x_norm,
+                wait_aux=use_aux_overlap,
+                main_stream=main_stream,
+            )
 
             # --- FFN / MoE Sub-Block ---
             ffn_post = self.tmp_post_buf[:rows]
             ffn_comb = self.tmp_comb_buf[:rows]
-            mhc_pre_rmsnorm_sm120(
-                h_mid,
-                attn_pre,
-                lw.ffn_norm_weight,
-                out=x_norm,
-                norm_eps=self.norm_eps,
-            )
             if use_aux_overlap:
                 self.aux_stream.wait_stream(main_stream)
             with torch.cuda.stream(self.aux_stream if use_aux_overlap else None):
                 mhc_mixes_sinkhorn_sm120(
-                    h_mid,
+                    h_cur,
                     lw.hc_ffn_fn_bf16,
                     lw.hc_ffn_scale_f32,
                     lw.hc_ffn_base_f32,
@@ -2352,6 +2624,8 @@ class DeepSeekV41Sm120StepRunner:
                     comb_out=ffn_comb,
                     raw_proj_buf=self.mhc_proj_buf[:rows],
                     inv_rms_buf=self.mhc_inv_rms_buf[:rows],
+                    mul_buf=self.mhc_mul_buf,
+                    sqr_buf=self.mhc_sqr_buf,
                     norm_eps=self.norm_eps,
                     hc_eps=self.hc_eps,
                     sinkhorn_iters=self.hc_sinkhorn_iters,
@@ -2413,18 +2687,50 @@ class DeepSeekV41Sm120StepRunner:
             if use_aux_overlap:
                 main_stream.wait_stream(self.aux_stream)
             torch.add(shared_out, routed_out, out=moe_local)
-            moe_red = self.sub_red_buf[:rows]
-            self._all_reduce_bf16(moe_local, moe_red)
-            mhc_post_sm120(moe_red, h_mid, ffn_post, ffn_comb, out=h_cur)
+            if lid + 1 < num_layers:
+                next_lw = self.layers[lid + 1]
+                if next_lw.engram is None:
+                    self._all_reduce_mhc_bf16(
+                        moe_local,
+                        h_cur,
+                        ffn_post,
+                        ffn_comb,
+                        pm_nxt,
+                        next_lw.attn_norm_weight,
+                        out=x_norm,
+                    )
+                    x_norm_ready = True
+                else:
+                    moe_red = self.sub_red_buf[:rows]
+                    self._all_reduce_bf16(moe_local, moe_red)
+                    mhc_post_collapse_rmsnorm_sm120(
+                        moe_red,
+                        h_cur,
+                        ffn_post,
+                        ffn_comb,
+                        post_only=True,
+                        norm_eps=self.norm_eps,
+                    )
+                    x_norm_ready = False
+            else:
+                self._all_reduce_mhc_bf16(
+                    moe_local,
+                    h_cur,
+                    ffn_post,
+                    ffn_comb,
+                    pm_nxt,
+                    self.final_norm_weight,
+                    out=final_h,
+                )
 
-        final_h = self.decode_hidden_gpu[:rows]
-        mhc_pre_rmsnorm_sm120(
-            self.h_stream_buf[0][:rows],
-            self.pre_mix_buf[len(self.layers) & 1][:rows],
-            self.final_norm_weight,
-            out=final_h,
-            norm_eps=self.norm_eps,
-        )
+        if num_layers == 0:
+            mhc_pre_rmsnorm_sm120(
+                h_cur,
+                self.pre_mix_buf[0][:rows],
+                self.final_norm_weight,
+                out=final_h,
+                norm_eps=self.norm_eps,
+            )
         main_x_out: torch.Tensor | None = None
         if self.dspark_enabled:
             assert self.dspark_aux_cat_buf is not None
@@ -2526,11 +2832,141 @@ class DeepSeekV41Sm120StepRunner:
     # Pure `torch.cuda.CUDAGraph` Decode Bucket Capture (Zero vLLM)
     # -----------------------------------------------------------------------
 
-    def _capture_decode_graphs(self) -> None:
+    def _capture_all_graphs(self) -> None:
         if not self.decode_buckets:
             return
         graph_pool = torch.cuda.graph_pool_handle()
         capture_stream = torch.cuda.Stream(device=self.device)
+        if self.runtime_config.dsv41_decode_clusters:
+            from flashinfer.experimental.b12x.moe.fused_moe import _impl
+            from xengine_worker.dsv41_capture import decode_cluster_limit
+
+            with decode_cluster_limit(
+                _impl._MAC_CACHE,
+                torch.cuda.current_device(),
+                self.runtime_config.dsv41_decode_clusters,
+            ):
+                self._capture_decode_graphs(graph_pool=graph_pool, capture_stream=capture_stream)
+        else:
+            self._capture_decode_graphs(graph_pool=graph_pool, capture_stream=capture_stream)
+        self._capture_prefill_graphs(graph_pool=graph_pool, capture_stream=capture_stream)
+        self._clean_graph_scratch()
+
+    def _clean_graph_scratch(self) -> None:
+        torch.cuda.synchronize(self.device)
+        # Clean scratch page 0 across all SWA/MLA layers, DSpark scratch, and comp_even_state
+        for s0 in self.swa_arena_base:
+            self.kv_arena[s0 : s0 + 128].zero_()
+        for m0, lat_pp in zip(self.mla_arena_base, self.mla_lat_per_page, strict=True):
+            self.kv_arena[m0 : m0 + lat_pp].zero_()
+        for d0 in self.dspark_scratch_arena_base:
+            self.kv_arena[d0 : d0 + self._dspark_scratch_stride].zero_()
+        for kc in self.indexer_k_cache:
+            kc[0].zero_()
+        for ks in self.indexer_k_scale:
+            ks[0].zero_()
+        self.comp_even_state[:, 0].zero_()
+        self.comp_even_state[:, 0, :, 1, :].fill_(-1.0e30)
+        self.mla_bt_gpu[self._dummy_seq_id].zero_()
+        self.swa_bt_gpu[self._dummy_seq_id].zero_()
+        self.lookback_gpu[self._dummy_seq_id].fill_(-1)
+        dist.barrier(group=self.exchange_group)
+
+    def _capture_prefill_graphs(
+        self,
+        *,
+        graph_pool: Any,
+        capture_stream: torch.cuda.Stream,
+    ) -> None:
+        if not self.prefill_graph_tier_specs:
+            return
+        torch.cuda.synchronize(self.device)
+        free_bytes, _ = torch.cuda.mem_get_info(self.device)
+        free_t = torch.tensor([free_bytes], dtype=torch.int64, device="cpu")
+        dist.all_reduce(free_t, op=dist.ReduceOp.MIN, group=self.exchange_group)
+        min_free = int(free_t[0])
+        if min_free < 1024 * 1024 * 1024:
+            return
+        max_rows_cap = self.max_step_tokens if min_free >= 3 * 1024 * 1024 * 1024 else 512
+        tier_specs = plan_prefill_graph_tiers(
+            max_step_tokens=self.max_step_tokens,
+            all_keys_bound=self.all_keys_bound,
+            decode_graph_max_seq_len=self.decode_graph_max_seq_len,
+            long_decode_tiers=self.long_decode_tier_specs,
+            dspark_enabled=self.dspark_enabled,
+            max_prefill_rows_cap=max_rows_cap,
+        )
+        if not tier_specs:
+            return
+
+        def _stage_dummy_prefill(rows: int, bound: int) -> None:
+            self.token_ids_gpu[:rows].fill_(1)
+            self.positions_gpu[:rows].copy_(
+                torch.arange(rows, dtype=torch.int32, device=self.device) % max(1, min(rows, bound))
+            )
+            self.row_seq_ids_gpu[:rows].zero_()
+            self.row_comp_slots_gpu[:rows].zero_()
+            self.swa_write_slots_gpu[:rows].zero_()
+            self.mla_write_pages_gpu[:rows].zero_()
+            self.query_start_loc_gpu[0].zero_()
+            self.query_start_loc_gpu[1 : self.max_seqs + 1].fill_(rows)
+            self.mla_bt_gpu[: self.max_seqs + 1].zero_()
+            self.swa_bt_gpu[: self.max_seqs + 1].zero_()
+            self.lookback_gpu[: self.max_seqs + 1].fill_(-1)
+
+        def _run_prefill_bucket(rows: int, bound: int) -> None:
+            self._forward_backbone(
+                rows=rows,
+                num_seqs=self.max_seqs,
+                qsl_gpu=self.query_start_loc_gpu[: self.max_seqs + 1],
+                max_seq_len_bound=bound,
+                uniform_width=0,
+            )
+
+        with torch.cuda.stream(capture_stream):
+            warmed_rows: set[int] = set()
+            for tier_len, row_buckets in tier_specs:
+                for rb in row_buckets:
+                    if rb not in warmed_rows or rb == max(row_buckets):
+                        _stage_dummy_prefill(rb, tier_len)
+                        _run_prefill_bucket(rb, tier_len)
+                        warmed_rows.add(rb)
+        capture_stream.synchronize()
+        dist.barrier(group=self.exchange_group)
+
+        for tier_len, row_buckets in tier_specs:
+            tier_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+            for rb in reversed(row_buckets):
+                _stage_dummy_prefill(rb, tier_len)
+                g_pre = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g_pre, pool=graph_pool, stream=capture_stream):
+                    _run_prefill_bucket(rb, tier_len)
+                capture_stream.synchronize()
+                dist.barrier(group=self.exchange_group)
+                tier_graphs[rb] = g_pre
+            self.prefill_graph_tiers.append((tier_len, tier_graphs))
+
+        # Prime the default stream's caching allocator and long-context tiled indexer
+        # path so eager fallback chunks never pay a first-use latency spike during serving.
+        eager_warm_rows = min(self.max_step_tokens, max_rows_cap)
+        eager_warm_bound = min(self.max_model_len, 65536)
+        _stage_dummy_prefill(eager_warm_rows, eager_warm_bound)
+        _run_prefill_bucket(eager_warm_rows, eager_warm_bound)
+        torch.cuda.synchronize(self.device)
+        dist.barrier(group=self.exchange_group)
+
+    def _capture_decode_graphs(
+        self,
+        *,
+        graph_pool: Any | None = None,
+        capture_stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        if not self.decode_buckets:
+            return
+        if graph_pool is None:
+            graph_pool = torch.cuda.graph_pool_handle()
+        if capture_stream is None:
+            capture_stream = torch.cuda.Stream(device=self.device)
         max_b = max(self.decode_buckets)
         self.token_ids_gpu[:max_b].fill_(1)
         self.positions_gpu[:max_b].fill_(1)
@@ -2563,8 +2999,8 @@ class DeepSeekV41Sm120StepRunner:
                 if capture_all_keys:
                     _run_bucket(b, self.all_keys_bound)
                 _run_bucket(b, self.decode_graph_max_seq_len)
-            if self.long_decode_graph_max_seq_len > self.decode_graph_max_seq_len:
-                _run_bucket(max_b, self.long_decode_graph_max_seq_len)
+            for tier_len, tier_buckets in self.long_decode_tier_specs:
+                _run_bucket(max(tier_buckets), tier_len)
         capture_stream.synchronize()
         dist.barrier(group=self.exchange_group)
 
@@ -2582,14 +3018,18 @@ class DeepSeekV41Sm120StepRunner:
                 capture_stream.synchronize()
                 dist.barrier(group=self.exchange_group)
                 self.all_keys_graphs[b] = all_keys
-        if self.long_decode_graph_max_seq_len > self.decode_graph_max_seq_len:
-            for b in reversed(self.decode_buckets):
+        for tier_len, tier_buckets in self.long_decode_tier_specs:
+            tier_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+            for b in reversed(tier_buckets):
                 g_long = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g_long, pool=graph_pool, stream=capture_stream):
-                    _run_bucket(b, self.long_decode_graph_max_seq_len)
+                    _run_bucket(b, tier_len)
                 capture_stream.synchronize()
                 dist.barrier(group=self.exchange_group)
-                self.long_decode_graphs[b] = g_long
+                tier_graphs[b] = g_long
+            self.long_decode_tiers.append((tier_len, tier_graphs))
+        if self.long_decode_tiers:
+            self.long_decode_graphs = self.long_decode_tiers[0][1]
 
         has_verify = (
             self.spec_method != "none"
@@ -2647,8 +3087,10 @@ class DeepSeekV41Sm120StepRunner:
                 self.verify_graphs[vb] = vg
                 self.verify_graph_main_x[vb] = v_mx
 
-            if self.long_decode_graph_max_seq_len > self.decode_graph_max_seq_len:
-                long_v_buckets = [b for b in (1, 2, 4, 8) if b in verify_buckets]
+            for tier_len, long_v_buckets in plan_long_verify_tiers(
+                self.long_decode_tier_specs, verify_buckets
+            ):
+                tier_vgraphs: dict[int, torch.cuda.CUDAGraph] = {}
                 for vb in long_v_buckets:
                     rows = vb * width
                     self.token_ids_gpu[:rows].zero_()
@@ -2673,7 +3115,7 @@ class DeepSeekV41Sm120StepRunner:
                                 rows=rows,
                                 num_seqs=vb,
                                 qsl_gpu=self.verify_qsl_gpu[: vb + 1],
-                                max_seq_len_bound=self.long_decode_graph_max_seq_len,
+                                max_seq_len_bound=tier_len,
                                 uniform_width=width,
                             )
                             self._sample_rows_into_argmax(vh, None, rows, all_ranks=True)
@@ -2686,29 +3128,21 @@ class DeepSeekV41Sm120StepRunner:
                             rows=rows,
                             num_seqs=vb,
                             qsl_gpu=self.verify_qsl_gpu[: vb + 1],
-                            max_seq_len_bound=self.long_decode_graph_max_seq_len,
+                            max_seq_len_bound=tier_len,
                             uniform_width=width,
                         )
                         self._sample_rows_into_argmax(vh, None, rows, all_ranks=True)
                     capture_stream.synchronize()
                     dist.barrier(group=self.exchange_group)
-                    self.long_verify_graphs[vb] = vg_long
+                    tier_vgraphs[vb] = vg_long
+                self.long_verify_tiers.append((tier_len, tier_vgraphs))
+            if self.long_verify_tiers:
+                self.long_verify_graphs = self.long_verify_tiers[0][1]
 
         if self.dspark_drafter is not None:
             self.dspark_drafter.capture_graphs(graph_pool, capture_stream)
 
         torch.cuda.synchronize(self.device)
-        # Clean scratch page 0 across all SWA/MLA layers, DSpark scratch, and comp_even_state
-        for s0 in self.swa_arena_base:
-            self.kv_arena[s0 : s0 + 128].zero_()
-        for m0, lat_pp in zip(self.mla_arena_base, self.mla_lat_per_page, strict=True):
-            self.kv_arena[m0 : m0 + lat_pp].zero_()
-        for d0 in self.dspark_scratch_arena_base:
-            self.kv_arena[d0 : d0 + self._dspark_scratch_stride].zero_()
-        for kc in self.indexer_k_cache:
-            kc[0].zero_()
-        self.comp_even_state[:, 0].zero_()
-        self.comp_even_state[:, 0, :, 1, :].fill_(-1.0e30)
         dist.barrier(group=self.exchange_group)
 
     # -----------------------------------------------------------------------
@@ -2790,22 +3224,19 @@ class DeepSeekV41Sm120StepRunner:
         is_ragged_verify = False
         if (
             is_spec_step
-            and (self.verify_graphs or self.long_verify_graphs)
+            and (self.verify_graphs or self.long_verify_tiers)
             and num_sample == total_tokens
             and not is_sampling
         ):
             for tier_len, tier_vgraphs in (
                 (self.decode_graph_max_seq_len, self.verify_graphs),
-                (self.long_decode_graph_max_seq_len, self.long_verify_graphs),
+                *self.long_verify_tiers,
             ):
                 if not tier_vgraphs or max_s_len > tier_len:
                     continue
-                max_vb = max(tier_vgraphs)
-                if num_seqs > max_vb:
-                    continue
-                cand_vb = select_decode_bucket(num_seqs, max_vb)
-                if cand_vb not in tier_vgraphs:
-                    continue
+                cand_vb = min((b for b in tier_vgraphs if b >= num_seqs), default=0)
+                if cand_vb <= 0:
+                    break
                 if is_uniform_verify:
                     v_bucket = cand_vb
                     verify_graph_obj = tier_vgraphs[cand_vb]
@@ -2836,12 +3267,12 @@ class DeepSeekV41Sm120StepRunner:
             elif max_s_len <= self.decode_graph_max_seq_len and cand in self.decode_graphs:
                 decode_bucket = cand
                 decode_graph_obj = self.decode_graphs[cand]
-            elif (
-                max_s_len <= self.long_decode_graph_max_seq_len
-                and cand in self.long_decode_graphs
-            ):
-                decode_bucket = cand
-                decode_graph_obj = self.long_decode_graphs[cand]
+            elif self.long_decode_tiers:
+                decode_bucket, decode_graph_obj = select_tiered_graph(
+                    self.long_decode_tiers,
+                    seq_len=max_s_len,
+                    num_seqs=num_seqs,
+                )
 
         self._h2d_done_event.synchronize()
         self.start_events[parity].record()
@@ -3153,6 +3584,21 @@ class DeepSeekV41Sm120StepRunner:
             else active_mla_pt
         )
 
+        prefill_bucket = 0
+        prefill_graph_obj: torch.cuda.CUDAGraph | None = None
+        if (
+            not is_decode
+            and not is_multimodal
+            and self.prefill_graph_tiers
+            and not self.runtime_config.dsv41_stable_prefill
+            and not self.runtime_config.dsv41_pxb_prefill
+        ):
+            prefill_bucket, prefill_graph_obj = select_prefill_graph(
+                self.prefill_graph_tiers,
+                seq_len=max_s_len,
+                num_tokens=total_tokens,
+            )
+
         self.mla_bt_cpu[:num_seqs].numpy()[:] = active_mla_pt
         self.swa_bt_cpu[:num_seqs].numpy()[:] = swa_pt
         if not use_dev_tok:
@@ -3178,6 +3624,18 @@ class DeepSeekV41Sm120StepRunner:
         )
         self.mla_write_pages_cpu[:total_tokens].numpy()[:] = mla_vb_tok
 
+        stage_rows = prefill_bucket if prefill_graph_obj is not None else total_tokens
+        if prefill_graph_obj is not None:
+            if num_seqs < self.max_seqs:
+                self.query_start_loc_cpu[num_seqs + 1 : self.max_seqs + 1].fill_(total_tokens)
+            if stage_rows > total_tokens:
+                self.token_ids_cpu[total_tokens:stage_rows].zero_()
+                self.positions_cpu[total_tokens:stage_rows].zero_()
+                self.row_seq_ids_cpu[total_tokens:stage_rows].fill_(self._dummy_seq_id)
+                self.row_comp_slots_cpu[total_tokens:stage_rows].zero_()
+                self.swa_write_slots_cpu[total_tokens:stage_rows].zero_()
+                self.mla_write_pages_cpu[total_tokens:stage_rows].zero_()
+
         if num_sample > 0 and not is_decode:
             self.sample_rows_cpu[:num_sample].numpy()[:] = sample_rows_np.astype(np.int64)
             self.sample_rows_gpu[:num_sample].copy_(self.sample_rows_cpu[:num_sample], non_blocking=True)
@@ -3193,13 +3651,16 @@ class DeepSeekV41Sm120StepRunner:
             torch.index_select(self.slot_lb_gpu, 0, s_idx, out=self.lookback_gpu[:num_seqs])
         else:
             self.lookback_gpu[:num_seqs].copy_(self.lookback_cpu[:num_seqs], non_blocking=True)
-            self.token_ids_gpu[:total_tokens].copy_(self.token_ids_cpu[:total_tokens], non_blocking=True)
-        self.positions_gpu[:total_tokens].copy_(self.positions_cpu[:total_tokens], non_blocking=True)
-        self.query_start_loc_gpu[: num_seqs + 1].copy_(self.query_start_loc_cpu[: num_seqs + 1], non_blocking=True)
-        self.row_seq_ids_gpu[:total_tokens].copy_(self.row_seq_ids_cpu[:total_tokens], non_blocking=True)
-        self.row_comp_slots_gpu[:total_tokens].copy_(self.row_comp_slots_cpu[:total_tokens], non_blocking=True)
-        self.swa_write_slots_gpu[:total_tokens].copy_(self.swa_write_slots_cpu[:total_tokens], non_blocking=True)
-        self.mla_write_pages_gpu[:total_tokens].copy_(self.mla_write_pages_cpu[:total_tokens], non_blocking=True)
+            self.token_ids_gpu[:stage_rows].copy_(self.token_ids_cpu[:stage_rows], non_blocking=True)
+        self.positions_gpu[:stage_rows].copy_(self.positions_cpu[:stage_rows], non_blocking=True)
+        qsl_copy_len = self.max_seqs + 1 if prefill_graph_obj is not None else num_seqs + 1
+        self.query_start_loc_gpu[:qsl_copy_len].copy_(
+            self.query_start_loc_cpu[:qsl_copy_len], non_blocking=True
+        )
+        self.row_seq_ids_gpu[:stage_rows].copy_(self.row_seq_ids_cpu[:stage_rows], non_blocking=True)
+        self.row_comp_slots_gpu[:stage_rows].copy_(self.row_comp_slots_cpu[:stage_rows], non_blocking=True)
+        self.swa_write_slots_gpu[:stage_rows].copy_(self.swa_write_slots_cpu[:stage_rows], non_blocking=True)
+        self.mla_write_pages_gpu[:stage_rows].copy_(self.mla_write_pages_cpu[:stage_rows], non_blocking=True)
         self._h2d_done_event.record()
 
         if not is_decode:
@@ -3225,8 +3686,9 @@ class DeepSeekV41Sm120StepRunner:
                 is_multimodal=is_multimodal,
             )
 
-        graph = None
-        if self.tail_budget:
+        graph = prefill_graph_obj
+        graph_bucket = prefill_bucket if prefill_graph_obj is not None else 0
+        if graph is None and self.tail_budget:
             key = prefill_tail_key(
                 rows=total_tokens, sequences=num_seqs, sample_rows=num_sample,
                 start=int(pos_np[0]), length=max_s_len, limit=self.long_decode_graph_max_seq_len,
@@ -3243,10 +3705,12 @@ class DeepSeekV41Sm120StepRunner:
                     self.tail_graphs[key] = graph
                     if self.rank == 0:
                         print(f"DSpark prefill graph captured: rows={key[0]} bound={key[1]} offset={key[2]}", flush=True)
+                if graph is not None:
+                    graph_bucket = total_tokens
         self.exec_auditor.record_graph_step(
             phase="decode" if is_decode else "prefill",
             num_tokens=total_tokens,
-            bucket=total_tokens if graph is not None else 0,
+            bucket=graph_bucket,
             used_graph=graph is not None,
         )
         if graph is None:
@@ -3254,8 +3718,11 @@ class DeepSeekV41Sm120StepRunner:
         else:
             graph.replay()
             hidden = self.decode_hidden_gpu[:total_tokens]
-            assert self.dspark_main_x_buf is not None
-            main_x_out = self.dspark_main_x_buf[:total_tokens]
+            main_x_out = (
+                self.dspark_main_x_buf[:total_tokens]
+                if self.dspark_main_x_buf is not None
+                else None
+            )
 
         # Seed DSpark context KV on non-speculative prefill/mixed/eager-decode steps
         if (
@@ -3450,6 +3917,8 @@ class DeepSeekV41Sm120StepRunner:
     def signal_abort(self) -> None:
         self.argmax_channel.signal_abort()
         self.shm_ag.signal_abort()
+        if self.ar_mhc is not None:
+            self.ar_mhc.signal_abort()
         if self.prefill_ar is not None:
             self.prefill_ar.signal_abort()
         self.shm_ar.signal_abort()
@@ -3462,34 +3931,30 @@ class DeepSeekV41Sm120StepRunner:
         self.tail_seen.clear()
         self.tail_recent.clear()
         self.tail_graphs.clear()
+        self.prefill_graph_tiers.clear()
         self.all_keys_graphs.clear()
         self.decode_graphs.clear()
+        self.long_decode_tiers.clear()
         self.long_decode_graphs.clear()
         self.verify_graphs.clear()
+        self.long_verify_tiers.clear()
         self.long_verify_graphs.clear()
         self.verify_graph_main_x.clear()
         if self.dspark_drafter is not None:
             self.dspark_drafter.close()
         gc.collect()
         torch.cuda.empty_cache()
-        if self.runtime_config.dsv41_decode_clusters:
-            from flashinfer.experimental.b12x.moe.fused_moe import _impl
-            from xengine_worker.dsv41_capture import decode_cluster_limit
-
-            with decode_cluster_limit(
-                _impl._MAC_CACHE, torch.cuda.current_device(), self.runtime_config.dsv41_decode_clusters
-            ):
-                self._capture_decode_graphs()
-        else:
-            self._capture_decode_graphs()
+        self._capture_all_graphs()
         stages: list[str] = []
         if self.decode_graphs:
             stages.append("decode")
-        if self.long_decode_graphs:
+        if self.long_decode_tiers:
             stages.append("long_decode")
+        if self.prefill_graph_tiers:
+            stages.append("prefill")
         if self.verify_graphs:
             stages.append("verify")
-        if self.long_verify_graphs:
+        if self.long_verify_tiers:
             stages.append("long_verify")
         if self.dspark_drafter is not None and (
             self.dspark_drafter.draft_graphs or self.dspark_drafter.post_verify_draft_graphs
@@ -3507,10 +3972,13 @@ class DeepSeekV41Sm120StepRunner:
         self.tail_seen.clear()
         self.tail_recent.clear()
         self.tail_graphs.clear()
+        self.prefill_graph_tiers.clear()
         self.all_keys_graphs.clear()
         self.decode_graphs.clear()
+        self.long_decode_tiers.clear()
         self.long_decode_graphs.clear()
         self.verify_graphs.clear()
+        self.long_verify_tiers.clear()
         self.long_verify_graphs.clear()
         self.verify_graph_main_x.clear()
         if self.dspark_drafter is not None:
@@ -3521,6 +3989,8 @@ class DeepSeekV41Sm120StepRunner:
             self.dram_kv_tier.close()
         self.argmax_channel.close(abort=abort)
         self.shm_ag.close(abort=abort)
+        if self.ar_mhc is not None:
+            self.ar_mhc.close(abort=abort)
         if self.prefill_ar is not None:
             self.prefill_ar.close(abort=abort)
         self.shm_ar.close(abort=abort)
