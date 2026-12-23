@@ -107,3 +107,109 @@ def test_aggregate_rounds_counts_failures_from_all_rounds() -> None:
     assert agg["rounds_ok"] == 1
     assert agg["rounds_failed"] == 1
     assert agg["rounds_total"] == 2
+
+
+def test_failed_and_cancelled_finish_reasons_are_rejected_even_with_usage_and_done() -> None:
+    """P1 regression: finish_reason='failed'/'cancelled' with usage + [DONE] must fail."""
+    mod = _load_bench_module()
+    for bad_reason in ("failed", "cancelled", "content_filter"):
+        ticks = iter([1.05, 1.10])
+        lines = [
+            b'data: {"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}\n',
+            f'data: {{"choices":[{{"delta":{{}},"finish_reason":"{bad_reason}"}}]}}\n'.encode(),
+            b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}\n',
+            b"data: [DONE]\n",
+        ]
+        res = mod.parse_sse_stream(
+            lines, start_time=1.0, clock=ticks.__next__, require_usage=True
+        )
+        assert res["ok"] is False
+        assert bad_reason in res["error"]
+
+
+def test_zero_output_delta_stream_is_rejected_instead_of_zero_ttft() -> None:
+    """P2 regression: usage>0 with zero streamed output deltas must fail, not log 0ms TTFT."""
+    mod = _load_bench_module()
+    lines = [
+        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n',
+        b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}\n',
+        b"data: [DONE]\n",
+    ]
+    res = mod.parse_sse_stream(lines, start_time=1.0, require_usage=True)
+    assert res["ok"] is False
+    assert "TTFT" in res["error"]
+
+
+def test_cli_http_end_to_end_finish_reason_failed_cancelled_and_stop() -> None:
+    """End-to-end HTTP SSE test matching reviewer repro: failed/cancelled -> 0/2 rc=1, stop -> 2/0 rc=0."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    import subprocess
+    import sys
+    import threading
+
+    repo_root = Path(__file__).resolve().parents[2]
+    script_path = repo_root / "scripts" / "bench_openai_stream.py"
+    state = {"finish_reason": "stop"}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            fr = state["finish_reason"]
+            body = (
+                b'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}\n\n'
+                + f'data: {{"choices":[{{"delta":{{}},"finish_reason":"{fr}"}}]}}\n\n'.encode()
+                + b'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}\n\n'
+                + b"data: [DONE]\n\n"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for reason, exp_rc, exp_ok_fail in (
+            ("failed", 1, "0/2"),
+            ("cancelled", 1, "0/2"),
+            ("stop", 0, "2/0"),
+        ):
+            state["finish_reason"] = reason
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script_path),
+                    "--base-url",
+                    f"http://127.0.0.1:{port}",
+                    "--model",
+                    "test",
+                    "--concurrency",
+                    "1",
+                    "--rounds",
+                    "2",
+                    "--require-usage",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == exp_rc, (reason, proc.stdout, proc.stderr)
+            json_lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("JSON ")]
+            assert len(json_lines) == 1
+            payload = json.loads(json_lines[0][5:])
+            assert payload["rows"][0]["ok_fail"] == exp_ok_fail
+            if reason == "stop":
+                assert payload["rows"][0]["finish_reasons"] == {"stop": 2}
+                assert payload["rows"][0]["avg_sse_events"] == 1.0
+    finally:
+        server.shutdown()
+        server.server_close()

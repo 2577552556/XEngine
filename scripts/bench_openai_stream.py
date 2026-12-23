@@ -33,6 +33,9 @@ PROMPT = (
 ) * 6
 
 
+VALID_FINISH_REASONS: frozenset[str] = frozenset({"stop", "length"})
+
+
 def _extract_usage_completion_tokens(obj: dict[str, Any]) -> int | None:
     usage = obj.get("usage")
     if not isinstance(usage, dict):
@@ -122,8 +125,15 @@ def parse_sse_stream(
         return {"ok": False, "error": "incomplete stream: missing [DONE] sentinel"}
     if finish_reason is None:
         return {"ok": False, "error": "incomplete stream: missing finish_reason"}
+    if finish_reason not in VALID_FINISH_REASONS:
+        return {"ok": False, "error": f"unsuccessful finish_reason: {finish_reason!r}"}
     if require_usage and usage_tokens is None:
         return {"ok": False, "error": "missing usage.completion_tokens in stream response"}
+    if ttft is None or sse_events == 0:
+        return {
+            "ok": False,
+            "error": "incomplete stream: no output delta events received for TTFT measurement",
+        }
 
     if usage_tokens is not None:
         tokens = usage_tokens
@@ -137,7 +147,7 @@ def parse_sse_stream(
     return {
         "ok": True,
         "wall": t1 - start_time,
-        "ttft_ms": (ttft or 0.0) * 1000.0,
+        "ttft_ms": ttft * 1000.0,
         "tokens": tokens,
         "sse_events": sse_events,
         "token_source": token_source,
@@ -244,6 +254,11 @@ def run_round(
     itls_sorted = sorted(itls)
     p99 = itls_sorted[min(len(itls_sorted) - 1, int(len(itls_sorted) * 0.99))] if itls_sorted else 0.0
     token_sources = sorted({str(r.get("token_source", "unknown")) for r in ok})
+    finish_reasons: dict[str, int] = {}
+    for r in ok:
+        fr = str(r.get("finish_reason", "unknown"))
+        finish_reasons[fr] = finish_reasons.get(fr, 0) + 1
+    total_sse_events = sum(int(r.get("sse_events", 0)) for r in ok)
 
     return {
         "concurrency": concurrency,
@@ -257,7 +272,9 @@ def run_round(
         "total_tokens": total_tokens,
         "wall_s": wall,
         "avg_out_tokens": total_tokens / len(ok),
+        "avg_sse_events": total_sse_events / len(ok),
         "token_sources": token_sources,
+        "finish_reasons": finish_reasons,
     }
 
 
@@ -283,9 +300,16 @@ def aggregate_rounds(concurrency: int, runs: list[dict[str, Any]]) -> dict[str, 
     for key in ("out_tps", "per_user_tps", "ttft_ms_median", "tpot_ms_mean", "p99_itl_ms"):
         base[key] = statistics.fmean(float(r[key]) for r in good)
     base["avg_out_tokens"] = statistics.fmean(float(r.get("avg_out_tokens", 0.0)) for r in good)
+    base["avg_sse_events"] = statistics.fmean(float(r.get("avg_sse_events", 0.0)) for r in good)
     sources = sorted({src for r in good for src in r.get("token_sources", [])})
     if sources:
         base["token_sources"] = sources
+    merged_reasons: dict[str, int] = {}
+    for r in good:
+        for fr, cnt in (r.get("finish_reasons") or {}).items():
+            merged_reasons[str(fr)] = merged_reasons.get(str(fr), 0) + int(cnt)
+    if merged_reasons:
+        base["finish_reasons"] = merged_reasons
     return base
 
 
