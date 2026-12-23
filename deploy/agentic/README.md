@@ -1,6 +1,6 @@
 # One-container SM120 inference
 
-The published Linux amd64 image includes XEngine 1.7.4, EvoKernels 0.2.5 and Nebula 3.0.0. Mount the checkpoint directory read-only at `/weights`. Only the authenticated Nebula API listens on a non-loopback interface inside the container. Keep the host port on loopback.
+The published Linux amd64 image includes XEngine 1.7.5, EvoKernels 0.2.8 and Nebula 3.0.0. Mount the checkpoint directory read-only at `/weights`. Only the authenticated Nebula API listens on a non-loopback interface inside the container. Keep the host port on loopback.
 
 ## DeepSeek V4.1 Flash 1214 on eight RTX 5090 GPUs
 
@@ -13,7 +13,7 @@ docker run -d --name xengine --gpus all --shm-size=32g --ulimit memlock=-1 \
   --stop-timeout 45 -p 127.0.0.1:8081:8081 -e NEBULA_TOKEN \
   -e PROFILE=deepseek-v41-5090 -e MODEL_UID=ds41 \
   --mount "type=bind,source=$MODEL_DIR,target=/weights,readonly" \
-  crpi-gypmpeezce9cnlw4.cn-hangzhou.personal.cr.aliyuncs.com/xengine/xengine:v1.7.4-agentic-sm120
+  crpi-gypmpeezce9cnlw4.cn-hangzhou.personal.cr.aliyuncs.com/xengine/xengine:v1.7.5-agentic-sm120
 ```
 
 Check startup with `docker logs -f xengine`. Initial weight loading and JIT compilation can take several minutes. Wait for the container to become healthy before sending requests.
@@ -87,7 +87,7 @@ The first 41-token request before warmup took 2,639 ms to first content, with 7.
 ## Build from a source checkout
 
 Build the SM120 runtime first with the 0.35.0 CUDA 13 base, then pass that local
-image to the gateway build. Use the same Git revision for both stages. Check out `v1.7.4` first to use the release dependencies.
+image to the gateway build. Use the same Git revision for both stages. Check out `v1.7.5` first to use the release dependencies.
 
 ```sh
 REV=$(git rev-parse HEAD)
@@ -132,7 +132,7 @@ and keeps attention and MoE reductions on host shared memory across packed
 prefill and decode. This can increase memory use and latency. Existing serving
 profiles keep their original settings.
 
-For a direct v1.7.4 engine run, use the same 128K settings with
+For a direct v1.7.5 engine run, use the same 128K settings with
 `--max-step-tokens 2048 --max-prefill-chunk 2048 --no-enable-prefix-caching`
 and set these variables before starting the worker.
 
