@@ -58,11 +58,30 @@ class _RegisteredAuxiliary:
 
 
 class GraphLifecycleRegistry:
-    """Single source of truth for runner graph caches across ``recapture_graphs()`` and ``close()``."""
+    """Single source of truth for runner graph caches across ``recapture_graphs()`` and ``close()``.
 
-    def __init__(self) -> None:
+    Cache entries passed to ``register_stage`` / ``register_auxiliary`` may be:
+    - direct mutable containers (``dict``, ``list``, ``set``, ``deque``),
+    - attribute names (``str``) resolved live via ``getattr(owner, name)`` when ``owner`` is set
+      (immune to attribute rebinding during capture, e.g. ``self.long_decode_graphs = ...``), or
+    - zero-argument callables returning the current container.
+    """
+
+    def __init__(self, *, owner: Any | None = None) -> None:
+        self._owner = owner
         self._stages: list[_RegisteredStage] = []
         self._auxiliary: list[_RegisteredAuxiliary] = []
+
+    def _resolve_cache(self, entry: Any) -> Any:
+        if isinstance(entry, str):
+            if self._owner is None:
+                raise ValueError(
+                    f"GraphLifecycleRegistry requires `owner` to resolve attribute {entry!r}"
+                )
+            return getattr(self._owner, entry, None)
+        if callable(entry):
+            return entry()
+        return entry
 
     def register_stage(
         self,
@@ -91,21 +110,51 @@ class GraphLifecycleRegistry:
         """Register graph-coupled auxiliary caches cleared alongside all graph stages."""
         self._auxiliary.append(_RegisteredAuxiliary(caches=tuple(caches), on_clear=on_clear))
 
-    def clear_all(self) -> int:
-        """Clear every registered graph container and invoke registered ``on_clear`` hooks."""
+    def clear_all(self, *, suppress_errors: bool = False) -> int:
+        """Clear every registered graph container and invoke registered ``on_clear`` hooks.
+
+        Isolates failures per cache and per hook so a failing auxiliary callback never skips
+        clearing subsequent graph stages. When ``suppress_errors=False``, re-raises the first
+        encountered error after all remaining caches have been cleared.
+        """
         cleared = 0
-        for aux in self._auxiliary:
-            for container in aux.caches:
-                container.clear()
-                cleared += 1
-            if aux.on_clear is not None:
-                aux.on_clear()
+        errors: list[Exception] = []
+
+        def _clear_entry(entry: Any) -> None:
+            nonlocal cleared
+            try:
+                container = self._resolve_cache(entry)
+                if container is not None:
+                    container.clear()
+                    cleared += 1
+            except Exception as exc:
+                errors.append(exc)
+                _LOG.warning(
+                    "GraphLifecycleRegistry failed to clear cache %r", entry, exc_info=True
+                )
+
+        def _run_hook(hook: Callable[[], None] | None, label: str) -> None:
+            if hook is None:
+                return
+            try:
+                hook()
+            except Exception as exc:
+                errors.append(exc)
+                _LOG.warning(
+                    "GraphLifecycleRegistry on_clear hook failed (%s)", label, exc_info=True
+                )
+
+        for idx, aux in enumerate(self._auxiliary):
+            for entry in aux.caches:
+                _clear_entry(entry)
+            _run_hook(aux.on_clear, f"auxiliary[{idx}]")
         for stage in self._stages:
-            for container in stage.caches:
-                container.clear()
-                cleared += 1
-            if stage.on_clear is not None:
-                stage.on_clear()
+            for entry in stage.caches:
+                _clear_entry(entry)
+            _run_hook(stage.on_clear, f"stage:{stage.name}")
+
+        if errors and not suppress_errors:
+            raise errors[0]
         return cleared
 
     def active_stages(self) -> list[str]:
@@ -115,7 +164,7 @@ class GraphLifecycleRegistry:
             active = (
                 bool(stage.is_active())
                 if stage.is_active is not None
-                else any(bool(container) for container in stage.caches)
+                else any(bool(self._resolve_cache(entry)) for entry in stage.caches)
             )
             if active:
                 stages.append(stage.name)
@@ -135,8 +184,8 @@ class GraphLifecycleRegistry:
 
         Guarantees all-or-nothing cache hygiene: if ``pre_capture_fn``, ``capture_fn``,
         or ``post_barrier_fn`` raises after partially populating graph caches, every
-        registered cache is cleared and allocator memory is flushed before re-raising
-        the original exception.
+        registered cache is cleared (isolating any per-hook errors) and allocator memory
+        is flushed before re-raising the original exception.
         """
         sync_fn()
         if barrier_fn is not None:
@@ -151,13 +200,7 @@ class GraphLifecycleRegistry:
             if post_barrier_fn is not None:
                 post_barrier_fn()
         except BaseException:
-            try:
-                self.clear_all()
-            except Exception:
-                _LOG.warning(
-                    "GraphLifecycleRegistry.clear_all() failed during recapture rollback",
-                    exc_info=True,
-                )
+            self.clear_all(suppress_errors=True)
             gc.collect()
             try:
                 empty_cache_fn()

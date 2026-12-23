@@ -5775,12 +5775,10 @@ class Qwen4AscendStepRunner:
     def _build_graph_registry(self) -> GraphLifecycleRegistry:
         reg = GraphLifecycleRegistry()
 
-        def _reset_aux() -> None:
+        def _reset_lcp_apc_meta() -> None:
             self._lcp_apc_staged = (-1, -1)
             if self._lcp_apc_meta_npu is not None:
                 self._lcp_apc_meta_npu.fill_(-1)
-            if self._apc_gdn_graph_cache is not None:
-                self._apc_gdn_graph_cache.clear()
 
         reg.register_auxiliary(
             [
@@ -5799,7 +5797,14 @@ class Qwen4AscendStepRunner:
                 self.longctx_prefill_fia_tasks,
                 self._lcp_apc_enabled_keys,
             ],
-            on_clear=_reset_aux,
+            on_clear=_reset_lcp_apc_meta,
+        )
+        reg.register_auxiliary(
+            on_clear=lambda: (
+                self._apc_gdn_graph_cache.clear()
+                if self._apc_gdn_graph_cache is not None
+                else None
+            )
         )
         reg.register_stage("decode", [self.decode_graphs])
         reg.register_stage("longctx_decode", [self.longctx_decode_graphs])

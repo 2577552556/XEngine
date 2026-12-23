@@ -156,6 +156,109 @@ def test_graph_lifecycle_registry_preserves_original_error_if_rollback_cleanup_f
     assert calls == 2
 
 
+def test_graph_lifecycle_registry_clears_rebound_attributes_on_partial_oom() -> None:
+    """Reproduces DeepSeek SM120 rebinding `self.long_decode_graphs` / `self.long_verify_graphs`
+    mid-capture before OOM: rollback must resolve live attributes and clear the new dicts."""
+
+    class _MockDeepSeekRunner:
+        def __init__(self) -> None:
+            self.decode_graphs: dict[int, str] = {}
+            self.long_decode_tiers: list[tuple[int, dict[int, str]]] = []
+            self.long_decode_graphs: dict[int, str] = {}
+            self.verify_graphs: dict[int, str] = {}
+            self.long_verify_tiers: list[tuple[int, dict[int, str]]] = []
+            self.long_verify_graphs: dict[int, str] = {}
+
+    runner = _MockDeepSeekRunner()
+    reg = GraphLifecycleRegistry(owner=runner)
+    reg.register_auxiliary(["long_decode_graphs", "long_verify_graphs"])
+    reg.register_stage("decode", ["decode_graphs"])
+    reg.register_stage("long_decode", ["long_decode_tiers"])
+    reg.register_stage("verify", ["verify_graphs"])
+    reg.register_stage("long_verify", ["long_verify_tiers"])
+
+    def _capture_with_rebind_then_oom() -> None:
+        runner.decode_graphs[1] = "g_dec"
+        tier_dec = {1: "g_long_dec"}
+        runner.long_decode_tiers.append((65536, tier_dec))
+        runner.long_decode_graphs = runner.long_decode_tiers[0][1]
+        tier_ver = {1: "g_long_ver"}
+        runner.long_verify_tiers.append((65536, tier_ver))
+        runner.long_verify_graphs = runner.long_verify_tiers[0][1]
+        raise RuntimeError("OOM while capturing dspark drafter")
+
+    with pytest.raises(RuntimeError, match="OOM while capturing dspark drafter"):
+        reg.recapture(
+            sync_fn=lambda: None,
+            empty_cache_fn=lambda: None,
+            capture_fn=_capture_with_rebind_then_oom,
+        )
+
+    assert runner.decode_graphs == {}
+    assert runner.long_decode_tiers == []
+    assert runner.long_decode_graphs == {}
+    assert runner.verify_graphs == {}
+    assert runner.long_verify_tiers == []
+    assert runner.long_verify_graphs == {}
+    assert reg.active_stages() == []
+
+
+def test_graph_lifecycle_registry_isolates_clear_hook_errors_across_all_stages() -> None:
+    """Reproduces Ascend auxiliary `on_clear` hook throwing (e.g. NPU tensor fill failure):
+    subsequent decode/prefill/MTP stages must STILL be cleared in both recapture rollback
+    and direct `clear_all()` calls."""
+    decode_graphs: dict[int, str] = {1: "old_decode"}
+    prefill_graphs: dict[int, str] = {128: "old_prefill"}
+    mtp_cleared = 0
+    hook_should_fail = False
+
+    def _aux_hook() -> None:
+        if hook_should_fail:
+            raise RuntimeError("NPU auxiliary reset failed")
+
+    def _mtp_clear() -> None:
+        nonlocal mtp_cleared
+        mtp_cleared += 1
+
+    reg = GraphLifecycleRegistry()
+    reg.register_auxiliary([], on_clear=_aux_hook)
+    reg.register_stage("decode", [decode_graphs])
+    reg.register_stage("prefill", [prefill_graphs])
+    reg.register_stage("mtp", on_clear=_mtp_clear, is_active=lambda: False)
+
+    # 1. During recapture rollback: aux hook fails, yet decode/prefill/mtp are all cleared
+    #    and the root capture OOM exception propagates unmasked.
+    def _capture_then_oom() -> None:
+        nonlocal hook_should_fail
+        decode_graphs[1] = "partial_decode"
+        prefill_graphs[128] = "partial_prefill"
+        hook_should_fail = True
+        raise MemoryError("capture OOM")
+
+    with pytest.raises(MemoryError, match="capture OOM"):
+        reg.recapture(
+            sync_fn=lambda: None,
+            empty_cache_fn=lambda: None,
+            capture_fn=_capture_then_oom,
+        )
+
+    assert decode_graphs == {}
+    assert prefill_graphs == {}
+    assert reg.active_stages() == []
+    assert mtp_cleared == 2
+
+    # 2. During direct `clear_all()`: aux hook fails, yet decode/prefill/mtp are STILL cleared
+    #    before the hook error is re-raised.
+    decode_graphs[2] = "residual"
+    prefill_graphs[256] = "residual_pf"
+    with pytest.raises(RuntimeError, match="NPU auxiliary reset failed"):
+        reg.clear_all()
+    assert decode_graphs == {}
+    assert prefill_graphs == {}
+    assert reg.active_stages() == []
+    assert mtp_cleared == 3
+
+
 def test_clear_named_graph_dicts_handles_missing_and_non_containers() -> None:
     class _DummyDrafter:
         def __init__(self) -> None:

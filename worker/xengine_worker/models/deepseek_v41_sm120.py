@@ -3061,23 +3061,23 @@ class DeepSeekV41Sm120StepRunner:
         self.shm_ar.signal_abort()
 
     def _build_graph_registry(self) -> GraphLifecycleRegistry:
-        reg = GraphLifecycleRegistry()
+        reg = GraphLifecycleRegistry(owner=self)
         reg.register_auxiliary(
             [
-                self.tail_seen,
-                self.tail_recent,
-                self.tail_graphs,
-                self.all_keys_graphs,
-                self.long_decode_graphs,
-                self.long_verify_graphs,
-                self.verify_graph_main_x,
+                "tail_seen",
+                "tail_recent",
+                "tail_graphs",
+                "all_keys_graphs",
+                "long_decode_graphs",
+                "long_verify_graphs",
+                "verify_graph_main_x",
             ]
         )
-        reg.register_stage("decode", [self.decode_graphs])
-        reg.register_stage("long_decode", [self.long_decode_tiers])
-        reg.register_stage("prefill", [self.prefill_graph_tiers])
-        reg.register_stage("verify", [self.verify_graphs])
-        reg.register_stage("long_verify", [self.long_verify_tiers])
+        reg.register_stage("decode", ["decode_graphs"])
+        reg.register_stage("long_decode", ["long_decode_tiers"])
+        reg.register_stage("prefill", ["prefill_graph_tiers"])
+        reg.register_stage("verify", ["verify_graphs"])
+        reg.register_stage("long_verify", ["long_verify_tiers"])
         reg.register_stage(
             "dspark_draft",
             on_clear=lambda: self.dspark_drafter.close() if self.dspark_drafter is not None else None,

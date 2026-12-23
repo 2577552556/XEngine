@@ -3497,9 +3497,9 @@ class Qwen4StepRunner:
         self.exec_auditor.set_captured_buckets(sorted(self.decode_graphs.keys()))
 
     def _build_graph_registry(self) -> GraphLifecycleRegistry:
-        reg = GraphLifecycleRegistry()
-        reg.register_stage("decode", [self.decode_graphs])
-        reg.register_stage("verify", [self.verify_graphs])
+        reg = GraphLifecycleRegistry(owner=self)
+        reg.register_stage("decode", ["decode_graphs"])
+        reg.register_stage("verify", ["verify_graphs"])
 
         def _clear_mtp() -> None:
             if self.mtp_drafter is not None:
