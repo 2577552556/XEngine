@@ -153,26 +153,47 @@ pub(super) struct RuntimeIdentity {
 }
 
 impl RuntimeIdentity {
+    /// Resolve runtime identity strictly from build-bound provenance (`xe_wire::BUILD_GIT_SHA`,
+    /// `xe_wire::BUILD_IMAGE_DIGEST`) plus an optional container-injected OCI image digest
+    /// (`XENGINE_IMAGE_DIGEST`).
+    ///
+    /// Security & cutover invariant: NEVER inspect the launch working directory's `.git/HEAD`
+    /// or runtime `XENGINE_GIT_SHA`, so launching binary A from a checkout at commit B cannot
+    /// misreport commit B as verified.
     pub(super) fn from_runtime() -> Self {
-        let raw_commit = xe_wire::resolve_git_sha(false).ok();
-        let raw_digest = std::env::var(IMAGE_DIGEST_ENV).ok();
-        Self::from_raw_provenance(
-            raw_commit.as_deref(),
-            raw_digest.as_deref(),
+        let runtime_digest = std::env::var(IMAGE_DIGEST_ENV).ok();
+        Self::resolve_from_build_inputs(
+            xe_wire::BUILD_GIT_SHA,
+            xe_wire::BUILD_IMAGE_DIGEST,
+            runtime_digest.as_deref(),
             InstanceId::generate(),
         )
     }
 
+    pub(super) fn resolve_from_build_inputs(
+        build_git_sha: Option<&str>,
+        build_image_digest: Option<&str>,
+        runtime_image_digest: Option<&str>,
+        instance_id: InstanceId,
+    ) -> Self {
+        let commit_sha = build_git_sha.and_then(VerifiedCommitSha::parse);
+        let image_digest = build_image_digest
+            .and_then(VerifiedImageDigest::parse)
+            .or_else(|| runtime_image_digest.and_then(VerifiedImageDigest::parse));
+        Self {
+            commit_sha,
+            image_digest,
+            instance_id,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn from_raw_provenance(
         raw_commit: Option<&str>,
         raw_digest: Option<&str>,
         instance_id: InstanceId,
     ) -> Self {
-        Self {
-            commit_sha: raw_commit.and_then(VerifiedCommitSha::parse),
-            image_digest: raw_digest.and_then(VerifiedImageDigest::parse),
-            instance_id,
-        }
+        Self::resolve_from_build_inputs(raw_commit, raw_digest, None, instance_id)
     }
 
     #[cfg(test)]

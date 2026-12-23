@@ -600,6 +600,12 @@ pub struct SeqStepOutput {
 /// `XENGINE_GIT_SHA` set. Absent (`None`) when built from a `git archive` / sdist tree.
 pub const BUILD_GIT_SHA: Option<&str> = option_env!("XENGINE_BUILD_GIT_SHA");
 
+/// Optional OCI image digest embedded at `cargo build` time via `XENGINE_BUILD_IMAGE_DIGEST`.
+pub const BUILD_IMAGE_DIGEST: Option<&str> = option_env!("XENGINE_BUILD_IMAGE_DIGEST");
+
+#[cfg(test)]
+mod git_watch;
+
 fn normalize_git_sha(raw: &str, min_len: usize, short: bool) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.len() < min_len
@@ -1031,6 +1037,125 @@ mod tests {
         assert_eq!(
             RestoreSlot::from_shm_raw(7, 8).map(RestoreSlot::index),
             Some(7)
+        );
+    }
+
+    #[test]
+    fn build_git_watch_paths_tracks_linked_worktree_branch_ref_across_commits() {
+        use std::process::Command;
+
+        struct CleanupDir(std::path::PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let root = CleanupDir(std::env::temp_dir().join(format!(
+            "xe_wire_wt_{}_{}",
+            std::process::id(),
+            unique
+        )));
+        let main_repo = root.0.join("main");
+        let linked_wt = root.0.join("linked-wt");
+        std::fs::create_dir_all(&main_repo).expect("mkdir main");
+
+        let run_git = |dir: &std::path::Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "xengine-test")
+                .env("GIT_AUTHOR_EMAIL", "test@xengine.invalid")
+                .env("GIT_COMMITTER_NAME", "xengine-test")
+                .env("GIT_COMMITTER_EMAIL", "test@xengine.invalid")
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout)
+                .expect("utf8")
+                .trim()
+                .to_owned()
+        };
+
+        run_git(&main_repo, &["init", "-b", "main"]);
+        run_git(&main_repo, &["commit", "--allow-empty", "-m", "commit A"]);
+        let sha_a = run_git(&main_repo, &["rev-parse", "HEAD"]);
+
+        run_git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/wt-test",
+                linked_wt.to_str().expect("wt path"),
+            ],
+        );
+        // Linked worktrees store `.git` as a `gitdir:` pointer file, NOT a directory.
+        assert!(linked_wt.join(".git").is_file());
+
+        let watched_before = git_watch::resolve_git_watch_paths(&linked_wt);
+        assert!(
+            watched_before
+                .iter()
+                .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("HEAD")),
+            "linked worktree HEAD must be watched: {watched_before:?}"
+        );
+        let branch_ref_path = watched_before
+            .iter()
+            .find(|p| p.ends_with("refs/heads/feat/wt-test"))
+            .cloned()
+            .expect("linked worktree common branch ref must be watched");
+        assert_eq!(
+            std::fs::read_to_string(&branch_ref_path)
+                .expect("read ref A")
+                .trim(),
+            sha_a
+        );
+        assert_eq!(
+            git_watch::resolve_build_git_sha_in(&linked_wt, None).as_deref(),
+            Some(sha_a.as_str())
+        );
+
+        // Make a new commit on the same branch inside the linked worktree: the already-watched
+        // common ref file must update from A -> B so Cargo invalidates `XENGINE_BUILD_GIT_SHA`.
+        run_git(&linked_wt, &["commit", "--allow-empty", "-m", "commit B"]);
+        let sha_b = run_git(&linked_wt, &["rev-parse", "HEAD"]);
+        assert_ne!(sha_a, sha_b);
+        assert_eq!(
+            std::fs::read_to_string(&branch_ref_path)
+                .expect("read ref B")
+                .trim(),
+            sha_b
+        );
+        assert_eq!(
+            git_watch::resolve_build_git_sha_in(&linked_wt, None).as_deref(),
+            Some(sha_b.as_str())
+        );
+
+        // Packed-only ref in linked worktree: `refs/heads/feat/wt-test` is removed by pack-refs,
+        // so watch paths must include `packed-refs` and the nearest existing `refs/heads` dir.
+        run_git(&main_repo, &["pack-refs", "--all", "--prune"]);
+        assert!(!branch_ref_path.exists());
+        let watched_packed = git_watch::resolve_git_watch_paths(&linked_wt);
+        assert!(
+            watched_packed
+                .iter()
+                .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("packed-refs")),
+            "packed-refs must be watched: {watched_packed:?}"
+        );
+        assert!(
+            watched_packed.iter().any(|p| p.is_dir()),
+            "existing ancestor ref directory must be watched for packed-only branches: {watched_packed:?}"
         );
     }
 }

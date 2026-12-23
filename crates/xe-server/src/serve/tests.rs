@@ -5230,3 +5230,168 @@ async fn isolated_two_replica_cutover_and_rollback_identifies_active_version_and
     h_v2.shutdown();
     h_unk.shutdown();
 }
+
+#[test]
+fn child_probe_runtime_identity_in_foreign_cwd() {
+    if std::env::var_os("XENGINE_RUN_CWD_IDENTITY_PROBE").is_none() {
+        return;
+    }
+    let identity = RuntimeIdentity::from_runtime();
+    println!("IDENTITY_JSON={}", identity.json_body());
+}
+
+#[tokio::test]
+async fn runtime_identity_ignores_launch_cwd_git_head_and_missing_build_info() {
+    use super::version::{InstanceId, VerifiedCommitSha};
+    use std::process::Command;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let foreign_repo = TempModelDir(std::env::temp_dir().join(format!(
+        "xengine_foreign_cwd_{}_{}",
+        std::process::id(),
+        unique
+    )));
+    std::fs::create_dir_all(&foreign_repo.0).expect("mkdir foreign repo");
+
+    let run_git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&foreign_repo.0)
+            .env("GIT_AUTHOR_NAME", "xengine-test")
+            .env("GIT_AUTHOR_EMAIL", "test@xengine.invalid")
+            .env("GIT_COMMITTER_NAME", "xengine-test")
+            .env("GIT_COMMITTER_EMAIL", "test@xengine.invalid")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .expect("utf8")
+            .trim()
+            .to_owned()
+    };
+
+    run_git(&["init", "-b", "main"]);
+    run_git(&["commit", "--allow-empty", "-m", "foreign commit B"]);
+    let sha_b = run_git(&["rev-parse", "HEAD"]);
+    assert_eq!(sha_b.len(), 40);
+    // Sanity-check: `resolve_git_revision_in` WOULD pick up commit B from the launch directory.
+    assert_eq!(
+        xe_wire::resolve_git_revision_in(&foreign_repo.0, None, xe_wire::BUILD_GIT_SHA, false)
+            .expect("resolve in foreign repo"),
+        sha_b
+    );
+
+    // 1. Binary A launched from foreign checkout B (even with runtime `XENGINE_GIT_SHA=B`)
+    //    must report compile-time `BUILD_GIT_SHA`, NEVER foreign checkout B.
+    let child = Command::new(std::env::current_exe().expect("test exe"))
+        .args([
+            "--exact",
+            "serve::tests::child_probe_runtime_identity_in_foreign_cwd",
+            "--nocapture",
+        ])
+        .current_dir(&foreign_repo.0)
+        .env("XENGINE_RUN_CWD_IDENTITY_PROBE", "1")
+        .env("XENGINE_GIT_SHA", &sha_b)
+        .env_remove("XENGINE_IMAGE_DIGEST")
+        .output()
+        .expect("spawn child probe");
+    assert!(
+        child.status.success(),
+        "child probe failed: {}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let stdout = String::from_utf8(child.stdout).expect("utf8 stdout");
+    let json_line = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("IDENTITY_JSON="))
+        .expect("missing IDENTITY_JSON line");
+    let child_json: Value = serde_json::from_str(json_line).expect("parse child identity");
+
+    let expected_build_sha = xe_wire::BUILD_GIT_SHA
+        .and_then(VerifiedCommitSha::parse)
+        .map(|s| s.as_str().to_owned());
+    assert_ne!(
+        child_json["commit_sha"].as_str(),
+        Some(sha_b.as_str()),
+        "from_runtime() must never misreport launch cwd's Git HEAD B as binary version"
+    );
+    assert_eq!(
+        child_json["commit_sha"].as_str(),
+        expected_build_sha.as_deref()
+    );
+    assert_eq!(
+        child_json["verifiable"].as_bool(),
+        Some(expected_build_sha.is_some())
+    );
+
+    // 2. Binary built without build SHA/digest launched from a checkout that HAS Git HEAD B
+    //    must report `unverifiable` (and null commit_sha), never adopting checkout B.
+    let missing_build = RuntimeIdentity::resolve_from_build_inputs(
+        None,
+        None,
+        None,
+        InstanceId::from_test_seed(4001),
+    );
+    assert!(!missing_build.is_verifiable());
+    assert_eq!(missing_build.version_status(), "unverifiable");
+    assert_eq!(missing_build.commit_sha(), None);
+    assert_eq!(missing_build.image_digest(), None);
+
+    // Verify end-to-end HTTP `/version` and Chat Completions for missing build provenance.
+    let handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+    let addr = spawn_server(test_state_with_identity(
+        EngineState::Ready,
+        Some(handle.clone()),
+        None,
+        missing_build,
+    ))
+    .await;
+    let (vs, vhdr, vbody) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/version", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(vs, 200);
+    let vj: Value = serde_json::from_str(&vbody).expect("version json");
+    assert_eq!(vj["commit_sha"], Value::Null);
+    assert_eq!(vj["verifiable"], false);
+    assert_eq!(vj["version_status"], "unverifiable");
+    assert!(header_value(&vhdr, "x-xengine-commit").is_none());
+    assert_eq!(
+        header_value(&vhdr, "x-xengine-version-status"),
+        Some("unverifiable")
+    );
+    handle.shutdown();
+
+    // 3. Build-bound digest takes precedence over runtime env digest; runtime env digest is used
+    //    only when no build-bound digest is embedded.
+    let build_digest = format!("sha256:{}", "aa".repeat(32));
+    let runtime_digest = format!("sha256:{}", "bb".repeat(32));
+    let prefer_build = RuntimeIdentity::resolve_from_build_inputs(
+        None,
+        Some(&build_digest),
+        Some(&runtime_digest),
+        InstanceId::from_test_seed(4002),
+    );
+    assert_eq!(prefer_build.image_digest(), Some(build_digest.as_str()));
+    assert!(prefer_build.is_verifiable());
+
+    let fallback_runtime = RuntimeIdentity::resolve_from_build_inputs(
+        None,
+        None,
+        Some(&runtime_digest),
+        InstanceId::from_test_seed(4003),
+    );
+    assert_eq!(
+        fallback_runtime.image_digest(),
+        Some(runtime_digest.as_str())
+    );
+    assert!(fallback_runtime.is_verifiable());
+}
