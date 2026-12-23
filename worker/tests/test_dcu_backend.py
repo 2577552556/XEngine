@@ -575,3 +575,35 @@ def test_dcu_moe_w8a16_config_and_qwen35_mtp_capability() -> None:
     assert "mtp" in dcu_q35_moe[0].supports_spec_methods
     assert "ngram" in dcu_q35_moe[0].supports_spec_methods
     assert dcu_q35_moe[0].supports_apc is True
+
+
+def test_dcu_nebula131_ratchets_backend_name_chunked_prefill_and_m1_skinny() -> None:
+    """Ratchet [DCU-NEBULA-131]: backend_name='dcu', num_sample==0 guard, and M=1 K>=2048 skinny."""
+    from xengine_worker.dcu_config import DcuRuntimeConfig, should_use_dcu_skinny_gemv
+
+    # 1. M=1 K>=2048 (including 2560x4096 < 16M) keeps skinny GEMV; M=2..8 uses hipblasLt.
+    cfg = DcuRuntimeConfig.from_env({})
+    assert should_use_dcu_skinny_gemv(1, 2560, 4096, cfg) is True
+    assert should_use_dcu_skinny_gemv(1, 18432, 2560, cfg) is True
+    assert should_use_dcu_skinny_gemv(2, 2560, 4096, cfg) is False
+    assert should_use_dcu_skinny_gemv(8, 18432, 2560, cfg) is False
+    assert should_use_dcu_skinny_gemv(8, 248320, 2560, cfg) is False
+
+    # 2. All DCU StepRunners declare backend_name = "dcu" so runtime_loop never imports evokernels.
+    models_dir = CSRC_DIR.parent.parent / "models"
+    for filename in ("qwen35_dense_dcu.py", "qwen35_moe_dcu.py", "qwen4_dcu.py"):
+        src = (models_dir / filename).read_text(encoding="utf-8")
+        assert 'backend_name: str = "dcu"' in src, (
+            f"[DCU-BACKEND-NAME-01] {filename} missing backend_name = 'dcu' | "
+            "why: runtime_loop imports CUDA-only evokernels when backend_name != 'dcu' | "
+            "Fix: declare `backend_name: str = \"dcu\"` on the StepRunner class."
+        )
+
+    # 3. Partial chunked prefill steps (num_sample == 0) must not invoke top2_argmax (hipError_t=1).
+    for filename in ("qwen35_dense_dcu.py", "qwen35_moe_dcu.py"):
+        src = (models_dir / filename).read_text(encoding="utf-8")
+        assert "if num_sample <= 0:\n            return None" in src, (
+            f"[DCU-CHUNKED-PREFILL-SAMPLE-01] {filename} missing num_sample <= 0 guard in "
+            "_sample_rows_into_argmax | why: partial prefill chunks have num_sample=0 and trigger "
+            "hipErrorInvalidValue (hipError_t=1) in top2_argmax | Fix: early-return None."
+        )
