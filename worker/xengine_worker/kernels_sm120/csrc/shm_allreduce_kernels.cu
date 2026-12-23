@@ -3136,6 +3136,8 @@ __global__ __cluster_dims__(8, 1, 1) __launch_bounds__(320, 1) void shm_v5_ar_mh
     uint4* my_in = reinterpret_cast<uint4*>(my_shm + 131072 + slot * slot_stride_bytes);
     float collapsed[8] = {0.f};
     float thread_sq = 0.0f;
+    uint4 pre_b0{}, pre_b1{}, pre_b2{}, pre_b3{};
+    Pack128Bf16 w_pack{};
 
     if (!s_aborted_local) {
         Pack128Bf16 dx;
@@ -3194,6 +3196,16 @@ __global__ __cluster_dims__(8, 1, 1) __launch_bounds__(320, 1) void shm_v5_ar_mh
                 if (tid < 8) {
                     sys_store_release_u64(
                         reinterpret_cast<uint64_t*>(s_peer_shm[tid] + (b * 8 + rank) * 64), step);
+                }
+                if (tid < slice_len) {
+                    const int64_t base_r = static_cast<int64_t>(tok) * 2560 + col;
+                    pre_b0 = res_vec[base_r];
+                    pre_b1 = res_vec[base_r + 640];
+                    pre_b2 = res_vec[base_r + 1280];
+                    pre_b3 = res_vec[base_r + 1920];
+                    w_pack.u4 = norm_weight_vec[col];
+                }
+                if (tid < 8) {
                     if (!spin_wait_ge_u64(
                             reinterpret_cast<const uint64_t*>(my_shm + (b * 8 + tid) * 64),
                             step,
@@ -3241,6 +3253,16 @@ __global__ __cluster_dims__(8, 1, 1) __launch_bounds__(320, 1) void shm_v5_ar_mh
             if (tid < kMaxRanks) {
                 sys_store_release_u64(
                     reinterpret_cast<uint64_t*>(s_peer_shm[tid] + (b * 8 + rank) * 64), step);
+            }
+            if (tid < slice_len) {
+                const int64_t base_r = static_cast<int64_t>(tok) * 2560 + col;
+                pre_b0 = res_vec[base_r];
+                pre_b1 = res_vec[base_r + 640];
+                pre_b2 = res_vec[base_r + 1280];
+                pre_b3 = res_vec[base_r + 1920];
+                w_pack.u4 = norm_weight_vec[col];
+            }
+            if (tid < kMaxRanks) {
                 if (!spin_wait_ge_u64(
                         reinterpret_cast<const uint64_t*>(my_shm + (b * 8 + tid) * 64),
                         step,
@@ -3278,11 +3300,7 @@ __global__ __cluster_dims__(8, 1, 1) __launch_bounds__(320, 1) void shm_v5_ar_mh
         if (!s_aborted_local && tid < slice_len) {
             const int64_t base_r = static_cast<int64_t>(tok) * 2560 + col;
             const int64_t base_x = static_cast<int64_t>(tok) * 640 + col;
-            Pack128Bf16 b0, b1, b2, b3, nr0, nr1, nr2, nr3, aux_pack;
-            b0.u4 = res_vec[base_r];
-            b1.u4 = res_vec[base_r + 640];
-            b2.u4 = res_vec[base_r + 1280];
-            b3.u4 = res_vec[base_r + 1920];
+            Pack128Bf16 b0{pre_b0}, b1{pre_b1}, b2{pre_b2}, b3{pre_b3}, nr0, nr1, nr2, nr3, aux_pack;
             #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const float df = __bfloat162float(dx.elems[e]);
@@ -3369,8 +3387,7 @@ __global__ __cluster_dims__(8, 1, 1) __launch_bounds__(320, 1) void shm_v5_ar_mh
     }
 
     if (tid < slice_len) {
-        Pack128Bf16 w_pack, out_pack;
-        w_pack.u4 = norm_weight_vec[col];
+        Pack128Bf16 out_pack;
         const float inv_rms = s_inv_rms;
         #pragma unroll
         for (int e = 0; e < 8; ++e) {
@@ -3515,12 +3532,6 @@ __global__ __launch_bounds__(640, 1) void shm_v5_ar_mhc_decode_kernel(
             if (dst != rank) {
                 sys_store_release_u64(
                     reinterpret_cast<uint64_t*>(s_peer_shm[dst] + 98368 + (b * 8 + rank) * 64), step);
-                if (!spin_wait_ge_u64(
-                        reinterpret_cast<const uint64_t*>(my_shm + 98368 + (b * 8 + dst) * 64),
-                        step,
-                        abort_flag)) {
-                    s_aborted = 1;
-                }
             }
         }
     } else {
@@ -3528,15 +3539,9 @@ __global__ __launch_bounds__(640, 1) void shm_v5_ar_mhc_decode_kernel(
             const int dst = (tid << 1) | parity;
             sys_store_release_u64(
                 reinterpret_cast<uint64_t*>(s_peer_shm[dst] + (b * 4 + pair_id) * 64), step);
-            if (!spin_wait_ge_u64(
-                    reinterpret_cast<const uint64_t*>(my_shm + (b * 4 + tid) * 64),
-                    step,
-                    abort_flag)) {
-                s_aborted = 1;
-            }
         }
     }
-    // Preload norm_weight, mHC coefficients, and residual streams while waiting on PCIe barrier.
+    // Preload norm_weight, mHC coefficients, and residual streams while PCIe flags are in flight.
     const int64_t base_r = static_cast<int64_t>(b) * 2560 + tid;
     const int64_t base_x = static_cast<int64_t>(b) * 640 + tid;
     Pack128Bf16 w_pack{norm_weight_vec[tid]};
@@ -3549,6 +3554,26 @@ __global__ __launch_bounds__(640, 1) void shm_v5_ar_mhc_decode_kernel(
         s_pre[tid] = pre_mix[b * 4 + tid];
     }
     if (tid < 16) s_comb[tid] = comb_mix[b * 16 + tid];
+    if constexpr (PAIR4 == 0) {
+        if (tid < kMaxRanks) {
+            const int dst = (rank + tid) & 7;
+            if (dst != rank &&
+                !spin_wait_ge_u64(
+                    reinterpret_cast<const uint64_t*>(my_shm + 98368 + (b * 8 + dst) * 64),
+                    step,
+                    abort_flag)) {
+                s_aborted = 1;
+            }
+        }
+    } else {
+        if (tid < 4 && tid != pair_id &&
+            !spin_wait_ge_u64(
+                reinterpret_cast<const uint64_t*>(my_shm + (b * 4 + tid) * 64),
+                step,
+                abort_flag)) {
+            s_aborted = 1;
+        }
+    }
     __syncthreads();
     if (s_aborted) return;
 
@@ -4245,7 +4270,7 @@ void launch_ar_mhc_decode_cuda(
     std::uintptr_t st) {
     const int grid = rows;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(st);
-    auto kern = (rows < 16) ? shm_v5_ar_mhc_decode_kernel<0> : shm_v5_ar_mhc_decode_kernel<1>;
+    auto kern = (rows <= 16) ? shm_v5_ar_mhc_decode_kernel<0> : shm_v5_ar_mhc_decode_kernel<1>;
     kern<<<grid, 640, 0, stream>>>(
         reinterpret_cast<const uint4*>(x),
         reinterpret_cast<uint4*>(r),

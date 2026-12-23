@@ -70,7 +70,7 @@ def get_host_mapped_allreduce_extension():
     if _EXTENSION is None:
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
         _EXTENSION = load_inline(
-            name="xengine_shm_allreduce_sm120_v41_ext",
+            name="xengine_shm_allreduce_sm120_v42_ext",
             cpp_sources=[_CPP_SOURCE],
             cuda_sources=[_CUDA_SOURCE],
             functions=[
@@ -1035,6 +1035,207 @@ class HostMappedShmArgmax:
             except FileNotFoundError:
                 pass
         self._closed = True
+
+
+class HostMappedShmArMhc:
+    """Dedicated TP=8 SM120 fused `AllReduce + mHC post/collapse/RMSNorm` channel (`H=5120`).
+
+    Owns protocol-disjoint tiny SHM+PXB rings for `cluster8` (`rows in {1, 2}`),
+    `decode_p0` (`3 <= rows <= 16`), and `decode_p1` (`17 <= rows <= 128`) so arrival
+    flags, ring slots, and step counters never alias across regimes or with general AR.
+    """
+
+    HIDDEN_SIZE = 5120
+    MAX_ROWS = 128
+    CLUSTER8_MAX_ROWS = 2
+    DECODE_P0_MAX_ROWS = 16
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        rank: int,
+        world_size: int,
+        exchange_group: dist.ProcessGroup,
+    ) -> None:
+        if world_size != MAX_RANKS or not 0 <= rank < world_size:
+            raise ValueError(f"HostMappedShmArMhc requires world_size=8, got rank={rank}/{world_size}")
+        self.name = name
+        self.rank = rank
+        self.world_size = world_size
+        self.device = torch.device("cuda", torch.cuda.current_device())
+        self._extension = get_host_mapped_allreduce_extension()
+        self._closed = False
+        self._pxb_enabled = False
+        self._empty_aux = torch.empty((0, self.HIDDEN_SIZE), dtype=torch.bfloat16, device=self.device)
+        self._comm_c8: HostMappedShmAllReduce | None = None
+        self._comm_p0: HostMappedShmAllReduce | None = None
+        self._comm_p1: HostMappedShmAllReduce | None = None
+        try:
+            self._comm_c8 = HostMappedShmAllReduce(
+                name=f"{name}_c8",
+                rank=rank,
+                world_size=world_size,
+                capacity_elements=4 * self.HIDDEN_SIZE,
+                blocks=8,
+                threads=512,
+                exchange_group=exchange_group,
+                enable_pxb_p2p=True,
+                pxb_max_elements=4 * self.HIDDEN_SIZE,
+                enable_pxb_bfp=1,
+            )
+            self._comm_p0 = HostMappedShmAllReduce(
+                name=f"{name}_p0",
+                rank=rank,
+                world_size=world_size,
+                capacity_elements=self.DECODE_P0_MAX_ROWS * self.HIDDEN_SIZE,
+                blocks=8,
+                threads=512,
+                exchange_group=exchange_group,
+                enable_pxb_p2p=True,
+                pxb_max_elements=self.DECODE_P0_MAX_ROWS * self.HIDDEN_SIZE,
+                enable_pxb_bfp=1,
+            )
+            self._comm_p1 = HostMappedShmAllReduce(
+                name=f"{name}_p1",
+                rank=rank,
+                world_size=world_size,
+                capacity_elements=self.MAX_ROWS * self.HIDDEN_SIZE,
+                blocks=8,
+                threads=512,
+                exchange_group=exchange_group,
+                enable_pxb_p2p=True,
+                pxb_max_elements=self.MAX_ROWS * self.HIDDEN_SIZE,
+                enable_pxb_bfp=1,
+            )
+            self._pxb_enabled = bool(
+                self._comm_c8.pxb_enabled
+                and self._comm_p0.pxb_enabled
+                and self._comm_p1.pxb_enabled
+            )
+            if not self._pxb_enabled:
+                self.close(abort=False)
+        except BaseException:
+            self.close(abort=True)
+            raise
+
+    @property
+    def pxb_enabled(self) -> bool:
+        return self._pxb_enabled and not self._closed
+
+    def can_fuse(self, x: torch.Tensor) -> bool:
+        return (
+            not self._closed
+            and self._pxb_enabled
+            and x.ndim == 2
+            and int(x.shape[1]) == self.HIDDEN_SIZE
+            and 1 <= int(x.shape[0]) <= self.MAX_ROWS
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+        )
+
+    def route_name(self, rows: int) -> str:
+        return (
+            "shm_pxb_ar_mhc_cluster8"
+            if rows <= self.CLUSTER8_MAX_ROWS
+            else "shm_pxb_ar_mhc_decode"
+        )
+
+    def all_reduce_mhc(
+        self,
+        input: torch.Tensor,
+        residual: torch.Tensor,
+        post_mix: torch.Tensor,
+        comb_mix: torch.Tensor,
+        pre_mix: torch.Tensor,
+        norm_weight: torch.Tensor,
+        *,
+        out: torch.Tensor,
+        norm_eps: float = 1.0e-20,
+        aux_out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if self._closed or not self._pxb_enabled:
+            raise RuntimeError("HostMappedShmArMhc channel is unavailable")
+        rows = int(input.shape[0])
+        if rows == 0:
+            return out[:0]
+        if not self.can_fuse(input):
+            raise ValueError(f"Unsupported fused AR+mHC input shape={tuple(input.shape)} dtype={input.dtype}")
+        write_aux = 1 if aux_out is not None else 0
+        aux_t = aux_out if aux_out is not None else self._empty_aux
+        stream_handle = torch.cuda.current_stream(self.device).cuda_stream
+        if rows <= self.CLUSTER8_MAX_ROWS:
+            assert self._comm_c8 is not None
+            self._extension.launch_ar_mhc_cluster8(
+                input,
+                residual,
+                post_mix,
+                comb_mix,
+                pre_mix,
+                norm_weight,
+                out,
+                aux_t,
+                self._comm_c8.control,
+                self._comm_c8._rank_shm_ptrs,
+                self._comm_c8._my_hbm_ptr,
+                self._comm_c8._pt_hbm_ptr,
+                self._comm_c8.slot_stride_bytes,
+                self._comm_c8.pxb_slot_stride_bytes,
+                float(norm_eps),
+                write_aux,
+                self.rank,
+                0,
+                stream_handle,
+            )
+            return out
+        comm = self._comm_p0 if rows <= self.DECODE_P0_MAX_ROWS else self._comm_p1
+        assert comm is not None
+        self._extension.launch_ar_mhc_decode(
+            input,
+            residual,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_weight,
+            out,
+            aux_t,
+            comm.control,
+            comm._rank_shm_ptrs,
+            comm._my_hbm_ptr,
+            comm._pt_hbm_ptr,
+            comm.slot_stride_bytes,
+            comm.pxb_slot_stride_bytes,
+            float(norm_eps),
+            write_aux,
+            self.rank,
+            stream_handle,
+        )
+        return out
+
+    def signal_abort(self) -> None:
+        for comm in (self._comm_p1, self._comm_p0, self._comm_c8):
+            if comm is not None:
+                comm.signal_abort()
+
+    def close(self, *, abort: bool = False) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._pxb_enabled = False
+        if abort:
+            self.signal_abort()
+        for comm in (self._comm_p1, self._comm_p0, self._comm_c8):
+            if comm is not None:
+                comm.close(abort=abort)
+        self._comm_c8 = None
+        self._comm_p0 = None
+        self._comm_p1 = None
+
+    def __enter__(self) -> HostMappedShmArMhc:
+        return self
+
+    def __exit__(self, exc_type: object, *_args: object) -> None:
+        self.close(abort=exc_type is not None)
 
 
 def map_host_embedding(weight: torch.Tensor) -> torch.Tensor:
