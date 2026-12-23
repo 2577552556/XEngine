@@ -623,6 +623,7 @@ class HotReloadManager:
                     "ok": not self._dirty,
                     "action": "rollback",
                     "dirty": self._dirty,
+                    "cold_reload_required": self._dirty,
                     "rolled_back": False,
                     "graph_stages": [],
                     "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -631,11 +632,13 @@ class HotReloadManager:
             self._active = None
             self._call_counts.clear()
             self._run_restorers(active.restorers)
-            want_recapture = bool(cmd.get("recapture_graphs", active.graph_recaptured))
+            # Never allow explicit `recapture_graphs=False` to skip restoring baseline graphs
+            # when the rolled-back patch had captured static graphs.
+            need_recapture = bool(cmd.get("recapture_graphs", False)) or active.graph_recaptured
             stages: list[str] = []
             local_ok = True
             local_err = ""
-            if want_recapture:
+            if need_recapture:
                 recap_fn = getattr(runner, "recapture_graphs", None)
                 if callable(recap_fn):
                     try:
@@ -645,14 +648,23 @@ class HotReloadManager:
                         local_err = f"rollback graph recapture failed: {exc}"
                         if _is_fatal_device_error(exc):
                             self._dirty = True
+                elif active.graph_recaptured:
+                    local_ok = False
+                    local_err = (
+                        "rollback requires graph recapture to restore baseline graphs, "
+                        "but runner lacks recapture_graphs"
+                    )
+                    self._dirty = True
             all_ok, err_msg = self._consensus_ok(local_ok, local_err, world_size)
             if not all_ok:
                 self._dirty = True
+            clean_rollback = all_ok and not self._dirty
             return {
-                "ok": all_ok and not self._dirty,
+                "ok": clean_rollback,
                 "action": "rollback",
                 "dirty": self._dirty,
-                "rolled_back": True,
+                "cold_reload_required": self._dirty,
+                "rolled_back": clean_rollback,
                 "graph_stages": stages,
                 "error": err_msg or None,
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -708,8 +720,9 @@ class HotReloadManager:
             }
 
         # Roll back any prior un-committed hot patch cleanly before applying a new candidate.
-        if self._active is not None:
-            prior = self._active
+        prior = self._active
+        prior_had_graphs = bool(prior and prior.graph_recaptured)
+        if prior is not None:
             self._active = None
             self._run_restorers(prior.restorers)
 
@@ -717,15 +730,80 @@ class HotReloadManager:
         importlib.invalidate_caches()
         wrap_counters = bool(cmd.get("wrap_counters", True))
         want_recapture = bool(cmd.get("recapture_graphs", True))
+        recap_fn = getattr(runner, "recapture_graphs", None)
         restorers: list[Callable[[], None]] = []
         counted_bindings: list[tuple[Any, str, Any]] = []
         rebound_symbols: list[str] = []
         graph_stages: list[str] = []
         cold_required = False
-        local_ok = True
-        local_err = ""
+        rebind_ok = True
+        rebind_err = ""
         graph_recapture_ms = 0.0
 
+        def _restore_and_recapture_baseline(
+            *,
+            need_graph_restore: bool,
+            base_err: str,
+        ) -> dict[str, Any]:
+            nonlocal cold_required
+            self._run_restorers(restorers)
+            self._call_counts.clear()
+            err_msg = base_err
+            rolled_back = True
+            if need_graph_restore:
+                can_recover, recover_err = self._consensus_ok(
+                    not self._dirty,
+                    "fatal device error blocks rollback graph recapture",
+                    world_size,
+                )
+                if not can_recover:
+                    self._dirty = True
+                    cold_required = True
+                    rolled_back = False
+                    if recover_err and recover_err not in err_msg:
+                        err_msg = f"{err_msg}; {recover_err}" if err_msg else recover_err
+                elif not callable(recap_fn):
+                    self._dirty = True
+                    cold_required = True
+                    rolled_back = False
+                    rb_note = "runner lacks recapture_graphs to restore baseline graphs"
+                    err_msg = f"{err_msg}; {rb_note}" if err_msg else rb_note
+                else:
+                    rb_ok = True
+                    rb_err = ""
+                    try:
+                        recap_fn()
+                    except Exception as rb_exc:
+                        rb_ok = False
+                        rb_err = f"rollback graph recapture failed: {type(rb_exc).__name__}: {rb_exc}"
+                        if _is_fatal_device_error(rb_exc):
+                            self._dirty = True
+                    all_rb_ok, consensus_rb_err = self._consensus_ok(rb_ok, rb_err, world_size)
+                    if not all_rb_ok:
+                        self._dirty = True
+                        cold_required = True
+                        rolled_back = False
+                        detail = consensus_rb_err or rb_err
+                        if detail:
+                            err_msg = f"{err_msg}; {detail}" if err_msg else detail
+            elif self._dirty:
+                cold_required = True
+                rolled_back = False
+
+            return {
+                "ok": False,
+                "action": "apply",
+                "dirty": self._dirty,
+                "cold_reload_required": cold_required or self._dirty,
+                "rolled_back": rolled_back,
+                "rebound_symbols": [],
+                "graph_stages": [],
+                "error": err_msg,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+        # Phase 1: Rebind Python symbols across all ranks BEFORE touching static graphs so a
+        # rebind error on one rank never deadlocks sibling ranks inside collective graph capture.
         try:
             for entry in modules_payload:
                 self._rebind_module(
@@ -735,36 +813,58 @@ class HotReloadManager:
                     counted_bindings=counted_bindings,
                     rebound_symbols=rebound_symbols,
                 )
-            if want_recapture:
-                recap_fn = getattr(runner, "recapture_graphs", None)
-                if callable(recap_fn):
-                    t_recap = time.perf_counter()
-                    graph_stages = list(recap_fn())
-                    graph_recapture_ms = round((time.perf_counter() - t_recap) * 1000.0, 2)
         except ColdReloadRequiredError as exc:
             cold_required = True
-            local_ok = False
-            local_err = str(exc)
+            rebind_ok = False
+            rebind_err = str(exc)
         except Exception as exc:
-            local_ok = False
-            local_err = f"{type(exc).__name__}: {exc}"
+            rebind_ok = False
+            rebind_err = f"{type(exc).__name__}: {exc}"
             if _is_fatal_device_error(exc):
                 self._dirty = True
 
-        all_ok, consensus_err = self._consensus_ok(local_ok, local_err, world_size)
-        if not all_ok:
-            self._run_restorers(restorers)
-            self._call_counts.clear()
-            return {
-                "ok": False,
-                "action": "apply",
-                "dirty": self._dirty,
-                "cold_reload_required": cold_required,
-                "rebound_symbols": [],
-                "graph_stages": [],
-                "error": consensus_err or local_err,
-                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            }
+        all_rebind_ok, consensus_rebind_err = self._consensus_ok(rebind_ok, rebind_err, world_size)
+        if not all_rebind_ok:
+            return _restore_and_recapture_baseline(
+                need_graph_restore=prior_had_graphs,
+                base_err=consensus_rebind_err or rebind_err,
+            )
+
+        # Phase 2: All ranks agree on symbol rebinding; recapture static CUDA/NPU graphs in lockstep.
+        # Replacing a prior patch that had captured static graphs MUST recapture even if the caller
+        # passed `recapture_graphs=False`, otherwise the prior patch's graphs remain active.
+        need_recapture = want_recapture or prior_had_graphs
+        recap_attempted = need_recapture and callable(recap_fn)
+        recap_ok = True
+        recap_err = ""
+        if recap_attempted:
+            try:
+                t_recap = time.perf_counter()
+                graph_stages = list(recap_fn())
+                graph_recapture_ms = round((time.perf_counter() - t_recap) * 1000.0, 2)
+            except ColdReloadRequiredError as exc:
+                cold_required = True
+                recap_ok = False
+                recap_err = str(exc)
+            except Exception as exc:
+                recap_ok = False
+                recap_err = f"{type(exc).__name__}: {exc}"
+                if _is_fatal_device_error(exc):
+                    self._dirty = True
+        elif prior_had_graphs:
+            recap_ok = False
+            recap_err = (
+                "replacing a graph-captured patch requires graph recapture, "
+                "but runner lacks recapture_graphs"
+            )
+            self._dirty = True
+
+        all_recap_ok, consensus_recap_err = self._consensus_ok(recap_ok, recap_err, world_size)
+        if not all_recap_ok:
+            return _restore_and_recapture_baseline(
+                need_graph_restore=recap_attempted or prior_had_graphs,
+                base_err=consensus_recap_err or recap_err,
+            )
 
         self._apply_generation += 1
         self._active = _ActiveHotPatch(

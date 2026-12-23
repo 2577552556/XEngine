@@ -102,7 +102,7 @@ MAX_DECODE_GRAPH_SEQS: int = 512
 
 
 _WORKER_STATE_TAIL_STRUCT = struct.Struct("<IIIiII")
-_WORKER_STATE_MID_STRUCT = struct.Struct("<QII")
+_WORKER_STATE_PID_ARCH_STRUCT = struct.Struct("<II")
 _STEP_HEADER_STRUCT = struct.Struct("<12I")
 _STEP_RESULT_HEADER_STRUCT = struct.Struct("<QIII11I")
 _SEQ_STEP_OUTPUT_STRUCT = struct.Struct("<II8i8i8I")
@@ -664,10 +664,12 @@ class ShmBridge:
         swa_pages: int = 0,
     ) -> None:
         base = WORKER_STATES_OFFSET + rank * WORKER_STATE_BYTES
-        _WORKER_STATE_MID_STRUCT.pack_into(
+        # Update heartbeat strictly via atomic release store to prevent torn writes with
+        # the background `_watchdog_loop` thread (`touch_heartbeat`).
+        self.store_u64(base + WORKER_HEARTBEAT_OFFSET, time.monotonic_ns())
+        _WORKER_STATE_PID_ARCH_STRUCT.pack_into(
             self._mapping,
-            base + WORKER_HEARTBEAT_OFFSET,
-            time.monotonic_ns(),
+            base + WORKER_PID_OFFSET,
             self._pid,
             device_sm_arch,
         )

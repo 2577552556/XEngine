@@ -23,7 +23,7 @@ EOF
 }
 
 PROFILE="${XENGINE_SCENARIO_PROFILE:-}"
-MODEL_DIR="${MODEL_DIR:-/data02/models/deepseek-ai_DeepSeek-V4.1-Flash-1017/main}"
+MODEL_DIR="${MODEL_DIR:-}"
 XE_BIN="${XE_BIN:-xe-server}"
 PORT="${PORT:-8000}"
 DRY_RUN=0
@@ -69,6 +69,11 @@ done
 
 if [[ -z "$PROFILE" ]]; then
   echo "error: --profile is required (agent | coding | content_gen | stress)" >&2
+  exit 2
+fi
+
+if [[ -z "$MODEL_DIR" ]]; then
+  echo "error: --model-dir or MODEL_DIR is required" >&2
   exit 2
 fi
 

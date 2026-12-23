@@ -424,16 +424,6 @@ class RuntimeLoop:
             args,
             is_sail=base_runtime_config.is_sail_backend(),
         )
-        if self.runtime_config.resolve_backend() == "sm120":
-            self.runtime_config.apply_flashinfer_attention_env()
-            with suppress(ImportError):
-                from evokernels.sm120.nvfp4_attn_preprocess import (
-                    maybe_install_flashinfer_nvfp4_preprocess_patch,
-                )
-
-                maybe_install_flashinfer_nvfp4_preprocess_patch(
-                    legacy_preprocess=self.runtime_config.sm120_nvfp4_legacy_preprocess
-                )
         logged_config_line = self.runtime_config.format_log_line()
         if args.rank == 0:
             print(logged_config_line, flush=True)
@@ -519,6 +509,16 @@ class RuntimeLoop:
                     and (not use_dcu)
                     and self.runtime_config.is_sail_backend(dev_cap)
                 )
+                if not use_ascend and not use_dcu and not is_sail:
+                    self.runtime_config.apply_flashinfer_attention_env()
+                    with suppress(ImportError):
+                        from evokernels.sm120.nvfp4_attn_preprocess import (
+                            maybe_install_flashinfer_nvfp4_preprocess_patch,
+                        )
+
+                        maybe_install_flashinfer_nvfp4_preprocess_patch(
+                            legacy_preprocess=self.runtime_config.sm120_nvfp4_legacy_preprocess
+                        )
                 self.runtime_env = (
                     None
                     if (use_ascend or use_dcu)
@@ -946,6 +946,14 @@ class RuntimeLoop:
                     f"{name}={spy.call_count}" for name, spy in spies if spy.call_count != 0
                 ]
                 recompiled_total = sum(spy.call_count for _, spy in spies)
+                for name, krn, base_len in cache_baselines:
+                    delta = max(
+                        0,
+                        sum(len(dc[0]) for dc in krn.device_caches.values()) - base_len,
+                    )
+                    if delta != 0:
+                        recompiled.append(f"{name}={delta}")
+                        recompiled_total += delta
                 if self.args.rank == 0:
                     print(
                         f"TRITON_RECOMPILATIONS={recompiled_total} WATCHED_KERNELS={watched_count}",

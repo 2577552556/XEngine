@@ -751,3 +751,37 @@ def test_stable_prefill_requires_ordered_moe():
     for value in ("1", "2"):
         with pytest.raises(ValueError, match=key):
             WorkerRuntimeConfig.from_env({key: value})
+
+
+def test_sm120_and_dcu_runtime_config_roundtrip_all_fields() -> None:
+    """Every Sm120RuntimeConfig and DcuRuntimeConfig field must survive WorkerRuntimeConfig.from_env()."""
+    env = {
+        "XENGINE_QWEN_GDN_PREFILL_MODE": "triton_wy",
+        "XENGINE_QWEN_GDN_STATE_DTYPE": "bf16",
+        "XENGINE_SM120_ENABLE_CERTIFIED_LM_HEAD": "1",
+        "XENGINE_SM120_ENABLE_TREE_GDN_WY": "1",
+        "XENGINE_SM120_DSPARK_TREE_WIDTH": "4",
+        "XENGINE_SM120_ENABLE_KEYED_SPEC_SAMPLING": "1",
+        "XENGINE_DCU_MOE_W8A16": "1",
+    }
+    cfg = WorkerRuntimeConfig.from_env(env)
+    # Zero per-access allocation: structured backend configs are stored directly.
+    assert cfg.sm120 is cfg.sm120
+    assert cfg.dcu is cfg.dcu
+    assert cfg.sail is cfg.sail
+    assert cfg.ascend is cfg.ascend
+
+    assert cfg.sm120.qwen_gdn_prefill_mode == "triton_wy"
+    assert cfg.qwen_gdn_prefill_mode == "triton_wy"
+    assert cfg.sm120.qwen_gdn_state_dtype == "bf16"
+    assert cfg.qwen_gdn_state_dtype == "bf16"
+    assert cfg.sm120.enable_certified_lm_head is True
+    assert cfg.enable_certified_lm_head is True
+    assert cfg.sm120.enable_tree_gdn_wy is True
+    assert cfg.enable_tree_gdn_wy is True
+    assert cfg.sm120.dspark_tree_width == 4
+    assert cfg.dspark_tree_width == 4
+    assert cfg.sm120.enable_keyed_spec_sampling is True
+    assert cfg.enable_keyed_spec_sampling is True
+    assert cfg.dcu.moe_w8a16 is True
+    assert cfg.dcu_moe_w8a16 is True
