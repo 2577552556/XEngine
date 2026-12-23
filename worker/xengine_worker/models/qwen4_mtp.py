@@ -36,6 +36,7 @@ from evokernels.sm120.qwen4_ops import (
     mtp_fuse_residual_broadcast,
     paged_qsa_decode_gated,
     paged_qsa_prefill_varlen_gated,
+    qwen4_projection,
     qwen4_qsa_prologue_decode,
     qwen4_qsa_prologue_varlen,
     ungrouped_zero_centered_rmsnorm_8192,
@@ -179,16 +180,19 @@ class Qwen4MtpDrafter:
         self.batch_draft_logprobs_gpu = torch.zeros(
             (k, mb, 2), dtype=torch.int32, device=self.device
         )
-        # Single-GPU MTP drafting is always greedy argmax; INT8 screen + Cauchy-Schwarz
-        # BF16 rescore cuts lm_head HBM traffic ~2x with provably exact argmax.
+        # MTP drafting is always greedy argmax; INT8 screen + Cauchy-Schwarz BF16 rescore
+        # cuts lm_head HBM traffic ~2x with provably exact argmax across TP=1/2/4/8.
         _shared_cert = getattr(runner, "_certified_head", None)
         self._certified_head: CertifiedArgmaxHead | None = (
             _shared_cert
             if _shared_cert is not None
             else (
-                CertifiedArgmaxHead(runner.lm_head_weight, max_rows=max(16, mb), kmax=128)
-                if runner.world_size == 1
-                and runner.lm_head_weight.device.type == "cuda"
+                CertifiedArgmaxHead(
+                    runner.lm_head_weight,
+                    max_rows=max(16, mb) if runner.world_size == 1 else 16,
+                    kmax=128,
+                )
+                if runner.lm_head_weight.device.type == "cuda"
                 and runner.lm_head_weight.dtype == torch.bfloat16
                 and runner.lm_head_weight.is_contiguous()
                 else None
@@ -286,13 +290,13 @@ class Qwen4MtpDrafter:
         zero_centered_rmsnorm(
             embed, self.pre_fc_norm_embedding, out=emb_norm, eps=self.eps
         )
-        torch.matmul(emb_norm, self.fc_embedding.t(), out=emb_proj)
+        qwen4_projection(emb_norm, self.fc_embedding, out=emb_proj)
         ungrouped_zero_centered_rmsnorm_8192(
             target_hidden, self.pre_fc_norm_hidden, out=hid_norm, eps=self.eps
         )
-        torch.matmul(
+        qwen4_projection(
             hid_norm.view(rows * 4, self.hidden_size),
-            self.fc_hidden.t(),
+            self.fc_hidden,
             out=hid_proj.view(rows * 4, self.hidden_size),
         )
         mtp_fuse_residual_broadcast(emb_proj, hid_proj, out=hyper)
@@ -368,7 +372,7 @@ class Qwen4MtpDrafter:
                 qsa_vis_lens_buf=runner.qsa_vis_lens_buf[:rows],
                 fi_topk_ws=runner._fi_topk_ws,
             )
-            torch.matmul(attn, self.layer.w_o_proj.t(), out=proj)
+            qwen4_projection(attn, self.layer.w_o_proj, out=proj)
             if runner.world_size > 1:
                 runner._all_reduce_decode(proj, output=reduced)
             else:
@@ -452,7 +456,7 @@ class Qwen4MtpDrafter:
                     qsa_page_group_mask_buf=runner.qsa_page_group_mask_buf[:rows],
                     max_kv_len=max_kv_len,
                 )
-            torch.matmul(attn, self.layer.w_o_proj.t(), out=proj)
+            qwen4_projection(attn, self.layer.w_o_proj, out=proj)
             if runner.world_size > 1:
                 runner._all_reduce_prefill(proj, output=reduced)
             else:
@@ -506,11 +510,19 @@ class Qwen4MtpDrafter:
         return out_2048, hyper
 
     def _sample_into_step(self, hidden_1row: torch.Tensor, step_idx: int) -> None:
-        if self._certified_head is not None:
-            ids, _ = self._certified_head.forward_local_argmax(hidden_1row)
-            self.draft_out_tokens_gpu[step_idx, :1, 0].copy_(ids)
-            return
         runner = self.runner
+        if self._certified_head is not None:
+            ids, vals = self._certified_head.forward_local_argmax(hidden_1row)
+            runner.argmax_channel.reduce_local_argmax(
+                vals,
+                ids,
+                local_top2_vals=runner.local_max_vals_buf[:1],
+                local_top2_ids=runner.local_max_ids_buf[:1],
+                out_tokens=self.draft_out_tokens_gpu[step_idx],
+                out_logprob_bits=self.draft_out_logprobs_gpu[step_idx],
+                vocab_per_rank=runner.vocab_per_rank,
+            )
+            return
         logits = runner.logits_local_buf[:1]
         torch.matmul(hidden_1row, runner.lm_head_weight.t(), out=logits)
         runner.argmax_channel.gather_argmax(
@@ -525,11 +537,19 @@ class Qwen4MtpDrafter:
     def _sample_batch_into_step(
         self, hidden_rows: torch.Tensor, step_idx: int, count: int
     ) -> None:
-        if self._certified_head is not None and count <= self._certified_head.max_rows:
-            ids, _ = self._certified_head.forward_local_argmax(hidden_rows)
-            self.batch_draft_tokens_gpu[step_idx, :count, 0].copy_(ids)
-            return
         runner = self.runner
+        if self._certified_head is not None and count <= self._certified_head.max_rows:
+            ids, vals = self._certified_head.forward_local_argmax(hidden_rows)
+            runner.argmax_channel.reduce_local_argmax(
+                vals,
+                ids,
+                local_top2_vals=runner.local_max_vals_buf[:count],
+                local_top2_ids=runner.local_max_ids_buf[:count],
+                out_tokens=self.batch_draft_tokens_gpu[step_idx, :count],
+                out_logprob_bits=self.batch_draft_logprobs_gpu[step_idx, :count],
+                vocab_per_rank=runner.vocab_per_rank,
+            )
+            return
         logits = runner.logits_local_buf[:count]
         torch.matmul(hidden_rows, runner.lm_head_weight.t(), out=logits)
         runner.argmax_channel.gather_argmax(

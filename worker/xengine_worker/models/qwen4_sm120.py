@@ -946,11 +946,14 @@ class Qwen4StepRunner:
             .to(device=self.device, dtype=torch.bfloat16, non_blocking=True)
             .contiguous()
         )
-        _cert_max_rows = min(64, max(32, self.max_seqs * (self.num_spec_tokens + 1)))
+        _cert_max_rows = (
+            min(64, max(32, self.max_seqs * (self.num_spec_tokens + 1)))
+            if self.world_size == 1
+            else 16
+        )
         self._certified_head: CertifiedArgmaxHead | None = (
             CertifiedArgmaxHead(self.lm_head_weight, max_rows=_cert_max_rows, kmax=128)
-            if self.world_size == 1
-            and self.lm_head_weight.device.type == "cuda"
+            if self.lm_head_weight.device.type == "cuda"
             and self.lm_head_weight.dtype == torch.bfloat16
             and self.lm_head_weight.is_contiguous()
             else None
@@ -2139,7 +2142,7 @@ class Qwen4StepRunner:
                     has_save_slots=has_save_slots,
                     use_tree_wy=use_tree_wy,
                 )
-                torch.matmul(gated, lw.w_out_proj.t(), out=attn_proj_dst)
+                qwen4_projection(gated, lw.w_out_proj, out=attn_proj_dst)
             else:
                 qkv_idx = self.qkv_idx_buf[:total_tokens]
                 q_out = self.q_attn_buf[:total_tokens]
@@ -2247,7 +2250,7 @@ class Qwen4StepRunner:
                         qsa_vis_lens_buf=self.qsa_vis_lens_buf[:total_tokens],
                         fi_topk_ws=self._fi_topk_ws,
                     )
-                torch.matmul(attn_out, lw.w_o_proj.t(), out=attn_proj_dst)
+                qwen4_projection(attn_out, lw.w_o_proj, out=attn_proj_dst)
 
             if self.world_size > 1:
                 self._all_reduce_prefill(proj_local, output=reduced)
@@ -2325,14 +2328,25 @@ class Qwen4StepRunner:
                 torch.index_select(
                     mixed, 0, self.sample_rows_gpu[:num_sample_rows], out=sampled_hidden
                 )
+            # CertifiedArgmaxHead produces Top-1 only; restrict to speculative verify
+            # (which never emits SeqResult.runner_up_token) so non-speculative steps
+            # preserve exact global Top-2 for compute_step_logprob().
             if (
                 use_certified
+                and is_spec_verify
                 and self._certified_head is not None
                 and num_sample_rows <= self._certified_head.max_rows
             ):
                 ids, vals = self._certified_head.forward_local_argmax(sampled_hidden)
-                self.out_tokens_gpu[:num_sample_rows, 0].copy_(ids)
-                self.out_logprobs_gpu[:num_sample_rows, 0].copy_(vals.float().view(torch.int32))
+                self.argmax_channel.reduce_local_argmax(
+                    vals,
+                    ids,
+                    local_top2_vals=self.local_max_vals_buf[:num_sample_rows],
+                    local_top2_ids=self.local_max_ids_buf[:num_sample_rows],
+                    out_tokens=self.out_tokens_gpu[:num_sample_rows],
+                    out_logprob_bits=self.out_logprobs_gpu[:num_sample_rows],
+                    vocab_per_rank=self.vocab_per_rank,
+                )
             else:
                 logits = self.logits_local_buf[:num_sample_rows]
                 torch.matmul(sampled_hidden, self.lm_head_weight.t(), out=logits)

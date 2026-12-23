@@ -291,6 +291,47 @@ class _Tp8ArgmaxShmChannel:
             stream_handle,
         )
 
+    def reduce_local_argmax(
+        self,
+        local_vals: torch.Tensor,
+        local_ids: torch.Tensor,
+        *,
+        local_top2_vals: torch.Tensor,
+        local_top2_ids: torch.Tensor,
+        out_tokens: torch.Tensor,
+        out_logprob_bits: torch.Tensor,
+        vocab_per_rank: int,
+    ) -> None:
+        """Merge precomputed per-rank Top-1 `(vals, local_ids)` across TP ranks via SHM.
+
+        Top-1 exact argmax only: slot 1 is explicitly cleared to `(-1, 0)` so callers
+        can never observe a synthetic cross-rank runner-up when global Top-1 and Top-2
+        reside on the same rank. Never use on paths that emit Top-2 `SeqResult.runner_up_token`.
+        """
+        rows = int(local_ids.shape[0])
+        local_top2_vals[:, 0].copy_(local_vals)
+        local_top2_vals[:, 1].fill_(-float("inf"))
+        local_top2_ids[:, 0].copy_(local_ids)
+        # Ensure `base_tok + local_top2_ids[:, 1] == -1` so `merge_candidate` skips slot 1.
+        local_top2_ids[:, 1].fill_(-1 - self.rank * vocab_per_rank)
+        stream_handle = torch.cuda.current_stream(self.device).cuda_stream
+        self._qwen_ext.launch_tp8_argmax_gather_shm(
+            local_top2_vals,
+            local_top2_ids,
+            out_tokens,
+            out_logprob_bits,
+            self.step_counter,
+            self._dev_addr,
+            rows,
+            self.max_rows_per_step,
+            self.rank,
+            self.world_size,
+            vocab_per_rank,
+            stream_handle,
+        )
+        out_tokens[:, 1].fill_(-1)
+        out_logprob_bits[:, 1].zero_()
+
     def signal_abort(self) -> None:
         mm = getattr(self, "_mapping", None)
         if mm is not None and not mm.closed and len(mm) >= ARGMAX_SHM_ABORT_OFFSET + 8:

@@ -1424,7 +1424,7 @@ def test_qwen4_sm120_forwards_reserved_slot() -> None:
 
 
 def test_qwen4_mtp_wires_certified_argmax_head_for_tp1() -> None:
-    """Single-GPU Qwen4 MTP drafting should use CertifiedArgmaxHead on both sample paths."""
+    """Qwen4 MTP drafting should use CertifiedArgmaxHead + reduce_local_argmax on both sample paths."""
     source = (WORKER_PKG / "models" / "qwen4_mtp.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
     methods = {
@@ -1437,15 +1437,69 @@ def test_qwen4_mtp_wires_certified_argmax_head_for_tp1() -> None:
     for name, fn in methods.items():
         calls = [ast.unparse(c.func) for c in ast.walk(fn) if isinstance(c, ast.Call)]
         assert any(c.endswith("._certified_head.forward_local_argmax") for c in calls), (
-            f"[SM120-MTP] {name} must route TP1 greedy drafting through CertifiedArgmaxHead"
+            f"[SM120-MTP] {name} must route greedy drafting through CertifiedArgmaxHead"
+        )
+        assert any(c.endswith(".argmax_channel.reduce_local_argmax") for c in calls), (
+            f"[SM120-MTP] {name} must reduce certified local argmax across TP ranks via reduce_local_argmax"
         )
 
 
 def test_qwen4_sm120_includes_verify_bucket_3_and_shares_certified_head() -> None:
-    """Qwen4 SM120 should capture verify bucket 3 and guard stochastic sampling on certified head."""
+    """Qwen4 SM120 should capture verify bucket 3 and guard stochastic/Top-2 paths on certified head."""
     sm120_src = (WORKER_PKG / "models" / "qwen4_sm120.py").read_text(encoding="utf-8")
     mtp_src = (WORKER_PKG / "models" / "qwen4_mtp.py").read_text(encoding="utf-8")
     assert "3 not in self.verify_buckets" in sm120_src
     assert "use_certified=not is_sampling" in sm120_src
     assert "not is_sampling or self._certified_head is None" in sm120_src
+    assert "self.argmax_channel.reduce_local_argmax(" in sm120_src
     assert 'getattr(runner, "_certified_head", None)' in mtp_src
+
+
+def test_sm120_certified_head_preserves_top2_and_clears_runner_up_slot() -> None:
+    """[SM120-TOP2] Top-1 certified argmax must never run on non-speculative Top-2 paths."""
+    sm120_tree = ast.parse((WORKER_PKG / "models" / "qwen4_sm120.py").read_text(encoding="utf-8"))
+    prefill_fn = next(
+        node
+        for node in ast.walk(sm120_tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_run_prefill_varlen_forward"
+    )
+    cert_if = next(
+        node
+        for node in ast.walk(prefill_fn)
+        if isinstance(node, ast.If)
+        and "_certified_head" in ast.unparse(node.test)
+        and "forward_local_argmax" in ast.unparse(node.body)
+    )
+    cond_src = ast.unparse(cert_if.test)
+    assert "is_spec_verify" in cond_src, (
+        "[SM120-TOP2] _run_prefill_varlen_forward must gate _certified_head on is_spec_verify | "
+        "Non-speculative steps emit SeqResult.runner_up_token for compute_step_logprob() | "
+        "Fix: add `and is_spec_verify` to the _certified_head branch condition"
+    )
+
+    for rel_path, cls_name in (
+        ("models/qwen35_moe.py", "_Tp8ArgmaxShmChannel"),
+        ("models/_qwen4_sm120_weights.py", "_SingleGpuArgmaxChannel"),
+    ):
+        tree = ast.parse((WORKER_PKG / rel_path).read_text(encoding="utf-8"))
+        cls = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ClassDef) and node.name == cls_name
+        )
+        fn = next(
+            node
+            for node in cls.body
+            if isinstance(node, ast.FunctionDef) and node.name == "reduce_local_argmax"
+        )
+        body_src = ast.unparse(fn)
+        assert "out_tokens[:, 1].fill_(-1)" in body_src, (
+            f"[SM120-TOP2] {cls_name}.reduce_local_argmax must clear out_tokens[:, 1] to -1 | "
+            "Prevents fake cross-rank or stale runner-up tokens | "
+            "Fix: add `out_tokens[:, 1].fill_(-1)` after reduction"
+        )
+        assert "out_logprob_bits[:, 1].zero_()" in body_src, (
+            f"[SM120-TOP2] {cls_name}.reduce_local_argmax must zero out_logprob_bits[:, 1] | "
+            "Prevents stale runner-up logit bits | "
+            "Fix: add `out_logprob_bits[:, 1].zero_()` after reduction"
+        )
