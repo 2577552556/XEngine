@@ -435,6 +435,134 @@ class HotReloadManagerTests(unittest.TestCase):
         self.assertEqual(runner.simulated_graph, 1)
         self.assertEqual(runner.recapture_calls, 2)
 
+    def test_graph_captured_patch_forces_recapture_on_rollback_and_replacement_even_when_disabled(
+        self,
+    ) -> None:
+        orig = "def f(x):\n    return x + 1\n"
+        patch2 = "def f(x):\n    return x + 2\n"
+        patch3 = "def f(x):\n    return x + 3\n"
+
+        def _make_env(suffix: str):
+            mod_name = f"xengine_worker._test_hr_force_recap_{suffix}"
+            mod = self._register_module(mod_name, orig)
+
+            class _GraphRunner:
+                def __init__(self) -> None:
+                    self.simulated_graph = mod.f(0)
+                    self.recapture_calls = 0
+                    self.fail_on_call: int | None = None
+
+                def recapture_graphs(self) -> list[str]:
+                    self.recapture_calls += 1
+                    if self.fail_on_call is not None and self.recapture_calls >= self.fail_on_call:
+                        raise RuntimeError("graph recapture failed")
+                    self.simulated_graph = mod.f(0)
+                    return ["decode"]
+
+            runner = _GraphRunner()
+            mgr = HotReloadManager()
+            res = mgr.handle_command(
+                {
+                    "action": "apply",
+                    "modules": [
+                        {"module_name": mod_name, "original_source": orig, "new_source": patch2}
+                    ],
+                    "recapture_graphs": True,
+                },
+                runner=runner,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(mod.f(0), 2)
+            self.assertEqual(runner.simulated_graph, 2)
+            return mod_name, mod, runner, mgr
+
+        # 1. Control: default rollback restores both Python function and captured graph.
+        _, mod_ctl, runner_ctl, mgr_ctl = _make_env("ctl")
+        rb_ctl = mgr_ctl.handle_command({"action": "rollback"}, runner=runner_ctl)
+        self.assertTrue(rb_ctl["ok"])
+        self.assertTrue(rb_ctl["rolled_back"])
+        self.assertFalse(rb_ctl["dirty"])
+        self.assertEqual(mod_ctl.f(0), 1)
+        self.assertEqual(runner_ctl.simulated_graph, 1)
+        self.assertEqual(runner_ctl.recapture_calls, 2)
+
+        # 2. Explicit `recapture_graphs=False` on rollback MUST still recapture baseline graphs.
+        _, mod_rb, runner_rb, mgr_rb = _make_env("rb_false")
+        rb_false = mgr_rb.handle_command(
+            {"action": "rollback", "recapture_graphs": False}, runner=runner_rb
+        )
+        self.assertTrue(rb_false["ok"])
+        self.assertTrue(rb_false["rolled_back"])
+        self.assertFalse(rb_false["dirty"])
+        self.assertEqual(mod_rb.f(0), 1)
+        self.assertEqual(runner_rb.simulated_graph, 1)
+        self.assertEqual(runner_rb.recapture_calls, 2)
+
+        # 3. Replacement `apply` with `recapture_graphs=False` MUST still recapture graphs so
+        #    patch2's graph never lingers behind patch3's Python bindings.
+        name_rep, mod_rep, runner_rep, mgr_rep = _make_env("rep_false")
+        rep_res = mgr_rep.handle_command(
+            {
+                "action": "apply",
+                "modules": [
+                    {"module_name": name_rep, "original_source": orig, "new_source": patch3}
+                ],
+                "recapture_graphs": False,
+            },
+            runner=runner_rep,
+        )
+        self.assertTrue(rep_res["ok"])
+        self.assertFalse(rep_res["dirty"])
+        self.assertTrue(rep_res["graph_recaptured"])
+        self.assertEqual(mod_rep.f(0), 3)
+        self.assertEqual(runner_rep.simulated_graph, 3)
+        self.assertEqual(runner_rep.recapture_calls, 2)
+
+        # 4a. Recovery failure on rollback (`recapture_graphs=False` still attempts recapture):
+        #     must fail, set dirty=True, cold_reload_required=True, rolled_back=False.
+        _, mod_rbfail, runner_rbfail, mgr_rbfail = _make_env("rb_fail")
+        runner_rbfail.fail_on_call = 2
+        rb_fail = mgr_rbfail.handle_command(
+            {"action": "rollback", "recapture_graphs": False}, runner=runner_rbfail
+        )
+        self.assertFalse(rb_fail["ok"])
+        self.assertTrue(rb_fail["dirty"])
+        self.assertTrue(rb_fail["cold_reload_required"])
+        self.assertFalse(rb_fail["rolled_back"])
+        self.assertEqual(mod_rbfail.f(0), 1)
+
+        # 4b. Recovery failure on replacement `apply` with `recapture_graphs=False`:
+        #     candidate recapture fails AND baseline recapture fails -> dirty + cold restart.
+        name_repfail, mod_repfail, runner_repfail, mgr_repfail = _make_env("rep_fail")
+        runner_repfail.fail_on_call = 2
+        rep_fail = mgr_repfail.handle_command(
+            {
+                "action": "apply",
+                "modules": [
+                    {"module_name": name_repfail, "original_source": orig, "new_source": patch3}
+                ],
+                "recapture_graphs": False,
+            },
+            runner=runner_repfail,
+        )
+        self.assertFalse(rep_fail["ok"])
+        self.assertTrue(rep_fail["dirty"])
+        self.assertTrue(rep_fail["cold_reload_required"])
+        self.assertFalse(rep_fail["rolled_back"])
+        self.assertEqual(mod_repfail.f(0), 1)
+
+        # 4c. Runner lacking `recapture_graphs` when rolling back a graph-captured patch
+        #     must fail closed and require cold restart.
+        _, mod_norecap, _, mgr_norecap = _make_env("no_recap")
+        rb_norecap = mgr_norecap.handle_command(
+            {"action": "rollback", "recapture_graphs": False}, runner=object()
+        )
+        self.assertFalse(rb_norecap["ok"])
+        self.assertTrue(rb_norecap["dirty"])
+        self.assertTrue(rb_norecap["cold_reload_required"])
+        self.assertFalse(rb_norecap["rolled_back"])
+        self.assertEqual(mod_norecap.f(0), 1)
+
     def test_execute_manifest_writes_rank0_status(self) -> None:
         import tempfile
 
