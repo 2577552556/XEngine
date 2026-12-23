@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from typing import Protocol
 
 DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE: int = 64
 QWEN4_DECODE_GRAPH_BUCKETS: tuple[int, ...] = (
@@ -1021,3 +1022,63 @@ def select_qwen4_lcp_single_apc_save(
         if (int(positions[found_rel]) + 1) % int(compress_ratio) != 0:
             return None
     return (found_rel, found_cid)
+
+
+class _RecordableEvent(Protocol):
+    def record(self) -> object: ...
+
+
+class _EventWaitingStream(Protocol):
+    def wait_event(self, event: _RecordableEvent) -> object: ...
+
+
+class Qwen4AscendPipelineSyncState:
+    """Tracks depth-1 pipelined NPU step residency and cross-stream FIA ordering.
+
+    Under `STEP_FLAG_NEXT_PREPUBLISHED`, `launch(N+1)` queues on the default stream
+    before `finish(N)` synchronizes `end_events[N & 1]`. Clearing `queue_drained` or
+    `fia_has_prev` while `in_flight_steps > 0` lets `launch(N+2)` bypass `torch_npu`'s
+    TaskQueue or fire `fia_update_stream` before step `N+1` finishes its `ExternalEvent`
+    waits/resets, causing lost-signal deadlocks on Ascend 910B/910C NPUGraph replay.
+    """
+
+    def __init__(self, fia_prev_done_events: Sequence[_RecordableEvent]) -> None:
+        if len(fia_prev_done_events) != 2:
+            raise ValueError("fia_prev_done_events must contain exactly 2 double-buffered events")
+        self._fia_prev_done_events = (fia_prev_done_events[0], fia_prev_done_events[1])
+        self._fia_prev_done_idx = 0
+        self.fia_has_prev = False
+        self.queue_drained = False
+        self.in_flight_steps = 0
+
+    def begin_launch(self) -> bool:
+        was_drained = self.queue_drained
+        self.queue_drained = False
+        return was_drained
+
+    def complete_launch(self) -> None:
+        self.in_flight_steps += 1
+
+    def wait_fia_prev_done(self, update_stream: _EventWaitingStream) -> None:
+        if self.fia_has_prev:
+            update_stream.wait_event(self._fia_prev_done_events[self._fia_prev_done_idx])
+
+    def record_fia_prev_done(self) -> None:
+        next_idx = self._fia_prev_done_idx ^ 1
+        self._fia_prev_done_events[next_idx].record()
+        self._fia_prev_done_idx = next_idx
+        self.fia_has_prev = True
+
+    def on_step_finished(self) -> bool:
+        if self.in_flight_steps > 0:
+            self.in_flight_steps -= 1
+        if self.in_flight_steps == 0:
+            self.queue_drained = True
+            self.fia_has_prev = False
+            return True
+        return False
+
+    def mark_device_drained(self) -> None:
+        self.in_flight_steps = 0
+        self.queue_drained = True
+        self.fia_has_prev = False
