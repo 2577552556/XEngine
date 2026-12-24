@@ -431,6 +431,16 @@ class Qwen4MtpAscendDrafter:
         )
         if use_fia_prefill:
             assert cu_q_lens_list is not None and kv_lens_list is not None
+            mtp_cu_kv_lens: list[int] | None = None
+            mtp_kv_slots_i64: torch.Tensor | None = None
+            if r.use_fia_contig_kv:
+                acc_kv = 0
+                mtp_cu_kv_lens = []
+                for _kv in kv_lens_list:
+                    acc_kv += int(_kv)
+                    mtp_cu_kv_lens.append(acc_kv)
+                if mtp_cu_kv_lens == cu_q_lens_list:
+                    mtp_kv_slots_i64 = slot_mapping_npu.to(torch.int64)
             attn_out_heads = qwen4_qsa_prefill_dense_fia(
                 ops,
                 q_buf,
@@ -445,6 +455,9 @@ class Qwen4MtpAscendDrafter:
                 num_kv_heads=1,
                 block_size=r.page_block_tokens,
                 sm_scale=self.sm_scale,
+                use_contig_kv=r.use_fia_contig_kv,
+                kv_slots_i64=mtp_kv_slots_i64,
+                cu_kv_lens=mtp_cu_kv_lens,
             )
         elif fia_verify_ws is not None and fia_verify_cu_q is not None:
             kv_cap = [fia_verify_kv_len] * num_seqs
@@ -511,7 +524,7 @@ class Qwen4MtpAscendDrafter:
                     attn_out_heads[:, kh * g_q : (kh + 1) * g_q].copy_(out_kh)
             ops.qsa_sigmoid_gate_mul(attn_out_heads, g_buf, attn_out_heads)
         elif (
-            r.has_fia_op
+            r.has_fia_paged_op
             and not pruned_last_rows
             and is_longctx
             and not is_decode

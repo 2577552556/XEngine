@@ -17,7 +17,7 @@ provides dedicated Ascend C kernels for:
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 import contextlib
 import ctypes
 from dataclasses import dataclass
@@ -3878,6 +3878,35 @@ def qwen4_gdn_chunk_prefill_npu(
     return out.view(total_tokens, n_v * 128)
 
 
+def build_qwen4_contig_kv_slots_i64(
+    block_table_npu: torch.Tensor,
+    kv_lens: Sequence[int],
+    *,
+    block_size: int = 16,
+    dummy_page: int | None = None,
+) -> torch.Tensor:
+    """Build flat int64 KV slot indices for contiguous-KV TND FIA without paged block_table."""
+    dev = block_table_npu.device
+    offsets = torch.arange(block_size, dtype=torch.int64, device=dev)
+    parts: list[torch.Tensor] = []
+    for seq_idx, kv_len_raw in enumerate(kv_lens):
+        kv_len = int(kv_len_raw)
+        if kv_len <= 0:
+            continue
+        n_pages = (kv_len + block_size - 1) // block_size
+        pages = block_table_npu[seq_idx, :n_pages]
+        if dummy_page is not None:
+            pages = pages.clamp(0, dummy_page)
+        pages_i64 = pages.to(torch.int64)
+        slots = (pages_i64.unsqueeze(1) * block_size + offsets.unsqueeze(0)).reshape(-1)[:kv_len]
+        parts.append(slots)
+    if not parts:
+        return torch.empty((0,), dtype=torch.int64, device=dev)
+    if len(parts) == 1:
+        return parts[0]
+    return torch.cat(parts, dim=0)
+
+
 def qwen4_qsa_prefill_dense_fia(
     ops: Qwen4AscendOps,
     q: torch.Tensor,
@@ -3893,6 +3922,9 @@ def qwen4_qsa_prefill_dense_fia(
     num_kv_heads: int = 1,
     block_size: int = 16,
     sm_scale: float = 0.0625,
+    use_contig_kv: bool = False,
+    kv_slots_i64: torch.Tensor | None = None,
+    cu_kv_lens: list[int] | None = None,
 ) -> torch.Tensor:
     """Dense QSA prefill (`max_kv <= 2051`) via CANN FIA TND on Cube cores + Ascend C gate."""
     import torch_npu
@@ -3919,27 +3951,61 @@ def qwen4_qsa_prefill_dense_fia(
                     num_kv_heads=1,
                     block_size=block_size,
                     sm_scale=sm_scale,
+                    use_contig_kv=use_contig_kv,
+                    kv_slots_i64=kv_slots_i64,
+                    cu_kv_lens=cu_kv_lens,
                 )
             )
         return out
 
-    k_3d = k_cache.view(k_cache.shape[0], block_size, num_kv_heads * 256)
-    v_3d = v_cache.view(v_cache.shape[0], block_size, num_kv_heads * 256)
-    attn_out, _ = torch_npu.npu_fused_infer_attention_score(
-        q,
-        k_3d,
-        v_3d,
-        num_heads=num_heads,
-        num_key_value_heads=num_kv_heads,
-        input_layout="TND",
-        scale=sm_scale,
-        block_table=block_table,
-        block_size=block_size,
-        actual_seq_lengths=cu_q_lens,
-        actual_seq_lengths_kv=kv_lens,
-        atten_mask=atten_mask,
-        sparse_mode=3,
-    )
+    if use_contig_kv:
+        if cu_kv_lens is None:
+            acc_kv = 0
+            cu_kv_lens = []
+            for kv_len in kv_lens:
+                acc_kv += int(kv_len)
+                cu_kv_lens.append(acc_kv)
+        total_kv = cu_kv_lens[-1] if cu_kv_lens else 0
+        if kv_slots_i64 is None:
+            kv_slots_i64 = build_qwen4_contig_kv_slots_i64(
+                block_table,
+                kv_lens,
+                block_size=block_size,
+                dummy_page=int(k_cache.shape[0]) - 1,
+            )
+        k_flat = k_cache.view(-1, 256).index_select(0, kv_slots_i64).view(total_kv, 1, 256)
+        v_flat = v_cache.view(-1, 256).index_select(0, kv_slots_i64).view(total_kv, 1, 256)
+        attn_out, _ = torch_npu.npu_fused_infer_attention_score(
+            q,
+            k_flat,
+            v_flat,
+            num_heads=num_heads,
+            num_key_value_heads=num_kv_heads,
+            input_layout="TND",
+            scale=sm_scale,
+            actual_seq_lengths=cu_q_lens,
+            actual_seq_lengths_kv=cu_kv_lens,
+            atten_mask=atten_mask,
+            sparse_mode=3,
+        )
+    else:
+        k_3d = k_cache.view(k_cache.shape[0], block_size, num_kv_heads * 256)
+        v_3d = v_cache.view(v_cache.shape[0], block_size, num_kv_heads * 256)
+        attn_out, _ = torch_npu.npu_fused_infer_attention_score(
+            q,
+            k_3d,
+            v_3d,
+            num_heads=num_heads,
+            num_key_value_heads=num_kv_heads,
+            input_layout="TND",
+            scale=sm_scale,
+            block_table=block_table,
+            block_size=block_size,
+            actual_seq_lengths=cu_q_lens,
+            actual_seq_lengths_kv=kv_lens,
+            atten_mask=atten_mask,
+            sparse_mode=3,
+        )
     out = torch.empty_like(attn_out)
     ops.qsa_sigmoid_gate_mul(attn_out, gate, out)
     return out
@@ -4455,6 +4521,7 @@ __all__ = [
     "QsaSparsePrefillPlan",
     "Qwen4AscendOps",
     "Qwen4MixMoeWorkspace",
+    "build_qwen4_contig_kv_slots_i64",
     "build_qwen4_neox_cos_sin_table",
     "build_qwen4_qsa_sparse_prefill_plan",
     "cast_weight_nz",
