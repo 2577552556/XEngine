@@ -551,10 +551,9 @@ fn run_loop(
                                     && bursts.expect_overlap()
                             });
                             let short_burst = burst_tree.is_some_and(|tree| {
-                                online
-                                    .waiting
-                                    .front()
-                                    .is_some_and(|req| bursts.should_wait(req, tree))
+                                online.waiting.front().is_some_and(|req| {
+                                    bursts.should_wait(req, tree, chunk_cap, step_cap)
+                                })
                             });
                             let queued_prefill_tokens = idle_prefill_estimate(
                                 &online.waiting,
@@ -1833,16 +1832,29 @@ impl BurstHistory {
         self.previous > 1 || self.current > 1
     }
 
-    fn should_wait(&self, req: &PendingRequest, tree: &PrefixTree) -> bool {
+    fn should_wait(
+        &self,
+        req: &PendingRequest,
+        tree: &PrefixTree,
+        chunk_cap: usize,
+        step_cap: usize,
+    ) -> bool {
         if req.multimodal.is_some() {
             return false;
         }
         let suffix = req.uncached_prompt_tokens(tree);
-        // When arrivals already span multiple batches, avoid delaying the first
-        // cold prefill for requests that cannot join that batch.
+        if suffix < req.prompt_tokens.len() {
+            // A cached tail can exceed the cold bypass threshold by a partial KV page.
+            // Extend the idle window only if the observed burst fits one prefill step.
+            let width = self
+                .previous
+                .max(self.current)
+                .clamp(2, IDLE_MULTI_DP_IMMEDIATE_BATCH_SEQS);
+            return suffix < IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS
+                || (suffix <= chunk_cap && suffix <= step_cap / width);
+        }
         suffix < IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS
-            && (suffix < req.prompt_tokens.len()
-                || self.previous <= IDLE_MULTI_DP_IMMEDIATE_BATCH_SEQS)
+            && self.previous <= IDLE_MULTI_DP_IMMEDIATE_BATCH_SEQS
     }
 }
 

@@ -48,6 +48,9 @@ const DEFAULT_MAX_TOKENS: usize = 256;
 const MAX_STOP_SEQUENCES: usize = 4;
 const MAX_STOP_BYTES: usize = 256;
 const SSE_CHANNEL_CAPACITY: usize = 256;
+const MAX_HTTP_WORKERS: usize = 8;
+static LONG_CHAT_SLOTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_HTTP_WORKERS);
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 mod auth;
@@ -1983,10 +1986,40 @@ async fn chat_completions_authorized(
         parallel_tool_calls: allow_parallel,
         ..ChatTemplateOptions::default()
     };
-    let encoded = match state
-        .tokenizer
-        .encode_chat_for_serving(&request.messages, &options)
-    {
+    // Keep readiness probes and streaming frames runnable during long CPU prefills.
+    let large_body = raw_bytes.len() >= 16 * 1024;
+    drop(raw_bytes);
+    let result = if large_body {
+        let permit = LONG_CHAT_SLOTS
+            .acquire()
+            .await
+            .expect("static semaphore remains open");
+        let tokenizer = state.tokenizer.clone();
+        let messages = request.messages;
+        let task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            tokenizer.encode_chat_for_serving(&messages, &options)
+        });
+        match task.await {
+            Ok(result) => result,
+            Err(_) => {
+                return with_request_id(
+                    error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "tokenization_failed",
+                        "chat tokenizer worker failed",
+                    ),
+                    &request_id,
+                );
+            }
+        }
+    } else {
+        state
+            .tokenizer
+            .encode_chat_for_serving(&request.messages, &options)
+    };
+    let encoded = match result {
         Ok(encoded) => encoded,
         Err(error) => {
             return with_request_id(
@@ -2842,7 +2875,7 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let http_worker_threads = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4)
-        .clamp(2, 8);
+        .clamp(2, MAX_HTTP_WORKERS);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(http_worker_threads)
         .enable_all()
