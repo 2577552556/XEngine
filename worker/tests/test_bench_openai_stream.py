@@ -213,3 +213,47 @@ def test_cli_http_end_to_end_finish_reason_failed_cancelled_and_stop() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_fixed_output_requires_exact_usage_and_sends_ignore_eos(monkeypatch: Any) -> None:
+    import io
+    import json
+
+    mod = _load_bench_module()
+    calls = []
+
+    def respond(req: Any, timeout: int) -> io.BytesIO:
+        calls.append(json.loads(req.data))
+        usage = b"" if tokens is None else (
+            "data: " + json.dumps({"usage": {"completion_tokens": tokens}}) + "\n"
+        ).encode()
+        return io.BytesIO(
+            b'data: {"choices":[{"delta":{"content":"a"},"finish_reason":"stop"}]}\n'
+            + usage + b"data: [DONE]\n"
+        )
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", respond)
+    for fixed, count, ok in [(False, 1, True), (True, None, False), (True, 1, False),
+                              (True, 129, False), (True, 128, True)]:
+        tokens = count
+        row = mod.run_round("http://localhost", "test", "", 1, 128, "test", fixed_output=fixed)
+        assert row["ok"] == int(ok)
+        assert calls[-1].get("ignore_eos") is (True if fixed else None)
+
+
+def test_fixed_output_pools_latency_samples_and_wall_time() -> None:
+    mod = _load_bench_module()
+    runs = []
+    for wall, latencies in [(1.0, [1, 2]), (3.0, [4, 97])]:
+        samples = [
+            {"ok": True, "tokens": 2, "ttft_ms": ms, "wall": 2 * ms / 1000,
+             "itls": [ms], "sse_events": 2}
+            for ms in latencies
+        ]
+        runs.append({"_requests": samples, **mod.summarize_requests(2, samples, wall)})
+    result = mod.aggregate_rounds(2, runs)
+    assert result["ok_fail"] == "4/0"
+    assert result["out_tps"] == 2.0
+    assert result["ttft_ms_median"] == result["tpot_ms_median"] == 3.0
+    assert result["tpot_ms_mean"] == 26.0
+    assert "_requests" not in result

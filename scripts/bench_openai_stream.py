@@ -166,12 +166,14 @@ def stream_one(
     idx: int,
     *,
     require_usage: bool = False,
+    fixed_output: bool = False,
 ) -> None:
     url = base_url.rstrip("/") + "/v1/chat/completions"
     body = json.dumps({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
+        **({"ignore_eos": True} if fixed_output else {}),
         "temperature": 0.0,
         "stream": True,
         "stream_options": {"include_usage": True},
@@ -188,9 +190,15 @@ def stream_one(
             if status is not None and not (200 <= int(status) < 300):
                 results[idx] = {"ok": False, "error": f"HTTP {status}"}
                 return
-            results[idx] = parse_sse_stream(
-                resp, start_time=t0, require_usage=require_usage
+            result = parse_sse_stream(
+                resp, start_time=t0, require_usage=require_usage or fixed_output
             )
+            if fixed_output and result["ok"] and result["tokens"] != max_tokens:
+                result = {
+                    "ok": False,
+                    "error": f"expected {max_tokens} completion tokens, got {result['tokens']}",
+                }
+            results[idx] = result
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
@@ -212,13 +220,14 @@ def run_round(
     prompt: str,
     *,
     require_usage: bool = False,
+    fixed_output: bool = False,
 ) -> dict[str, Any]:
     results: list[dict[str, Any] | None] = [None] * concurrency
     threads = [
         threading.Thread(
             target=stream_one,
             args=(base_url, model, token, max_tokens, prompt, results, i),
-            kwargs={"require_usage": require_usage},
+            kwargs={"require_usage": require_usage, "fixed_output": fixed_output},
         )
         for i in range(concurrency)
     ]
@@ -229,6 +238,16 @@ def run_round(
         t.join()
     wall = time.perf_counter() - t0
 
+    row = summarize_requests(concurrency, results, wall)
+    if fixed_output:
+        row["_requests"] = results
+        row["wall_s"] = wall
+    return row
+
+
+def summarize_requests(
+    concurrency: int, results: list[dict[str, Any] | None], wall: float
+) -> dict[str, Any]:
     ok = [r for r in results if r and r.get("ok")]
     failed = [r for r in results if not (r and r.get("ok"))]
     if not ok:
@@ -268,6 +287,7 @@ def run_round(
         "per_user_tps": (total_tokens / wall) / concurrency,
         "ttft_ms_median": statistics.median(float(r["ttft_ms"]) for r in ok),
         "tpot_ms_mean": statistics.fmean(tpots) if tpots else 0.0,
+        "tpot_ms_median": statistics.median(tpots) if tpots else 0.0,
         "p99_itl_ms": p99,
         "total_tokens": total_tokens,
         "wall_s": wall,
@@ -292,6 +312,11 @@ def aggregate_rounds(concurrency: int, runs: list[dict[str, Any]]) -> dict[str, 
         "rounds_ok": len(good),
         "rounds_failed": len(runs) - len(good),
     }
+    if runs and "_requests" in runs[0]:
+        # Pool individual requests across measured waves, excluding warmup.
+        requests = [request for run in runs for request in run["_requests"]]
+        base.update(summarize_requests(concurrency, requests, sum(r["wall_s"] for r in runs)))
+        return base
     if not good:
         errors = [str(r["error"]) for r in runs if r.get("error")]
         base["error"] = errors[0] if errors else "all rounds failed"
@@ -327,12 +352,20 @@ def main() -> int:
         action="store_true",
         help="Fail requests that do not return usage.completion_tokens",
     )
+    ap.add_argument(
+        "--fixed-output",
+        action="store_true",
+        help="Send ignore_eos, require exact usage counts and pool measured requests for median latency",
+    )
     args = ap.parse_args()
+    if args.fixed_output and (args.max_tokens < 2 or args.rounds < 1 or min(args.concurrency) < 1):
+        ap.error("--fixed-output requires at least two tokens, one round and positive concurrency")
+    tpot = "median" if args.fixed_output else "mean"
 
     print(
         f"# label={args.label} model={args.model} max_tokens={args.max_tokens} rounds={args.rounds}"
     )
-    print("| conc | out_tps | per_user | ttft_med_ms | tpot_mean_ms | p99_itl_ms | ok/fail |")
+    print(f"| conc | out_tps | per_user | ttft_med_ms | tpot_{tpot}_ms | p99_itl_ms | ok/fail |")
     print("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     all_rows: list[dict[str, Any]] = []
     any_failed = False
@@ -348,8 +381,11 @@ def main() -> int:
                 args.max_tokens,
                 PROMPT,
                 require_usage=args.require_usage,
+                fixed_output=args.fixed_output,
             )
             if i == 0:
+                if args.fixed_output and row["failed"]:
+                    any_failed = True
                 print(
                     f"# warmup c={c}: out_tps={row.get('out_tps', 0):.1f} "
                     f"ttft={row.get('ttft_ms_median', 0):.0f}ms "
@@ -368,7 +404,7 @@ def main() -> int:
             continue
         print(
             f"| {c} | {agg['out_tps']:.1f} | {agg['per_user_tps']:.1f} | "
-            f"{agg['ttft_ms_median']:.0f} | {agg['tpot_ms_mean']:.2f} | "
+            f"{agg['ttft_ms_median']:.0f} | {agg['tpot_ms_' + tpot]:.2f} | "
             f"{agg['p99_itl_ms']:.1f} | {agg['ok_fail']} |"
         )
 
