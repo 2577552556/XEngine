@@ -2144,7 +2144,10 @@ void xengine_launch_qwen4_ple_signed_sqrt_gate_norm(
     void* stream)
 {
     if (num_rows <= 0 || hidden_size <= 0) return;
-    uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * 4);
+    int64_t total_tasks = (num_rows >= 32 && hidden_size <= 2048)
+        ? static_cast<int64_t>(num_rows)
+        : (static_cast<int64_t>(num_rows) * 4);
+    uint32_t block_dim = xengine_clamp_block_dim(total_tasks);
     XENGINE_DISPATCH_STREAM(stream, "xe_q4_ple_gn", [=](aclrtStream _xe_s) {
         ACLRT_LAUNCH_KERNEL(qwen4_ple_signed_sqrt_gate_norm)(
             block_dim, _xe_s,
@@ -3169,15 +3172,16 @@ void xengine_launch_qwen4_router_softmax_topk8_shared(
     void* stream)
 {
     if (num_rows <= 0) return;
-    if (num_rows > 512 && num_experts == 512 && top_k > 0 && top_k <= 16 && sh_inter > 0
-        && sh_inter <= 640 && row_stride >= num_experts + 1 + 2 * sh_inter && row_stride <= 1024) {
+    if (((num_experts == 256 && num_rows >= 768) || (num_experts == 512 && num_rows > 512))
+        && top_k > 0 && top_k <= 16 && sh_inter > 0 && sh_inter <= 640
+        && row_stride >= num_experts + 1 + 2 * sh_inter && row_stride <= 1024) {
         int32_t max_blocks = (num_rows + 1) / 2;
         uint32_t block_dim = xengine_clamp_block_dim(max_blocks);
         XENGINE_DISPATCH_STREAM(stream, "xe_q4_rtr_pf", [=](aclrtStream _xe_s) {
             ACLRT_LAUNCH_KERNEL(qwen4_router_softmax_topk8_shared_prefill)(
                 block_dim, _xe_s,
                 router_shared, topk_w, topk_ids, shared_gate, shared_act,
-                num_rows, top_k, sh_inter, row_stride);
+                num_rows, num_experts, top_k, sh_inter, row_stride);
         });
         return;
     }

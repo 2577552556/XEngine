@@ -2750,8 +2750,11 @@ def test_qwen4_sort32_prefill_router_and_cube_idx_score_contracts() -> None:
         assert ((f32_u32 & 0x7FFF0000) >> 7) == ((bf16_u16 & 0x7FFF) * 512)
 
     assert "qwen4_router_softmax_topk8_shared_prefill" in k_src
-    assert "Q4RouterPrefillRun<8, true>(" in k_src
-    assert "Q4RouterPrefillRun<4, false>(" in k_src
+    assert "Q4RouterPrefillRun<256, 8, true>(" in k_src
+    assert "Q4RouterPrefillRun<256, 4, false>(" in k_src
+    assert "Q4RouterPrefillRun<512, 8, true>(" in k_src
+    assert "Q4RouterPrefillRun<512, 4, false>(" in k_src
+    assert "q4_ple_signed_sqrt_gate_norm_row_owned(" in k_src
     assert "AscendC::Sort32(" in k_src
     assert "AscendC::MrgSort<float>(" in k_src
     assert "AscendC::Extract(" in k_src
@@ -2759,7 +2762,8 @@ def test_qwen4_sort32_prefill_router_and_cube_idx_score_contracts() -> None:
     assert "AscendC::WholeReduceSum(" in k_src
     assert "AscendC::Gather(invWBcast, invW, invWBcastOff" in k_src
     assert "aclrtlaunch_qwen4_router_softmax_topk8_shared_prefill.h" in bridge_src
-    assert "num_rows > 512 && num_experts == 512" in bridge_src
+    assert "(num_experts == 256 && num_rows >= 768)" in bridge_src
+    assert "(num_experts == 512 && num_rows > 512)" in bridge_src
     assert "should_use_qwen4_qsa_cube_idx_score(" in ops_src
     assert "plan.cube_bt_flat" in ops_src
     assert "qwen4_qsa_cube_idx_score_epilogue" in k_src
@@ -3534,11 +3538,18 @@ def test_qwen4_batched_wy_prefill_planner_and_wiring() -> None:
     assert gm[1][3] == 2 and gm[1][4] is True and gm[1][7] == [2, 3]
     assert gm[1][6][3] == 0.0  # seq 3 (spos=0) isolated at chunk 3
 
+    # 6 x 616 + 400 (4096-token chunk, 34 chunks) packs into 1 single K=36 group
+    g7 = plan_qwen4_wy_prefill_groups(
+        [0, 1, 2, 3, 4, 5, 6], [616] * 6 + [400], [0] * 7, graph_ks=QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS
+    )
+    assert len(g7) == 1
+    assert g7[0][0] == 36 and g7[0][1] == 34 and g7[0][9] == 4096
+
     # Long sequence > max_k*128 splits into chained segments
-    gl = plan_qwen4_wy_prefill_groups([9], [4500], [0], graph_ks=QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS)
+    gl = plan_qwen4_wy_prefill_groups([9], [5500], [0], graph_ks=QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS)
     assert len(gl) == 2
-    assert gl[0][0] == 32 and gl[0][4] is False and gl[0][8] == [31]
-    assert gl[1][0] == 4 and gl[1][4] is True and gl[1][8] == [3]
+    assert gl[0][0] == 40 and gl[0][4] is False and gl[0][8] == [39]
+    assert gl[1][0] == 4 and gl[1][4] is True and gl[1][8] == [2]
 
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
     k_src = (

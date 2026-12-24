@@ -1848,6 +1848,193 @@ extern "C" __global__ __aicore__ void qwen4_ple_ngram_gather(
 //    key_raw [T, 4, H], val [T, H], hyper [T, 4, H]
 //    -> gv [T, 4, H], gvn [T, 4, H]
 // ============================================================================
+__aicore__ inline void q4_ple_signed_sqrt_gate_norm_row_owned(
+    GM_ADDR key_raw_gm,
+    GM_ADDR val_gm,
+    GM_ADDR hyper_gm,
+    GM_ADDR norm_key_w_gm,
+    GM_ADDR norm_query_w_gm,
+    GM_ADDR norm_conv_w_gm,
+    GM_ADDR gv_out_gm,
+    GM_ADDR gvn_out_gm,
+    int32_t num_rows,
+    int32_t hidden_size,
+    float eps)
+{
+    const int32_t bid = AscendC::GetBlockIdx();
+    const int32_t nblocks = AscendC::GetBlockNum();
+    if (bid >= num_rows) return;
+
+    // Preload all 3 x [4, H] GemmaRMSNorm weights as FP32 (1 + w) once per core (96 KB at H=2048).
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
+    pipe.InitBuffer(ub, 160 * 1024);
+    uint32_t off = 0;
+    const uint32_t hc_h = static_cast<uint32_t>(Q4_HC_STREAMS * hidden_size);
+    auto nkW = Q4UbAlloc<float>(ub, hc_h, off);
+    auto nqW = Q4UbAlloc<float>(ub, hc_h, off);
+    auto ncW = Q4UbAlloc<float>(ub, hc_h, off);
+    auto kBf16 = Q4UbAlloc<bfloat16_t>(ub, hidden_size, off);
+    auto qBf16 = Q4UbAlloc<bfloat16_t>(ub, hidden_size, off);
+    auto vBf16 = Q4UbAlloc<bfloat16_t>(ub, hidden_size, off);
+    auto outBf16 = Q4UbAlloc<bfloat16_t>(ub, hidden_size, off);
+    auto kFp32 = Q4UbAlloc<float>(ub, hidden_size, off);
+    auto qFp32 = Q4UbAlloc<float>(ub, hidden_size, off);
+    auto vFp32 = Q4UbAlloc<float>(ub, hidden_size, off);
+    auto tmpFp32 = Q4UbAlloc<float>(ub, hidden_size, off);
+    auto red = Q4UbAlloc<float>(ub, 128, off);
+    auto dotRed = Q4UbAlloc<float>(ub, 256, off);
+    auto gateVec = Q4UbAlloc<float>(ub, 8, off);
+    auto gateTmp = Q4UbAlloc<float>(ub, 8, off);
+
+    AscendC::GlobalTensor<bfloat16_t> krG, vG, hG, nkG, nqG, ncG, gvG, gvnG;
+    krG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(key_raw_gm));
+    vG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(val_gm));
+    hG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(hyper_gm));
+    nkG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(norm_key_w_gm));
+    nqG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(norm_query_w_gm));
+    ncG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(norm_conv_w_gm));
+    gvG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(gv_out_gm));
+    gvnG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(gvn_out_gm));
+
+    for (int32_t b = 0; b < Q4_HC_STREAMS; ++b) {
+        int64_t w_off = static_cast<int64_t>(b) * hidden_size;
+        AscendC::DataCopy(kBf16, nkG[w_off], hidden_size);
+        AscendC::DataCopy(qBf16, nqG[w_off], hidden_size);
+        AscendC::DataCopy(vBf16, ncG[w_off], hidden_size);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::Cast(nkW[w_off], kBf16, AscendC::RoundMode::CAST_NONE, hidden_size);
+        AscendC::Cast(nqW[w_off], qBf16, AscendC::RoundMode::CAST_NONE, hidden_size);
+        AscendC::Cast(ncW[w_off], vBf16, AscendC::RoundMode::CAST_NONE, hidden_size);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Adds(nkW[w_off], nkW[w_off], 1.0f, hidden_size);
+        AscendC::Adds(nqW[w_off], nqW[w_off], 1.0f, hidden_size);
+        AscendC::Adds(ncW[w_off], ncW[w_off], 1.0f, hidden_size);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+    }
+
+    const int32_t n_rep = hidden_size / 64;
+    const float inv_h = 1.0f / static_cast<float>(hidden_size);
+    const float inv_sqrt_h = 1.0f / sqrt(static_cast<float>(hidden_size));
+
+    for (int32_t r = bid; r < num_rows; r += nblocks) {
+        // Load val[r] once for all 4 streams.
+        AscendC::DataCopy(vBf16, vG[static_cast<int64_t>(r) * hidden_size], hidden_size);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+
+        // Pass 1: Key/Query GemmaRMSNorm + dot products across all 4 streams.
+        for (int32_t b = 0; b < Q4_HC_STREAMS; ++b) {
+            int64_t hb_off = (static_cast<int64_t>(r) * Q4_HC_STREAMS + b) * hidden_size;
+            int64_t w_off = static_cast<int64_t>(b) * hidden_size;
+            AscendC::DataCopy(kBf16, krG[hb_off], hidden_size);
+            AscendC::DataCopy(qBf16, hG[hb_off], hidden_size);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+
+            AscendC::Cast(kFp32, kBf16, AscendC::RoundMode::CAST_NONE, hidden_size);
+            AscendC::Cast(qFp32, qBf16, AscendC::RoundMode::CAST_NONE, hidden_size);
+            AscendC::PipeBarrier<PIPE_V>();
+            // Batch Key + Query sum-of-squares into 1 V_S barrier per stream.
+            AscendC::Mul(tmpFp32, kFp32, kFp32, hidden_size);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::WholeReduceSum(red[0], tmpFp32, 64, n_rep, 1, 1, 8);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Mul(tmpFp32, qFp32, qFp32, hidden_size);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::WholeReduceSum(red[64], tmpFp32, 64, n_rep, 1, 1, 8);
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            float sk = 0.0f;
+            float sq = 0.0f;
+            for (int32_t i = 0; i < n_rep; ++i) {
+                sk += red.GetValue(i);
+                sq += red.GetValue(64 + i);
+            }
+            float rrms_k = 1.0f / sqrt(sk * inv_h + eps);
+            float rrms_q = 1.0f / sqrt(sq * inv_h + eps);
+
+            AscendC::Muls(kFp32, kFp32, rrms_k, hidden_size);
+            AscendC::Muls(qFp32, qFp32, rrms_q, hidden_size);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Mul(kFp32, kFp32, nkW[w_off], hidden_size);
+            AscendC::Mul(qFp32, qFp32, nqW[w_off], hidden_size);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(kBf16, kFp32, AscendC::RoundMode::CAST_RINT, hidden_size);
+            AscendC::Cast(qBf16, qFp32, AscendC::RoundMode::CAST_RINT, hidden_size);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(kFp32, kBf16, AscendC::RoundMode::CAST_NONE, hidden_size);
+            AscendC::Cast(qFp32, qBf16, AscendC::RoundMode::CAST_NONE, hidden_size);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Mul(tmpFp32, kFp32, qFp32, hidden_size);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::WholeReduceSum(dotRed[b * 64], tmpFp32, 64, n_rep, 1, 1, 8);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+        }
+
+        // Single V_S -> 4-lane batched VecSigmoid -> single V_S for all 4 streams' gates.
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+        AscendC::Duplicate(gateVec, 0.0f, 8);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
+        for (int32_t b = 0; b < Q4_HC_STREAMS; ++b) {
+            float dot = 0.0f;
+            for (int32_t i = 0; i < n_rep; ++i) {
+                dot += dotRed.GetValue(b * 64 + i);
+            }
+            dot *= inv_sqrt_h;
+            float abs_d = (dot >= 0.0f) ? dot : -dot;
+            float sgn = (dot > 0.0f) ? 1.0f : ((dot < 0.0f) ? -1.0f : 0.0f);
+            float signed_sq = sgn * sqrt((abs_d > 1.0e-6f) ? abs_d : 1.0e-6f);
+            gateVec.SetValue(b, signed_sq);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        VecSigmoid(gateVec, gateVec, gateTmp, 8);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+        float gates[Q4_HC_STREAMS];
+        for (int32_t b = 0; b < Q4_HC_STREAMS; ++b) {
+            gates[b] = gateVec.GetValue(b);
+        }
+
+        // Pass 2: Cast val[r] once, then emit gv and gvn for all 4 streams (0 weight loads).
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+        AscendC::Cast(vFp32, vBf16, AscendC::RoundMode::CAST_NONE, hidden_size);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+        AscendC::PipeBarrier<PIPE_V>();
+
+        for (int32_t b = 0; b < Q4_HC_STREAMS; ++b) {
+            int64_t hb_off = (static_cast<int64_t>(r) * Q4_HC_STREAMS + b) * hidden_size;
+            int64_t w_off = static_cast<int64_t>(b) * hidden_size;
+
+            AscendC::Muls(kFp32, vFp32, gates[b], hidden_size);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(outBf16, kFp32, AscendC::RoundMode::CAST_RINT, hidden_size);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            AscendC::DataCopy(gvG[hb_off], outBf16, hidden_size);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+
+            AscendC::Cast(kFp32, outBf16, AscendC::RoundMode::CAST_NONE, hidden_size);
+            AscendC::PipeBarrier<PIPE_V>();
+            auto ncWSlice = ncW[w_off];
+            GemmaRmsNormVec(kFp32, ncWSlice, tmpFp32, red, hidden_size, eps);
+            AscendC::Cast(outBf16, kFp32, AscendC::RoundMode::CAST_RINT, hidden_size);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1);
+            AscendC::DataCopy(gvnG[hb_off], outBf16, hidden_size);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
+        }
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+    }
+}
+
 extern "C" __global__ __aicore__ void qwen4_ple_signed_sqrt_gate_norm(
     GM_ADDR key_raw_gm,
     GM_ADDR val_gm,
@@ -1862,6 +2049,21 @@ extern "C" __global__ __aicore__ void qwen4_ple_signed_sqrt_gate_norm(
     float eps)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    if (num_rows >= 32 && hidden_size <= 2048) {
+        q4_ple_signed_sqrt_gate_norm_row_owned(
+            key_raw_gm,
+            val_gm,
+            hyper_gm,
+            norm_key_w_gm,
+            norm_query_w_gm,
+            norm_conv_w_gm,
+            gv_out_gm,
+            gvn_out_gm,
+            num_rows,
+            hidden_size,
+            eps);
+        return;
+    }
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     int32_t total = num_rows * Q4_HC_STREAMS;
@@ -9272,13 +9474,14 @@ extern "C" __global__ __aicore__ void qwen4_router_softmax_topk8_shared(
 }
 
 // ============================================================================
-// 17b. Prefill Fused MoE Router (Tie-Free 31-bit FP32 Key + Hardware Sort32/MrgSort
-//      + Top-K-Only FP32 Softmax + 4-Row 2-Slot Ping-Pong Shared Expert SwiGLU)
-//      Dispatched for large prefill (num_rows > 512, num_experts == 512, top_k <= 16).
-//      Tie-free key: positive normal FP32 bits 0x41000000 +/- (mag16 * 512) + (511 - idx)
+// 17b. Prefill/Batched Fused MoE Router (Tie-Free 31-bit FP32 Key + Hardware
+//      Sort32/MrgSort + Top-K-Only FP32 Softmax + Ping-Pong Shared SwiGLU)
+//      Dispatched for E=256 (num_rows >= 768) and E=512 (num_rows > 512), top_k <= 16.
+//      Tie-free key: positive normal FP32 bits 0x41000000 +/- (mag16 * 512) + (E - 1 - idx)
 //      guarantee strict total order matching BF16 value + smallest-index tie-break with
 //      ZERO ReduceMax fallback even under 100% BF16 ties.
 // ============================================================================
+template <int32_t E>
 __aicore__ inline void Q4RouterPrefillIssueLoad(
     AscendC::LocalTensor<bfloat16_t>& dstLogits,
     AscendC::LocalTensor<bfloat16_t>& dstSg,
@@ -9290,7 +9493,6 @@ __aicore__ inline void Q4RouterPrefillIssueLoad(
     int32_t sh_inter,
     int32_t row_stride)
 {
-    constexpr int32_t E = 512;
     const int64_t row_off = static_cast<int64_t>(r0) * row_stride;
     AscendC::DataCopyPadExtParams<bfloat16_t> padBf16{false, 0, 0, 0};
     AscendC::DataCopyExtParams cpLog2D{
@@ -9317,7 +9519,7 @@ __aicore__ inline void Q4RouterPrefillIssueLoad(
     AscendC::DataCopyPad(dstShU, inG[row_off + E + 1 + sh_inter], cpSh2D, padBf16);
 }
 
-template <int32_t BATCH, bool FAST_CONTIG>
+template <int32_t E, int32_t BATCH, bool FAST_CONTIG>
 __aicore__ inline void Q4RouterPrefillRun(
     GM_ADDR router_shared_gm,
     GM_ADDR topk_w_gm,
@@ -9329,7 +9531,8 @@ __aicore__ inline void Q4RouterPrefillRun(
     int32_t sh_inter,
     int32_t row_stride)
 {
-    constexpr int32_t E = 512;
+    static_assert(E == 256 || E == 512, "Q4RouterPrefillRun supports E in {256, 512}");
+    constexpr int32_t N_MRG_GROUPS = E / 128;  // 2 for E=256, 4 for E=512
     const int32_t bid = AscendC::GetBlockIdx();
     const int32_t nblocks = AscendC::GetBlockNum();
     const int32_t rows_per_core = (num_rows + nblocks - 1) / nblocks;
@@ -9344,7 +9547,7 @@ __aicore__ inline void Q4RouterPrefillRun(
     const int32_t top_pad = (top_k <= 8) ? 8 : 16;
     const int32_t top_pad_blks = top_pad / 8;
     const int32_t b_grp_stride = (klen == 8) ? 64 : ((klen == 10) ? 80 : 128);
-    const int32_t b_row_stride = 4 * b_grp_stride;
+    const int32_t b_row_stride = N_MRG_GROUPS * b_grp_stride;
     const int32_t c_row_stride = b_grp_stride;
 
     AscendC::TPipe pipe;
@@ -9525,6 +9728,9 @@ __aicore__ inline void Q4RouterPrefillRun(
         static_cast<uint16_t>(klen),
         static_cast<uint16_t>(klen)};
     const AscendC::MrgSort4Info mrgInfo(lenK, true, 0xF, 1);
+    const uint16_t lenK2[4] = {
+        static_cast<uint16_t>(klen), static_cast<uint16_t>(klen), 0u, 0u};
+    const AscendC::MrgSort4Info mrgInfo2(lenK2, true, 0x3, 1);
     const AscendC::BinaryRepeatParams andMaskParams{1, 1, 1, 8, 8, 0};
 
     // Prefetch batch 0 into slot 0
@@ -9534,7 +9740,7 @@ __aicore__ inline void Q4RouterPrefillRun(
             AscendC::DataCopy(
                 inRaw[0], inG[static_cast<int64_t>(r_beg) * row_stride], b0 * row_stride);
         } else {
-            Q4RouterPrefillIssueLoad(
+            Q4RouterPrefillIssueLoad<E>(
                 inLogits[0], inSg[0], inShG[0], inShU[0], inG, r_beg, b0, sh_inter, row_stride);
         }
         Q4SetFlagSlot<AscendC::HardEvent::MTE2_V>(0);
@@ -9559,7 +9765,7 @@ __aicore__ inline void Q4RouterPrefillRun(
                 AscendC::DataCopy(
                     inRaw[nxt], inG[static_cast<int64_t>(rn) * row_stride], bn * row_stride);
             } else {
-                Q4RouterPrefillIssueLoad(
+                Q4RouterPrefillIssueLoad<E>(
                     inLogits[nxt], inSg[nxt], inShG[nxt], inShU[nxt], inG, rn, bn, sh_inter,
                     row_stride);
             }
@@ -9642,7 +9848,7 @@ __aicore__ inline void Q4RouterPrefillRun(
         for (int32_t b = 0; b < b_cnt; ++b) {
             const int32_t rbase_a = b * (E * 2);
             const int32_t rbase_b = b * b_row_stride;
-            for (int32_t g = 0; g < 4; ++g) {
+            for (int32_t g = 0; g < N_MRG_GROUPS; ++g) {
                 int32_t abase = rbase_a + g * 256;
                 AscendC::MrgSortSrcList<float> s1(
                     sortA[abase], sortA[abase + 64], sortA[abase + 128], sortA[abase + 192]);
@@ -9652,12 +9858,21 @@ __aicore__ inline void Q4RouterPrefillRun(
         AscendC::PipeBarrier<PIPE_V>();
         for (int32_t b = 0; b < b_cnt; ++b) {
             const int32_t rbase_b = b * b_row_stride;
-            AscendC::MrgSortSrcList<float> s2(
-                sortB[rbase_b],
-                sortB[rbase_b + b_grp_stride],
-                sortB[rbase_b + 2 * b_grp_stride],
-                sortB[rbase_b + 3 * b_grp_stride]);
-            AscendC::MrgSort<float>(sortC[b * c_row_stride], s2, mrgInfo);
+            if constexpr (N_MRG_GROUPS == 2) {
+                AscendC::MrgSortSrcList<float> s2(
+                    sortB[rbase_b],
+                    sortB[rbase_b + b_grp_stride],
+                    sortB[rbase_b],
+                    sortB[rbase_b]);
+                AscendC::MrgSort<float>(sortC[b * c_row_stride], s2, mrgInfo2);
+            } else {
+                AscendC::MrgSortSrcList<float> s2(
+                    sortB[rbase_b],
+                    sortB[rbase_b + b_grp_stride],
+                    sortB[rbase_b + 2 * b_grp_stride],
+                    sortB[rbase_b + 3 * b_grp_stride]);
+                AscendC::MrgSort<float>(sortC[b * c_row_stride], s2, mrgInfo);
+            }
         }
         AscendC::PipeBarrier<PIPE_V>();
         if (klen == 8) {
@@ -9799,14 +10014,41 @@ extern "C" __global__ __aicore__ void qwen4_router_softmax_topk8_shared_prefill(
     GM_ADDR shared_gate_gm,
     GM_ADDR shared_act_gm,
     int32_t num_rows,
+    int32_t num_experts,
     int32_t top_k,
     int32_t sh_inter,
     int32_t row_stride)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     const int32_t sh_stride = (sh_inter + 15) & ~15;
+    if (num_experts == 256) {
+        if ((row_stride & 15) == 0 && sh_stride <= 128) {
+            Q4RouterPrefillRun<256, 8, true>(
+                router_shared_gm,
+                topk_w_gm,
+                topk_ids_gm,
+                shared_gate_gm,
+                shared_act_gm,
+                num_rows,
+                top_k,
+                sh_inter,
+                row_stride);
+        } else {
+            Q4RouterPrefillRun<256, 4, false>(
+                router_shared_gm,
+                topk_w_gm,
+                topk_ids_gm,
+                shared_gate_gm,
+                shared_act_gm,
+                num_rows,
+                top_k,
+                sh_inter,
+                row_stride);
+        }
+        return;
+    }
     if ((row_stride & 15) == 0 && sh_stride <= 128) {
-        Q4RouterPrefillRun<8, true>(
+        Q4RouterPrefillRun<512, 8, true>(
             router_shared_gm,
             topk_w_gm,
             topk_ids_gm,
@@ -9817,7 +10059,7 @@ extern "C" __global__ __aicore__ void qwen4_router_softmax_topk8_shared_prefill(
             sh_inter,
             row_stride);
     } else {
-        Q4RouterPrefillRun<4, false>(
+        Q4RouterPrefillRun<512, 4, false>(
             router_shared_gm,
             topk_w_gm,
             topk_ids_gm,

@@ -371,6 +371,7 @@ class Qwen4MtpAscendDrafter:
         fia_contig_masked: bool = True,
         output_row_indices: torch.Tensor | None = None,
         out_hyper_buf: torch.Tensor | None = None,
+        kv_cache_only: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         r = self.runner
         ops = self.ops
@@ -434,6 +435,9 @@ class Qwen4MtpAscendDrafter:
             is_decode=is_decode,
             save_idx_k_tails=None,
         )
+        if kv_cache_only:
+            empty_out = self.step_multi_h_buf[:0]
+            return empty_out, empty_out
 
         # Once qsa_prologue has scattered K/V/idx_k for all `rows`, post-prologue attention,
         # w_o, AR, HC, MoE, and final_hc are strictly row-independent; prune to the `num_seqs`
@@ -1426,6 +1430,7 @@ class Qwen4MtpAscendDrafter:
         req_slot: int,
         page_table_row: np.ndarray,
         multi_hidden: torch.Tensor,
+        kv_cache_only: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         rows = int(tokens.shape[0])
         r = self.runner
@@ -1441,7 +1446,8 @@ class Qwen4MtpAscendDrafter:
         self.slot_mapping_cpu[:rows].numpy()[:] = (
             phys_p * r.page_block_tokens + (pos_i64 % r.page_block_tokens)
         )
-        self.block_table_cpu[0, :pt_cols].numpy()[:] = page_table_row
+        if not kv_cache_only:
+            self.block_table_cpu[0, :pt_cols].numpy()[:] = page_table_row
         self.qsl_cpu[0] = 0
         self.qsl_cpu[1] = rows
         self.row_seq_ids_cpu[:rows].zero_()
@@ -1450,16 +1456,17 @@ class Qwen4MtpAscendDrafter:
         self.positions_npu[:rows].copy_(self.positions_cpu[:rows], non_blocking=True)
         self.req_slots_npu[:1].copy_(self.req_slots_cpu[:1], non_blocking=True)
         self.slot_mapping_npu[:rows].copy_(self.slot_mapping_cpu[:rows], non_blocking=True)
-        self.block_table_npu[0, :pt_cols].copy_(
-            self.block_table_cpu[0, :pt_cols], non_blocking=True
-        )
+        if not kv_cache_only:
+            self.block_table_npu[0, :pt_cols].copy_(
+                self.block_table_cpu[0, :pt_cols], non_blocking=True
+            )
         self.qsl_npu[:2].copy_(self.qsl_cpu[:2], non_blocking=True)
         self.row_seq_ids_npu[:rows].copy_(self.row_seq_ids_cpu[:rows], non_blocking=True)
 
         max_kv = int(pos_i64[-1]) + 1
         is_lc = (not r.disable_sparse_indexer) and (max_kv > self.cfg.indexer_budget + 3)
         out_idx: torch.Tensor | None = None
-        if rows > 1:
+        if not kv_cache_only and rows > 1:
             self.batch_last_rows_cpu[0] = rows - 1
             self.batch_last_rows_npu[:1].copy_(self.batch_last_rows_cpu[:1], non_blocking=True)
             out_idx = self.batch_last_rows_npu[:1]
@@ -1482,6 +1489,7 @@ class Qwen4MtpAscendDrafter:
             cu_q_lens_list=[rows],
             kv_lens_list=[max_kv],
             output_row_indices=out_idx,
+            kv_cache_only=kv_cache_only,
         )
 
     @torch.inference_mode()
@@ -1577,6 +1585,7 @@ class Qwen4MtpAscendDrafter:
                         req_slot=req_slot,
                         page_table_row=pt_row,
                         multi_hidden=torch.cat([prev_h, target_multi_hidden[begin : end - 1]], dim=0),
+                        kv_cache_only=True,
                     )
                 elif has_prev:
                     assert prev_tail is not None
@@ -1587,6 +1596,7 @@ class Qwen4MtpAscendDrafter:
                         req_slot=req_slot,
                         page_table_row=pt_row,
                         multi_hidden=prev_h,
+                        kv_cache_only=True,
                     )
                 elif end - begin > 1:
                     self._stage_and_run_seq(
@@ -1595,6 +1605,7 @@ class Qwen4MtpAscendDrafter:
                         req_slot=req_slot,
                         page_table_row=pt_row,
                         multi_hidden=target_multi_hidden[begin : end - 1],
+                        kv_cache_only=True,
                     )
                 self._pending_chunk_tail[req_slot] = (
                     int(positions[end - 1]),
@@ -1624,6 +1635,7 @@ class Qwen4MtpAscendDrafter:
                     req_slot=req_slot,
                     page_table_row=pt_row,
                     multi_hidden=prev_h,
+                    kv_cache_only=True,
                 )
 
             if len(sequence.rows) == 1 and end - begin > 1:
