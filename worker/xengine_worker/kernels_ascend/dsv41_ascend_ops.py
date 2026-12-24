@@ -2398,7 +2398,10 @@ class _AscendCOpsBridge:
         return hasattr(self._lib, "xengine_launch_mix_w8a8_moe")
 
     def has_mix_w4a8_moe(self) -> bool:
-        return hasattr(self._lib, "xengine_launch_mix_w4a8_moe")
+        return (
+            hasattr(self._lib, "xengine_launch_mix_w4a8_moe")
+            and not _detect_soc_version().startswith("Ascend950")
+        )
 
     def mix_w4a8_moe(
         self,

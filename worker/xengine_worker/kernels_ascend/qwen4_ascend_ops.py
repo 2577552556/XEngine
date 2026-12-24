@@ -2785,6 +2785,45 @@ def get_qwen4_ascend_ops(
     return _QWEN4_OPS_BRIDGE
 
 
+_IS_ASCEND_950_CACHE: bool | None = None
+
+
+def _is_ascend_950() -> bool:
+    global _IS_ASCEND_950_CACHE
+    if _IS_ASCEND_950_CACHE is None:
+        from xengine_worker.kernels_ascend.dsv41_ascend_ops import _detect_soc_version
+
+        _IS_ASCEND_950_CACHE = _detect_soc_version().startswith("Ascend950")
+    return _IS_ASCEND_950_CACHE
+
+
+def _qwen4_moe_unpermute_safe(
+    dn: torch.Tensor,
+    row_idx: torch.Tensor,
+    topk_w: torch.Tensor,
+    zero_row: torch.Tensor,
+    *,
+    num_tokens: int,
+    top_k: int,
+) -> torch.Tensor:
+    """Weighted MoE token unpermute immune to Ascend 950PR `-1` sentinel NaN corruption."""
+    import torch_npu
+
+    dn_pad = torch.cat([dn, zero_row], dim=0)
+    safe_idx = torch.where(row_idx >= 0, row_idx, dn.shape[0])
+    if not _is_ascend_950():
+        return torch_npu.npu_moe_token_unpermute(
+            dn_pad, safe_idx, probs=topk_w.to(torch.bfloat16)
+        )
+    # On Ascend 950PR (`dav_3510`), `npu_moe_token_unpermute` produces NaN when
+    # multiple `-1` sentinels alias `zero_row` at small batch sizes (e.g. decode M=1..4).
+    hidden = int(dn.shape[1])
+    y_sel = dn_pad.index_select(0, safe_idx.to(torch.int64)).view(num_tokens, top_k, hidden)
+    if num_tokens >= 64:
+        return torch.bmm(topk_w.to(dn.dtype).unsqueeze(1), y_sel).squeeze(1)
+    return (y_sel.float() * topk_w.float().unsqueeze(-1)).sum(dim=1).to(dn.dtype)
+
+
 def qwen4_moe_w8a8_grouped_matmul(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -2818,7 +2857,15 @@ def qwen4_moe_w8a8_grouped_matmul(
         active_expert_range=[e_lo, e_hi],
         row_idx_type=0,
     )
-    if w13_sc_f32 is not None and hasattr(torch_npu, "npu_grouped_matmul_swiglu_quant"):
+    use_swiq = (
+        w13_sc_f32 is not None
+        and hasattr(torch_npu, "npu_grouped_matmul_swiglu_quant")
+        and (
+            not hasattr(torch_npu, "get_npu_format")
+            or int(torch_npu.get_npu_format(w13_i8)) == 29
+        )
+    )
+    if use_swiq:
         act_i8, act_sc, _ = torch_npu.npu_grouped_matmul_swiglu_quant(
             x_i8,
             w13_i8,
@@ -2853,9 +2900,9 @@ def qwen4_moe_w8a8_grouped_matmul(
         group_list_type=0,
         output_dtype=torch.bfloat16,
     )[0]
-    dn_pad = torch.cat([dn, zero_row], dim=0)
-    safe_idx = torch.where(row_idx >= 0, row_idx, dn.shape[0])
-    return torch_npu.npu_moe_token_unpermute(dn_pad, safe_idx, probs=topk_w.to(torch.bfloat16))
+    return _qwen4_moe_unpermute_safe(
+        dn, row_idx, topk_w, zero_row, num_tokens=num_tokens, top_k=top_k
+    )
 
 
 def qwen4_moe_bf16_grouped_matmul(
@@ -2904,9 +2951,9 @@ def qwen4_moe_bf16_grouped_matmul(
         group_type=0,
         group_list_type=0,
     )[0]
-    dn_pad = torch.cat([dn, zero_row], dim=0)
-    safe_idx = torch.where(row_idx >= 0, row_idx, dn.shape[0])
-    return torch_npu.npu_moe_token_unpermute(dn_pad, safe_idx, probs=topk_w.to(torch.bfloat16))
+    return _qwen4_moe_unpermute_safe(
+        dn, row_idx, topk_w, zero_row, num_tokens=num_tokens, top_k=top_k
+    )
 
 
 def select_qwen4_wy_cube_scan_blk_sz(n_chunks: int) -> int:

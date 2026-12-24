@@ -232,6 +232,27 @@ def test_ascend_950_dp_size_and_sparse_attn_defaults() -> None:
     assert resolve_sparse_attn_backend("fia", soc_version="Ascend950PR_957c") == "fia"
     assert resolve_sparse_attn_backend("auto", soc_version="Ascend910_9392") == "auto"
 
+    from xengine_worker.ascend_config import (
+        AscendRuntimeConfig,
+        chunk_gdn_supported,
+        fia_supports_block_size,
+        qwen4_mix_w8a8_supported,
+        qwen4_qsa_splitk_supported,
+    )
+
+    assert fia_supports_block_size(16, soc_version="Ascend950PR_957c") is False
+    assert fia_supports_block_size(128, soc_version="Ascend950PR_957c") is True
+    assert fia_supports_block_size(256, soc_version="Ascend950PR_957c") is True
+    assert fia_supports_block_size(16, soc_version="Ascend910_9392") is True
+    assert chunk_gdn_supported("Ascend950PR_957c") is False
+    assert chunk_gdn_supported("Ascend910_9392") is True
+    assert qwen4_mix_w8a8_supported("Ascend950PR_957c") is False
+    assert qwen4_mix_w8a8_supported("Ascend910_9392") is True
+    assert qwen4_qsa_splitk_supported("Ascend950PR_957c") is False
+    assert qwen4_qsa_splitk_supported("Ascend910_9392") is True
+    assert AscendRuntimeConfig.from_env({}).disable_fia is False
+    assert AscendRuntimeConfig.from_env({"XENGINE_ASCEND_DISABLE_FIA": "1"}).disable_fia is True
+
 
 def test_ascend_backend_resolution_and_capability_matrix() -> None:
     cfg_ascend = WorkerRuntimeConfig.from_env({"XENGINE_BACKEND": "ascend"})

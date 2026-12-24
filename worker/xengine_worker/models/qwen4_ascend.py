@@ -29,6 +29,12 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from xengine_worker.ascend_config import (
+    chunk_gdn_supported,
+    fia_supports_block_size,
+    qwen4_mix_w8a8_supported,
+    qwen4_qsa_splitk_supported,
+)
 from xengine_worker.env_config import WorkerRuntimeConfig
 from xengine_worker.exec_audit import ExecutionPathAuditor
 from xengine_worker.kernels_ascend.dsv41_ascend_ops import (
@@ -202,26 +208,34 @@ class Qwen4AscendStepRunner:
             torch_npu_mod=torch_npu,
             aot_ext=None,
         )
-        self.use_nz_weights = (
-            bool(self.ascend_cfg.use_nz_weights) and self._op_dispatch.nz_format_cast
-        )
         torch.npu.set_device(self.rank)
         torch.npu.set_compile_mode(jit_compile=False)
-        torch.npu.config.allow_internal_format = self.use_nz_weights
         self.device = torch.device("npu", self.rank)
         try:
             _dev_name = str(torch.npu.get_device_name(self.rank))
         except Exception:
             _dev_name = ""
+        self._soc_version = _dev_name
         self._is_atlas_a2 = "910b" in _dev_name.lower()
+        self.use_nz_weights = (
+            bool(self.ascend_cfg.use_nz_weights)
+            and self._op_dispatch.nz_format_cast
+            and not _dev_name.startswith("Ascend950")
+        )
+        torch.npu.config.allow_internal_format = self.use_nz_weights
+        self._fia_allowed = (not self.ascend_cfg.disable_fia) and fia_supports_block_size(
+            self.page_block_tokens, soc_version=self._soc_version
+        )
+        self._chunk_gdn_allowed = chunk_gdn_supported(self._soc_version)
+        self._qsa_splitk_allowed = qwen4_qsa_splitk_supported(self._soc_version)
         pin_process_to_device_numa(self.rank)
 
         self.cfg = _Qwen4AscendConfig.from_model_dir(self.model_dir)
         self.eps = float(self.cfg.rms_norm_eps)
         self.sm_scale = 1.0 / math.sqrt(self.cfg.head_dim)
         self.enable_npugraph = bool(self.ascend_cfg.enable_npugraph)
-        self.has_chunk_gdn = self._op_dispatch.chunk_gdn
-        self.has_fia_op = self._op_dispatch.fia_attn
+        self.has_chunk_gdn = self._op_dispatch.chunk_gdn and self._chunk_gdn_allowed
+        self.has_fia_op = self._op_dispatch.fia_attn and self._fia_allowed
         self.has_grouped_matmul = self._op_dispatch.grouped_matmul
         self.disable_sparse_indexer = bool(self.runtime_config.qwen4_disable_sparse_indexer)
         self.max_model_len = min(
@@ -325,14 +339,18 @@ class Qwen4AscendStepRunner:
         self._op_dispatch = get_ascend_op_dispatch(
             refresh=True, aot_ops_lib=self.ascend_cfg.aot_ops_lib
         )
-        self.has_chunk_gdn = self._op_dispatch.chunk_gdn
-        self.has_fia_op = self._op_dispatch.fia_attn
+        self.has_chunk_gdn = self._op_dispatch.chunk_gdn and self._chunk_gdn_allowed
+        self.has_fia_op = self._op_dispatch.fia_attn and self._fia_allowed
         self.has_grouped_matmul = self._op_dispatch.grouped_matmul
         self.use_mix_w8a8_moe = (
             (
                 self.ascend_cfg.moe_backend in ("auto", "mix_w8a8")
                 or self.no_aclnn
                 or not self.has_grouped_matmul
+            )
+            and (
+                self.ascend_cfg.moe_backend == "mix_w8a8"
+                or qwen4_mix_w8a8_supported(self._soc_version)
             )
             and self.ops.has_mix_w8a8_moe()
             and self.e_per_rank <= 128
@@ -2701,11 +2719,14 @@ class Qwen4AscendStepRunner:
                                 attn_heads[:, kh * g_q : (kh + 1) * g_q].copy_(out_kh)
                         ops.qsa_sigmoid_gate_mul(attn_heads, g_b, attn_heads)
                     else:
-                        num_splits = (
-                            qsa_num_splits_override
-                            if qsa_num_splits_override > 0
-                            else choose_qsa_splitk(rows, max_kv_len, ops._aiv_cores)
-                        )
+                        if not self._qsa_splitk_allowed:
+                            num_splits = 1
+                        else:
+                            num_splits = (
+                                qsa_num_splits_override
+                                if qsa_num_splits_override > 0
+                                else choose_qsa_splitk(rows, max_kv_len, ops._aiv_cores)
+                            )
                         ops.qsa_paged_gqa_gated(
                             q_b,
                             g_b,

@@ -684,7 +684,11 @@ class Qwen4MtpAscendDrafter:
                         attn_out_heads[:, kh * g_q : (kh + 1) * g_q].copy_(out_kh)
                 ops.qsa_sigmoid_gate_mul(attn_out_heads, g_buf, attn_out_heads)
             else:
-                num_splits = choose_qsa_splitk(out_rows, max_kv_len, ops._aiv_cores)
+                num_splits = (
+                    choose_qsa_splitk(out_rows, max_kv_len, ops._aiv_cores)
+                    if r._qsa_splitk_allowed
+                    else 1
+                )
                 ops.qsa_paged_gqa_gated(
                     q_buf,
                     g_buf,
