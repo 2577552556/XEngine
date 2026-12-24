@@ -34,6 +34,7 @@ from xengine_worker.ascend_config import (
     fia_supports_block_size,
     qwen4_mix_w8a8_supported,
     qwen4_qsa_splitk_supported,
+    qwen4_wy_cube_supported,
 )
 from xengine_worker.env_config import WorkerRuntimeConfig
 from xengine_worker.exec_audit import ExecutionPathAuditor
@@ -52,13 +53,16 @@ from xengine_worker.kernels_ascend.qwen4_ascend_ops import (
     QsaSparsePrefillPlan,
     Qwen4ApcGdnGraphCache,
     Qwen4MixMoeWorkspace,
+    Qwen4WyPrefillGroup,
     build_qwen4_contig_kv_slots_i64,
     build_qwen4_neox_cos_sin_table,
     build_qwen4_qsa_sparse_prefill_plan,
+    build_qwen4_wy_prefill_plan,
     cast_weight_nz,
     choose_qsa_splitk,
     get_qwen4_ascend_ops,
     qwen4_gdn_chunk_prefill_npu,
+    qwen4_gdn_wy_prefill_npu,
     qwen4_moe_bf16_grouped_matmul,
     qwen4_moe_w8a8_grouped_matmul,
     qwen4_qsa_prefill_dense_fia,
@@ -70,6 +74,8 @@ from xengine_worker.models._qwen4_common import (
     DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE,
     QWEN4_APC_GDN_GRAPH_SEG_COUNTS,
     QWEN4_APC_GDN_NODE_TOKENS,
+    QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS,
+    QWEN4_WY_PREFILL_SHORT_SCAN_LIMIT,
     QWEN4_ASCEND_950_MC_P2P_AG_MAX_CHUNK_BYTES,
     QWEN4_ASCEND_950_MC_P2P_RS_MAX_CHUNK_BYTES,
     QWEN4_ASCEND_950_P2P_AR_MAX_TOTAL_BYTES,
@@ -348,6 +354,15 @@ class Qwen4AscendStepRunner:
             refresh=True, aot_ops_lib=self.ascend_cfg.aot_ops_lib
         )
         self.has_chunk_gdn = self._op_dispatch.chunk_gdn and self._chunk_gdn_allowed
+        self.use_wy_gdn_prefill = bool(
+            self.enable_npugraph
+            and self.ops.has_gdn_wy_fused_kernels
+            and not self.has_chunk_gdn
+            and self.n_k_local > 0
+            and self.n_v_local > 0
+            and (self.n_v_local % self.n_k_local) == 0
+            and self.n_v_local <= 32
+        )
         self.has_fia_op = self._op_dispatch.fia_attn and self._fia_allowed
         self.has_fia_paged_op = self._op_dispatch.fia_attn and self._fia_paged_allowed
         self.use_fia_contig_kv = self.has_fia_op and (not self.has_fia_paged_op)
@@ -644,14 +659,24 @@ class Qwen4AscendStepRunner:
         if self.enable_npugraph:
             self._capture_decode_graphs()
             self._capture_prefill_graphs()
-            if self.has_chunk_gdn and self.num_recurrent_checkpoints > 0:
+            if self.use_wy_gdn_prefill or (
+                self.has_chunk_gdn and self.num_recurrent_checkpoints > 0
+            ):
+                wy_seg_counts = (
+                    QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS
+                    if self.use_wy_gdn_prefill
+                    else QWEN4_APC_GDN_GRAPH_SEG_COUNTS
+                )
                 self._apc_gdn_graph_cache = Qwen4ApcGdnGraphCache(
                     n_k=self.n_k_local,
                     n_v=self.n_v_local,
                     device=self.device,
                     node_tokens=QWEN4_APC_GDN_NODE_TOKENS,
-                    seg_counts=QWEN4_APC_GDN_GRAPH_SEG_COUNTS,
+                    seg_counts=wy_seg_counts,
                     ops=self.ops,
+                    allow_cube_wy=qwen4_wy_cube_supported(self._soc_version),
+                    enable_batched_multi_seq=self.use_wy_gdn_prefill,
+                    short_scan_limit=QWEN4_WY_PREFILL_SHORT_SCAN_LIMIT,
                 )
                 self._apc_gdn_graph_cache.capture(graph_pool=self.graph_pool)
             if self.mtp_drafter is not None:
@@ -698,6 +723,7 @@ class Qwen4AscendStepRunner:
                 f"moe={moe_label} no_aclnn={int(self.no_aclnn)} "
                 f"fia_dec={int(self.use_fia_decode_graph)} "
                 f"fia_contig={int(self.use_fia_contig_kv)} "
+                f"wy_gdn={int(self.use_wy_gdn_prefill)} "
                 f"npugraph={int(self.enable_npugraph)} decode_buckets={sorted(self.decode_graphs)} "
                 f"verify_buckets={sorted(self.verify_graphs)} "
                 f"verify_hb_buckets={sorted(self.verify_graphs_high_batch)} "
@@ -1991,6 +2017,35 @@ class Qwen4AscendStepRunner:
             and start_pos_list is not None
             and (rows >= 64 or apc_plan is not None)
         )
+        use_wy_prefill = (
+            self.use_wy_gdn_prefill
+            and not use_chunk_gdn
+            and self._apc_gdn_graph_cache is not None
+            and bool(self._apc_gdn_graph_cache.graphs)
+            and not is_graph_step
+            and apc_plan is None
+            and lcp_apc_save_row_npu is None
+            and req_slots_list is not None
+            and q_lens_list is not None
+            and start_pos_list is not None
+            and rows >= 64
+        )
+        wy_prefill_plan: list[Qwen4WyPrefillGroup] | None = (
+            build_qwen4_wy_prefill_plan(
+                req_slots_list,
+                q_lens_list,
+                start_pos_list,
+                self._apc_gdn_graph_cache,
+            )
+            if (
+                use_wy_prefill
+                and req_slots_list is not None
+                and q_lens_list is not None
+                and start_pos_list is not None
+                and self._apc_gdn_graph_cache is not None
+            )
+            else None
+        )
         gdn_seq_lens_npu: torch.Tensor | None = (
             torch.tensor([int(ql) for ql in q_lens_list], dtype=torch.int32, device=self.device)
             if use_chunk_gdn and q_lens_list is not None
@@ -3159,6 +3214,24 @@ class Qwen4AscendStepRunner:
                             apc_plan.gdn_chunk_plans if apc_plan is not None else None
                         ),
                         apc_gdn_all_wy=(apc_plan.gdn_all_wy if apc_plan is not None else False),
+                    )
+                elif wy_prefill_plan is not None and self._apc_gdn_graph_cache is not None:
+                    gdn_out_2d = qwen4_gdn_wy_prefill_npu(
+                        ops,
+                        self._apc_gdn_graph_cache,
+                        wy_prefill_plan,
+                        qkv_conv,
+                        qkvzba,
+                        self.gdn_ssm_states[gl],
+                        gdn.a_log,
+                        gdn.dt_bias,
+                        gdn.norm_w,
+                        n_k=self.n_k_local,
+                        n_v=self.n_v_local,
+                        conv_dim=self.gdn_conv_dim,
+                        eps=self.eps,
+                        gate_is_sigmoid=self.gate_is_sigmoid,
+                        out_buf=self.gdn_out_buf,
                     )
                 else:
                     gdn_out = ops.gdn_delta_recurrence_gated_norm(

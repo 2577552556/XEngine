@@ -3492,3 +3492,63 @@ def test_qwen4_moe_unpermute_add_shared_wiring_and_ratchet() -> None:
     assert "shared_partial=shared_partial," in runner_src
     assert "shared_gate=sg," in runner_src
     assert "out=out_buf," in runner_src
+
+
+def test_qwen4_batched_wy_prefill_planner_and_wiring() -> None:
+    """Verify multi-sequence Pure-BMM WY-128 prefill group planner and Ascend wiring."""
+    from pathlib import Path
+
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS,
+        plan_qwen4_wy_prefill_groups,
+    )
+
+    # Single 616-token prompt -> 1 group with K=5, 5 used chunks, tail=104
+    g1 = plan_qwen4_wy_prefill_groups(
+        [7], [616], [0], graph_ks=QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS
+    )
+    assert len(g1) == 1
+    k, used, max_c, init_s, init_st, meta, keep, slots, s_chunks, vtok = g1[0]
+    assert (k, used, max_c, init_s, init_st, vtok) == (5, 5, 5, 7, False, 616)
+    assert meta == [0, 128, 128, 128, 256, 128, 384, 128, 512, 104]
+    assert keep == [1.0, 1.0, 1.0, 1.0, 1.0]
+    assert slots == [7] and s_chunks == [4]
+
+    # 6 x 616 batched fresh prefill -> 1 single K=32 group (30 used chunks + 2 zero-pad)
+    g6 = plan_qwen4_wy_prefill_groups(
+        [0, 1, 2, 3, 4, 5], [616] * 6, [0] * 6, graph_ks=QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS
+    )
+    assert len(g6) == 1
+    k, used, max_c, init_s, init_st, meta, keep, slots, s_chunks, vtok = g6[0]
+    assert (k, used, max_c, init_s, init_st, vtok) == (32, 30, 5, 0, False, 3696)
+    assert len(meta) == 64 and meta[-4:] == [0, 0, 0, 0]
+    assert [i for i, v in enumerate(keep) if v == 0.0] == [5, 10, 15, 20, 25]
+    assert slots == [0, 1, 2, 3, 4, 5] and s_chunks == [4, 9, 14, 19, 24, 29]
+
+    # Continuation sequence (spos > 0) flushes prior group and starts a new group with init_from_state=True
+    gm = plan_qwen4_wy_prefill_groups(
+        [1, 2, 3], [200, 300, 150], [0, 512, 0], graph_ks=QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS
+    )
+    assert len(gm) == 2
+    assert gm[0][3] == 1 and gm[0][4] is False and gm[0][7] == [1]
+    assert gm[1][3] == 2 and gm[1][4] is True and gm[1][7] == [2, 3]
+    assert gm[1][6][3] == 0.0  # seq 3 (spos=0) isolated at chunk 3
+
+    # Long sequence > max_k*128 splits into chained segments
+    gl = plan_qwen4_wy_prefill_groups([9], [4500], [0], graph_ks=QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS)
+    assert len(gl) == 2
+    assert gl[0][0] == 32 and gl[0][4] is False and gl[0][8] == [31]
+    assert gl[1][0] == 4 and gl[1][4] is True and gl[1][8] == [3]
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    k_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    ops_src = (
+        worker_root / "kernels_ascend" / "qwen4_ascend_ops.py"
+    ).read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    assert "GM_ADDR chunk_meta_gm," in k_src
+    assert "def qwen4_gdn_wy_prefill_npu(" in ops_src
+    assert "wy_prefill_plan" in runner_src
+    assert "qwen4_wy_cube_supported(self._soc_version)" in runner_src

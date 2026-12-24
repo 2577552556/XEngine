@@ -2507,6 +2507,7 @@ void xengine_launch_qwen4_gdn_wy_pack_from_conv(
     void* beta_out,
     void* g_last_exp_out,
     void* g_diag16_out,
+    void* chunk_meta,
     int32_t valid_tokens,
     int32_t n_chunks,
     int32_t n_k,
@@ -2524,7 +2525,7 @@ void xengine_launch_qwen4_gdn_wy_pack_from_conv(
             block_dim, _xe_s,
             qkv_conv, qkvzba, a_log, dt_bias,
             q_nk_out, k_nk_out, k_beta_out, v_beta_out, k_decay_out, q_decay_out,
-            g_cum_out, beta_out, g_last_exp_out, g_diag16_out,
+            g_cum_out, beta_out, g_last_exp_out, g_diag16_out, chunk_meta,
             valid_tokens, n_chunks, n_k, n_v, conv_dim, proj_dim, scale,
             nk_mat_stride);
     });
@@ -2723,6 +2724,7 @@ void xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated(
     void* qkvzba,
     void* norm_w,
     void* out,
+    void* chunk_meta,
     int32_t valid_tokens,
     int32_t n_chunks,
     int32_t n_v,
@@ -2733,13 +2735,13 @@ void xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated(
     void* stream)
 {
     if (valid_tokens <= 0 || n_chunks <= 0 || n_v <= 0) return;
-    int32_t active_chunks = (valid_tokens + 127) / 128;
+    int32_t active_chunks = (chunk_meta != nullptr) ? n_chunks : ((valid_tokens + 127) / 128);
     if (active_chunks > n_chunks) active_chunks = n_chunks;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(active_chunks) * n_v);
     XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_urn", [=](aclrtStream _xe_s) {
         ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_unpack_add_rmsnorm_gated)(
             block_dim, _xe_s,
-            y1, y2, qkvzba, norm_w, out,
+            y1, y2, qkvzba, norm_w, out, chunk_meta,
             valid_tokens, n_chunks, n_v, conv_dim, proj_dim, eps, gate_is_sigmoid);
     });
 }

@@ -547,6 +547,16 @@ def qwen4_qsa_splitk_supported(soc_version: str) -> bool:
     return not str(soc_version).startswith("Ascend950")
 
 
+def qwen4_wy_cube_supported(soc_version: str) -> bool:
+    """Return True if 910C (`dav-2201`) Cube fractal WY-128 kernels match `soc_version`.
+
+    On Ascend 950 (`dav_3510`), the 910C Cube fractal `qwen4_cube_wy_kernels` diverge
+    (`cos ~ 0.58` / `NaN`), whereas Pure-BMM + AIV WY-128 parallel scan achieves
+    `y_cos > 0.99998` and `s_cos > 0.99998` vs FP32 recurrence.
+    """
+    return not str(soc_version).startswith("Ascend950")
+
+
 def wrap_guarded_mega_moe(raw_fn: Callable[..., Any], *, soc_version: str) -> Callable[..., Any]:
     """Fail-closed guard blocking `MegaMoE` shared-expert fusion on non-`arch35` SoCs."""
     soc = str(soc_version)

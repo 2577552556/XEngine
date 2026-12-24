@@ -238,6 +238,7 @@ def test_ascend_950_dp_size_and_sparse_attn_defaults() -> None:
         fia_supports_block_size,
         qwen4_mix_w8a8_supported,
         qwen4_qsa_splitk_supported,
+        qwen4_wy_cube_supported,
     )
 
     assert fia_supports_block_size(16, soc_version="Ascend950PR_957c") is False
@@ -250,6 +251,8 @@ def test_ascend_950_dp_size_and_sparse_attn_defaults() -> None:
     assert qwen4_mix_w8a8_supported("Ascend910_9392") is True
     assert qwen4_qsa_splitk_supported("Ascend950PR_957c") is False
     assert qwen4_qsa_splitk_supported("Ascend910_9392") is True
+    assert qwen4_wy_cube_supported("Ascend950PR_957c") is False
+    assert qwen4_wy_cube_supported("Ascend910_9392") is True
     assert AscendRuntimeConfig.from_env({}).disable_fia is False
     assert AscendRuntimeConfig.from_env({"XENGINE_ASCEND_DISABLE_FIA": "1"}).disable_fia is True
 

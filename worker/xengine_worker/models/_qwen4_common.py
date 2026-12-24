@@ -606,6 +606,8 @@ def compute_qwen4_d2h_pack_len(
 QWEN4_HC_PREFILL_MIN_ROWS: int = 64
 QWEN4_APC_GDN_NODE_TOKENS: int = 128
 QWEN4_APC_GDN_GRAPH_SEG_COUNTS: tuple[int, ...] = (32, 24, 16, 8, 4, 2, 1)
+QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS: tuple[int, ...] = (32, 24, 16, 12, 8, 5, 4, 2, 1)
+QWEN4_WY_PREFILL_SHORT_SCAN_LIMIT: int = 8
 QWEN4_SHORT_KV_GQA_MAX_LEN: int = 512
 QWEN4_LONGCTX_PREFILL_TILE_M: int = 128
 
@@ -839,6 +841,153 @@ def plan_qwen4_apc_gdn_wy_padded_chunks(
             plan.append(("eager", i, 1, 0))
             i += 1
     return plan
+
+
+def plan_qwen4_wy_prefill_groups(
+    req_slots: Sequence[int],
+    q_lens: Sequence[int],
+    start_pos: Sequence[int],
+    *,
+    graph_ks: Sequence[int] = QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS,
+    chunk_tokens: int = QWEN4_APC_GDN_NODE_TOKENS,
+) -> list[
+    tuple[
+        int,
+        int,
+        int,
+        int,
+        bool,
+        list[int],
+        list[float],
+        list[int],
+        list[int],
+        int,
+    ]
+]:
+    """Partition prefill sequences into batched multi-sequence WY-128 graph groups.
+
+    Each returned group tuple is:
+      `(graph_k, used_chunks, max_seq_chunks, init_slot, init_from_state,
+        chunk_meta_flat, keep_mask_list, save_slots, save_chunk_indices, group_valid_tokens)`.
+
+    Within a group, sequence 0 may start from an existing recurrent state (`init_from_state=True`
+    when `start_pos > 0`), while all subsequent sequences in the same group have `start_pos == 0`
+    and are isolated by `keep_mask_list[c0] = 0.0` so one Hillis-Steele parallel prefix scan
+    processes all sequences simultaneously with zero cross-sequence leakage. Sequences longer
+    than `max(graph_ks) * chunk_tokens` are split into chained `max_k`-chunk segments.
+    """
+    n_seqs = len(req_slots)
+    if n_seqs != len(q_lens) or n_seqs != len(start_pos):
+        raise ValueError("req_slots, q_lens, and start_pos must have equal length")
+    ks_asc = sorted(int(k) for k in graph_ks if int(k) > 0)
+    if not ks_asc:
+        raise ValueError("graph_ks must contain at least one positive chunk count")
+    max_k = ks_asc[-1]
+    ct = int(chunk_tokens)
+    groups: list[
+        tuple[int, int, int, int, bool, list[int], list[float], list[int], list[int], int]
+    ] = []
+
+    cur_init_slot = -1
+    cur_init_from_state = False
+    cur_meta: list[int] = []
+    cur_keep: list[float] = []
+    cur_save_slots: list[int] = []
+    cur_save_chunks: list[int] = []
+    cur_used = 0
+    cur_max_seq_c = 0
+    cur_valid_toks = 0
+
+    def _flush() -> None:
+        nonlocal cur_init_slot, cur_init_from_state, cur_meta, cur_keep
+        nonlocal cur_save_slots, cur_save_chunks, cur_used, cur_max_seq_c, cur_valid_toks
+        if cur_used <= 0:
+            return
+        chosen_k = next(k for k in ks_asc if k >= cur_used)
+        pad_c = chosen_k - cur_used
+        if pad_c > 0:
+            cur_meta.extend([0, 0] * pad_c)
+            cur_keep.extend([1.0] * pad_c)
+        groups.append(
+            (
+                chosen_k,
+                cur_used,
+                cur_max_seq_c,
+                cur_init_slot,
+                cur_init_from_state,
+                cur_meta,
+                cur_keep,
+                cur_save_slots,
+                cur_save_chunks,
+                cur_valid_toks,
+            )
+        )
+        cur_init_slot = -1
+        cur_init_from_state = False
+        cur_meta = []
+        cur_keep = []
+        cur_save_slots = []
+        cur_save_chunks = []
+        cur_used = 0
+        cur_max_seq_c = 0
+        cur_valid_toks = 0
+
+    tok_beg = 0
+    for si in range(n_seqs):
+        slot = int(req_slots[si])
+        q_len = int(q_lens[si])
+        spos = int(start_pos[si])
+        if q_len <= 0:
+            continue
+        nc_s = (q_len + ct - 1) // ct
+        if nc_s > max_k:
+            _flush()
+            seg_off = 0
+            seg_spos = spos
+            while seg_off < q_len:
+                seg_len = min(max_k * ct, q_len - seg_off)
+                seg_nc = (seg_len + ct - 1) // ct
+                cur_init_slot = slot
+                cur_init_from_state = seg_spos > 0
+                for c in range(seg_nc):
+                    c_t0 = tok_beg + seg_off + c * ct
+                    c_val = min(ct, seg_len - c * ct)
+                    cur_meta.extend((c_t0, c_val))
+                    cur_keep.append(1.0)
+                cur_save_slots.append(slot)
+                cur_save_chunks.append(seg_nc - 1)
+                cur_used = seg_nc
+                cur_max_seq_c = seg_nc
+                cur_valid_toks = seg_len
+                _flush()
+                seg_off += seg_len
+                seg_spos += seg_len
+            tok_beg += q_len
+            continue
+
+        if cur_used > 0 and (spos > 0 or cur_used + nc_s > max_k):
+            _flush()
+        if cur_used == 0:
+            cur_init_slot = slot
+            cur_init_from_state = spos > 0
+            first_keep = 1.0
+        else:
+            first_keep = 0.0
+        for c in range(nc_s):
+            c_t0 = tok_beg + c * ct
+            c_val = min(ct, q_len - c * ct)
+            cur_meta.extend((c_t0, c_val))
+            cur_keep.append(first_keep if c == 0 else 1.0)
+        cur_save_slots.append(slot)
+        cur_save_chunks.append(cur_used + nc_s - 1)
+        cur_used += nc_s
+        if nc_s > cur_max_seq_c:
+            cur_max_seq_c = nc_s
+        cur_valid_toks += q_len
+        tok_beg += q_len
+
+    _flush()
+    return groups
 
 
 def plan_qwen4_qsa_prefill_sparse_split(

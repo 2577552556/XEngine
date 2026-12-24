@@ -4304,6 +4304,7 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
     GM_ADDR beta_out_gm,
     GM_ADDR g_last_exp_out_gm,
     GM_ADDR g_diag16_out_gm,
+    GM_ADDR chunk_meta_gm,
     int32_t valid_tokens,
     int32_t n_chunks,
     int32_t n_k,
@@ -4318,10 +4319,13 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
     constexpr int32_t TILE_T = 16;
     constexpr int32_t TILE_ELEMS = TILE_T * Q4_GDN_D;
     constexpr int32_t MAX_NV = 32;
+    constexpr int32_t MAX_CHUNKS = 64;
     int32_t total = n_chunks * n_v;
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (bid >= total || n_k <= 0 || n_v <= 0 || n_v > MAX_NV) return;
+    const bool has_chunk_meta = (chunk_meta_gm != nullptr);
+    if (has_chunk_meta && (n_chunks <= 0 || n_chunks > MAX_CHUNKS)) return;
     int32_t v_per_k = n_v / n_k;
     if (v_per_k <= 0) v_per_k = 1;
 
@@ -4331,6 +4335,7 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
     uint32_t off = 0;
     auto aLogBuf     = Q4UbAlloc<float>(ub, 64, off);
     auto dtBuf       = Q4UbAlloc<float>(ub, 64, off);
+    auto metaBuf     = Q4UbAlloc<int32_t>(ub, MAX_CHUNKS * 2, off);  // 512 B
     // 48 KB union: holds (baRawBf16, baRawFp32) before tile loop, and 2-slot MTE3 outputs during tile loop.
     auto baArena     = Q4UbAlloc<bfloat16_t>(ub, 24 * 1024, off);    // 48 KB
     auto baRawBf16   = baArena[0];                                   // 16 KB
@@ -4430,6 +4435,22 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
         dt_b[h] = dtBuf.GetValue(h);
     }
 
+    int32_t meta_t0[MAX_CHUNKS];
+    int32_t meta_valid[MAX_CHUNKS];
+    if (has_chunk_meta) {
+        AscendC::GlobalTensor<int32_t> metaG;
+        metaG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(chunk_meta_gm));
+        AscendC::DataCopyExtParams cpMeta{1, static_cast<uint32_t>(n_chunks * 8), 0, 0, 0};
+        AscendC::DataCopyPadExtParams<int32_t> padI32{false, 0, 0, 0};
+        AscendC::DataCopyPad(metaBuf, metaG[0], cpMeta, padI32);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+        for (int32_t ci = 0; ci < n_chunks; ++ci) {
+            meta_t0[ci] = metaBuf.GetValue(2 * ci);
+            meta_valid[ci] = metaBuf.GetValue(2 * ci + 1);
+        }
+    }
+
     const int32_t k_off = n_k * Q4_GDN_D;
     const int32_t v_off = 2 * n_k * Q4_GDN_D;
     const int32_t ba_off = conv_dim + n_v * Q4_GDN_D;
@@ -4445,8 +4466,12 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_pack_from_conv(
         int32_t hv = task % n_v;
         int32_t hk = hv / v_per_k;
         bool write_nk = ((hv % v_per_k) == 0);
-        int64_t chunk_t0 = static_cast<int64_t>(c) * C;
-        int32_t chunk_valid = valid_tokens - static_cast<int32_t>(chunk_t0);
+        int64_t chunk_t0 = has_chunk_meta
+            ? static_cast<int64_t>(meta_t0[c])
+            : static_cast<int64_t>(c) * C;
+        int32_t chunk_valid = has_chunk_meta
+            ? meta_valid[c]
+            : (valid_tokens - static_cast<int32_t>(chunk_t0));
         if (chunk_valid < 0) chunk_valid = 0;
         if (chunk_valid > C) chunk_valid = C;
 
@@ -5506,6 +5531,7 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_unpack_add_rmsnorm_gated(
     GM_ADDR qkvzba_gm,
     GM_ADDR norm_w_gm,
     GM_ADDR out_gm,
+    GM_ADDR chunk_meta_gm,
     int32_t valid_tokens,
     int32_t n_chunks,
     int32_t n_v,
@@ -5518,12 +5544,15 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_unpack_add_rmsnorm_gated(
     constexpr int32_t C = 128;
     constexpr int32_t TILE_T = 16;
     constexpr int32_t TILE_ELEMS = TILE_T * Q4_GDN_D;
-    int32_t active_chunks = (valid_tokens + C - 1) / C;
+    constexpr int32_t MAX_CHUNKS = 64;
+    const bool has_chunk_meta = (chunk_meta_gm != nullptr);
+    int32_t active_chunks = has_chunk_meta ? n_chunks : ((valid_tokens + C - 1) / C);
     if (active_chunks > n_chunks) active_chunks = n_chunks;
     int32_t total = active_chunks * n_v;
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (bid >= total || valid_tokens <= 0 || n_v <= 0) return;
+    if (has_chunk_meta && (active_chunks <= 0 || active_chunks > MAX_CHUNKS)) return;
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
@@ -5549,6 +5578,7 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_unpack_add_rmsnorm_gated(
     auto rowSqrt   = Q4UbAlloc<float>(ub, 16, off);               // 64 B
     auto rowNrTmp  = Q4UbAlloc<float>(ub, 16, off);               // 64 B
     auto scBrc     = Q4UbAlloc<float>(ub, TILE_T * 8, off);       // 512 B
+    auto metaBuf   = Q4UbAlloc<int32_t>(ub, MAX_CHUNKS * 2, off); // 512 B
 
     AscendC::GlobalTensor<bfloat16_t> y1G, y2G, pG, outG;
     AscendC::GlobalTensor<float> nwG;
@@ -5566,6 +5596,22 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_unpack_add_rmsnorm_gated(
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
 
+    int32_t meta_t0[MAX_CHUNKS];
+    int32_t meta_valid[MAX_CHUNKS];
+    if (has_chunk_meta) {
+        AscendC::GlobalTensor<int32_t> metaG;
+        metaG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(chunk_meta_gm));
+        AscendC::DataCopyExtParams cpMeta{1, static_cast<uint32_t>(active_chunks * 8), 0, 0, 0};
+        AscendC::DataCopyPadExtParams<int32_t> padI32{false, 0, 0, 0};
+        AscendC::DataCopyPad(metaBuf, metaG[0], cpMeta, padI32);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+        for (int32_t ci = 0; ci < active_chunks; ++ci) {
+            meta_t0[ci] = metaBuf.GetValue(2 * ci);
+            meta_valid[ci] = metaBuf.GetValue(2 * ci + 1);
+        }
+    }
+
     const uint32_t z_src_gap = static_cast<uint32_t>((proj_dim - Q4_GDN_D) * 2);
     AscendC::DataCopyPadExtParams<bfloat16_t> padBf16{false, 0, 0, 0};
     AscendC::BrcbRepeatParams brc2{1, 8};
@@ -5577,8 +5623,12 @@ extern "C" __global__ __aicore__ void qwen4_gdn_wy_unpack_add_rmsnorm_gated(
         int32_t c = task / n_v;
         int32_t hv = task % n_v;
         int64_t src_base = static_cast<int64_t>(task) * C * Q4_GDN_D;
-        int64_t chunk_t0 = static_cast<int64_t>(c) * C;
-        int32_t chunk_valid = valid_tokens - static_cast<int32_t>(chunk_t0);
+        int64_t chunk_t0 = has_chunk_meta
+            ? static_cast<int64_t>(meta_t0[c])
+            : static_cast<int64_t>(c) * C;
+        int32_t chunk_valid = has_chunk_meta
+            ? meta_valid[c]
+            : (valid_tokens - static_cast<int32_t>(chunk_t0));
         if (chunk_valid <= 0) continue;
         if (chunk_valid > C) chunk_valid = C;
         int32_t n_tiles = (chunk_valid + TILE_T - 1) / TILE_T;
