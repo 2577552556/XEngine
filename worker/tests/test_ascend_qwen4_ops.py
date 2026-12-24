@@ -3600,3 +3600,36 @@ def test_qwen4_qsa_gather_contig_kv_and_mtp_masked_fia_contract() -> None:
     assert "ops.qsa_gather_contig_kv(" in mtp_src
     assert '"mtp_full_fia_tasks"' in runner_src
     assert '"mtp_tail_fia_tasks"' in runner_src
+
+
+def test_qwen4_gdn_muladddst_and_delta_rollback_contract() -> None:
+    """Ratchet: MulAddDst GDN verify + async single-save S_0 + parallel delta-replay rollback."""
+    from pathlib import Path
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    k_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    mix_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_mix_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    bridge_src = (
+        worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp"
+    ).read_text(encoding="utf-8")
+    ops_src = (
+        worker_root / "kernels_ascend" / "qwen4_ascend_ops.py"
+    ).read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    assert "AscendC::MulAddDst(" in k_src
+    assert "AscendC::MulAddDst(" in mix_src
+    assert "GM_ADDR save_ssm_deltas_gm," in k_src
+    assert "GM_ADDR save_ssm_deltas_gm," in mix_src
+    assert "xengine_launch_qwen4_gdn_delta_recurrence_delta_gated_norm(" in bridge_src
+    assert "xengine_launch_qwen4_gdn_delta_recurrence_splitv_delta_gated_norm(" in bridge_src
+    assert "xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_delta_gated_norm(" in bridge_src
+    assert "xengine_launch_qwen4_batch_rollback_states_delta(" in bridge_src
+    assert "has_gdn_delta_rollback" in ops_src
+    assert "self._use_gdn_delta_rollback" in runner_src
+    assert "self.save_gdn_ssm_deltas" in runner_src
+    assert "gdn_drb=" in runner_src

@@ -476,6 +476,36 @@ class Qwen4AscendOps:
         ]
         lib.xengine_launch_qwen4_gdn_delta_recurrence_gated_norm.restype = None
 
+        self.has_gdn_delta_recurrence_delta = hasattr(
+            lib, "xengine_launch_qwen4_gdn_delta_recurrence_delta_gated_norm"
+        )
+        if self.has_gdn_delta_recurrence_delta:
+            lib.xengine_launch_qwen4_gdn_delta_recurrence_delta_gated_norm.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qwen4_gdn_delta_recurrence_delta_gated_norm.restype = None
+
         self.has_gdn_delta_recurrence_splitv = hasattr(
             lib, "xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm"
         )
@@ -507,6 +537,39 @@ class Qwen4AscendOps:
                 ctypes.c_void_p,
             ]
             lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm.restype = None
+
+        self.has_gdn_delta_recurrence_splitv_delta = hasattr(
+            lib, "xengine_launch_qwen4_gdn_delta_recurrence_splitv_delta_gated_norm"
+        )
+        if self.has_gdn_delta_recurrence_splitv_delta:
+            lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_delta_gated_norm.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_delta_gated_norm.restype = None
 
         self.has_gdn_delta_recurrence_splitv_apc = hasattr(
             lib, "xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm"
@@ -542,6 +605,42 @@ class Qwen4AscendOps:
                 ctypes.c_void_p,
             ]
             lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm.restype = None
+
+        self.has_gdn_delta_recurrence_splitv_apc_delta = hasattr(
+            lib, "xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_delta_gated_norm"
+        )
+        if self.has_gdn_delta_recurrence_splitv_apc_delta:
+            lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_delta_gated_norm.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_delta_gated_norm.restype = None
 
         lib.xengine_launch_qwen4_gdn_prefill_prep.argtypes = [
             ctypes.c_void_p,
@@ -910,6 +1009,43 @@ class Qwen4AscendOps:
             ctypes.c_void_p,
         ]
         lib.xengine_launch_qwen4_batch_rollback_states.restype = None
+
+        self.has_batch_rollback_states_delta = hasattr(
+            lib, "xengine_launch_qwen4_batch_rollback_states_delta"
+        )
+        if self.has_batch_rollback_states_delta:
+            lib.xengine_launch_qwen4_batch_rollback_states_delta.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qwen4_batch_rollback_states_delta.restype = None
+
+        self.has_gdn_delta_rollback = (
+            self.has_gdn_delta_recurrence_delta
+            and self.has_gdn_delta_recurrence_splitv_delta
+            and self.has_batch_rollback_states_delta
+        )
 
         lib.xengine_launch_qwen4_mtp_fuse_streams.argtypes = [
             ctypes.c_void_p,
@@ -1371,6 +1507,7 @@ class Qwen4AscendOps:
         gate_is_sigmoid: bool = True,
         is_decode: bool = True,
         save_ssm_states: torch.Tensor | None = None,
+        save_ssm_deltas: torch.Tensor | None = None,
         apc_ssm_states: torch.Tensor | None = None,
         apc_save_row: torch.Tensor | None = None,
         apc_save_dst: torch.Tensor | None = None,
@@ -1386,6 +1523,38 @@ class Qwen4AscendOps:
             and v_splits in (2, 4, 8)
             and n_v <= 32
         ):
+            if save_ssm_deltas is not None and self.has_gdn_delta_recurrence_splitv_apc_delta:
+                self._lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_delta_gated_norm(
+                    qkv_conv.data_ptr(),
+                    qkvzba.data_ptr(),
+                    ssm_states.data_ptr(),
+                    0 if save_ssm_states is None else save_ssm_states.data_ptr(),
+                    save_ssm_deltas.data_ptr(),
+                    apc_ssm_states.data_ptr(),
+                    apc_save_row.data_ptr(),
+                    apc_save_dst.data_ptr(),
+                    a_log.data_ptr(),
+                    dt_bias.data_ptr(),
+                    norm_w.data_ptr(),
+                    y_raw.data_ptr(),
+                    out.data_ptr(),
+                    qsl.data_ptr(),
+                    req_slots.data_ptr(),
+                    positions.data_ptr(),
+                    int(qkv_conv.shape[0]),
+                    int(num_seqs),
+                    int(n_k),
+                    int(n_v),
+                    int(conv_dim),
+                    int(qkvzba.shape[1]),
+                    float(eps),
+                    1 if gate_is_sigmoid else 0,
+                    1 if is_decode else 0,
+                    1 if save_ssm_states is not None else 0,
+                    int(v_splits),
+                    self._stream_ptr(qkv_conv.device),
+                )
+                return out
             self._lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm(
                 qkv_conv.data_ptr(),
                 qkvzba.data_ptr(),
@@ -1422,6 +1591,35 @@ class Qwen4AscendOps:
             and v_splits in (2, 4, 8)
             and n_v <= 32
         ):
+            if save_ssm_deltas is not None and self.has_gdn_delta_recurrence_splitv_delta:
+                self._lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_delta_gated_norm(
+                    qkv_conv.data_ptr(),
+                    qkvzba.data_ptr(),
+                    ssm_states.data_ptr(),
+                    0 if save_ssm_states is None else save_ssm_states.data_ptr(),
+                    save_ssm_deltas.data_ptr(),
+                    a_log.data_ptr(),
+                    dt_bias.data_ptr(),
+                    norm_w.data_ptr(),
+                    y_raw.data_ptr(),
+                    out.data_ptr(),
+                    qsl.data_ptr(),
+                    req_slots.data_ptr(),
+                    positions.data_ptr(),
+                    int(qkv_conv.shape[0]),
+                    int(num_seqs),
+                    int(n_k),
+                    int(n_v),
+                    int(conv_dim),
+                    int(qkvzba.shape[1]),
+                    float(eps),
+                    1 if gate_is_sigmoid else 0,
+                    1 if is_decode else 0,
+                    1 if save_ssm_states is not None else 0,
+                    int(v_splits),
+                    self._stream_ptr(qkv_conv.device),
+                )
+                return out
             self._lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm(
                 qkv_conv.data_ptr(),
                 qkvzba.data_ptr(),
@@ -1446,6 +1644,32 @@ class Qwen4AscendOps:
                 1 if is_decode else 0,
                 1 if save_ssm_states is not None else 0,
                 int(v_splits),
+                self._stream_ptr(qkv_conv.device),
+            )
+            return out
+        if save_ssm_deltas is not None and self.has_gdn_delta_recurrence_delta:
+            self._lib.xengine_launch_qwen4_gdn_delta_recurrence_delta_gated_norm(
+                qkv_conv.data_ptr(),
+                qkvzba.data_ptr(),
+                ssm_states.data_ptr(),
+                0 if save_ssm_states is None else save_ssm_states.data_ptr(),
+                save_ssm_deltas.data_ptr(),
+                a_log.data_ptr(),
+                dt_bias.data_ptr(),
+                norm_w.data_ptr(),
+                out.data_ptr(),
+                qsl.data_ptr(),
+                req_slots.data_ptr(),
+                positions.data_ptr(),
+                int(num_seqs),
+                int(n_k),
+                int(n_v),
+                int(conv_dim),
+                int(qkvzba.shape[1]),
+                float(eps),
+                1 if gate_is_sigmoid else 0,
+                1 if is_decode else 0,
+                1 if save_ssm_states is not None else 0,
                 self._stream_ptr(qkv_conv.device),
             )
             return out
@@ -2263,8 +2487,36 @@ class Qwen4AscendOps:
         src_slots: torch.Tensor,
         *,
         num_rb: int,
+        save_ssm_deltas: torch.Tensor | None = None,
     ) -> None:
         if num_rb <= 0:
+            return
+        if save_ssm_deltas is not None and self.has_batch_rollback_states_delta:
+            self._lib.xengine_launch_qwen4_batch_rollback_states_delta(
+                ssm_states.data_ptr(),
+                save_ssm.data_ptr(),
+                save_ssm_deltas.data_ptr(),
+                conv_states.data_ptr(),
+                save_conv.data_ptr(),
+                idx_k_tails.data_ptr(),
+                save_idx_k.data_ptr(),
+                ple_conv.data_ptr(),
+                save_ple_conv.data_ptr(),
+                ple_hist.data_ptr(),
+                save_ple_hist.data_ptr(),
+                dst_slots.data_ptr(),
+                src_slots.data_ptr(),
+                int(num_rb),
+                int(ssm_states.shape[0]),
+                int(idx_k_tails.shape[0]),
+                int(ssm_states.shape[1]),
+                int(save_conv.shape[1]),
+                int(save_ssm.shape[1]),
+                int(ssm_states.shape[2]),
+                int(conv_states.shape[3]),
+                int(ple_conv.shape[-1]),
+                self._stream_ptr(ssm_states.device),
+            )
             return
         self._lib.xengine_launch_qwen4_batch_rollback_states(
             ssm_states.data_ptr(),

@@ -751,6 +751,7 @@ class Qwen4AscendStepRunner:
                 f"fia_contig={int(self.use_fia_contig_kv)} "
                 f"mtp_cfia={int(bool(self.mtp_drafter is not None and self.mtp_drafter.mtp_full_fia_tasks))} "
                 f"wy_gdn={int(self.use_wy_gdn_prefill)} "
+                f"gdn_drb={int(self._use_gdn_delta_rollback)} "
                 f"npugraph={int(self.enable_npugraph)} decode_buckets={sorted(self.decode_graphs)} "
                 f"verify_buckets={sorted(self.verify_graphs)} "
                 f"verify_hb_buckets={sorted(self.verify_graphs_high_batch)} "
@@ -1123,10 +1124,27 @@ class Qwen4AscendStepRunner:
             dtype=torch.float32,
             device=dev,
         )
+        self._use_gdn_delta_rollback = (
+            self.num_spec_tokens > 0 and self.ops.has_gdn_delta_rollback
+        )
+        save_ssm_slots = (
+            min(self.max_seqs, self.mtp_max_batch_size)
+            if self._use_gdn_delta_rollback
+            else save_slots
+        )
         self.save_gdn_ssm_states = torch.zeros(
-            (self.num_gdn_layers, save_slots, self.n_v_local, 128, 128),
+            (self.num_gdn_layers, save_ssm_slots, self.n_v_local, 128, 128),
             dtype=torch.float32,
             device=dev,
+        )
+        self.save_gdn_ssm_deltas: torch.Tensor | None = (
+            torch.zeros(
+                (self.num_gdn_layers, save_ssm_slots, self.n_v_local, 3, 264),
+                dtype=torch.float32,
+                device=dev,
+            )
+            if self._use_gdn_delta_rollback
+            else None
         )
 
         # PLE recurrent states
@@ -3310,6 +3328,11 @@ class Qwen4AscendStepRunner:
                         gate_is_sigmoid=self.gate_is_sigmoid,
                         is_decode=is_decode,
                         save_ssm_states=self.save_gdn_ssm_states[gl] if is_verify else None,
+                        save_ssm_deltas=(
+                            self.save_gdn_ssm_deltas[gl]
+                            if (is_verify and self.save_gdn_ssm_deltas is not None)
+                            else None
+                        ),
                         apc_ssm_states=(
                             self._apc_gdn_ssm_states[gl]
                             if (use_lcp_apc and self._apc_gdn_ssm_states is not None)
@@ -5676,6 +5699,7 @@ class Qwen4AscendStepRunner:
                         self.rb_dst_npu,
                         self.rb_src_npu,
                         num_rb=num_seqs,
+                        save_ssm_deltas=self.save_gdn_ssm_deltas,
                     )
                     mtp_full_graph.replay()
                     if mtp_full_fia_tasks:
@@ -6209,6 +6233,7 @@ class Qwen4AscendStepRunner:
             self.rb_dst_npu,
             self.rb_src_npu,
             num_rb=num_rb,
+            save_ssm_deltas=self.save_gdn_ssm_deltas,
         )
 
     @torch.inference_mode()
