@@ -673,6 +673,10 @@ class Qwen4AscendOps:
             and hasattr(lib, "xengine_launch_qwen4_gdn_wy_neg_add_diag")
             and hasattr(lib, "xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated")
         )
+        self.has_gdn_wy_neg_add_diag_masked = (
+            self.has_gdn_wy_fused_kernels
+            and hasattr(lib, "xengine_launch_qwen4_gdn_wy_neg_add_diag_masked")
+        )
         self.has_gdn_wy_cube_schur_wu = (
             self.has_gdn_wy_fused_kernels
             and hasattr(lib, "xengine_launch_qwen4_gdn_wy128_schur_wu_cube")
@@ -764,6 +768,17 @@ class Qwen4AscendOps:
                 ctypes.c_void_p,
             ]
             lib.xengine_launch_qwen4_gdn_wy_neg_add_diag.restype = None
+
+            if self.has_gdn_wy_neg_add_diag_masked:
+                lib.xengine_launch_qwen4_gdn_wy_neg_add_diag_masked.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_int32,
+                    ctypes.c_int32,
+                    ctypes.c_void_p,
+                ]
+                lib.xengine_launch_qwen4_gdn_wy_neg_add_diag_masked.restype = None
 
             lib.xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated.argtypes = (
                 [ctypes.c_void_p] * 6
@@ -2025,7 +2040,19 @@ class Qwen4AscendOps:
         g_last_exp: torch.Tensor,
         *,
         num_mats: int,
+        keep_mask: torch.Tensor | None = None,
+        n_v: int = 1,
     ) -> None:
+        if keep_mask is not None and self.has_gdn_wy_neg_add_diag_masked:
+            self._lib.xengine_launch_qwen4_gdn_wy_neg_add_diag_masked(
+                m.data_ptr(),
+                g_last_exp.data_ptr(),
+                keep_mask.data_ptr(),
+                int(num_mats),
+                int(n_v),
+                self._stream_ptr(m.device),
+            )
+            return
         self._lib.xengine_launch_qwen4_gdn_wy_neg_add_diag(
             m.data_ptr(),
             g_last_exp.data_ptr(),
@@ -3809,9 +3836,22 @@ class Qwen4ApcGdnGraphCache:
                             torch.bmm(
                                 self.wy_w[:bnv].transpose(1, 2), kd_flat, out=m_a.view(bnv, 128, 128)
                             )
+                            fuse_keep_mask_in_nad = bool(
+                                self.use_wy_fused_io
+                                and self.wy_chunk_keep_mask is not None
+                                and _ops.has_gdn_wy_neg_add_diag_masked
+                            )
                             if self.use_wy_fused_io:
                                 _ops.gdn_wy_neg_add_diag(
-                                    m_a.view(bnv, 128, 128), self.wy_g_last_exp[:nc], num_mats=bnv
+                                    m_a.view(bnv, 128, 128),
+                                    self.wy_g_last_exp[:nc],
+                                    num_mats=bnv,
+                                    keep_mask=(
+                                        self.wy_chunk_keep_mask[:nc]
+                                        if fuse_keep_mask_in_nad
+                                        else None
+                                    ),
+                                    n_v=self.n_v,
                                 )
                             else:
                                 assert self.wy_eye is not None
@@ -3823,9 +3863,10 @@ class Qwen4ApcGdnGraphCache:
                             )
                             self.wy_s_all[0].copy_(self.s_in_buf[0])
                             # Absorb S_0 into chunk 0 (s_scan[0] <- S_0 @ M_0 + B_0 = S_1).
+                            # Chunk 0 always has keep_mask[0] == 1.0 in batched WY prefill.
                             torch.bmm(self.s_in_buf[0], m_a[0], out=self.wy_tmp_ds)
                             s_scan[0].add_(self.wy_tmp_ds)
-                            if self.wy_chunk_keep_mask is not None:
+                            if self.wy_chunk_keep_mask is not None and not fuse_keep_mask_in_nad:
                                 m_a.mul_(self.wy_chunk_keep_mask[:nc])
                             cur_m, nxt_m = m_a, m_b
                             step = 1

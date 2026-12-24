@@ -2581,8 +2581,12 @@ def test_qwen4_ascend_fused_parallel_scan_wy_apc_gdn_contract() -> None:
     assert "qwen4_gdn_wy_unpack_add_rmsnorm_gated" in k_src
     assert "xengine_launch_qwen4_gdn_wy_pack_from_conv" in bridge_src
     assert "xengine_launch_qwen4_gdn_wy_neg_add_diag" in bridge_src
+    assert "xengine_launch_qwen4_gdn_wy_neg_add_diag_masked" in bridge_src
     assert "xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated" in bridge_src
     assert "has_gdn_wy_fused_kernels" in ops_src
+    assert "has_gdn_wy_neg_add_diag_masked" in ops_src
+    assert "lColIdx" in k_src
+    assert "repUnpackT16" in k_src
     assert "gdn_wy_pack_from_conv" in ops_src
     assert "gdn_wy_unpack_add_rmsnorm_gated" in ops_src
     assert "plan_qwen4_apc_gdn_wy_padded_chunks" in runner_src

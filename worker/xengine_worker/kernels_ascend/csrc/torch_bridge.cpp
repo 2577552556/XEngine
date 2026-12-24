@@ -2675,7 +2675,24 @@ void xengine_launch_qwen4_gdn_wy_neg_add_diag(
     XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_nad", [=](aclrtStream _xe_s) {
         ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_neg_add_diag)(
             block_dim, _xe_s,
-            m, g_last_exp, num_mats);
+            m, g_last_exp, nullptr, num_mats, 1);
+    });
+}
+
+void xengine_launch_qwen4_gdn_wy_neg_add_diag_masked(
+    void* m,
+    void* g_last_exp,
+    void* keep_mask,
+    int32_t num_mats,
+    int32_t n_v,
+    void* stream)
+{
+    if (num_mats <= 0) return;
+    uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_mats) * 4);
+    XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_nadm", [=](aclrtStream _xe_s) {
+        ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_neg_add_diag)(
+            block_dim, _xe_s,
+            m, g_last_exp, keep_mask, num_mats, n_v);
     });
 }
 
