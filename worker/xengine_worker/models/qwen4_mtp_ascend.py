@@ -177,10 +177,15 @@ class Qwen4MtpAscendDrafter:
 
         self.mtp_full_graphs: dict[int, torch.npu.NPUGraph] = {}
         self.mtp_full_graphs_high_batch: dict[int, torch.npu.NPUGraph] = {}
+        self.mtp_full_fia_tasks: dict[int, list[Any]] = {}
+        self.mtp_full_fia_tasks_high_batch: dict[int, list[Any]] = {}
         self.longctx_mtp_full_graphs: dict[tuple[int, int], torch.npu.NPUGraph] = {}
         self.longctx_mtp_full_graphs_high_batch: dict[tuple[int, int], torch.npu.NPUGraph] = {}
         self.mtp_tail_graphs: dict[int, torch.npu.NPUGraph] = {}
         self.mtp_tail_graphs_high_batch: dict[int, torch.npu.NPUGraph] = {}
+        self.mtp_tail_fia_tasks: dict[int, list[Any]] = {}
+        self.mtp_tail_fia_tasks_high_batch: dict[int, list[Any]] = {}
+        self.mtp_contig_fia_ws: torch.Tensor | None = None
         self.longctx_mtp_tail_graphs: dict[tuple[int, int], torch.npu.NPUGraph] = {}
         self.longctx_mtp_tail_graphs_high_batch: dict[tuple[int, int], torch.npu.NPUGraph] = {}
         self.mtp_prefill_full_graphs: dict[tuple[int, int], torch.npu.NPUGraph] = {}
@@ -285,6 +290,55 @@ class Qwen4MtpAscendDrafter:
         dense_bf16_gemm(hidden, self.runner.lm_head_w_t, out=out)
         return out
 
+    def update_contig_fia_tasks(
+        self,
+        tasks: list[
+            tuple[
+                Any,
+                Any,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor | None,
+                torch.Tensor,
+            ]
+        ],
+        kv_lens_per_step: list[list[int]],
+        *,
+        wait_prev: bool = True,
+        record_done: bool = True,
+    ) -> None:
+        r = self.runner
+        ws = self.mtp_contig_fia_ws
+        if ws is None or not tasks:
+            return
+        us = r.fia_update_stream
+        n_kv = max(1, int(r.n_kv_local))
+        with torch.npu.stream(us):
+            if wait_prev:
+                r._wait_fia_prev_done(us)
+            for idx, (handle, ev, q_4d, k_g, v_g, mask_g, out_4d) in enumerate(tasks):
+                kv_lens = kv_lens_per_step[min(idx // n_kv, len(kv_lens_per_step) - 1)]
+                torch.npu.graph_task_update_begin(us, handle)
+                torch.ops.npu.npu_fused_infer_attention_score.out(
+                    q_4d,
+                    k_g,
+                    v_g,
+                    num_heads=r.n_q_per_kv,
+                    num_key_value_heads=1,
+                    input_layout="BSND",
+                    scale=self.sm_scale,
+                    actual_seq_lengths_kv=kv_lens,
+                    atten_mask=mask_g,
+                    sparse_mode=0,
+                    workspace=ws,
+                    out=[out_4d, r.fia_lse_empty],
+                )
+                torch.npu.graph_task_update_end(us)
+                ev.record(us)
+        if record_done:
+            r._record_fia_prev_done()
+
     def _forward_mtp(
         self,
         *,
@@ -311,6 +365,10 @@ class Qwen4MtpAscendDrafter:
         fia_verify_kv_len: int = 0,
         fia_sparse_ws: torch.Tensor | None = None,
         fia_sparse_tasks: list[Any] | None = None,
+        fia_contig_ws: torch.Tensor | None = None,
+        fia_contig_tasks: list[Any] | None = None,
+        fia_contig_kv_lens: list[int] | None = None,
+        fia_contig_masked: bool = True,
         output_row_indices: torch.Tensor | None = None,
         out_hyper_buf: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -697,6 +755,96 @@ class Qwen4MtpAscendDrafter:
                     if r.n_kv_local > 1:
                         attn_out_heads[:, kh * g_q : (kh + 1) * g_q].copy_(out_kh)
                 ops.qsa_sigmoid_gate_mul(attn_out_heads, g_buf, attn_out_heads)
+            elif (
+                not is_longctx
+                and r.use_fia_contig_kv
+                and r._fia_contig_k_buf is not None
+                and r._fia_contig_v_buf is not None
+                and ops.has_qsa_gather_contig_kv
+                and (is_decode or pruned_last_rows)
+                and out_rows == num_seqs
+                and out_rows <= 256
+                and r._fia_contig_max_pages <= 256
+                and max_kv_len <= r._fia_contig_kv_cap
+                and (not fia_contig_masked or r._fia_contig_mask_buf is not None)
+                and (fia_contig_ws is not None or fia_contig_tasks is None)
+            ):
+                kv_cap = (
+                    fia_contig_kv_lens
+                    if fia_contig_kv_lens is not None
+                    else [r._fia_contig_kv_cap] * out_rows
+                )
+                g_q = r.n_q_per_kv
+                k_g = r._fia_contig_k_buf[:out_rows]
+                v_g = r._fia_contig_v_buf[:out_rows]
+                mask_g = r._fia_contig_mask_buf[:out_rows] if fia_contig_masked else None
+                for kh in range(r.n_kv_local):
+                    if r.n_kv_local > 1:
+                        assert r.q_kv_sub_buf is not None and r.attn_kv_sub_buf is not None
+                        k_3d = self.k_cache[kh]
+                        v_3d = self.v_cache[kh]
+                        q_kh = r.q_kv_sub_buf[kh, :out_rows]
+                        q_kh.copy_(q_buf[:, kh * g_q : (kh + 1) * g_q])
+                        out_kh = r.attn_kv_sub_buf[kh, :out_rows]
+                    else:
+                        k_3d = self.k_cache
+                        v_3d = self.v_cache
+                        q_kh = q_buf
+                        out_kh = attn_out_heads
+                    ops.qsa_gather_contig_kv(
+                        k_3d,
+                        v_3d,
+                        block_table_npu[:out_rows],
+                        positions_npu[:out_rows],
+                        k_g,
+                        v_g,
+                        mask_out=mask_g,
+                        row_stride=1,
+                    )
+                    q_4d = q_kh.unsqueeze(1)
+                    out_4d = out_kh.unsqueeze(1)
+                    if fia_contig_tasks is not None:
+                        assert fia_contig_ws is not None
+                        cs = torch.npu.current_stream()
+                        ev = torch.npu.ExternalEvent()
+                        ev.wait(cs)
+                        ev.reset(cs)
+                        torch.npu.graph_task_group_begin(cs)
+                        torch.ops.npu.npu_fused_infer_attention_score.out(
+                            q_4d,
+                            k_g,
+                            v_g,
+                            num_heads=g_q,
+                            num_key_value_heads=1,
+                            input_layout="BSND",
+                            scale=self.sm_scale,
+                            actual_seq_lengths_kv=kv_cap,
+                            atten_mask=mask_g,
+                            sparse_mode=0,
+                            workspace=fia_contig_ws,
+                            out=[out_4d, r.fia_lse_empty],
+                        )
+                        handle = torch.npu.graph_task_group_end(cs)
+                        fia_contig_tasks.append((handle, ev, q_4d, k_g, v_g, mask_g, out_4d))
+                    else:
+                        fia_kwargs: dict[str, Any] = {
+                            "num_heads": g_q,
+                            "num_key_value_heads": 1,
+                            "input_layout": "BSND",
+                            "scale": self.sm_scale,
+                            "actual_seq_lengths_kv": kv_cap,
+                            "atten_mask": mask_g,
+                            "sparse_mode": 0,
+                            "out": [out_4d, r.fia_lse_empty],
+                        }
+                        if fia_contig_ws is not None:
+                            fia_kwargs["workspace"] = fia_contig_ws
+                        torch.ops.npu.npu_fused_infer_attention_score.out(
+                            q_4d, k_g, v_g, **fia_kwargs
+                        )
+                    if r.n_kv_local > 1:
+                        attn_out_heads[:, kh * g_q : (kh + 1) * g_q].copy_(out_kh)
+                ops.qsa_sigmoid_gate_mul(attn_out_heads, g_buf, attn_out_heads)
             else:
                 num_splits = (
                     choose_qsa_splitk(out_rows, max_kv_len, ops._aiv_cores)
@@ -807,7 +955,9 @@ class Qwen4MtpAscendDrafter:
                     int,
                     list[int],
                     dict[int, torch.npu.NPUGraph],
+                    dict[int, list[Any]],
                     dict[int, torch.npu.NPUGraph],
+                    dict[int, list[Any]],
                     dict[tuple[int, int], torch.npu.NPUGraph],
                     dict[tuple[int, int], torch.npu.NPUGraph],
                     dict[tuple[int, int], torch.npu.NPUGraph],
@@ -820,7 +970,9 @@ class Qwen4MtpAscendDrafter:
                     k_lo,
                     [b for b in QWEN4_VERIFY_GRAPH_BUCKETS if b < hb_thr and b <= max_b],
                     self.mtp_full_graphs,
+                    self.mtp_full_fia_tasks,
                     self.mtp_tail_graphs,
+                    self.mtp_tail_fia_tasks,
                     self.longctx_mtp_full_graphs,
                     self.longctx_mtp_tail_graphs,
                     self.mtp_prefill_full_graphs,
@@ -832,7 +984,9 @@ class Qwen4MtpAscendDrafter:
                     k_hi,
                     [b for b in QWEN4_VERIFY_GRAPH_BUCKETS if b <= max_b],
                     self.mtp_full_graphs_high_batch,
+                    self.mtp_full_fia_tasks_high_batch,
                     self.mtp_tail_graphs_high_batch,
+                    self.mtp_tail_fia_tasks_high_batch,
                     self.longctx_mtp_full_graphs_high_batch,
                     self.longctx_mtp_tail_graphs_high_batch,
                     self.mtp_prefill_full_graphs_high_batch,
@@ -847,7 +1001,9 @@ class Qwen4MtpAscendDrafter:
                     k_lo,
                     [b for b in QWEN4_VERIFY_GRAPH_BUCKETS if b <= max_b],
                     self.mtp_full_graphs,
+                    self.mtp_full_fia_tasks,
                     self.mtp_tail_graphs,
+                    self.mtp_tail_fia_tasks,
                     self.longctx_mtp_full_graphs,
                     self.longctx_mtp_tail_graphs,
                     self.mtp_prefill_full_graphs,
@@ -860,6 +1016,44 @@ class Qwen4MtpAscendDrafter:
         if not any(spec[1] for spec in capture_specs):
             return
 
+        use_mtp_cfia = bool(
+            r.use_fia_contig_kv
+            and r.use_fia_decode_graph
+            and r._fia_contig_k_buf is not None
+            and r._fia_contig_v_buf is not None
+            and r._fia_contig_mask_buf is not None
+            and self.ops.has_qsa_gather_contig_kv
+            and r._fia_contig_max_pages <= 256
+        )
+        if use_mtp_cfia:
+            import torch_npu
+
+            b_hi_cfia = max(max(spec[1]) for spec in capture_specs if spec[1])
+            q_ws = (
+                r.q_kv_sub_buf[0, :b_hi_cfia]
+                if r.q_kv_sub_buf is not None
+                else self.step0_q_buf[:b_hi_cfia]
+            )
+            assert (
+                r._fia_contig_k_buf is not None
+                and r._fia_contig_v_buf is not None
+                and r._fia_contig_mask_buf is not None
+            )
+            self.mtp_contig_fia_ws = (
+                torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+                    q_ws.unsqueeze(1),
+                    r._fia_contig_k_buf[:b_hi_cfia],
+                    r._fia_contig_v_buf[:b_hi_cfia],
+                    num_heads=r.n_q_per_kv,
+                    num_key_value_heads=1,
+                    input_layout="BSND",
+                    scale=self.sm_scale,
+                    actual_seq_lengths_kv=[r._fia_contig_kv_cap] * b_hi_cfia,
+                    atten_mask=r._fia_contig_mask_buf[:b_hi_cfia],
+                    sparse_mode=0,
+                )
+            )
+
         # Save clean caches before dummy capture
         k_save = self.k_cache[..., self.dummy_kv_page : self.dummy_kv_page + 1, :, :].clone()
         v_save = self.v_cache[..., self.dummy_kv_page : self.dummy_kv_page + 1, :, :].clone()
@@ -871,6 +1065,8 @@ class Qwen4MtpAscendDrafter:
             _k: int,
             _is_lc: bool = False,
             _max_kv: int = 2048,
+            _cfia_ws: torch.Tensor | None = None,
+            _cfia_tasks: list[Any] | None = None,
         ) -> None:
             # Save idx_k_tails before speculative tail steps 1..K-1
             self.ops.mtp_idx_k_tail_copy(
@@ -898,6 +1094,9 @@ class Qwen4MtpAscendDrafter:
                     is_decode=True,
                     is_longctx=_is_lc,
                     max_kv_len=_max_kv,
+                    fia_contig_ws=_cfia_ws,
+                    fia_contig_tasks=_cfia_tasks,
+                    fia_contig_masked=True,
                 )
                 self.step_multi_h_buf[:_b].copy_(mh_i)
                 logits_i = self._project_mtp_logits(sh_i, self.mtp_local_logits_buf[:_b])
@@ -919,7 +1118,9 @@ class Qwen4MtpAscendDrafter:
             k,
             buckets,
             full_out,
+            full_fia_out,
             tail_out,
+            tail_fia_out,
             lc_full_out,
             lc_tail_out,
             pf_full_out,
@@ -958,6 +1159,8 @@ class Qwen4MtpAscendDrafter:
                     _rows: int = rows,
                     _is_lc: bool = False,
                     _max_kv: int = 2048,
+                    _cfia_ws: torch.Tensor | None = None,
+                    _cfia_tasks: list[Any] | None = None,
                 ) -> None:
                     # Step 0: gather target_multi_hidden -> varlen MTP -> last-row hidden + draft[0]
                     torch.index_select(
@@ -980,6 +1183,9 @@ class Qwen4MtpAscendDrafter:
                         is_decode=False,
                         is_longctx=_is_lc,
                         max_kv_len=_max_kv,
+                        fia_contig_ws=_cfia_ws,
+                        fia_contig_tasks=_cfia_tasks,
+                        fia_contig_masked=True,
                         output_row_indices=self.batch_last_rows_npu[:_b],
                         out_hyper_buf=self.step_multi_h_buf[:_b],
                     )
@@ -990,23 +1196,61 @@ class Qwen4MtpAscendDrafter:
                         out_tokens=self.draft_out_tokens_npu[0, :_b],
                     )
                     if _k > 1:
-                        _run_tail_mtp(_b=_b, _k=_k, _is_lc=_is_lc, _max_kv=_max_kv)
+                        _run_tail_mtp(
+                            _b=_b,
+                            _k=_k,
+                            _is_lc=_is_lc,
+                            _max_kv=_max_kv,
+                            _cfia_ws=_cfia_ws,
+                            _cfia_tasks=_cfia_tasks,
+                        )
 
                 # Warmup + capture + 1x warm-replay short-ctx MTP full & tail graphs
+                cfia_ws_b = self.mtp_contig_fia_ws if use_mtp_cfia else None
                 for _ in range(2):
-                    _run_full_mtp(_is_lc=False, _max_kv=2048)
+                    _run_full_mtp(_is_lc=False, _max_kv=2048, _cfia_ws=cfia_ws_b, _cfia_tasks=None)
                 torch.npu.synchronize()
+                full_tasks_b: list[Any] | None = [] if cfia_ws_b is not None else None
                 g_short = torch.npu.NPUGraph()
                 with torch.npu.graph(g_short, pool=r.graph_pool):
-                    _run_full_mtp(_is_lc=False, _max_kv=2048)
+                    _run_full_mtp(
+                        _is_lc=False,
+                        _max_kv=2048,
+                        _cfia_ws=cfia_ws_b,
+                        _cfia_tasks=full_tasks_b,
+                    )
                 g_short.replay()
+                if full_tasks_b:
+                    self.update_contig_fia_tasks(
+                        full_tasks_b, [[r._fia_contig_kv_cap] * b] * k
+                    )
+                torch.npu.synchronize()
+                r._fia_has_prev = False
                 full_out[b] = g_short
+                if full_tasks_b:
+                    full_fia_out[b] = full_tasks_b
                 if k > 1:
+                    tail_tasks_b: list[Any] | None = [] if cfia_ws_b is not None else None
                     g_tail_short = torch.npu.NPUGraph()
                     with torch.npu.graph(g_tail_short, pool=r.graph_pool):
-                        _run_tail_mtp(_b=b, _k=k, _is_lc=False, _max_kv=2048)
+                        _run_tail_mtp(
+                            _b=b,
+                            _k=k,
+                            _is_lc=False,
+                            _max_kv=2048,
+                            _cfia_ws=cfia_ws_b,
+                            _cfia_tasks=tail_tasks_b,
+                        )
                     g_tail_short.replay()
+                    if tail_tasks_b:
+                        self.update_contig_fia_tasks(
+                            tail_tasks_b, [[r._fia_contig_kv_cap] * b] * (k - 1)
+                        )
+                    torch.npu.synchronize()
+                    r._fia_has_prev = False
                     tail_out[b] = g_tail_short
+                    if tail_tasks_b:
+                        tail_fia_out[b] = tail_tasks_b
                 torch.npu.synchronize()
 
                 # Warmup + capture + 1x warm-replay tiered long-ctx MTP full & tail graphs
@@ -1583,6 +1827,19 @@ class Qwen4MtpAscendDrafter:
                 )
 
             active_full_graphs[b].replay()
+            if not full_is_lc:
+                full_fia_src = (
+                    self.mtp_full_fia_tasks_high_batch if use_hb_mtp else self.mtp_full_fia_tasks
+                )
+                full_fia_tasks = full_fia_src.get(b)
+                if full_fia_tasks:
+                    kv_cap_max = r._fia_contig_kv_cap
+                    kv_caps_per_step = [
+                        [min(kv_cap_max, p + 1 + step_i) for p in last_positions]
+                        + [2] * (b - n_active)
+                        for step_i in range(k)
+                    ]
+                    self.update_contig_fia_tasks(full_fia_tasks, kv_caps_per_step)
             self.draft_out_tokens_cpu[:k, :n_active].copy_(
                 self.draft_out_tokens_npu[:k, :n_active], non_blocking=True
             )
@@ -1687,6 +1944,9 @@ class Qwen4MtpAscendDrafter:
                 start_pos_list=start_pos_s0,
                 cu_q_lens_list=[int(x) for x in qsl_c[1 : n_active + 1]],
                 kv_lens_list=kv_lens_s0,
+                fia_contig_ws=self.mtp_contig_fia_ws if (not step0_lc and prune_s0) else None,
+                fia_contig_kv_lens=kv_lens_s0 if (not step0_lc and prune_s0) else None,
+                fia_contig_masked=False,
                 output_row_indices=self.batch_last_rows_npu[:n_active] if prune_s0 else None,
                 out_hyper_buf=self.step_multi_h_buf[:n_active] if prune_s0 else None,
             )
@@ -1800,6 +2060,21 @@ class Qwen4MtpAscendDrafter:
                     self.tail_slot_mapping_cpu[: k - 1, :b], non_blocking=True
                 )
                 active_tail_graphs[b].replay()
+                if not tail_regime:
+                    tail_fia_src = (
+                        self.mtp_tail_fia_tasks_high_batch
+                        if use_hb_mtp
+                        else self.mtp_tail_fia_tasks
+                    )
+                    tail_fia_tasks = tail_fia_src.get(b)
+                    if tail_fia_tasks:
+                        kv_cap_max = r._fia_contig_kv_cap
+                        kv_caps_per_step = [
+                            [min(kv_cap_max, p + 1 + step_i) for p in last_positions]
+                            + [2] * (b - n_active)
+                            for step_i in range(1, k)
+                        ]
+                        self.update_contig_fia_tasks(tail_fia_tasks, kv_caps_per_step)
             else:
                 rs_t = self.tail_req_slots_cpu[:n_active].numpy()
                 bt_c = self.block_table_cpu[:n_active, :active_pages].numpy()
@@ -1858,6 +2133,11 @@ class Qwen4MtpAscendDrafter:
                         is_decode=True,
                         is_longctx=step_lc,
                         max_kv_len=step_max_kv,
+                        fia_contig_ws=self.mtp_contig_fia_ws if not step_lc else None,
+                        fia_contig_kv_lens=(
+                            [int(pos_c[i]) + 1 for i in range(n_active)] if not step_lc else None
+                        ),
+                        fia_contig_masked=False,
                     )
                     self.step_multi_h_buf[:n_active].copy_(mh_i)
                     logits_i = self._project_mtp_logits(sh_i, self.mtp_local_logits_buf[:n_active])

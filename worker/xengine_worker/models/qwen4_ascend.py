@@ -581,17 +581,22 @@ class Qwen4AscendStepRunner:
         )
         if self.use_fia_contig_kv:
             self._fia_decode_max_kv = min(self._fia_decode_max_kv, 2064)
+        _raw_contig_pages = (
+            self._fia_decode_max_kv + self.page_block_tokens - 1
+        ) // self.page_block_tokens
+        if (
+            (_raw_contig_pages * self.page_block_tokens) % 32 != 0
+            and _raw_contig_pages + 1 <= self.max_pages_per_seq
+        ):
+            _raw_contig_pages += 1
         self._fia_contig_max_pages = (
-            min(
-                self.max_pages_per_seq,
-                (self._fia_decode_max_kv + self.page_block_tokens - 1) // self.page_block_tokens,
-            )
+            min(self.max_pages_per_seq, _raw_contig_pages)
             if (self.use_fia_contig_kv and self.use_fia_decode_graph)
             else 0
         )
         self._fia_contig_kv_cap = self._fia_contig_max_pages * self.page_block_tokens
         self._fia_contig_k_buf: torch.Tensor | None = (
-            torch.empty(
+            torch.zeros(
                 (self.max_seqs, self._fia_contig_kv_cap, 1, self.cfg.head_dim),
                 dtype=torch.bfloat16,
                 device=self.device,
@@ -600,12 +605,21 @@ class Qwen4AscendStepRunner:
             else None
         )
         self._fia_contig_v_buf: torch.Tensor | None = (
-            torch.empty(
+            torch.zeros(
                 (self.max_seqs, self._fia_contig_kv_cap, 1, self.cfg.head_dim),
                 dtype=torch.bfloat16,
                 device=self.device,
             )
             if self._fia_contig_max_pages > 0
+            else None
+        )
+        self._fia_contig_mask_buf: torch.Tensor | None = (
+            torch.zeros(
+                (self.max_seqs, 1, 1, self._fia_contig_kv_cap),
+                dtype=torch.bool,
+                device=self.device,
+            )
+            if (self._fia_contig_max_pages > 0 and (self._fia_contig_kv_cap % 32) == 0)
             else None
         )
         self.decode_graphs: dict[int, torch.npu.NPUGraph] = {}
@@ -735,6 +749,7 @@ class Qwen4AscendStepRunner:
                 f"nz_i8={int(self.use_nz_int8_weights)} "
                 f"fia_dec={int(self.use_fia_decode_graph)} "
                 f"fia_contig={int(self.use_fia_contig_kv)} "
+                f"mtp_cfia={int(bool(self.mtp_drafter is not None and self.mtp_drafter.mtp_full_fia_tasks))} "
                 f"wy_gdn={int(self.use_wy_gdn_prefill)} "
                 f"npugraph={int(self.enable_npugraph)} decode_buckets={sorted(self.decode_graphs)} "
                 f"verify_buckets={sorted(self.verify_graphs)} "
@@ -2095,10 +2110,18 @@ class Qwen4AscendStepRunner:
                     block_size=self.page_block_tokens,
                     dummy_page=self.dummy_kv_page,
                 )
+        use_fused_contig_gather = bool(
+            self.use_fia_contig_kv
+            and self._fia_contig_max_pages > 0
+            and ops.has_qsa_gather_contig_kv
+            and num_seqs <= 256
+            and self._fia_contig_max_pages <= 256
+        )
         contig_bt_flat: torch.Tensor | None = None
         if (
             self.use_fia_contig_kv
             and self._fia_contig_max_pages > 0
+            and not use_fused_contig_gather
             and (fia_decode_ws is not None or fia_verify_ws is not None)
         ):
             contig_bt_flat = (
@@ -2508,30 +2531,41 @@ class Qwen4AscendStepRunner:
                             assert (
                                 self._fia_contig_k_buf is not None
                                 and self._fia_contig_v_buf is not None
-                                and contig_bt_flat is not None
                             )
                             k_g = self._fia_contig_k_buf[:rows]
                             v_g = self._fia_contig_v_buf[:rows]
-                            torch.index_select(
-                                k_3d,
-                                0,
-                                contig_bt_flat,
-                                out=k_g.view(
-                                    rows * self._fia_contig_max_pages,
-                                    self.page_block_tokens,
-                                    self.cfg.head_dim,
-                                ),
-                            )
-                            torch.index_select(
-                                v_3d,
-                                0,
-                                contig_bt_flat,
-                                out=v_g.view(
-                                    rows * self._fia_contig_max_pages,
-                                    self.page_block_tokens,
-                                    self.cfg.head_dim,
-                                ),
-                            )
+                            if use_fused_contig_gather:
+                                ops.qsa_gather_contig_kv(
+                                    k_3d,
+                                    v_3d,
+                                    block_table_npu[:rows],
+                                    positions_npu[:rows],
+                                    k_g,
+                                    v_g,
+                                    row_stride=1,
+                                )
+                            else:
+                                assert contig_bt_flat is not None
+                                torch.index_select(
+                                    k_3d,
+                                    0,
+                                    contig_bt_flat,
+                                    out=k_g.view(
+                                        rows * self._fia_contig_max_pages,
+                                        self.page_block_tokens,
+                                        self.cfg.head_dim,
+                                    ),
+                                )
+                                torch.index_select(
+                                    v_3d,
+                                    0,
+                                    contig_bt_flat,
+                                    out=v_g.view(
+                                        rows * self._fia_contig_max_pages,
+                                        self.page_block_tokens,
+                                        self.cfg.head_dim,
+                                    ),
+                                )
                             if fia_decode_tasks is not None:
                                 cs = torch.npu.current_stream()
                                 ev = torch.npu.ExternalEvent()
@@ -2633,33 +2667,44 @@ class Qwen4AscendStepRunner:
                             assert (
                                 self._fia_contig_k_buf is not None
                                 and self._fia_contig_v_buf is not None
-                                and contig_bt_flat is not None
                             )
                             width_v = rows // num_seqs
                             q_4d = q_kh.view(num_seqs, width_v, g_q, self.cfg.head_dim)
                             out_4d = out_kh.view(num_seqs, width_v, g_q, self.cfg.head_dim)
                             k_g = self._fia_contig_k_buf[:num_seqs]
                             v_g = self._fia_contig_v_buf[:num_seqs]
-                            torch.index_select(
-                                k_3d,
-                                0,
-                                contig_bt_flat,
-                                out=k_g.view(
-                                    num_seqs * self._fia_contig_max_pages,
-                                    self.page_block_tokens,
-                                    self.cfg.head_dim,
-                                ),
-                            )
-                            torch.index_select(
-                                v_3d,
-                                0,
-                                contig_bt_flat,
-                                out=v_g.view(
-                                    num_seqs * self._fia_contig_max_pages,
-                                    self.page_block_tokens,
-                                    self.cfg.head_dim,
-                                ),
-                            )
+                            if use_fused_contig_gather:
+                                ops.qsa_gather_contig_kv(
+                                    k_3d,
+                                    v_3d,
+                                    block_table_npu[:num_seqs],
+                                    positions_npu[:rows],
+                                    k_g,
+                                    v_g,
+                                    row_stride=width_v,
+                                )
+                            else:
+                                assert contig_bt_flat is not None
+                                torch.index_select(
+                                    k_3d,
+                                    0,
+                                    contig_bt_flat,
+                                    out=k_g.view(
+                                        num_seqs * self._fia_contig_max_pages,
+                                        self.page_block_tokens,
+                                        self.cfg.head_dim,
+                                    ),
+                                )
+                                torch.index_select(
+                                    v_3d,
+                                    0,
+                                    contig_bt_flat,
+                                    out=v_g.view(
+                                        num_seqs * self._fia_contig_max_pages,
+                                        self.page_block_tokens,
+                                        self.cfg.head_dim,
+                                    ),
+                                )
                             q_lens_v = [width_v] * num_seqs
                             if fia_verify_tasks is not None:
                                 cs = torch.npu.current_stream()
@@ -5083,6 +5128,7 @@ class Qwen4AscendStepRunner:
             )
 
             mtp_full_graph: torch.npu.NPUGraph | None = None
+            mtp_full_fia_tasks: list[Any] | None = None
             mtp_full_bucket = 0
             mtp_k = 0
             fused_active_pages = 0
@@ -5175,6 +5221,13 @@ class Qwen4AscendStepRunner:
                     ):
                         mtp_full_bucket = cand_bucket
                         mtp_full_graph = active_full_graphs[cand_bucket]
+                        if not mtp_is_lc:
+                            mtp_fia_src = (
+                                mtp.mtp_full_fia_tasks_high_batch
+                                if use_hb_mtp
+                                else mtp.mtp_full_fia_tasks
+                            )
+                            mtp_full_fia_tasks = mtp_fia_src.get(cand_bucket)
                         fused_active_pages = cand_pages
             use_fused_verify_mtp = mtp_full_graph is not None
 
@@ -5523,7 +5576,10 @@ class Qwen4AscendStepRunner:
                     short_kv_map[1].replay()
                 else:
                     verify_graph.replay()
+                updated_verify_fia = False
+                defer_fia_done = bool(use_fused_verify_mtp and mtp_full_fia_tasks)
                 if vfia_tasks and self.verify_fia_ws is not None:
+                    updated_verify_fia = True
                     if self.use_fia_contig_kv:
                         q_fia = [int(q_lens[i]) for i in range(num_seqs)] + [1] * (
                             v_bucket - num_seqs
@@ -5533,7 +5589,11 @@ class Qwen4AscendStepRunner:
                             for i in range(num_seqs)
                         ] + [1] * (v_bucket - num_seqs)
                         self._update_bsnd_verify_fia_tasks(
-                            vfia_tasks, self.verify_fia_ws, q_fia, kv_fia
+                            vfia_tasks,
+                            self.verify_fia_ws,
+                            q_fia,
+                            kv_fia,
+                            record_done=not defer_fia_done,
                         )
                     else:
                         cu_fia = [int(q_start_np[i + 1]) for i in range(num_seqs)] + [
@@ -5543,7 +5603,13 @@ class Qwen4AscendStepRunner:
                             max(1, int(pos_np[int(q_start_np[i + 1]) - 1]) + 1)
                             for i in range(num_seqs)
                         ] + [1] * (v_bucket - num_seqs)
-                        self._update_tnd_fia_tasks(vfia_tasks, self.verify_fia_ws, cu_fia, kv_fia)
+                        self._update_tnd_fia_tasks(
+                            vfia_tasks,
+                            self.verify_fia_ws,
+                            cu_fia,
+                            kv_fia,
+                            record_done=not defer_fia_done,
+                        )
                 elif vlc_fia_tasks:
                     budget_toks = self.topk_blocks * self.cfg.indexer_compress_ratio
                     kv_lens_v = [
@@ -5612,6 +5678,23 @@ class Qwen4AscendStepRunner:
                         num_rb=num_seqs,
                     )
                     mtp_full_graph.replay()
+                    if mtp_full_fia_tasks:
+                        base_kv = [
+                            max(1, int(pos_np[int(q_start_np[i + 1]) - 1]) + 1)
+                            for i in range(num_seqs)
+                        ]
+                        kv_cap_max = self._fia_contig_kv_cap
+                        kv_caps_per_step = [
+                            [min(kv_cap_max, kv + step_i) for kv in base_kv]
+                            + [2] * (mtp_full_bucket - num_seqs)
+                            for step_i in range(mtp_k)
+                        ]
+                        mtp.update_contig_fia_tasks(
+                            mtp_full_fia_tasks,
+                            kv_caps_per_step,
+                            wait_prev=not updated_verify_fia,
+                            record_done=True,
+                        )
                     if self.is_result_rank:
                         d2h_len = (
                             compute_qwen4_d2h_pack_len(
@@ -6330,10 +6413,14 @@ class Qwen4AscendStepRunner:
         mtp_attrs = (
             "mtp_full_graphs",
             "mtp_full_graphs_high_batch",
+            "mtp_full_fia_tasks",
+            "mtp_full_fia_tasks_high_batch",
             "longctx_mtp_full_graphs",
             "longctx_mtp_full_graphs_high_batch",
             "mtp_tail_graphs",
             "mtp_tail_graphs_high_batch",
+            "mtp_tail_fia_tasks",
+            "mtp_tail_fia_tasks_high_batch",
             "longctx_mtp_tail_graphs",
             "longctx_mtp_tail_graphs_high_batch",
             "mtp_prefill_full_graphs",

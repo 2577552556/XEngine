@@ -3569,3 +3569,34 @@ def test_qwen4_ascend_950_explicit_nz_int8_weights_contract() -> None:
     assert "use_nz=nz_i8" in weights_src
     assert 'getattr(r, "use_nz_int8_weights", r.use_nz_weights)' in mtp_src
     assert 'if not _detect_soc_version().startswith("Ascend950"):' in dsv_src
+
+
+def test_qwen4_qsa_gather_contig_kv_and_mtp_masked_fia_contract() -> None:
+    """Ratchet: exact-length contig-KV gather + 32B-aligned masked FIA for MTP-3 graphs."""
+    from pathlib import Path
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    k_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    bridge_src = (
+        worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp"
+    ).read_text(encoding="utf-8")
+    ops_src = (
+        worker_root / "kernels_ascend" / "qwen4_ascend_ops.py"
+    ).read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
+
+    assert "void qwen4_qsa_gather_contig_kv(" in k_src
+    assert "(max_contig_kv & 31) == 0" in k_src
+    assert "xengine_launch_qwen4_qsa_gather_contig_kv(" in bridge_src
+    assert "def qsa_gather_contig_kv(" in ops_src
+    assert "(_raw_contig_pages * self.page_block_tokens) % 32 != 0" in runner_src
+    assert "self._fia_contig_mask_buf" in runner_src
+    assert "ops.qsa_gather_contig_kv(" in runner_src
+    assert "mtp.update_contig_fia_tasks(" in runner_src
+    assert "def update_contig_fia_tasks(" in mtp_src
+    assert "ops.qsa_gather_contig_kv(" in mtp_src
+    assert '"mtp_full_fia_tasks"' in runner_src
+    assert '"mtp_tail_fia_tasks"' in runner_src

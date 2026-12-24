@@ -125,6 +125,7 @@
 #include "aclrtlaunch_qwen4_stage_prefill_mtp.h"
 #include "aclrtlaunch_qwen4_pack_step_outputs.h"
 #include "aclrtlaunch_qwen4_moe_unpermute_add_shared.h"
+#include "aclrtlaunch_qwen4_qsa_gather_contig_kv.h"
 #include "aclrtlaunch_qwen4_mix_w8a8_moe.h"
 #include "aclrtlaunch_qwen4_mix_w8a8_moe_prefill.h"
 #include "aclrtlaunch_qwen4_p2p_ar_hc_combine_rmsnorm.h"
@@ -3145,6 +3146,45 @@ void xengine_launch_qwen4_moe_unpermute_add_shared(
             top_k,
             hidden,
             tile_cols);
+    });
+}
+
+void xengine_launch_qwen4_qsa_gather_contig_kv(
+    void* k_cache,
+    void* v_cache,
+    void* block_table,
+    void* positions,
+    void* k_out,
+    void* v_out,
+    void* mask_out,
+    int32_t num_seqs,
+    int32_t bt_stride,
+    int32_t max_contig_pages,
+    int32_t num_kv_pages,
+    int32_t row_stride,
+    void* stream)
+{
+    if (num_seqs <= 0 || bt_stride <= 0 || max_contig_pages <= 0 || num_kv_pages <= 0 ||
+        row_stride <= 0) {
+        return;
+    }
+    uint32_t block_dim = static_cast<uint32_t>(g_max_aiv_cores > 0 ? g_max_aiv_cores : 48);
+    XENGINE_DISPATCH_STREAM(stream, "xe_q4_gath_ckv", [=](aclrtStream _xe_s) {
+        ACLRT_LAUNCH_KERNEL(qwen4_qsa_gather_contig_kv)(
+            block_dim,
+            _xe_s,
+            k_cache,
+            v_cache,
+            block_table,
+            positions,
+            k_out,
+            v_out,
+            mask_out,
+            num_seqs,
+            bt_stride,
+            max_contig_pages,
+            num_kv_pages,
+            row_stride);
     });
 }
 

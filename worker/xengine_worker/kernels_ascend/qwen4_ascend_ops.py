@@ -972,6 +972,15 @@ class Qwen4AscendOps:
             )
             lib.xengine_launch_qwen4_moe_unpermute_add_shared.restype = None
 
+        self.has_qsa_gather_contig_kv = hasattr(
+            lib, "xengine_launch_qwen4_qsa_gather_contig_kv"
+        )
+        if self.has_qsa_gather_contig_kv:
+            lib.xengine_launch_qwen4_qsa_gather_contig_kv.argtypes = (
+                [ctypes.c_void_p] * 7 + [ctypes.c_int32] * 5 + [ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_qsa_gather_contig_kv.restype = None
+
         self.has_mix_w8a8_moe_prefill = hasattr(
             lib, "xengine_launch_qwen4_mix_w8a8_moe_prefill"
         )
@@ -2171,6 +2180,47 @@ class Qwen4AscendOps:
             self._stream_ptr(dn.device),
         )
         return out
+
+    def qsa_gather_contig_kv(
+        self,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        positions: torch.Tensor,
+        k_out: torch.Tensor,
+        v_out: torch.Tensor,
+        *,
+        mask_out: torch.Tensor | None = None,
+        row_stride: int = 1,
+    ) -> None:
+        if not self.has_qsa_gather_contig_kv:
+            raise RuntimeError("xengine_launch_qwen4_qsa_gather_contig_kv symbol unavailable")
+        num_seqs = int(k_out.shape[0])
+        max_contig_kv = int(k_out.shape[1])
+        page_tok = int(k_cache.shape[1])
+        if page_tok <= 0 or (max_contig_kv % page_tok) != 0:
+            raise ValueError(
+                f"k_out kv_cap {max_contig_kv} must be a multiple of page_tok {page_tok}"
+            )
+        max_contig_pages = max_contig_kv // page_tok
+        mask_ptr = int(mask_out.data_ptr()) if mask_out is not None else 0
+        if mask_out is not None and (max_contig_kv % 32) != 0:
+            raise ValueError(f"mask_out width {max_contig_kv} must be 32-byte aligned")
+        self._lib.xengine_launch_qwen4_qsa_gather_contig_kv(
+            k_cache.data_ptr(),
+            v_cache.data_ptr(),
+            block_table.data_ptr(),
+            positions.data_ptr(),
+            k_out.data_ptr(),
+            v_out.data_ptr(),
+            mask_ptr,
+            num_seqs,
+            int(block_table.shape[1]),
+            max_contig_pages,
+            int(k_cache.shape[0]),
+            int(row_stride),
+            self._stream_ptr(k_cache.device),
+        )
 
     def router_softmax_topk8_shared(
         self,

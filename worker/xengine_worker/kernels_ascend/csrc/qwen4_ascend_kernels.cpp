@@ -11708,3 +11708,209 @@ extern "C" __global__ __aicore__ void qwen4_moe_unpermute_add_shared(
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
     }
 }
+
+// ============================================================================
+// 24. Exact-Length Double-Buffered Contiguous KV Gather + Optional Mask
+//     Replaces 2x full-capacity torch.index_select per QSA layer with 1 fused
+//     AIV launch copying only 0..ceil((pos+1)/16) pages per sequence across all
+//     AIV cores, and optionally emits a 32B-aligned bool atten_mask ([B, S_cap])
+//     for zero-host-sync masked Contiguous-KV FIA (e.g., fused MTP-3 graphs).
+// ============================================================================
+extern "C" __global__ __aicore__ void qwen4_qsa_gather_contig_kv(
+    GM_ADDR k_cache_gm,
+    GM_ADDR v_cache_gm,
+    GM_ADDR block_table_gm,
+    GM_ADDR positions_gm,
+    GM_ADDR k_out_gm,
+    GM_ADDR v_out_gm,
+    GM_ADDR mask_out_gm,
+    int32_t num_seqs,
+    int32_t bt_stride,
+    int32_t max_contig_pages,
+    int32_t num_kv_pages,
+    int32_t row_stride)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    constexpr int32_t MAX_SEQS = 256;
+    constexpr int32_t MAX_POS_LOAD = 2048;
+    constexpr int32_t MAX_PAGES_CAP = 256;
+    constexpr int32_t MAX_MASK_U16 = 2048;
+    constexpr int32_t PAGE_ELEMS = Q4_PAGE_TOK * Q4_QSA_D;
+
+    if (num_seqs <= 0 || num_seqs > MAX_SEQS || bt_stride <= 0 || max_contig_pages <= 0 ||
+        max_contig_pages > MAX_PAGES_CAP || num_kv_pages <= 0 || row_stride <= 0) {
+        return;
+    }
+
+    int32_t bid = AscendC::GetBlockIdx();
+    int32_t nblocks = AscendC::GetBlockNum();
+    if (bid >= nblocks || nblocks <= 0) return;
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
+    pipe.InitBuffer(ub, 52 * 1024);
+    uint32_t off = 0;
+    auto kBuf0 = Q4UbAlloc<bfloat16_t>(ub, PAGE_ELEMS, off);
+    auto vBuf0 = Q4UbAlloc<bfloat16_t>(ub, PAGE_ELEMS, off);
+    auto kBuf1 = Q4UbAlloc<bfloat16_t>(ub, PAGE_ELEMS, off);
+    auto vBuf1 = Q4UbAlloc<bfloat16_t>(ub, PAGE_ELEMS, off);
+    auto posBuf = Q4UbAlloc<int32_t>(ub, MAX_POS_LOAD, off);
+    auto btCache = Q4UbAlloc<int32_t>(ub, MAX_PAGES_CAP, off);
+    auto maskU16 = Q4UbAlloc<uint16_t>(ub, MAX_MASK_U16, off);
+
+    AscendC::GlobalTensor<bfloat16_t> kcG, vcG, koG, voG;
+    AscendC::GlobalTensor<int32_t> btG, posG;
+    kcG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(k_cache_gm));
+    vcG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(v_cache_gm));
+    koG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(k_out_gm));
+    voG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(v_out_gm));
+    btG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(block_table_gm));
+    posG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(positions_gm));
+
+    const int32_t max_contig_kv = max_contig_pages * Q4_PAGE_TOK;
+    AscendC::DataCopyPadExtParams<int32_t> pad32{false, 0, 0, 0};
+
+    int32_t kv_lens[MAX_SEQS];
+    int32_t cum_pages[MAX_SEQS + 1];
+    cum_pages[0] = 0;
+
+    const int32_t pos_elems = num_seqs * row_stride;
+    if (pos_elems <= MAX_POS_LOAD) {
+        AscendC::DataCopyExtParams cpPos{1, static_cast<uint32_t>(pos_elems * 4), 0, 0, 0};
+        AscendC::DataCopyPad(posBuf, posG[0], cpPos, pad32);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+        for (int32_t s = 0; s < num_seqs; ++s) {
+            int32_t pos = posBuf.GetValue(s * row_stride + row_stride - 1);
+            int32_t kv = pos + 1;
+            if (kv < 1) kv = 1;
+            if (kv > max_contig_kv) kv = max_contig_kv;
+            kv_lens[s] = kv;
+            int32_t np = (kv + Q4_PAGE_TOK - 1) / Q4_PAGE_TOK;
+            if (np > max_contig_pages) np = max_contig_pages;
+            if (np > bt_stride) np = bt_stride;
+            cum_pages[s + 1] = cum_pages[s] + np;
+        }
+    } else {
+        AscendC::DataCopyExtParams cp1i32{1, 4u, 0, 0, 0};
+        for (int32_t s = 0; s < num_seqs; ++s) {
+            AscendC::DataCopyPad(
+                posBuf, posG[static_cast<int64_t>(s) * row_stride + row_stride - 1], cp1i32, pad32);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+            int32_t pos = posBuf.GetValue(0);
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+            int32_t kv = pos + 1;
+            if (kv < 1) kv = 1;
+            if (kv > max_contig_kv) kv = max_contig_kv;
+            kv_lens[s] = kv;
+            int32_t np = (kv + Q4_PAGE_TOK - 1) / Q4_PAGE_TOK;
+            if (np > max_contig_pages) np = max_contig_pages;
+            if (np > bt_stride) np = bt_stride;
+            cum_pages[s + 1] = cum_pages[s] + np;
+        }
+    }
+
+    if (mask_out_gm != nullptr && (max_contig_kv & 31) == 0 && (max_contig_kv >> 1) <= MAX_MASK_U16) {
+        AscendC::GlobalTensor<uint16_t> maskG;
+        maskG.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(mask_out_gm));
+        const int32_t mask_u16_len = max_contig_kv >> 1;
+        for (int32_t s = bid; s < num_seqs; s += nblocks) {
+            int32_t kv = kv_lens[s];
+            int32_t full_u16 = kv >> 1;
+            AscendC::Duplicate<uint16_t>(maskU16, static_cast<uint16_t>(0x0101u), mask_u16_len);
+            if (full_u16 > 0) {
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Duplicate<uint16_t>(maskU16, static_cast<uint16_t>(0x0000u), full_u16);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID3);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID3);
+            if ((kv & 1) != 0 && full_u16 < mask_u16_len) {
+                maskU16.SetValue(full_u16, static_cast<uint16_t>(0x0100u));
+            }
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID3);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID3);
+            AscendC::DataCopy(
+                maskG[static_cast<int64_t>(s) * mask_u16_len], maskU16, mask_u16_len);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+        }
+    }
+
+    int32_t total_pages = cum_pages[num_seqs];
+    if (total_pages <= 0) return;
+
+    int32_t per = (total_pages + nblocks - 1) / nblocks;
+    int32_t t_beg = bid * per;
+    int32_t t_end = t_beg + per;
+    if (t_end > total_pages) t_end = total_pages;
+    int32_t count = t_end - t_beg;
+    if (count <= 0) return;
+
+    int32_t cur_s = 0;
+    while (cur_s + 1 < num_seqs && cum_pages[cur_s + 1] <= t_beg) {
+        ++cur_s;
+    }
+    int32_t cur_p = t_beg - cum_pages[cur_s];
+    int32_t cur_np = cum_pages[cur_s + 1] - cum_pages[cur_s];
+
+    AscendC::DataCopyExtParams cpBt{1, static_cast<uint32_t>(cur_np * 4), 0, 0, 0};
+    AscendC::DataCopyPad(btCache, btG[static_cast<int64_t>(cur_s) * bt_stride], cpBt, pad32);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+
+    for (int32_t idx = 0; idx < count; ++idx) {
+        if (cur_p >= cur_np) {
+            ++cur_s;
+            while (cur_s + 1 < num_seqs && cum_pages[cur_s + 1] == cum_pages[cur_s]) {
+                ++cur_s;
+            }
+            cur_p = 0;
+            cur_np = cum_pages[cur_s + 1] - cum_pages[cur_s];
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID2);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID2);
+            AscendC::DataCopyExtParams cpBtN{1, static_cast<uint32_t>(cur_np * 4), 0, 0, 0};
+            AscendC::DataCopyPad(
+                btCache, btG[static_cast<int64_t>(cur_s) * bt_stride], cpBtN, pad32);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+        }
+
+        int32_t phys = btCache.GetValue(cur_p);
+        if (phys < 0) phys = 0;
+        if (phys >= num_kv_pages) phys = num_kv_pages - 1;
+        int64_t src_off = static_cast<int64_t>(phys) * PAGE_ELEMS;
+        int64_t dst_off =
+            (static_cast<int64_t>(cur_s) * max_contig_pages + cur_p) * PAGE_ELEMS;
+        ++cur_p;
+
+        if ((idx & 1) == 0) {
+            if (idx >= 2) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            }
+            AscendC::DataCopy(kBuf0, kcG[src_off], PAGE_ELEMS);
+            AscendC::DataCopy(vBuf0, vcG[src_off], PAGE_ELEMS);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+            AscendC::DataCopy(koG[dst_off], kBuf0, PAGE_ELEMS);
+            AscendC::DataCopy(voG[dst_off], vBuf0, PAGE_ELEMS);
+            if (idx + 2 < count) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            }
+        } else {
+            if (idx >= 2) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+            }
+            AscendC::DataCopy(kBuf1, kcG[src_off], PAGE_ELEMS);
+            AscendC::DataCopy(vBuf1, vcG[src_off], PAGE_ELEMS);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID1);
+            AscendC::DataCopy(koG[dst_off], kBuf1, PAGE_ELEMS);
+            AscendC::DataCopy(voG[dst_off], vBuf1, PAGE_ELEMS);
+            if (idx + 2 < count) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+            }
+        }
+    }
+}
