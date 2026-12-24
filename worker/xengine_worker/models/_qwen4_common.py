@@ -413,7 +413,7 @@ def choose_qwen4_gdn_v_splits(
     return best_vs
 
 
-QWEN4_ASCEND_950_P2P_AR_MAX_TOTAL_BYTES: int = 512 * 1024  # M<=32 @ TP4/H=2048
+QWEN4_ASCEND_950_P2P_AR_MAX_TOTAL_BYTES: int = 192 * 1024  # M<=12 @ TP4/H=2048
 QWEN4_ASCEND_950_MC_P2P_AG_MAX_CHUNK_BYTES: int = 128 * 1024  # M<=128 @ TP4/H=2048
 QWEN4_ASCEND_950_MC_P2P_RS_MAX_CHUNK_BYTES: int = 128 * 1024  # M<=128 @ TP4/H=2048
 
@@ -435,7 +435,8 @@ def select_qwen4_p2p_ar_mode(
     above 320 KiB total for Attention (`T <= 8` at TP8/H=2560) and 1280 KiB total for fused
     40-core MoE Stage 5b (`T <= 32`).
     Ascend 950 (`Ascend950*`, `HCCL_OP_EXPANSION_MODE=CCU_SCHED`) offloads larger collectives to
-    hardware CCU, beating AIV P2P above 512 KiB total (`T > 32` at TP4/H=2048).
+    hardware CCU; paired with 4-stream row-owned `qwen4_hc_combine_and_rmsnorm_prefill`, HCCL+HC
+    beats 4-core AIV P2P above 192 KiB total (`T > 12` at TP4/H=2048).
     """
     if rows <= 0 or hidden_size <= 0 or world_size <= 1 or not p2p_enabled:
         return "hccl"

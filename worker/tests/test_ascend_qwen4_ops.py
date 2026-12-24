@@ -1959,8 +1959,8 @@ def test_qwen4_p2p_ar_hc_fusion_policy_and_contracts() -> None:
         select_qwen4_p2p_ar_mode(208, 2560, 8, p2p_enabled=True, is_atlas_a2=False, is_moe=False)
         == "hccl"
     )
-    # Ascend 950 (CCU_SCHED) uses P2P up through 512 KiB total (T<=32 @ TP4/H=2048), HCCL above
-    for rows in (1, 4, 16, 32):
+    # Ascend 950 (CCU_SCHED) uses P2P up through 192 KiB total (T<=12 @ TP4/H=2048), HCCL above
+    for rows in (1, 4, 8, 12):
         assert (
             select_qwen4_p2p_ar_mode(
                 rows, 2048, 4, p2p_enabled=True, is_ascend_950=True, is_moe=False
@@ -1973,7 +1973,7 @@ def test_qwen4_p2p_ar_hc_fusion_policy_and_contracts() -> None:
             )
             == "p2p"
         )
-    for rows in (48, 64, 128, 256):
+    for rows in (16, 24, 32, 48, 64, 128, 256):
         assert (
             select_qwen4_p2p_ar_mode(
                 rows, 2048, 4, p2p_enabled=True, is_ascend_950=True, is_moe=False

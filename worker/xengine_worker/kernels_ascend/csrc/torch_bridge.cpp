@@ -2014,7 +2014,7 @@ void xengine_launch_qwen4_hc_down_act(
     void* down_inj, void* low_out, void* inj_out, int32_t num_rows, int32_t stride, int32_t hc_low, void* stream)
 {
     if (num_rows <= 0 || hc_low <= 0) return;
-    if (num_rows >= 64 && hc_low <= 320 && (hc_low & 15) == 0 && stride >= hc_low) {
+    if (num_rows >= 32 && hc_low <= 320 && (hc_low & 15) == 0 && stride >= hc_low) {
         int64_t total_chunks = (static_cast<int64_t>(num_rows) + 7) / 8;
         uint32_t block_dim = xengine_clamp_block_dim(total_chunks);
         XENGINE_DISPATCH_STREAM(stream, "xe_q4_hcdn_pf", [=](aclrtStream _xe_s) {
@@ -2034,8 +2034,8 @@ void xengine_launch_qwen4_hc_up_mix_mean(
     void* up, void* h_norm, void* mixed_out, int32_t num_rows, int32_t hidden_size, void* stream)
 {
     if (num_rows <= 0 || hidden_size <= 0) return;
-    if (num_rows >= 64 && hidden_size <= 2560 && (hidden_size & 31) == 0) {
-        uint32_t block_dim = xengine_clamp_block_dim(num_rows);
+    if (num_rows >= 16 && hidden_size <= 2560 && (hidden_size & 31) == 0) {
+        uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * 2);
         XENGINE_DISPATCH_STREAM(stream, "xe_q4_hcup_pf", [=](aclrtStream _xe_s) {
             ACLRT_LAUNCH_KERNEL(qwen4_hc_up_mix_mean_prefill)(
                 block_dim, _xe_s, up, h_norm, mixed_out, num_rows, hidden_size);
@@ -2062,14 +2062,17 @@ void xengine_launch_qwen4_hc_combine_and_rmsnorm(
     void* stream)
 {
     if (num_rows <= 0 || hidden_size <= 0) return;
-    uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * 4);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_hcmb", [=](aclrtStream _xe_s) {
-        if (num_rows >= 64 && hidden_size <= 2560 && (hidden_size & 15) == 0) {
+    if (num_rows >= 24 && hidden_size <= 2560 && (hidden_size & 63) == 0) {
+        uint32_t block_dim = xengine_clamp_block_dim(num_rows);
+        XENGINE_DISPATCH_STREAM(stream, "xe_q4_hcmb_pf", [=](aclrtStream _xe_s) {
             ACLRT_LAUNCH_KERNEL(qwen4_hc_combine_and_rmsnorm_prefill)(
                 block_dim, _xe_s,
                 hyper, sub_out, inj, next_w, next_h_norm, num_rows, hidden_size, eps);
-            return;
-        }
+        });
+        return;
+    }
+    uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * 4);
+    XENGINE_DISPATCH_STREAM(stream, "xe_q4_hcmb", [=](aclrtStream _xe_s) {
         ACLRT_LAUNCH_KERNEL(qwen4_hc_combine_and_rmsnorm)(
             block_dim, _xe_s,
             hyper, sub_out, inj, next_w, next_h_norm, num_rows, hidden_size, eps);
