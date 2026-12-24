@@ -213,3 +213,82 @@ def test_cli_http_end_to_end_finish_reason_failed_cancelled_and_stop() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_fixed_output_requires_exact_usage_and_sends_ignore_eos(monkeypatch: Any) -> None:
+    import io
+    import json
+
+    mod = _load_bench_module()
+    calls = []
+
+    def respond(req: Any, timeout: int) -> io.BytesIO:
+        calls.append(json.loads(req.data))
+        usage = b"" if tokens is None else (
+            "data: " + json.dumps({"usage": {"completion_tokens": tokens}}) + "\n"
+        ).encode()
+        return io.BytesIO(
+            b'data: {"choices":[{"delta":{"content":"a"},"finish_reason":"stop"}]}\n'
+            + usage + b"data: [DONE]\n"
+        )
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", respond)
+    for fixed, count, ok in [(False, 1, True), (True, None, False), (True, 1, False),
+                              (True, 129, False), (True, 128, True)]:
+        tokens = count
+        row = mod.run_round("http://localhost", "test", "", 1, 128, "test", fixed_output=fixed)
+        assert row["ok"] == int(ok)
+        assert calls[-1].get("ignore_eos") is (True if fixed else None)
+
+
+def test_fixed_output_pools_latency_samples_and_wall_time() -> None:
+    mod = _load_bench_module()
+    runs = []
+    for wall, latencies in [(1.0, [1, 2]), (3.0, [4, 97])]:
+        samples = [
+            {"ok": True, "tokens": 2, "ttft_ms": ms, "wall": 2 * ms / 1000,
+             "itls": [ms], "sse_events": 2}
+            for ms in latencies
+        ]
+        runs.append({"_requests": samples, **mod.summarize_requests(2, samples, wall)})
+    result = mod.aggregate_rounds(2, runs)
+    assert result["ok_fail"] == "4/0"
+    assert result["out_tps"] == 2.0
+    assert result["ttft_ms_median"] == result["tpot_ms_median"] == 3.0
+    assert result["tpot_ms_mean"] == 26.0
+    assert "_requests" not in result
+
+
+def test_reasoning_only_stream_counts_as_output_with_usage() -> None:
+    mod = _load_bench_module()
+    ticks = iter([1.125, 1.5])
+    lines = [
+        'data: {"choices":[{"delta":{"content":null,"reasoning":"thinking"}}]}',
+        'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
+        'data: {"choices":[],"usage":{"completion_tokens":128}}',
+        "data: [DONE]",
+    ]
+    result = mod.parse_sse_stream(
+        lines, start_time=1.0, clock=lambda: next(ticks), require_usage=True
+    )
+    assert result["ok"]
+    assert result["ttft_ms"] == 125.0
+    assert result["sse_events"] == 1
+    assert result["tokens"] == 128
+
+
+def test_reasoning_sets_ttft_before_content_and_counts_each_delta_once() -> None:
+    mod = _load_bench_module()
+    ticks = iter([1.125, 1.25, 1.5, 1.75])
+    lines = [
+        'data: {"choices":[{"delta":{"role":"assistant","reasoning":""}}]}',
+        'data: {"choices":[{"delta":{"reasoning":"first"}}]}',
+        'data: {"choices":[{"delta":{"reasoning_content":"second","reasoning":"second"}}]}',
+        'data: {"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}',
+        "data: [DONE]",
+    ]
+    result = mod.parse_sse_stream(lines, start_time=1.0, clock=lambda: next(ticks))
+    assert result["ok"]
+    assert result["ttft_ms"] == 125.0
+    assert result["itls"] == [125.0, 250.0]
+    assert result["sse_events"] == result["tokens"] == 3
