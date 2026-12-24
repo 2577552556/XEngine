@@ -1139,7 +1139,7 @@ fn test_should_use_spec_mixed_step_guards() {
 fn single_dp_gap_is_bounded_by_age_and_capacity() {
     let state = IdleBurstCoalesceState {
         single_dp_gap: Duration::from_millis(4),
-        cached_burst: false,
+        short_burst: false,
         first_gap: Duration::from_millis(2),
         attention_dp_width: 1,
         max_prefill_coalesce_wait_ms: 10,
@@ -1196,7 +1196,7 @@ fn single_dp_gap_is_bounded_by_age_and_capacity() {
         None
     );
     let cached = IdleBurstCoalesceState {
-        cached_burst: true,
+        short_burst: true,
         queued_prefill_tokens: IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS,
         ..first
     };
@@ -1266,7 +1266,7 @@ fn single_dp_gap_is_bounded_by_age_and_capacity() {
 fn idle_burst_coalesce_remaining_bounds_multi_dp_step1_window() {
     let base = IdleBurstCoalesceState {
         single_dp_gap: Duration::ZERO,
-        cached_burst: false,
+        short_burst: false,
         first_gap: Duration::ZERO,
         attention_dp_width: 2,
         max_prefill_coalesce_wait_ms: 25,
@@ -1528,7 +1528,7 @@ fn retire_and_reclaim_propagate_ledger_violations_instead_of_swallowing() {
 }
 
 #[test]
-fn cached_burst_requires_a_hit_and_a_short_suffix() {
+fn short_prefill_uses_uncached_suffix_and_reserves_sampling_token() {
     let block = IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS;
     let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
     let tree = PrefixTree::new(block as u32).expect("tree");
@@ -1543,7 +1543,7 @@ fn cached_burst_requires_a_hit_and_a_short_suffix() {
         permit_time: Instant::now(),
         submit_time: Instant::now(),
     };
-    assert!(!can_wait_for_cached_burst(&req, &tree));
+    assert!(!is_short_prefill(&req, &tree));
     let lease = tree
         .extend_prefix(
             tree.match_prefix(&[]),
@@ -1553,13 +1553,45 @@ fn cached_burst_requires_a_hit_and_a_short_suffix() {
         .expect("extend");
     drop(lease);
     let before = tree.peek_prefix_bounded(&req.prompt_tokens, 1);
-    assert!(can_wait_for_cached_burst(&req, &tree));
+    assert!(is_short_prefill(&req, &tree));
     assert_eq!(tree.peek_prefix_bounded(&req.prompt_tokens, 1), before);
     req.cache_key_tokens = Some(vec![2; block + 1]);
-    assert!(!can_wait_for_cached_burst(&req, &tree));
+    assert!(!is_short_prefill(&req, &tree));
     req.cache_key_tokens = None;
     req.prompt_tokens.resize(2 * block, 1);
-    assert!(!can_wait_for_cached_burst(&req, &tree));
+    assert!(!is_short_prefill(&req, &tree));
     req.prompt_tokens.truncate(block);
     assert_eq!(req.uncached_prompt_tokens(&tree), block);
+
+    req.prompt_tokens.truncate(7);
+    assert!(is_short_prefill(&req, &tree));
+    req.prompt_tokens.resize(block + 1, 1);
+    let waiting = VecDeque::from([req]);
+    assert_eq!(
+        idle_prefill_estimate(&waiting, block * 2, block, None),
+        block + 1
+    );
+    assert_eq!(
+        idle_prefill_estimate(&waiting, block * 2, block, Some(&tree)),
+        1
+    );
+    assert_eq!(
+        tree.peek_prefix_bounded(&waiting[0].prompt_tokens, 1),
+        before
+    );
+}
+
+#[test]
+fn isolated_requests_skip_idle_wait_until_overlap_is_observed() {
+    let mut history = BurstHistory::default();
+    for _ in 0..3 {
+        history.observe_submit(true);
+        assert!(!history.expect_overlap());
+    }
+    history.observe_submit(false);
+    assert!(history.expect_overlap());
+    history.observe_submit(true);
+    assert!(history.expect_overlap());
+    history.observe_submit(true);
+    assert!(!history.expect_overlap());
 }

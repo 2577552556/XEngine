@@ -3136,7 +3136,7 @@ fn launch_engine(
                 && args.attention_dp_width == 1
             {
                 let gap = Duration::from_millis(4);
-                engine.set_cached_idle_burst_gap(gap);
+                engine.set_adaptive_idle_burst_gap(gap);
                 idle_burst_gap_us = gap.as_micros() as u64;
             }
             engine.set_prefill_scheduling_policy(args.prefill_policy);

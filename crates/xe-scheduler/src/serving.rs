@@ -475,7 +475,7 @@ pub struct ServingEngine {
     pub(crate) max_prefill_coalesce_wait_ms: u64,
     pub(crate) idle_burst_gap: Duration,
     pub(crate) idle_first_gap: Duration,
-    idle_cached_only: bool,
+    adaptive_idle_bursts: bool,
     prefill_chunk_align: usize,
     attention_dp_width: usize,
     prefill_policy: PrefillSchedulingPolicy,
@@ -565,7 +565,7 @@ impl ServingEngine {
             max_prefill_coalesce_wait_ms: DEFAULT_PREFILL_COALESCE_WAIT_MS,
             idle_burst_gap: Duration::ZERO,
             idle_first_gap: Duration::ZERO,
-            idle_cached_only: false,
+            adaptive_idle_bursts: false,
             prefill_chunk_align: 4,
             attention_dp_width,
             prefill_policy: PrefillSchedulingPolicy::default(),
@@ -792,15 +792,15 @@ impl ServingEngine {
     /// Configure default single-DP idle burst coalescing gaps `(first_gap, inter_arrival_gap)`
     /// used when `XENGINE_IDLE_BURST_GAP_US` / `XENGINE_IDLE_FIRST_GAP_US` are unset.
     pub fn set_idle_burst_gaps(&mut self, first_gap: Duration, inter_arrival_gap: Duration) {
-        self.idle_cached_only = false;
+        self.adaptive_idle_bursts = false;
         self.idle_burst_gap = inter_arrival_gap;
         self.idle_first_gap = first_gap.min(inter_arrival_gap);
     }
 
-    /// Wait for idle bursts only when the leading request has a short uncached suffix.
-    pub fn set_cached_idle_burst_gap(&mut self, gap: Duration) {
+    /// Coalesce short prefills when overlapping requests indicate a burst.
+    pub fn set_adaptive_idle_burst_gap(&mut self, gap: Duration) {
         self.set_idle_burst_gaps(gap, gap);
-        self.idle_cached_only = true;
+        self.adaptive_idle_bursts = true;
     }
 
     pub fn prefill_scheduling_policy(&self) -> PrefillSchedulingPolicy {
