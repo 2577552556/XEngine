@@ -246,10 +246,11 @@ class Qwen4MtpAscendDrafter:
     def _init_w8a8_lm_head(self) -> None:
         r = self.runner
         lm_raw = getattr(r, "_lm_head_w_raw", None)
+        use_nz_i8 = bool(getattr(r, "use_nz_int8_weights", r.use_nz_weights))
         if (
             lm_raw is None
             or r.no_aclnn
-            or not r.use_nz_weights
+            or not use_nz_i8
             or self.device.type != "npu"
             or r._op_dispatch.dynamic_quant == "torch"
         ):
@@ -266,7 +267,7 @@ class Qwen4MtpAscendDrafter:
         w_sc = (w_f32.abs().amax(dim=1) / 127.0).clamp(min=1.0e-8)
         w_q = torch.clamp(torch.round(w_f32 / w_sc.unsqueeze(1)), -127, 127).to(torch.int8)
         w_q_t = w_q.transpose(0, 1).contiguous()
-        self.lm_head_w_i8_t = torch_npu.npu_format_cast(w_q_t, 29)
+        self.lm_head_w_i8_t = cast_weight_nz(w_q_t, enable=True)
         self.lm_head_w_sc_bf16 = w_sc.to(torch.bfloat16).contiguous()
 
     def _project_mtp_logits(self, hidden: torch.Tensor, out: torch.Tensor) -> torch.Tensor:

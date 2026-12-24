@@ -233,6 +233,11 @@ class Qwen4AscendStepRunner:
             and self._op_dispatch.nz_format_cast
             and not self._is_ascend_950
         )
+        # Ascend 950 rejects allow_internal_format=True, but explicit npu_format_cast(..., 29)
+        # succeeds on INT8 GMM/lm_head weights and unlocks fused npu_grouped_matmul_swiglu_quant.
+        self.use_nz_int8_weights = (
+            bool(self.ascend_cfg.use_nz_weights) and self._op_dispatch.nz_format_cast
+        )
         torch.npu.config.allow_internal_format = self.use_nz_weights
         self._fia_allowed = not self.ascend_cfg.disable_fia
         self._fia_paged_allowed = self._fia_allowed and fia_supports_block_size(
@@ -250,6 +255,9 @@ class Qwen4AscendStepRunner:
         self.has_fia_op = self._op_dispatch.fia_attn and self._fia_allowed
         self.has_fia_paged_op = self._op_dispatch.fia_attn and self._fia_paged_allowed
         self.use_fia_contig_kv = self.has_fia_op and (not self.has_fia_paged_op)
+        self.use_nz_int8_weights = (
+            bool(self.ascend_cfg.use_nz_weights) and self._op_dispatch.nz_format_cast
+        )
         self.has_grouped_matmul = self._op_dispatch.grouped_matmul
         self.disable_sparse_indexer = bool(self.runtime_config.qwen4_disable_sparse_indexer)
         self.max_model_len = min(
@@ -366,6 +374,9 @@ class Qwen4AscendStepRunner:
         self.has_fia_op = self._op_dispatch.fia_attn and self._fia_allowed
         self.has_fia_paged_op = self._op_dispatch.fia_attn and self._fia_paged_allowed
         self.use_fia_contig_kv = self.has_fia_op and (not self.has_fia_paged_op)
+        self.use_nz_int8_weights = (
+            bool(self.ascend_cfg.use_nz_weights) and self._op_dispatch.nz_format_cast
+        )
         self.has_grouped_matmul = self._op_dispatch.grouped_matmul
         self.use_mix_w8a8_moe = (
             (
@@ -721,6 +732,7 @@ class Qwen4AscendStepRunner:
                 f"[xengine-qwen4-ascend] ready in {load_s:.1f}s | TP={self.world_size} EP={self.world_size} "
                 f"layers={self.cfg.num_hidden_layers} kv_pages={self.num_kv_pages} "
                 f"moe={moe_label} no_aclnn={int(self.no_aclnn)} "
+                f"nz_i8={int(self.use_nz_int8_weights)} "
                 f"fia_dec={int(self.use_fia_decode_graph)} "
                 f"fia_contig={int(self.use_fia_contig_kv)} "
                 f"wy_gdn={int(self.use_wy_gdn_prefill)} "

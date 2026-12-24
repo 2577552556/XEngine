@@ -3552,3 +3552,20 @@ def test_qwen4_batched_wy_prefill_planner_and_wiring() -> None:
     assert "def qwen4_gdn_wy_prefill_npu(" in ops_src
     assert "wy_prefill_plan" in runner_src
     assert "qwen4_wy_cube_supported(self._soc_version)" in runner_src
+
+
+def test_qwen4_ascend_950_explicit_nz_int8_weights_contract() -> None:
+    """Ratchet: Ascend 950 separates allow_internal_format from explicit FRACTAL_NZ INT8 weights."""
+    from pathlib import Path
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    weights_src = (worker_root / "models" / "_qwen4_ascend_weights.py").read_text(encoding="utf-8")
+    mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
+    dsv_src = (worker_root / "kernels_ascend" / "dsv41_ascend_ops.py").read_text(encoding="utf-8")
+
+    assert "self.use_nz_int8_weights =" in runner_src
+    assert 'getattr(self, "use_nz_int8_weights", nz)' in weights_src
+    assert "use_nz=nz_i8" in weights_src
+    assert 'getattr(r, "use_nz_int8_weights", r.use_nz_weights)' in mtp_src
+    assert 'if not _detect_soc_version().startswith("Ascend950"):' in dsv_src
