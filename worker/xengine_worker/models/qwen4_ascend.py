@@ -1577,7 +1577,13 @@ class Qwen4AscendStepRunner:
                 and moe.w2_gmm_i8 is not None
                 and moe.w2_gmm_sc_bf16 is not None
             ):
-                routed_partial = qwen4_moe_w8a8_grouped_matmul(
+                dst_rows = rows_pad if in_sp else rows
+                out_buf = (
+                    self.moe_partial_buf[:dst_rows]
+                    if dst_rows <= self.moe_partial_buf.shape[0]
+                    else None
+                )
+                moe_partial = qwen4_moe_w8a8_grouped_matmul(
                     mx,
                     tid,
                     tw,
@@ -1590,10 +1596,13 @@ class Qwen4AscendStepRunner:
                     num_experts=self.cfg.num_experts,
                     e_lo=self.e_lo,
                     e_hi=self.e_hi,
+                    ops=ops,
+                    shared_partial=shared_partial,
+                    shared_gate=sg,
+                    out=out_buf,
                 )
-                moe_partial = routed_partial + shared_partial * sg
                 if in_sp:
-                    if rows_pad > rows:
+                    if moe_partial.shape[0] < rows_pad:
                         self.sp_ag_buf[:rows].copy_(moe_partial)
                         self.sp_ag_buf[rows:rows_pad].zero_()
                         return _finish_sp_moe(self.sp_ag_buf[:rows_pad])
@@ -1636,7 +1645,13 @@ class Qwen4AscendStepRunner:
             and moe.w2_gmm_i8 is not None
             and moe.w2_gmm_sc_bf16 is not None
         ):
-            routed_partial = qwen4_moe_w8a8_grouped_matmul(
+            dst_rows = rows_pad if in_sp else rows
+            out_buf = (
+                self.moe_partial_buf[:dst_rows]
+                if dst_rows <= self.moe_partial_buf.shape[0]
+                else None
+            )
+            moe_partial = qwen4_moe_w8a8_grouped_matmul(
                 mx,
                 tid,
                 tw,
@@ -1649,10 +1664,13 @@ class Qwen4AscendStepRunner:
                 num_experts=self.cfg.num_experts,
                 e_lo=self.e_lo,
                 e_hi=self.e_hi,
+                ops=ops,
+                shared_partial=shared_partial,
+                shared_gate=sg,
+                out=out_buf,
             )
-            moe_partial = routed_partial + shared_partial * sg
             if in_sp:
-                if rows_pad > rows:
+                if moe_partial.shape[0] < rows_pad:
                     self.sp_ag_buf[:rows].copy_(moe_partial)
                     self.sp_ag_buf[rows:rows_pad].zero_()
                     return _finish_sp_moe(self.sp_ag_buf[:rows_pad])
@@ -1660,7 +1678,13 @@ class Qwen4AscendStepRunner:
             return _finish_ar_moe(moe_partial)
 
         assert moe.w_experts_gu_t is not None and moe.w_experts_down_t is not None
-        routed_partial = qwen4_moe_bf16_grouped_matmul(
+        dst_rows = rows_pad if in_sp else rows
+        out_buf = (
+            self.moe_partial_buf[:dst_rows]
+            if dst_rows <= self.moe_partial_buf.shape[0]
+            else None
+        )
+        moe_partial = qwen4_moe_bf16_grouped_matmul(
             mx,
             tid,
             tw,
@@ -1670,10 +1694,13 @@ class Qwen4AscendStepRunner:
             num_experts=self.cfg.num_experts,
             e_lo=self.e_lo,
             e_hi=self.e_hi,
+            ops=ops,
+            shared_partial=shared_partial,
+            shared_gate=sg,
+            out=out_buf,
         )
-        moe_partial = routed_partial + shared_partial * sg
         if in_sp:
-            if rows_pad > rows:
+            if moe_partial.shape[0] < rows_pad:
                 self.sp_ag_buf[:rows].copy_(moe_partial)
                 self.sp_ag_buf[rows:rows_pad].zero_()
                 return _finish_sp_moe(self.sp_ag_buf[:rows_pad])

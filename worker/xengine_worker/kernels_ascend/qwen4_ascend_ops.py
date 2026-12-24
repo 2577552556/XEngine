@@ -963,6 +963,15 @@ class Qwen4AscendOps:
             )
             lib.xengine_launch_qwen4_mix_w8a8_moe.restype = None
 
+        self.has_moe_unpermute_add_shared = hasattr(
+            lib, "xengine_launch_qwen4_moe_unpermute_add_shared"
+        )
+        if self.has_moe_unpermute_add_shared:
+            lib.xengine_launch_qwen4_moe_unpermute_add_shared.argtypes = (
+                [ctypes.c_void_p] * 6 + [ctypes.c_int32] * 5 + [ctypes.c_void_p]
+            )
+            lib.xengine_launch_qwen4_moe_unpermute_add_shared.restype = None
+
         self.has_mix_w8a8_moe_prefill = hasattr(
             lib, "xengine_launch_qwen4_mix_w8a8_moe_prefill"
         )
@@ -2119,6 +2128,46 @@ class Qwen4AscendOps:
         )
         return out
 
+    def moe_unpermute_add_shared(
+        self,
+        dn: torch.Tensor,
+        row_idx: torch.Tensor,
+        topk_w: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        shared_partial: torch.Tensor | None = None,
+        shared_gate: torch.Tensor | None = None,
+        num_tokens: int,
+        top_k: int,
+    ) -> torch.Tensor:
+        if not self.has_moe_unpermute_add_shared:
+            raise RuntimeError("xengine_launch_qwen4_moe_unpermute_add_shared symbol unavailable")
+        hidden = int(dn.shape[1])
+        rows_pad = int(out.shape[0])
+        if rows_pad < int(num_tokens):
+            raise ValueError(f"out rows {rows_pad} < num_tokens {num_tokens}")
+        sh_ptr = int(shared_partial.data_ptr()) if shared_partial is not None else 0
+        sg_ptr = (
+            int(shared_gate.data_ptr())
+            if (shared_partial is not None and shared_gate is not None)
+            else 0
+        )
+        self._lib.xengine_launch_qwen4_moe_unpermute_add_shared(
+            dn.data_ptr(),
+            row_idx.data_ptr(),
+            topk_w.data_ptr(),
+            sh_ptr,
+            sg_ptr,
+            out.data_ptr(),
+            int(num_tokens),
+            rows_pad,
+            int(dn.shape[0]),
+            int(top_k),
+            hidden,
+            self._stream_ptr(dn.device),
+        )
+        return out
+
     def router_softmax_topk8_shared(
         self,
         router_shared: torch.Tensor,
@@ -2805,23 +2854,80 @@ def _qwen4_moe_unpermute_safe(
     *,
     num_tokens: int,
     top_k: int,
+    ops: Qwen4AscendOps | None = None,
+    shared_partial: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Weighted MoE token unpermute immune to Ascend 950PR `-1` sentinel NaN corruption."""
+    """Weighted MoE token unpermute (+ optional shared add) immune to Ascend 950PR `-1` NaNs."""
+    hidden = int(dn.shape[1])
+    if (
+        ops is not None
+        and getattr(ops, "has_moe_unpermute_add_shared", False)
+        and dn.dtype == torch.bfloat16
+        and dn.is_contiguous()
+        and row_idx.dtype == torch.int32
+        and row_idx.is_contiguous()
+        and topk_w.dtype == torch.float32
+        and topk_w.is_contiguous()
+        and (hidden % 16) == 0
+        and 0 < int(top_k) <= 64
+        and (
+            shared_partial is None
+            or (shared_partial.dtype == torch.bfloat16 and shared_partial.is_contiguous())
+        )
+        and (
+            shared_gate is None
+            or (shared_gate.dtype == torch.bfloat16 and shared_gate.is_contiguous())
+        )
+        and (
+            out is None
+            or (
+                out.dtype == torch.bfloat16
+                and out.is_contiguous()
+                and int(out.shape[0]) >= int(num_tokens)
+                and int(out.shape[1]) == hidden
+            )
+        )
+    ):
+        dst = (
+            out
+            if out is not None
+            else torch.empty((num_tokens, hidden), dtype=dn.dtype, device=dn.device)
+        )
+        return ops.moe_unpermute_add_shared(
+            dn,
+            row_idx,
+            topk_w,
+            dst,
+            shared_partial=shared_partial,
+            shared_gate=shared_gate,
+            num_tokens=num_tokens,
+            top_k=top_k,
+        )
+
     import torch_npu
 
     dn_pad = torch.cat([dn, zero_row], dim=0)
     safe_idx = torch.where(row_idx >= 0, row_idx, dn.shape[0])
     if not _is_ascend_950():
-        return torch_npu.npu_moe_token_unpermute(
+        routed = torch_npu.npu_moe_token_unpermute(
             dn_pad, safe_idx, probs=topk_w.to(torch.bfloat16)
         )
-    # On Ascend 950PR (`dav_3510`), `npu_moe_token_unpermute` produces NaN when
-    # multiple `-1` sentinels alias `zero_row` at small batch sizes (e.g. decode M=1..4).
-    hidden = int(dn.shape[1])
-    y_sel = dn_pad.index_select(0, safe_idx.to(torch.int64)).view(num_tokens, top_k, hidden)
-    if num_tokens >= 64:
-        return torch.bmm(topk_w.to(dn.dtype).unsqueeze(1), y_sel).squeeze(1)
-    return (y_sel.float() * topk_w.float().unsqueeze(-1)).sum(dim=1).to(dn.dtype)
+    else:
+        # On Ascend 950PR (`dav_3510`), `npu_moe_token_unpermute` produces NaN when
+        # multiple `-1` sentinels alias `zero_row` at small batch sizes (e.g. decode M=1..4).
+        y_sel = dn_pad.index_select(0, safe_idx.to(torch.int64)).view(num_tokens, top_k, hidden)
+        if num_tokens >= 64:
+            routed = torch.bmm(topk_w.to(dn.dtype).unsqueeze(1), y_sel).squeeze(1)
+        else:
+            routed = (y_sel.float() * topk_w.float().unsqueeze(-1)).sum(dim=1).to(dn.dtype)
+    if shared_partial is not None:
+        if shared_gate is not None:
+            routed = routed + shared_partial * shared_gate
+        else:
+            routed = routed + shared_partial
+    return routed
 
 
 def qwen4_moe_w8a8_grouped_matmul(
@@ -2838,8 +2944,12 @@ def qwen4_moe_w8a8_grouped_matmul(
     num_experts: int,
     e_lo: int,
     e_hi: int,
+    ops: Qwen4AscendOps | None = None,
+    shared_partial: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Single-launch W8A8 Cube MoE for long prefill (`rows > 256`) via CANN grouped matmul."""
+    """Single-launch W8A8 Cube MoE via CANN grouped matmul + fused Ascend C unpermute."""
     import torch_npu
 
     num_tokens = int(x.shape[0])
@@ -2901,7 +3011,16 @@ def qwen4_moe_w8a8_grouped_matmul(
         output_dtype=torch.bfloat16,
     )[0]
     return _qwen4_moe_unpermute_safe(
-        dn, row_idx, topk_w, zero_row, num_tokens=num_tokens, top_k=top_k
+        dn,
+        row_idx,
+        topk_w,
+        zero_row,
+        num_tokens=num_tokens,
+        top_k=top_k,
+        ops=ops,
+        shared_partial=shared_partial,
+        shared_gate=shared_gate,
+        out=out,
     )
 
 
@@ -2916,6 +3035,10 @@ def qwen4_moe_bf16_grouped_matmul(
     num_experts: int,
     e_lo: int,
     e_hi: int,
+    ops: Qwen4AscendOps | None = None,
+    shared_partial: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Zero-AllToAll EP BF16 MoE using CANN `npu_moe_init_routing_v2` + `npu_grouped_matmul`."""
     import torch_npu
@@ -2952,7 +3075,16 @@ def qwen4_moe_bf16_grouped_matmul(
         group_list_type=0,
     )[0]
     return _qwen4_moe_unpermute_safe(
-        dn, row_idx, topk_w, zero_row, num_tokens=num_tokens, top_k=top_k
+        dn,
+        row_idx,
+        topk_w,
+        zero_row,
+        num_tokens=num_tokens,
+        top_k=top_k,
+        ops=ops,
+        shared_partial=shared_partial,
+        shared_gate=shared_gate,
+        out=out,
     )
 
 

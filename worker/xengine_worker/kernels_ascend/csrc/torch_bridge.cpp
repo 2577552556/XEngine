@@ -124,6 +124,7 @@
 #include "aclrtlaunch_qwen4_unpack_step_inputs.h"
 #include "aclrtlaunch_qwen4_stage_prefill_mtp.h"
 #include "aclrtlaunch_qwen4_pack_step_outputs.h"
+#include "aclrtlaunch_qwen4_moe_unpermute_add_shared.h"
 #include "aclrtlaunch_qwen4_mix_w8a8_moe.h"
 #include "aclrtlaunch_qwen4_mix_w8a8_moe_prefill.h"
 #include "aclrtlaunch_qwen4_p2p_ar_hc_combine_rmsnorm.h"
@@ -3089,6 +3090,59 @@ void xengine_launch_qwen4_batch_rollback_states(
             ssm_states, save_ssm, conv_states, save_conv, idx_k_tails, save_idx_k,
             ple_conv, save_ple_conv, ple_hist, save_ple_hist, dst_slots, src_slots,
             num_rb, n_gdn_layers, n_qsa_layers, max_slots_state, max_slots_save, n_v, conv_dim, hc_hidden);
+    });
+}
+
+void xengine_launch_qwen4_moe_unpermute_add_shared(
+    void* dn,
+    void* row_idx,
+    void* topk_w,
+    void* shared_partial,
+    void* shared_gate,
+    void* out,
+    int32_t num_tokens,
+    int32_t rows_pad,
+    int32_t dn_rows,
+    int32_t top_k,
+    int32_t hidden,
+    void* stream)
+{
+    if (num_tokens <= 0 || rows_pad < num_tokens || hidden <= 0 || (hidden % 16) != 0 ||
+        top_k <= 0 || top_k > 64) {
+        return;
+    }
+    int32_t tile_cols = hidden;
+    while (tile_cols > 2048 && (tile_cols % 2) == 0 && ((tile_cols / 2) % 16) == 0) {
+        tile_cols >>= 1;
+    }
+    if (tile_cols > 2048) {
+        tile_cols = ((hidden % 1024) == 0)
+            ? 1024
+            : (((hidden % 512) == 0) ? 512 : (((hidden % 256) == 0) ? 256 : 64));
+    }
+    int64_t max_aiv = static_cast<int64_t>(g_max_aiv_cores > 0 ? g_max_aiv_cores : 48);
+    while (tile_cols >= 512 && (tile_cols % 2) == 0 && ((tile_cols / 2) % 16) == 0 &&
+           static_cast<int64_t>(rows_pad) * (hidden / (tile_cols / 2)) <= max_aiv) {
+        tile_cols >>= 1;
+    }
+    int64_t total_tasks = static_cast<int64_t>(rows_pad) * (hidden / tile_cols);
+    uint32_t block_dim = xengine_clamp_block_dim(total_tasks);
+    XENGINE_DISPATCH_STREAM(stream, "xe_q4_moe_unp", [=](aclrtStream _xe_s) {
+        ACLRT_LAUNCH_KERNEL(qwen4_moe_unpermute_add_shared)(
+            block_dim,
+            _xe_s,
+            dn,
+            row_idx,
+            topk_w,
+            shared_partial,
+            shared_gate,
+            out,
+            num_tokens,
+            rows_pad,
+            dn_rows,
+            top_k,
+            hidden,
+            tile_cols);
     });
 }
 

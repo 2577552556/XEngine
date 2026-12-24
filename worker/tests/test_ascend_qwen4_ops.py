@@ -3464,3 +3464,31 @@ def test_qwen4_ascend_pipelined_fia_sync_and_queue_drained_ratchet() -> None:
     assert "self._pipeline_sync.record_fia_prev_done()" in runner_src
     assert "self._pipeline_sync.on_step_finished()" in runner_src
     assert "self._fia_prev_done = " not in runner_src
+
+
+def test_qwen4_moe_unpermute_add_shared_wiring_and_ratchet() -> None:
+    """Verify fused Ascend C MoE unpermute+shared kernel, bridge, ops wrapper, and runner wiring."""
+    from pathlib import Path
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    k_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    bridge_src = (
+        worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp"
+    ).read_text(encoding="utf-8")
+    ops_src = (
+        worker_root / "kernels_ascend" / "qwen4_ascend_ops.py"
+    ).read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    assert 'extern "C" __global__ __aicore__ void qwen4_moe_unpermute_add_shared(' in k_src
+    assert '#include "aclrtlaunch_qwen4_moe_unpermute_add_shared.h"' in bridge_src
+    assert "void xengine_launch_qwen4_moe_unpermute_add_shared(" in bridge_src
+    assert 'XENGINE_DISPATCH_STREAM(stream, "xe_q4_moe_unp", [=](aclrtStream _xe_s)' in bridge_src
+    assert "self.has_moe_unpermute_add_shared = hasattr(" in ops_src
+    assert "def moe_unpermute_add_shared(" in ops_src
+    assert "ops.moe_unpermute_add_shared(" in ops_src
+    assert "shared_partial=shared_partial," in runner_src
+    assert "shared_gate=sg," in runner_src
+    assert "out=out_buf," in runner_src

@@ -11459,3 +11459,202 @@ extern "C" __global__ __aicore__ void qwen4_pack_step_outputs(
     AscendC::DataCopyExtParams cpPackOut{1, static_cast<uint32_t>(total_out * 4), 0, 0, 0};
     AscendC::DataCopyPad(packG[0], packBuf, cpPackOut);
 }
+
+// ============================================================================
+// Fused MoE Token Unpermute + Shared Expert Gated Add + Optional Tail Zero-Pad
+// Replaces cat(dn, zero_row) + where + index_select + bmm/fp32-reduce +
+// (routed + shared_partial * shared_gate) + sp_ag_buf copy/zero with 1 launch.
+// Skips remote-expert `-1` sentinels completely (75% of slots at EP=4).
+// ============================================================================
+extern "C" __global__ __aicore__ void qwen4_moe_unpermute_add_shared(
+    GM_ADDR dn_gm,
+    GM_ADDR row_idx_gm,
+    GM_ADDR topk_w_gm,
+    GM_ADDR shared_partial_gm,
+    GM_ADDR shared_gate_gm,
+    GM_ADDR out_gm,
+    int32_t num_tokens,
+    int32_t rows_pad,
+    int32_t dn_rows,
+    int32_t top_k,
+    int32_t hidden,
+    int32_t tile_cols)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    constexpr int32_t MAX_TOPK = 64;
+    if (num_tokens <= 0 || rows_pad < num_tokens || hidden <= 0 || tile_cols <= 0 ||
+        (hidden % tile_cols) != 0 || tile_cols > 2048 || top_k <= 0 || top_k > MAX_TOPK) {
+        return;
+    }
+
+    const int32_t bid = AscendC::GetBlockIdx();
+    const int32_t nblocks = AscendC::GetBlockNum();
+    const int32_t n_col_tiles = hidden / tile_cols;
+    const int32_t total_tasks = rows_pad * n_col_tiles;
+    if (bid >= total_tasks) {
+        return;
+    }
+
+    const bool has_shared = (shared_partial_gm != nullptr);
+    const bool has_sg = (has_shared && shared_gate_gm != nullptr);
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
+    pipe.InitBuffer(ub, 40 * 1024);
+    uint32_t off = 0;
+    auto accFp32 = Q4UbAlloc<float>(ub, tile_cols, off);
+    auto tmpFp32 = Q4UbAlloc<float>(ub, tile_cols, off);
+    auto dnBf16_0 = Q4UbAlloc<bfloat16_t>(ub, tile_cols, off);
+    auto dnBf16_1 = Q4UbAlloc<bfloat16_t>(ub, tile_cols, off);
+    auto shBf16 = Q4UbAlloc<bfloat16_t>(ub, tile_cols, off);
+    auto outBf16 = Q4UbAlloc<bfloat16_t>(ub, tile_cols, off);
+    auto idxBuf = Q4UbAlloc<int32_t>(ub, MAX_TOPK, off);
+    auto wBuf = Q4UbAlloc<float>(ub, MAX_TOPK, off);
+    auto sgBf16 = Q4UbAlloc<bfloat16_t>(ub, 16, off);
+    auto sgFp32 = Q4UbAlloc<float>(ub, 16, off);
+
+    AscendC::GlobalTensor<bfloat16_t> dnG, shG, sgG, outG;
+    AscendC::GlobalTensor<int32_t> idxG;
+    AscendC::GlobalTensor<float> wG;
+    dnG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(dn_gm));
+    idxG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(row_idx_gm));
+    wG.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(topk_w_gm));
+    outG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(out_gm));
+    if (has_shared) {
+        shG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(shared_partial_gm));
+    }
+    if (has_sg) {
+        sgG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(shared_gate_gm));
+    }
+
+    AscendC::DataCopyExtParams idxCp{1, static_cast<uint32_t>(top_k * 4), 0, 0, 0};
+    AscendC::DataCopyExtParams wCp{1, static_cast<uint32_t>(top_k * 4), 0, 0, 0};
+    AscendC::DataCopyExtParams sgCp{1, 2u, 0, 0, 0};
+    AscendC::DataCopyPadExtParams<int32_t> pad32{false, 0, 0, 0};
+    AscendC::DataCopyPadExtParams<float> padF32{false, 0, 0, 0};
+    AscendC::DataCopyPadExtParams<bfloat16_t> padBf16{false, 0, 0, 0};
+
+    int32_t valid_idx[MAX_TOPK];
+    float valid_w[MAX_TOPK];
+
+    for (int32_t task = bid; task < total_tasks; task += nblocks) {
+        const int32_t r = task / n_col_tiles;
+        const int32_t col0 = (task - r * n_col_tiles) * tile_cols;
+        const int64_t out_off = static_cast<int64_t>(r) * hidden + col0;
+
+        if (r >= num_tokens) {
+            AscendC::Duplicate(accFp32, 0.0f, tile_cols);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(outBf16, accFp32, AscendC::RoundMode::CAST_RINT, tile_cols);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            AscendC::DataCopy(outG[out_off], outBf16, tile_cols);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+            continue;
+        }
+
+        const int64_t meta_off = static_cast<int64_t>(r) * top_k;
+        AscendC::DataCopyPad(idxBuf, idxG[meta_off], idxCp, pad32);
+        AscendC::DataCopyPad(wBuf, wG[meta_off], wCp, padF32);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+        if (has_shared) {
+            AscendC::DataCopy(shBf16, shG[out_off], tile_cols);
+            if (has_sg) {
+                AscendC::DataCopyPad(sgBf16, sgG[r], sgCp, padBf16);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        }
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+
+        int32_t n_valid = 0;
+        for (int32_t k = 0; k < top_k; ++k) {
+            int32_t idx = idxBuf.GetValue(k);
+            if (idx >= 0 && idx < dn_rows) {
+                valid_idx[n_valid] = idx;
+                valid_w[n_valid] = wBuf.GetValue(k);
+                ++n_valid;
+            }
+        }
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+
+        // Prefetch up to 2 valid routed expert rows while PIPE_V initializes shared expert.
+        if (n_valid > 0) {
+            AscendC::DataCopy(
+                dnBf16_0,
+                dnG[static_cast<int64_t>(valid_idx[0]) * hidden + col0],
+                tile_cols);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+        }
+        if (n_valid > 1) {
+            AscendC::DataCopy(
+                dnBf16_1,
+                dnG[static_cast<int64_t>(valid_idx[1]) * hidden + col0],
+                tile_cols);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+        }
+
+        if (has_shared) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+            if (has_sg) {
+                AscendC::Cast(sgFp32, sgBf16, AscendC::RoundMode::CAST_NONE, 8);
+                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                AscendC::Cast(accFp32, shBf16, AscendC::RoundMode::CAST_NONE, tile_cols);
+                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                float sg_val = sgFp32.GetValue(0);
+                AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Muls(accFp32, accFp32, sg_val, tile_cols);
+                AscendC::PipeBarrier<PIPE_V>();
+            } else {
+                AscendC::Cast(accFp32, shBf16, AscendC::RoundMode::CAST_NONE, tile_cols);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+        } else {
+            AscendC::Duplicate(accFp32, 0.0f, tile_cols);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+
+        for (int32_t j = 0; j < n_valid; ++j) {
+            if ((j & 1) == 0) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+                AscendC::Cast(tmpFp32, dnBf16_0, AscendC::RoundMode::CAST_NONE, tile_cols);
+                if (j + 2 < n_valid) {
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+                    AscendC::DataCopy(
+                        dnBf16_0,
+                        dnG[static_cast<int64_t>(valid_idx[j + 2]) * hidden + col0],
+                        tile_cols);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+                }
+            } else {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+                AscendC::Cast(tmpFp32, dnBf16_1, AscendC::RoundMode::CAST_NONE, tile_cols);
+                if (j + 2 < n_valid) {
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+                    AscendC::DataCopy(
+                        dnBf16_1,
+                        dnG[static_cast<int64_t>(valid_idx[j + 2]) * hidden + col0],
+                        tile_cols);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+                }
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Axpy(accFp32, tmpFp32, valid_w[j], tile_cols);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+
+        AscendC::Cast(outBf16, accFp32, AscendC::RoundMode::CAST_RINT, tile_cols);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::DataCopy(outG[out_off], outBf16, tile_cols);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+    }
+}
