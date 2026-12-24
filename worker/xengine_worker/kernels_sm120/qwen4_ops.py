@@ -111,17 +111,18 @@ def _hc_down_silu_split_kernel(
     HAS_INJECT: tl.constexpr,
     HC_LOWRANK: tl.constexpr = 256,
     BLOCK_LR: tl.constexpr = 256,
+    DI_COL_STRIDE: tl.constexpr = 1,
 ):
     row = tl.program_id(0).to(tl.int64)
     c = tl.arange(0, BLOCK_LR)
     mask = c < HC_LOWRANK
-    d = tl.load(down_inj_ptr + row * stride_in_row + c, mask=mask, other=0.0).to(tl.float32)
+    d = tl.load(down_inj_ptr + row * stride_in_row + c * DI_COL_STRIDE, mask=mask, other=0.0).to(tl.float32)
     scaled = (d * 0.25).to(tl.bfloat16).to(tl.float32)
     low = scaled * tl.sigmoid(scaled)
     tl.store(low_out_ptr + row * stride_low_row + c, low.to(tl.bfloat16), mask=mask)
     if HAS_INJECT:
         c4 = tl.arange(0, 4)
-        inj = tl.load(down_inj_ptr + row * stride_in_row + HC_LOWRANK + c4)
+        inj = tl.load(down_inj_ptr + row * stride_in_row + (HC_LOWRANK + c4) * DI_COL_STRIDE)
         tl.store(inj_out_ptr + row * stride_inj_row + c4, inj)
 
 
@@ -231,6 +232,7 @@ def _hc_down_gemv_260cta_kernel(
     HAS_INJECT: tl.constexpr,
     MAX_M: tl.constexpr,
     BK: tl.constexpr = 1024,
+    DI_COL_STRIDE: tl.constexpr = 1,
 ):
     n = tl.program_id(0)
     w_row = w_ptr + n.to(tl.int64) * stride_w
@@ -263,7 +265,7 @@ def _hc_down_gemv_260cta_kernel(
             elif HAS_INJECT:
                 v = dot.to(tl.bfloat16)
                 tl.store(inj_ptr + m_i * stride_inj + (n - 256), v)
-                tl.store(di_ptr + m_i * stride_di + n, v)
+                tl.store(di_ptr + m_i * stride_di + n * DI_COL_STRIDE, v)
 
 
 @triton.jit
@@ -314,6 +316,7 @@ def _hc_down_splitk_reduce_silu_kernel(
     HAS_INJECT: tl.constexpr,
     SPLIT_K: tl.constexpr,
     LR: tl.constexpr = 256,
+    DI_COL_STRIDE: tl.constexpr = 1,
 ):
     row = tl.program_id(0).to(tl.int64)
     c = tl.arange(0, LR)
@@ -331,7 +334,7 @@ def _hc_down_splitk_reduce_silu_kernel(
             acc_inj += tl.load(part_ptr + (sk * M + row) * N + LR + c4)
         v = acc_inj.to(tl.bfloat16)
         tl.store(inj_ptr + row * stride_inj + c4, v)
-        tl.store(di_ptr + row * stride_di + LR + c4, v)
+        tl.store(di_ptr + row * stride_di + (LR + c4) * DI_COL_STRIDE, v)
 
 
 @triton.jit
@@ -445,6 +448,7 @@ def hc_mix_from_normed(
             di_slice.stride(0),
             low_buf.stride(0),
             dummy_inj.stride(0),
+            DI_COL_STRIDE=di_slice.stride(1),
             HAS_INJECT=has_inject,
             MAX_M=max_m,
             BK=1024,
@@ -460,8 +464,12 @@ def hc_mix_from_normed(
     ):
         bm = 16 if rows <= 16 else (32 if rows <= 32 else 64)
         split_k = 8
-        # Reuse caller's `[>=rows, >=8192]` BF16 scratch (`16384*rows` bytes >= `8320*rows` bytes).
-        part_buf = up_buf[:rows].reshape(-1).view(torch.float32)[: split_k * rows * down_n]
+        # A contiguous BF16 slice can start at an odd storage offset or have
+        # odd length. Align the start and narrow to exactly two BF16s per FP32.
+        # At most 1 + 2 * 8 * 260 * rows elements fit in 8192 * rows.
+        start = up_buf.storage_offset() % 2
+        count = 2 * split_k * rows * down_n
+        part_buf = up_buf[:rows].view(-1).narrow(0, start, count).view(torch.float32)
         _hc_down_splitk_kernel[(triton.cdiv(down_n, 16), split_k, triton.cdiv(rows, bm))](
             h_norm,
             w_down_inj,
@@ -487,6 +495,7 @@ def hc_mix_from_normed(
             di_slice.stride(0),
             low_buf.stride(0),
             dummy_inj.stride(0),
+            DI_COL_STRIDE=di_slice.stride(1),
             HAS_INJECT=has_inject,
             SPLIT_K=split_k,
             num_warps=4,
@@ -501,6 +510,7 @@ def hc_mix_from_normed(
             di_slice.stride(0),
             low_buf.stride(0),
             dummy_inj.stride(0),
+            DI_COL_STRIDE=di_slice.stride(1),
             HAS_INJECT=has_inject,
             HC_LOWRANK=hc_lowrank,
             BLOCK_LR=block_lr,
