@@ -257,3 +257,38 @@ def test_fixed_output_pools_latency_samples_and_wall_time() -> None:
     assert result["ttft_ms_median"] == result["tpot_ms_median"] == 3.0
     assert result["tpot_ms_mean"] == 26.0
     assert "_requests" not in result
+
+
+def test_reasoning_only_stream_counts_as_output_with_usage() -> None:
+    mod = _load_bench_module()
+    ticks = iter([1.125, 1.5])
+    lines = [
+        'data: {"choices":[{"delta":{"content":null,"reasoning":"thinking"}}]}',
+        'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
+        'data: {"choices":[],"usage":{"completion_tokens":128}}',
+        "data: [DONE]",
+    ]
+    result = mod.parse_sse_stream(
+        lines, start_time=1.0, clock=lambda: next(ticks), require_usage=True
+    )
+    assert result["ok"]
+    assert result["ttft_ms"] == 125.0
+    assert result["sse_events"] == 1
+    assert result["tokens"] == 128
+
+
+def test_reasoning_sets_ttft_before_content_and_counts_each_delta_once() -> None:
+    mod = _load_bench_module()
+    ticks = iter([1.125, 1.25, 1.5, 1.75])
+    lines = [
+        'data: {"choices":[{"delta":{"role":"assistant","reasoning":""}}]}',
+        'data: {"choices":[{"delta":{"reasoning":"first"}}]}',
+        'data: {"choices":[{"delta":{"reasoning_content":"second","reasoning":"second"}}]}',
+        'data: {"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}',
+        "data: [DONE]",
+    ]
+    result = mod.parse_sse_stream(lines, start_time=1.0, clock=lambda: next(ticks))
+    assert result["ok"]
+    assert result["ttft_ms"] == 125.0
+    assert result["itls"] == [125.0, 250.0]
+    assert result["sse_events"] == result["tokens"] == 3

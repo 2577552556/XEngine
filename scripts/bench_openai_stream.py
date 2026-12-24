@@ -112,7 +112,7 @@ def parse_sse_stream(
                 delta = choice.get("delta") or {}
                 if not isinstance(delta, dict):
                     continue
-                piece = delta.get("content") or delta.get("reasoning_content")
+                piece = delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning")
                 if not piece:
                     continue
                 now = clock()
