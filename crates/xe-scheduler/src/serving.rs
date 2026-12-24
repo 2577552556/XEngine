@@ -205,6 +205,14 @@ impl PendingRequest {
             .as_deref()
             .unwrap_or(&self.prompt_tokens)
     }
+
+    fn uncached_prompt_tokens(&self, tree: &PrefixTree) -> usize {
+        let block = tree.block_tokens() as usize;
+        let key = self.apc_key_tokens();
+        // Leave the final prompt token for sampling, as in request admission.
+        let (matched, _) = tree.peek_prefix_bounded(key, key.len().saturating_sub(1) / block);
+        self.prompt_tokens.len().saturating_sub(matched * block)
+    }
 }
 
 struct ActiveSequence {
@@ -467,6 +475,7 @@ pub struct ServingEngine {
     pub(crate) max_prefill_coalesce_wait_ms: u64,
     pub(crate) idle_burst_gap: Duration,
     pub(crate) idle_first_gap: Duration,
+    adaptive_idle_bursts: bool,
     prefill_chunk_align: usize,
     attention_dp_width: usize,
     prefill_policy: PrefillSchedulingPolicy,
@@ -556,6 +565,7 @@ impl ServingEngine {
             max_prefill_coalesce_wait_ms: DEFAULT_PREFILL_COALESCE_WAIT_MS,
             idle_burst_gap: Duration::ZERO,
             idle_first_gap: Duration::ZERO,
+            adaptive_idle_bursts: false,
             prefill_chunk_align: 4,
             attention_dp_width,
             prefill_policy: PrefillSchedulingPolicy::default(),
@@ -782,8 +792,15 @@ impl ServingEngine {
     /// Configure default single-DP idle burst coalescing gaps `(first_gap, inter_arrival_gap)`
     /// used when `XENGINE_IDLE_BURST_GAP_US` / `XENGINE_IDLE_FIRST_GAP_US` are unset.
     pub fn set_idle_burst_gaps(&mut self, first_gap: Duration, inter_arrival_gap: Duration) {
+        self.adaptive_idle_bursts = false;
         self.idle_burst_gap = inter_arrival_gap;
         self.idle_first_gap = first_gap.min(inter_arrival_gap);
+    }
+
+    /// Coalesce short prefills when overlapping requests indicate a burst.
+    pub fn set_adaptive_idle_burst_gap(&mut self, gap: Duration) {
+        self.set_idle_burst_gaps(gap, gap);
+        self.adaptive_idle_bursts = true;
     }
 
     pub fn prefill_scheduling_policy(&self) -> PrefillSchedulingPolicy {

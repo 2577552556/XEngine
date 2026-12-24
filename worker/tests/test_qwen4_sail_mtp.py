@@ -761,3 +761,56 @@ def test_qwen4_sail_prefill_4stage_wy_sliding_conv_and_gqa8_ratchets() -> None:
     assert "DENSE_ONLY=True," in ops_src
     assert "elif n_rows == 4096 and self.n_q_heads_local % 8 == 0:" in sail_src
     assert "8192," in sail_src and "1024," in sail_src and "2048," in sail_src
+
+
+def test_mixed_prefill_reuses_aligned_absolute_offsets() -> None:
+    runner = ast.parse(QWEN4_SAIL_PATH.read_text(encoding="utf-8"))
+    ops_path = MODELS_DIR.parent / "kernels_sail" / "qwen4_exp_ops.py"
+    ops = ast.parse(ops_path.read_text(encoding="utf-8"))
+    copies = [
+        ast.unparse(node)
+        for node in ast.walk(runner)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "long_starts.copy_"
+    ]
+    assert copies == ["long_starts.copy_(self.query_start_loc_gpu[n_short_s:num_seqs + 1])"], (
+        "[XEngine-SAIL-Mixed-01] stage absolute suffix offsets once per step "
+        "| rebasing shifts rows and int32 slices change Triton alignment "
+        "| Fix: copy the suffix including its terminal offset to long_starts."
+    )
+    assert "qsl_long = mixed_split.long_query_start_loc" in ast.unparse(ops), (
+        "[XEngine-SAIL-Mixed-02] GDN must consume aligned suffix offsets "
+        "| a misaligned suffix causes JIT compilation during serving "
+        "| Fix: reuse the staged offsets shared with QSA."
+    )
+
+
+def test_apc_prefill_warms_short_gdn_paths_before_serving() -> None:
+    tree = ast.parse(QWEN4_SAIL_PATH.read_text(encoding="utf-8"))
+    warmup = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_warmup_prefill_kernels"
+    )
+    cases = [
+        node.body.elts
+        for node in ast.walk(warmup)
+        if isinstance(node, ast.IfExp) and isinstance(node.body, ast.Tuple)
+        and node.body.elts and ast.unparse(node.body.elts[-1]) == "n_rows"
+    ]
+    assert any(
+        any(isinstance(x, ast.Constant) and 0 < x.value < 64 for x in sizes)
+        and any(isinstance(x, ast.Constant) and 64 < x.value <= 192 for x in sizes)
+        for sizes in cases
+    ) and any(
+        isinstance(call, ast.Call)
+        and ast.unparse(call.func) == "qwen4_linear_attn_prefill_varlen"
+        and ast.unparse(call.args[0]) == "qkvzba[:warm_rows]"
+        and any(
+            kw.arg == "max_seq_len" and ast.unparse(kw.value) == "warm_rows"
+            for kw in call.keywords
+        )
+        for call in ast.walk(warmup)
+    ), (
+        "[XEngine-SAIL-APC-01] warm both short suffix paths "
+        "| a prefix hit can leave fewer than four GDN chunks "
+        "| Fix: exercise scalar and single-kernel WY paths before the regular warmup."
+    )

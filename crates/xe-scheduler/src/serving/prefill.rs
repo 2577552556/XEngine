@@ -229,10 +229,7 @@ impl ServingEngine {
                     continue;
                 }
                 let uncached = if let Some(tree) = self.prefix_tree.as_ref() {
-                    let bt = tree.block_tokens() as usize;
-                    let max_nodes = req.apc_key_tokens().len().saturating_sub(1) / bt;
-                    let (matched, _) = tree.peek_prefix_bounded(req.apc_key_tokens(), max_nodes);
-                    req.prompt_tokens.len().saturating_sub(matched * bt)
+                    req.uncached_prompt_tokens(tree)
                 } else {
                     req.prompt_tokens.len()
                 };

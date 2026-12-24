@@ -515,6 +515,8 @@ fn run_loop(
             engine.idle_first_gap
         })
         .min(single_dp_gap);
+    let adaptive = engine.adaptive_idle_bursts && engine.attention_dp_width() == 1;
+    let mut bursts = BurstHistory::default();
     let idle = Duration::from_millis(2);
     let mut draining = EngineState::from_u8(state.load(Ordering::Acquire)) == EngineState::Draining;
     let mut shutting_down = false;
@@ -541,20 +543,39 @@ fn run_loop(
                         let rem = if can_coalesce {
                             let cfg = engine.coordinator.config();
                             let chunk_cap = cfg.max_prefill_chunk.max(1);
-                            let queued_prefill_tokens: usize = online
-                                .waiting
-                                .iter()
-                                .map(|req| req.prompt_tokens.len().clamp(1, chunk_cap))
-                                .sum();
+                            let step_cap = (cfg.geometry.max_step_tokens as usize).max(1);
+                            let burst_tree = engine.prefix_tree.as_ref().filter(|_| {
+                                adaptive
+                                    && !single_dp_gap.is_zero()
+                                    && online.active.is_empty()
+                                    && bursts.expect_overlap()
+                            });
+                            let short_burst = burst_tree.is_some_and(|tree| {
+                                online
+                                    .waiting
+                                    .front()
+                                    .is_some_and(|req| bursts.should_wait(req, tree))
+                            });
+                            let queued_prefill_tokens = idle_prefill_estimate(
+                                &online.waiting,
+                                chunk_cap,
+                                step_cap,
+                                burst_tree.filter(|_| short_burst),
+                            );
                             idle_burst_coalesce_remaining(IdleBurstCoalesceState {
-                                single_dp_gap,
+                                short_burst,
+                                single_dp_gap: if adaptive && !short_burst {
+                                    Duration::ZERO
+                                } else {
+                                    single_dp_gap
+                                },
                                 first_gap,
                                 attention_dp_width: engine.attention_dp_width(),
                                 max_prefill_coalesce_wait_ms: engine.max_prefill_coalesce_wait_ms,
                                 max_seqs,
                                 max_waiting: online.max_waiting,
                                 queued_prefill_tokens,
-                                max_step_tokens: (cfg.geometry.max_step_tokens as usize).max(1),
+                                max_step_tokens: step_cap,
                                 active_empty: online.active.is_empty(),
                                 waiting_len: online.waiting.len(),
                                 front_elapsed: online
@@ -601,6 +622,11 @@ fn run_loop(
                         metrics.rejected_overloaded.fetch_add(1, Ordering::Relaxed);
                         Err(SubmitError::Overloaded)
                     } else {
+                        if adaptive {
+                            bursts.observe_submit(
+                                online.active.is_empty() && online.waiting.is_empty(),
+                            );
+                        }
                         let request_id = online.next_request_id;
                         online.next_request_id += 1;
                         let now = Instant::now();
@@ -1788,8 +1814,71 @@ const IDLE_MULTI_DP_MEDIUM_BURST_CAP_US: u64 = 10_500;
 const IDLE_MULTI_DP_IMMEDIATE_BATCH_SEQS: usize = 32;
 const IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS: usize = 512;
 
+#[derive(Default)]
+struct BurstHistory {
+    previous: usize,
+    current: usize,
+}
+
+impl BurstHistory {
+    fn observe_submit(&mut self, idle: bool) {
+        if idle {
+            self.previous = self.current;
+            self.current = 0;
+        }
+        self.current = self.current.saturating_add(1);
+    }
+
+    fn expect_overlap(&self) -> bool {
+        self.previous > 1 || self.current > 1
+    }
+
+    fn should_wait(&self, req: &PendingRequest, tree: &PrefixTree) -> bool {
+        if req.multimodal.is_some() {
+            return false;
+        }
+        let suffix = req.uncached_prompt_tokens(tree);
+        // When arrivals already span multiple batches, avoid delaying the first
+        // cold prefill for requests that cannot join that batch.
+        suffix < IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS
+            && (suffix < req.prompt_tokens.len()
+                || self.previous <= IDLE_MULTI_DP_IMMEDIATE_BATCH_SEQS)
+    }
+}
+
+// Only refine the idle timer's estimate when raw lengths would end the wait.
+// Admission independently accounts for actual KV availability and step capacity.
+fn idle_prefill_estimate(
+    waiting: &VecDeque<PendingRequest>,
+    chunk_cap: usize,
+    step_cap: usize,
+    tree: Option<&PrefixTree>,
+) -> usize {
+    let raw: usize = waiting
+        .iter()
+        .map(|req| req.prompt_tokens.len().clamp(1, chunk_cap))
+        .sum();
+    let Some(tree) = tree.filter(|_| raw >= step_cap) else {
+        return raw;
+    };
+    let mut total = 0usize;
+    for req in waiting {
+        let tokens = if req.multimodal.is_some() {
+            req.prompt_tokens.len()
+        } else {
+            req.uncached_prompt_tokens(tree)
+        };
+        total = total.saturating_add(tokens.clamp(1, chunk_cap));
+        if total >= step_cap {
+            break;
+        }
+    }
+    total
+}
+
 #[derive(Debug, Clone, Copy)]
 struct IdleBurstCoalesceState {
+    short_burst: bool,
     single_dp_gap: Duration,
     first_gap: Duration,
     attention_dp_width: usize,
@@ -1820,7 +1909,9 @@ fn idle_burst_coalesce_remaining(s: IdleBurstCoalesceState) -> Option<Duration> 
     let elapsed = s.front_elapsed?;
     let max_cfg = Duration::from_millis(s.max_prefill_coalesce_wait_ms);
     if s.attention_dp_width == 1 {
-        if s.waiting_len == 1 && s.queued_prefill_tokens >= IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS
+        if !s.short_burst
+            && s.waiting_len == 1
+            && s.queued_prefill_tokens >= IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS
         {
             return None;
         }

@@ -17,6 +17,7 @@ Covers:
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -2015,6 +2016,14 @@ def _qwen4_gdn_save_any_checkpoints_kernel(
                 tl.store(save_ptrs, state_m.to(save_ssm_state_ptr.dtype.element_ty))
 
 
+class Qwen4MixedSplit(NamedTuple):
+    short_count: int
+    split_row: int
+    short_max_q: int
+    long_max_q: int
+    long_query_start_loc: torch.Tensor
+
+
 def qwen4_linear_attn_prefill_varlen(
     qkvzba: torch.Tensor,
     conv_state: torch.Tensor,
@@ -2044,7 +2053,7 @@ def qwen4_linear_attn_prefill_varlen(
     aux_save_ssm_state: torch.Tensor | None = None,
     aux_save_slot_ids: torch.Tensor | None = None,
     aux_save_chunk_aligned: bool = False,
-    mixed_split: tuple[int, int, int, int] | None = None,
+    mixed_split: Qwen4MixedSplit | None = None,
     save_short_only: bool = False,
     gate_silu: bool = False,
 ) -> torch.Tensor:
@@ -2061,7 +2070,8 @@ def qwen4_linear_attn_prefill_varlen(
     )
     h_chunks = gdn_wy_ws.get("h_chunks") if gdn_wy_ws is not None else None
     if mixed_split is not None and gdn_wy_ws is not None:
-        n_short, _split_row, _short_max_q, long_max_q = mixed_split
+        n_short = mixed_split.short_count
+        long_max_q = mixed_split.long_max_q
         n_long = num_seqs - n_short
         long_has_save = has_aux_save or (has_save and not save_short_only)
         long_save_conv = aux_save_conv_state if has_aux_save else (save_conv_state if long_has_save else None)
@@ -2120,7 +2130,7 @@ def qwen4_linear_attn_prefill_varlen(
                 num_warps=4,
             )
             # Region 1: long prefill tail via chunk-64 tiled conv1d + WY + Stage 1/2
-            qsl_long = query_start_loc[n_short:]
+            qsl_long = mixed_split.long_query_start_loc
             max_chunks_long = triton.cdiv(long_max_q, 64)
             conv_tiled_bc = 256 if (conv_dim % 256 == 0) else 128
             _qwen4_causal_conv1d_prefill_tiled_kernel[
