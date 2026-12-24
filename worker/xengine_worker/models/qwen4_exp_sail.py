@@ -38,6 +38,7 @@ from xengine_worker.kernels_sail.ppu_collectives import (
     get_sail_ops_extension,
 )
 from xengine_worker.kernels_sail.qwen4_exp_ops import (
+    Qwen4MixedSplit,
     gated_residual_down_act,
     gated_residual_inject,
     gated_residual_inject_and_rmsnorm,
@@ -1190,6 +1191,7 @@ class Qwen4ExpSailStepRunner:
         self.seq_lens_gpu = torch.zeros(max_b, dtype=torch.int32, device=dev)
         self.query_start_loc_cpu = torch.zeros(max_b + 1, dtype=torch.int32, pin_memory=True)
         self.query_start_loc_gpu = torch.zeros(max_b + 1, dtype=torch.int32, device=dev)
+        self.long_query_start_loc_gpu = torch.empty_like(self.query_start_loc_gpu)
         self.row_seq_ids_cpu = torch.zeros(max_t, dtype=torch.int32, pin_memory=True)
         self.row_seq_ids_gpu = torch.zeros(max_t, dtype=torch.int32, device=dev)
         self.block_table_cpu = torch.full(
@@ -1672,7 +1674,7 @@ class Qwen4ExpSailStepRunner:
                 else max_seq_len - 1
             )
         )
-        mixed_split: tuple[int, int, int, int] | None = None
+        mixed_split: Qwen4MixedSplit | None = None
         max_kv_pos_short = 0
         max_kv_pos_long = max_kv_pos
         if (
@@ -1687,7 +1689,13 @@ class Qwen4ExpSailStepRunner:
                 n_short_s, short_max_q, long_max_q = split_info
                 split_row_s = int(q_start_np[n_short_s])
                 if 0 < split_row_s < rows:
-                    mixed_split = (n_short_s, split_row_s, short_max_q, long_max_q)
+                    # Slicing int32 offsets at a nonmultiple of four changes Triton pointer
+                    # specialization. Keep absolute row offsets in one aligned buffer per step.
+                    long_starts = self.long_query_start_loc_gpu[: num_seqs + 1 - n_short_s]
+                    long_starts.copy_(self.query_start_loc_gpu[n_short_s : num_seqs + 1])
+                    mixed_split = Qwen4MixedSplit(
+                        n_short_s, split_row_s, short_max_q, long_max_q, long_starts
+                    )
                     max_kv_pos_short = int(pos_np[:split_row_s].max())
                     max_kv_pos_long = int(pos_np[split_row_s:].max())
         ple_layer_idx = self.ple.layer_idx if self.ple is not None else -1
@@ -1958,10 +1966,9 @@ class Qwen4ExpSailStepRunner:
                         n_q_heads=self.n_q_heads_local,
                     )
                     if mixed_split is not None:
-                        n_short_s, split_row_s, short_max_q, long_max_q = mixed_split
+                        n_short_s, split_row_s, short_max_q, long_max_q, qsl_long = mixed_split
                         n_long_s = num_seqs - n_short_s
                         qsl_short = self.query_start_loc_gpu[: n_short_s + 1]
-                        qsl_long = self.query_start_loc_gpu[n_short_s : num_seqs + 1]
                         bt_short = self.block_table_gpu[:n_short_s]
                         bt_long = self.block_table_gpu[n_short_s:num_seqs]
                         qwen4_qsa_idx_compress_prefill(
@@ -2373,27 +2380,32 @@ class Qwen4ExpSailStepRunner:
                 if lin_layer is not None:
                     self._run_gated_residual_pre(self.hyper_buf[:n_rows].zero_(), lin_layer.attn_hc)
                     qkvzba = F.linear(x_dummy, lin_layer.w_qkvzba)
-                    attn_n = qwen4_linear_attn_prefill_varlen(
-                        qkvzba,
-                        self.conv_states[lin_layer.state_idx],
-                        lin_layer.conv_w,
-                        lin_layer.a_log,
-                        lin_layer.dt_bias,
-                        self.ssm_states[lin_layer.state_idx],
-                        lin_layer.gated_norm_w,
-                        self.query_start_loc_gpu,
-                        self.positions_gpu[:n_rows],
-                        self.req_slots_gpu[:n_rows],
-                        num_seqs=1,
-                        qkv_conv_buf=self.qkv_conv_buf,
-                        attn_raw_buf=self.lin_raw_buf,
-                        attn_normed_buf=self.lin_normed_buf,
-                        eps=self.cfg.rms_norm_eps,
-                        max_seq_len=n_rows,
-                        gdn_wy_ws=self.gdn_wy_ws,
-                        n_k_heads=self.n_k_heads_local,
-                        n_v_heads=self.n_v_heads_local,
-                    )
+                    # APC suffixes can use the scalar recurrence (<64) or single-kernel
+                    # WY prep (<4 chunks), even when every original prompt is long.
+                    lengths = (32, 128, n_rows) if n_rows == warmup_sizes[0] else (n_rows,)
+                    for warm_rows in lengths:
+                        self.query_start_loc_gpu[1] = warm_rows
+                        attn_n = qwen4_linear_attn_prefill_varlen(
+                            qkvzba[:warm_rows],
+                            self.conv_states[lin_layer.state_idx],
+                            lin_layer.conv_w,
+                            lin_layer.a_log,
+                            lin_layer.dt_bias,
+                            self.ssm_states[lin_layer.state_idx],
+                            lin_layer.gated_norm_w,
+                            self.query_start_loc_gpu,
+                            self.positions_gpu[:warm_rows],
+                            self.req_slots_gpu[:warm_rows],
+                            num_seqs=1,
+                            qkv_conv_buf=self.qkv_conv_buf,
+                            attn_raw_buf=self.lin_raw_buf,
+                            attn_normed_buf=self.lin_normed_buf,
+                            eps=self.cfg.rms_norm_eps,
+                            max_seq_len=warm_rows,
+                            gdn_wy_ws=self.gdn_wy_ws,
+                            n_k_heads=self.n_k_heads_local,
+                            n_v_heads=self.n_v_heads_local,
+                        )
                     if n_rows == 512:
                         # Pre-compile dynamic GDN Stage-1 BLOCK_V variants (32/64) for TP=4/8 multi-seq
                         if self.n_v_heads_local <= 8 and self.max_seqs >= 3:
