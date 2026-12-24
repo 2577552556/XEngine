@@ -554,7 +554,7 @@ fn run_loop(
                                 online
                                     .waiting
                                     .front()
-                                    .is_some_and(|req| is_short_prefill(req, tree))
+                                    .is_some_and(|req| bursts.should_wait(req, tree))
                             });
                             let queued_prefill_tokens = idle_prefill_estimate(
                                 &online.waiting,
@@ -1816,26 +1816,34 @@ const IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS: usize = 512;
 
 #[derive(Default)]
 struct BurstHistory {
-    previous_overlap: bool,
-    current_overlap: bool,
+    previous: usize,
+    current: usize,
 }
 
 impl BurstHistory {
     fn observe_submit(&mut self, idle: bool) {
         if idle {
-            self.previous_overlap = self.current_overlap;
+            self.previous = self.current;
+            self.current = 0;
         }
-        self.current_overlap = !idle;
+        self.current = self.current.saturating_add(1);
     }
 
     fn expect_overlap(&self) -> bool {
-        self.previous_overlap || self.current_overlap
+        self.previous > 1 || self.current > 1
     }
-}
 
-fn is_short_prefill(req: &PendingRequest, tree: &PrefixTree) -> bool {
-    req.multimodal.is_none()
-        && req.uncached_prompt_tokens(tree) < IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS
+    fn should_wait(&self, req: &PendingRequest, tree: &PrefixTree) -> bool {
+        if req.multimodal.is_some() {
+            return false;
+        }
+        let suffix = req.uncached_prompt_tokens(tree);
+        // When arrivals already span multiple batches, avoid delaying the first
+        // cold prefill for requests that cannot join that batch.
+        suffix < IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS
+            && (suffix < req.prompt_tokens.len()
+                || self.previous <= IDLE_MULTI_DP_IMMEDIATE_BATCH_SEQS)
+    }
 }
 
 // Only refine the idle timer's estimate when raw lengths would end the wait.
