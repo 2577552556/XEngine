@@ -209,7 +209,7 @@ const PLAIN_CACHE_MAX_ENTRIES: usize = 256;
 const PLAIN_CACHE_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 const PARALLEL_PLAIN_MIN_BYTES: usize = 4 * 1024;
 const PARALLEL_PLAIN_TARGET_CHUNK_BYTES: usize = 2 * 1024;
-const PARALLEL_PLAIN_MAX_CHUNKS: usize = 32;
+const PARALLEL_PLAIN_MAX_CHUNKS: usize = 128;
 // Cap helper threads to 16 so multi-socket / 8-NUMA hosts (e.g. 192-core Kunpeng 920)
 // stay within one NUMA domain and avoid cross-socket contention on tokenizers' BPE cache RwLock.
 const PARALLEL_PLAIN_MAX_WORKERS: usize = 16;
@@ -332,7 +332,12 @@ fn split_parallel_plain_ranges(
     if desired_chunks <= 1 {
         return vec![(0, bytes.len())];
     }
-    let step = (bytes.len() / desired_chunks).max(min_bytes);
+    // Keep safe cuts stable when only the final question changes.
+    let step = bytes
+        .len()
+        .div_ceil(max_chunks)
+        .next_power_of_two()
+        .max(min_bytes);
     let mut ranges = Vec::with_capacity(desired_chunks);
     let mut pos = 0usize;
     while pos.saturating_add(step) < bytes.len().saturating_sub(1) && ranges.len() + 1 < max_chunks
@@ -351,13 +356,41 @@ fn split_parallel_plain_ranges(
     ranges
 }
 
+fn encode_plain_piece(
+    tokenizer: &tokenizers::Tokenizer,
+    cache: &RwLock<PlainSegmentCache>,
+    text: &str,
+) -> Result<Arc<[u32]>> {
+    let cacheable = (PLAIN_CACHE_MIN_BYTES..=PLAIN_CACHE_MAX_ENTRY_BYTES).contains(&text.len());
+    if cacheable {
+        let guard = cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(ids) = guard.get(text) {
+            return Ok(ids);
+        }
+    }
+    let encoding = tokenizer
+        .encode_fast(text, false)
+        .map_err(|error| TokenizerError::Encode(error.to_string()))?;
+    let ids: Arc<[u32]> = Arc::from(encoding.get_ids());
+    if cacheable {
+        cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(text, Arc::clone(&ids));
+    }
+    Ok(ids)
+}
+
 struct ParallelChunkJob {
+    cache: Arc<RwLock<PlainSegmentCache>>,
     tokenizer: Arc<tokenizers::Tokenizer>,
     text: Arc<str>,
     ranges: Vec<(usize, usize)>,
     next_idx: AtomicUsize,
     remaining: AtomicUsize,
-    results: Vec<OnceLock<Result<Vec<u32>>>>,
+    results: Vec<OnceLock<Result<Arc<[u32]>>>>,
     done_mu: Mutex<()>,
     done_cv: Condvar,
 }
@@ -372,11 +405,7 @@ impl ParallelChunkJob {
             }
             let (start, end) = self.ranges[idx];
             let chunk = &self.text[start..end];
-            let res = self
-                .tokenizer
-                .encode_fast(chunk, false)
-                .map(|enc| enc.get_ids().to_vec())
-                .map_err(|error| TokenizerError::Encode(error.to_string()));
+            let res = encode_plain_piece(&self.tokenizer, &self.cache, chunk);
             let _ = self.results[idx].set(res);
             if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
                 let _guard = self
@@ -459,21 +488,22 @@ impl ParallelPlainPool {
     fn encode_ranges(
         &self,
         tokenizer: &Arc<tokenizers::Tokenizer>,
+        cache: &Arc<RwLock<PlainSegmentCache>>,
         text: &str,
         ranges: Vec<(usize, usize)>,
         out: &mut Vec<u32>,
     ) -> Result<()> {
         let num_chunks = ranges.len();
         if num_chunks <= 1 || self.num_helpers == 0 {
-            let encoding = tokenizer
-                .encode_fast(text, false)
-                .map_err(|error| TokenizerError::Encode(error.to_string()))?;
-            out.extend_from_slice(encoding.get_ids());
+            for (start, end) in ranges {
+                out.extend_from_slice(&encode_plain_piece(tokenizer, cache, &text[start..end])?);
+            }
             return Ok(());
         }
         let mut results = Vec::with_capacity(num_chunks);
         results.resize_with(num_chunks, OnceLock::new);
         let job = Arc::new(ParallelChunkJob {
+            cache: Arc::clone(cache),
             tokenizer: Arc::clone(tokenizer),
             text: Arc::from(text),
             ranges,
@@ -542,11 +572,13 @@ impl PlainSegmentCache {
         self.entries.get(text).cloned()
     }
 
-    fn insert(&mut self, text: &str, ids: &[u32]) {
+    fn insert(&mut self, text: &str, ids: Arc<[u32]>) {
         if self.entries.contains_key(text) {
             return;
         }
-        let entry_bytes = text.len().saturating_add(std::mem::size_of_val(ids));
+        let entry_bytes = text
+            .len()
+            .saturating_add(std::mem::size_of_val(ids.as_ref()));
         if entry_bytes > PLAIN_CACHE_MAX_TOTAL_BYTES {
             return;
         }
@@ -564,9 +596,8 @@ impl PlainSegmentCache {
             }
         }
         let key: Arc<str> = Arc::from(text);
-        let val: Arc<[u32]> = Arc::from(ids);
         self.order.push_back(Arc::clone(&key));
-        self.entries.insert(key, val);
+        self.entries.insert(key, ids);
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
     }
 }
@@ -853,20 +884,7 @@ impl Tokenizer {
     }
 
     fn encode_plain_into(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
-        let cacheable =
-            text.len() >= PLAIN_CACHE_MIN_BYTES && text.len() <= PLAIN_CACHE_MAX_ENTRY_BYTES;
-        if cacheable {
-            let guard = self
-                .plain_segment_cache
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(cached) = guard.get(text) {
-                out.extend_from_slice(&cached);
-                return Ok(());
-            }
-        }
         let target = self.plain_inner.as_ref().unwrap_or(&self.inner);
-        let start_len = out.len();
         if self.supports_parallel_plain_split && text.len() >= PARALLEL_PLAIN_MIN_BYTES {
             let ranges = split_parallel_plain_ranges(
                 text,
@@ -874,26 +892,20 @@ impl Tokenizer {
                 PARALLEL_PLAIN_TARGET_CHUNK_BYTES,
             );
             if ranges.len() > 1 {
-                ParallelPlainPool::global().encode_ranges(target, text, ranges, out)?;
-            } else {
-                let encoding = target
-                    .encode_fast(text, false)
-                    .map_err(|error| TokenizerError::Encode(error.to_string()))?;
-                out.extend_from_slice(encoding.get_ids());
+                return ParallelPlainPool::global().encode_ranges(
+                    target,
+                    &self.plain_segment_cache,
+                    text,
+                    ranges,
+                    out,
+                );
             }
-        } else {
-            let encoding = target
-                .encode_fast(text, false)
-                .map_err(|error| TokenizerError::Encode(error.to_string()))?;
-            out.extend_from_slice(encoding.get_ids());
         }
-        if cacheable {
-            let mut guard = self
-                .plain_segment_cache
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.insert(text, &out[start_len..]);
-        }
+        out.extend_from_slice(&encode_plain_piece(
+            target,
+            &self.plain_segment_cache,
+            text,
+        )?);
         Ok(())
     }
 
@@ -2029,21 +2041,21 @@ mod tests {
     fn plain_segment_cache_preserves_exact_ids_and_evicts_bounded() {
         let mut cache = PlainSegmentCache::default();
         assert!(cache.get("hello world repeated segment").is_none());
-        cache.insert("hello world repeated segment", &[1, 2, 3, 4]);
+        cache.insert("hello world repeated segment", Arc::from([1, 2, 3, 4]));
         assert_eq!(
             cache.get("hello world repeated segment").as_deref(),
             Some(&[1u32, 2, 3, 4][..])
         );
         // Duplicate insert must not duplicate FIFO entries or inflate byte accounting.
         let bytes_after_first = cache.total_bytes;
-        cache.insert("hello world repeated segment", &[1, 2, 3, 4]);
+        cache.insert("hello world repeated segment", Arc::from([1, 2, 3, 4]));
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.order.len(), 1);
         assert_eq!(cache.total_bytes, bytes_after_first);
 
         for i in 0..(PLAIN_CACHE_MAX_ENTRIES + 16) {
             let key = format!("shared-system-segment-{i:04}");
-            cache.insert(&key, &[i as u32, (i + 1) as u32]);
+            cache.insert(&key, Arc::from([i as u32, (i + 1) as u32]));
         }
         assert!(cache.entries.len() <= PLAIN_CACHE_MAX_ENTRIES);
         assert!(cache.total_bytes <= PLAIN_CACHE_MAX_TOTAL_BYTES);
@@ -2266,6 +2278,38 @@ mod tests {
                 );
             }
         }
+
+        let prefix = "New chapter. Here is a long reference passage. ".repeat(6000);
+        assert!(prefix.len() > PLAIN_CACHE_MAX_ENTRY_BYTES);
+        let first = format!("{prefix}Question one?");
+        let second = format!("{prefix}Another question with a different length?");
+        let ranges = |text: &str| {
+            split_parallel_plain_ranges(
+                text,
+                PARALLEL_PLAIN_MAX_CHUNKS,
+                PARALLEL_PLAIN_TARGET_CHUNK_BYTES,
+            )
+        };
+        let cuts = ranges(&first);
+        assert_eq!(cuts[0], ranges(&second)[0]);
+        tok.encode_plain(&first).expect("prime prefix");
+        let chunk = &prefix[..cuts[0].1];
+        let cached = || {
+            tok.plain_segment_cache
+                .read()
+                .expect("cache")
+                .get(chunk)
+                .expect("cached chunk")
+        };
+        let before = cached();
+        let expected = plain_ref
+            .encode(second.as_str(), false)
+            .expect("sequential");
+        assert_eq!(
+            tok.encode_plain(&second).expect("changed suffix"),
+            expected.get_ids()
+        );
+        assert!(Arc::ptr_eq(&before, &cached()));
 
         let _ = std::fs::remove_dir_all(&base);
     }

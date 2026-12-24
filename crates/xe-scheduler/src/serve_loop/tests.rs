@@ -1547,7 +1547,7 @@ fn short_prefill_uses_uncached_suffix_and_reserves_sampling_token() {
         permit_time: Instant::now(),
         submit_time: Instant::now(),
     };
-    assert!(!history.should_wait(&req, &tree));
+    assert!(!history.should_wait(&req, &tree, block, block));
     let lease = tree
         .extend_prefix(
             tree.match_prefix(&[]),
@@ -1557,25 +1557,34 @@ fn short_prefill_uses_uncached_suffix_and_reserves_sampling_token() {
         .expect("extend");
     drop(lease);
     let before = tree.peek_prefix_bounded(&req.prompt_tokens, 1);
-    assert!(history.should_wait(&req, &tree));
+    assert!(history.should_wait(&req, &tree, block, block));
     assert_eq!(tree.peek_prefix_bounded(&req.prompt_tokens, 1), before);
     req.cache_key_tokens = Some(vec![2; block + 1]);
-    assert!(!history.should_wait(&req, &tree));
+    assert!(!history.should_wait(&req, &tree, block, block));
     req.cache_key_tokens = None;
     req.prompt_tokens.resize(2 * block, 1);
-    assert!(!history.should_wait(&req, &tree));
+    assert!(!history.should_wait(&req, &tree, block, block));
+    let tail = block + 15;
+    req.prompt_tokens.resize(block + tail, 1);
+    let budget = tail * history.previous;
+    assert!(history.should_wait(&req, &tree, tail, budget));
+    assert!(!history.should_wait(&req, &tree, tail, budget - 1));
+    assert!(!history.should_wait(&req, &tree, tail - 1, budget));
+    req.cache_key_tokens = Some(vec![2; block + tail]);
+    assert!(!history.should_wait(&req, &tree, budget, budget));
+    req.cache_key_tokens = None;
     req.prompt_tokens.truncate(block);
     assert_eq!(req.uncached_prompt_tokens(&tree), block);
 
     req.prompt_tokens.truncate(7);
-    assert!(history.should_wait(&req, &tree));
+    assert!(history.should_wait(&req, &tree, block, block));
     for _ in 0..IDLE_MULTI_DP_IMMEDIATE_BATCH_SEQS {
         history.observe_submit(false);
     }
     history.observe_submit(true);
-    assert!(!history.should_wait(&req, &tree));
+    assert!(!history.should_wait(&req, &tree, block, block));
     req.prompt_tokens.resize(block + 1, 1);
-    assert!(history.should_wait(&req, &tree));
+    assert!(history.should_wait(&req, &tree, block, block));
     let waiting = VecDeque::from([req]);
     assert_eq!(
         idle_prefill_estimate(&waiting, block * 2, block, None),

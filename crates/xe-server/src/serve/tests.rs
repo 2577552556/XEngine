@@ -2846,6 +2846,8 @@ async fn response_format_json_schema_constrains_output_and_validates_errors() {
         }
     })
     .to_string();
+    // Exercise the bounded blocking path with the same schema and token budget.
+    let schema_req = format!("{}{schema_req}", " ".repeat(16 * 1024));
     let (status, _, body) = tokio::task::spawn_blocking(move || {
         http(
             address,
