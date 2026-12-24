@@ -546,8 +546,25 @@ fn run_loop(
                                 .iter()
                                 .map(|req| req.prompt_tokens.len().clamp(1, chunk_cap))
                                 .sum();
+                            let cached_only =
+                                engine.idle_cached_only && engine.attention_dp_width() == 1;
+                            let cached_burst = cached_only
+                                && !single_dp_gap.is_zero()
+                                && online.active.is_empty()
+                                && online
+                                    .waiting
+                                    .front()
+                                    .zip(engine.prefix_tree.as_ref())
+                                    .is_some_and(|(req, tree)| {
+                                        can_wait_for_cached_burst(req, tree)
+                                    });
                             idle_burst_coalesce_remaining(IdleBurstCoalesceState {
-                                single_dp_gap,
+                                cached_burst,
+                                single_dp_gap: if cached_only && !cached_burst {
+                                    Duration::ZERO
+                                } else {
+                                    single_dp_gap
+                                },
                                 first_gap,
                                 attention_dp_width: engine.attention_dp_width(),
                                 max_prefill_coalesce_wait_ms: engine.max_prefill_coalesce_wait_ms,
@@ -1788,8 +1805,17 @@ const IDLE_MULTI_DP_MEDIUM_BURST_CAP_US: u64 = 10_500;
 const IDLE_MULTI_DP_IMMEDIATE_BATCH_SEQS: usize = 32;
 const IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS: usize = 512;
 
+fn can_wait_for_cached_burst(req: &PendingRequest, tree: &PrefixTree) -> bool {
+    if req.multimodal.is_some() {
+        return false;
+    }
+    let suffix = req.uncached_prompt_tokens(tree);
+    suffix < req.prompt_tokens.len() && suffix < IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS
+}
+
 #[derive(Debug, Clone, Copy)]
 struct IdleBurstCoalesceState {
+    cached_burst: bool,
     single_dp_gap: Duration,
     first_gap: Duration,
     attention_dp_width: usize,
@@ -1820,7 +1846,9 @@ fn idle_burst_coalesce_remaining(s: IdleBurstCoalesceState) -> Option<Duration> 
     let elapsed = s.front_elapsed?;
     let max_cfg = Duration::from_millis(s.max_prefill_coalesce_wait_ms);
     if s.attention_dp_width == 1 {
-        if s.waiting_len == 1 && s.queued_prefill_tokens >= IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS
+        if !s.cached_burst
+            && s.waiting_len == 1
+            && s.queued_prefill_tokens >= IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS
         {
             return None;
         }

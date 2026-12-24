@@ -1139,6 +1139,7 @@ fn test_should_use_spec_mixed_step_guards() {
 fn single_dp_gap_is_bounded_by_age_and_capacity() {
     let state = IdleBurstCoalesceState {
         single_dp_gap: Duration::from_millis(4),
+        cached_burst: false,
         first_gap: Duration::from_millis(2),
         attention_dp_width: 1,
         max_prefill_coalesce_wait_ms: 10,
@@ -1191,6 +1192,19 @@ fn single_dp_gap_is_bounded_by_age_and_capacity() {
             waiting_len: 1,
             queued_prefill_tokens: IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS,
             ..first
+        }),
+        None
+    );
+    let cached = IdleBurstCoalesceState {
+        cached_burst: true,
+        queued_prefill_tokens: IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS,
+        ..first
+    };
+    assert_eq!(wait(cached), Some(Duration::from_millis(1)));
+    assert_eq!(
+        wait(IdleBurstCoalesceState {
+            max_step_tokens: cached.queued_prefill_tokens,
+            ..cached
         }),
         None
     );
@@ -1252,6 +1266,7 @@ fn single_dp_gap_is_bounded_by_age_and_capacity() {
 fn idle_burst_coalesce_remaining_bounds_multi_dp_step1_window() {
     let base = IdleBurstCoalesceState {
         single_dp_gap: Duration::ZERO,
+        cached_burst: false,
         first_gap: Duration::ZERO,
         attention_dp_width: 2,
         max_prefill_coalesce_wait_ms: 25,
@@ -1510,4 +1525,41 @@ fn retire_and_reclaim_propagate_ledger_violations_instead_of_swallowing() {
         reclaim_err.to_string().contains("XeLedger"),
         "unexpected error: {reclaim_err}"
     );
+}
+
+#[test]
+fn cached_burst_requires_a_hit_and_a_short_suffix() {
+    let block = IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS;
+    let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
+    let tree = PrefixTree::new(block as u32).expect("tree");
+    let mut req = PendingRequest {
+        request_id: 1,
+        prompt_tokens: vec![1; block + 1],
+        cache_key_tokens: None,
+        multimodal: None,
+        target_output_len: 1,
+        sampling: SamplingParams::default(),
+        constraint: None,
+        permit_time: Instant::now(),
+        submit_time: Instant::now(),
+    };
+    assert!(!can_wait_for_cached_burst(&req, &tree));
+    let lease = tree
+        .extend_prefix(
+            tree.match_prefix(&[]),
+            &req.prompt_tokens[..block],
+            vec![pool.allocate(1).expect("page")],
+        )
+        .expect("extend");
+    drop(lease);
+    let before = tree.peek_prefix_bounded(&req.prompt_tokens, 1);
+    assert!(can_wait_for_cached_burst(&req, &tree));
+    assert_eq!(tree.peek_prefix_bounded(&req.prompt_tokens, 1), before);
+    req.cache_key_tokens = Some(vec![2; block + 1]);
+    assert!(!can_wait_for_cached_burst(&req, &tree));
+    req.cache_key_tokens = None;
+    req.prompt_tokens.resize(2 * block, 1);
+    assert!(!can_wait_for_cached_burst(&req, &tree));
+    req.prompt_tokens.truncate(block);
+    assert_eq!(req.uncached_prompt_tokens(&tree), block);
 }

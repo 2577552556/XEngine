@@ -3130,6 +3130,14 @@ fn launch_engine(
                 let inter_gap = Duration::from_micros(2_000);
                 engine.set_idle_burst_gaps(first_gap, inter_gap);
                 idle_burst_gap_us = inter_gap.as_micros() as u64;
+            } else if is_qwen4
+                && is_sail
+                && args.enable_prefix_caching
+                && args.attention_dp_width == 1
+            {
+                let gap = Duration::from_millis(4);
+                engine.set_cached_idle_burst_gap(gap);
+                idle_burst_gap_us = gap.as_micros() as u64;
             }
             engine.set_prefill_scheduling_policy(args.prefill_policy);
             engine.set_prefill_chunk_align(if is_dsv41 || is_hy4 { 4 } else { 1 });
