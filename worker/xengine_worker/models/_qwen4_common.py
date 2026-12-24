@@ -413,6 +413,11 @@ def choose_qwen4_gdn_v_splits(
     return best_vs
 
 
+QWEN4_ASCEND_950_P2P_AR_MAX_TOTAL_BYTES: int = 512 * 1024  # M<=32 @ TP4/H=2048
+QWEN4_ASCEND_950_MC_P2P_AG_MAX_CHUNK_BYTES: int = 128 * 1024  # M<=128 @ TP4/H=2048
+QWEN4_ASCEND_950_MC_P2P_RS_MAX_CHUNK_BYTES: int = 128 * 1024  # M<=128 @ TP4/H=2048
+
+
 def select_qwen4_p2p_ar_mode(
     rows: int,
     hidden_size: int,
@@ -420,21 +425,29 @@ def select_qwen4_p2p_ar_mode(
     *,
     p2p_enabled: bool,
     is_atlas_a2: bool = False,
+    is_ascend_950: bool = False,
     is_moe: bool = False,
 ) -> str:
-    """Select AllReduce transport mode: `"p2p"` (fused HCCS P2P) or `"hccl"` (HCCL AIV ring).
+    """Select AllReduce transport mode: `"p2p"` (fused HCCS P2P) or `"hccl"` (HCCL ring/CCU).
 
     Atlas A2 (`Ascend910B*`) has narrower per-link HCCS bandwidth than Atlas A3 (`910C`), so
     HCCL AIV ring AllReduce (`1.75x` link traffic) outperforms all-to-all P2P (`7x` traffic)
     above 320 KiB total for Attention (`T <= 8` at TP8/H=2560) and 1280 KiB total for fused
     40-core MoE Stage 5b (`T <= 32`).
+    Ascend 950 (`Ascend950*`, `HCCL_OP_EXPANSION_MODE=CCU_SCHED`) offloads larger collectives to
+    hardware CCU, beating AIV P2P above 512 KiB total (`T > 32` at TP4/H=2048).
     """
     if rows <= 0 or hidden_size <= 0 or world_size <= 1 or not p2p_enabled:
         return "hccl"
     if (hidden_size & 63) != 0:
         return "hccl"
     total_bytes = int(world_size) * int(rows) * int(hidden_size) * 2
-    cap = ((1280 if is_moe else 320) * 1024) if is_atlas_a2 else (8 * 1024 * 1024)
+    if is_ascend_950:
+        cap = QWEN4_ASCEND_950_P2P_AR_MAX_TOTAL_BYTES
+    elif is_atlas_a2:
+        cap = (1280 if is_moe else 320) * 1024
+    else:
+        cap = 8 * 1024 * 1024
     return "p2p" if total_bytes <= cap else "hccl"
 
 
@@ -447,6 +460,7 @@ def select_qwen4_p2p_ag_mode(
     *,
     p2p_mc_enabled: bool,
     is_atlas_a2: bool = False,
+    is_ascend_950: bool = False,
     has_hccl_group: bool = True,
 ) -> str:
     """Select SP-HC AllGather transport: `"p2p_mc"` or `"hccl"` (0-ULP bit-exact copy).
@@ -455,11 +469,18 @@ def select_qwen4_p2p_ag_mode(
     1.5 MiB/rank (T<=2048 at TP8/H=2560), while pre-warmed HCCL AllGather (0-ULP exact)
     beats MC-P2P for T>=2816 (-3.35 ms @ T=2816, -2.52 ms @ T=4096). ReduceScatter stays
     on FP32-accumulated MC-P2P to avoid CANN HCCL BF16 ring-hop rounding (0.125 max_diff).
+    On 4x Ascend 950 (`CCU_SCHED`), hardware CCU beats MC-P2P above 128 KiB/rank (`T > 128`).
     """
     if chunk_bytes <= 0 or world_size <= 1 or not p2p_mc_enabled:
         return "hccl"
     if not has_hccl_group:
         return "p2p_mc"
+    if is_ascend_950:
+        return (
+            "p2p_mc"
+            if int(chunk_bytes) <= QWEN4_ASCEND_950_MC_P2P_AG_MAX_CHUNK_BYTES
+            else "hccl"
+        )
     if is_atlas_a2:
         return "p2p_mc" if int(chunk_bytes) <= QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES else "hccl"
     return "p2p_mc" if int(world_size) * int(chunk_bytes) <= 32 * 1024 * 1024 else "hccl"

@@ -70,6 +70,9 @@ from xengine_worker.models._qwen4_common import (
     DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE,
     QWEN4_APC_GDN_GRAPH_SEG_COUNTS,
     QWEN4_APC_GDN_NODE_TOKENS,
+    QWEN4_ASCEND_950_MC_P2P_AG_MAX_CHUNK_BYTES,
+    QWEN4_ASCEND_950_MC_P2P_RS_MAX_CHUNK_BYTES,
+    QWEN4_ASCEND_950_P2P_AR_MAX_TOTAL_BYTES,
     QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES,
     QWEN4_DECODE_GRAPH_BUCKETS,
     QWEN4_FUSED_VERIFY_MAX_MTP_K,
@@ -218,10 +221,11 @@ class Qwen4AscendStepRunner:
             _dev_name = ""
         self._soc_version = _dev_name
         self._is_atlas_a2 = "910b" in _dev_name.lower()
+        self._is_ascend_950 = _dev_name.startswith("Ascend950")
         self.use_nz_weights = (
             bool(self.ascend_cfg.use_nz_weights)
             and self._op_dispatch.nz_format_cast
-            and not _dev_name.startswith("Ascend950")
+            and not self._is_ascend_950
         )
         torch.npu.config.allow_internal_format = self.use_nz_weights
         self._fia_allowed = not self.ascend_cfg.disable_fia
@@ -406,8 +410,16 @@ class Qwen4AscendStepRunner:
             max_top2_rows=self.sample_capacity,
             enable_mc_p2p=True,
             p2p_bootstrap=p2p_boot,
+            max_p2p_ar_total_bytes=(
+                QWEN4_ASCEND_950_P2P_AR_MAX_TOTAL_BYTES if self._is_ascend_950 else None
+            ),
             max_mc_ag_chunk_bytes=(
-                QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES if self._is_atlas_a2 else None
+                QWEN4_ASCEND_950_MC_P2P_AG_MAX_CHUNK_BYTES
+                if self._is_ascend_950
+                else (QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES if self._is_atlas_a2 else None)
+            ),
+            max_mc_rs_chunk_bytes=(
+                QWEN4_ASCEND_950_MC_P2P_RS_MAX_CHUNK_BYTES if self._is_ascend_950 else None
             ),
         )
 
@@ -1367,6 +1379,7 @@ class Qwen4AscendStepRunner:
                 and comm._p2p_epoch is not None
             ),
             is_atlas_a2=self._is_atlas_a2,
+            is_ascend_950=self._is_ascend_950,
             is_moe=is_moe,
         )
         if mode == "p2p":
@@ -1434,6 +1447,38 @@ class Qwen4AscendStepRunner:
                     )
                     return None
             return comm.reduce_scatter_bf16(rs_in, output=self.sp_rs_buf[:local_rows])
+
+        def _finish_ar_moe(ar_in: torch.Tensor) -> torch.Tensor | None:
+            p2p_ptrs, p2p_ep = self._resolve_p2p_ar_handles(rows, is_moe=True)
+            if (
+                ops.has_p2p_ar_hc_combine_rmsnorm
+                and p2p_ptrs is not None
+                and p2p_ep is not None
+                and fuse_hyper is not None
+                and fuse_inj is not None
+                and ar_in.is_contiguous()
+                and fuse_hyper.is_contiguous()
+                and fuse_inj.is_contiguous()
+                and (fuse_next_h_norm is None or fuse_next_h_norm.is_contiguous())
+            ):
+                ops.p2p_ar_hc_combine_rmsnorm(
+                    ar_in,
+                    p2p_ptrs,
+                    p2p_ep,
+                    fuse_hyper,
+                    fuse_inj,
+                    next_w=fuse_next_w,
+                    next_h_norm=fuse_next_h_norm,
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    eps=self.eps,
+                )
+                return None
+            return comm.all_reduce_bf16(
+                ar_in,
+                output=self.ar_out_buf[:rows],
+                prefer_p2p=p2p_ptrs is not None,
+            )
 
         rs_dim = int(moe.w_router_shared_t.shape[1])
         rs_need = rows * rs_dim
@@ -1553,7 +1598,7 @@ class Qwen4AscendStepRunner:
                         self.sp_ag_buf[rows:rows_pad].zero_()
                         return _finish_sp_moe(self.sp_ag_buf[:rows_pad])
                     return _finish_sp_moe(moe_partial)
-                return comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
+                return _finish_ar_moe(moe_partial)
 
             # Chunked MIX W8A8 MoE fallback (SP-HC with rows <= 256, TP=2, or no_aclnn=True)
             dst_full = self.moe_partial_buf[:rows_pad] if in_sp else self.moe_partial_buf[:rows]
@@ -1581,7 +1626,7 @@ class Qwen4AscendStepRunner:
                 if rows_pad > rows:
                     dst_full[rows:rows_pad].zero_()
                 return _finish_sp_moe(dst_full)
-            return comm.all_reduce_bf16(dst_full, output=self.ar_out_buf[:rows])
+            return _finish_ar_moe(dst_full)
 
         if (
             self.use_w8a8_gmm_moe
@@ -1612,7 +1657,7 @@ class Qwen4AscendStepRunner:
                     self.sp_ag_buf[rows:rows_pad].zero_()
                     return _finish_sp_moe(self.sp_ag_buf[:rows_pad])
                 return _finish_sp_moe(moe_partial)
-            return comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
+            return _finish_ar_moe(moe_partial)
 
         assert moe.w_experts_gu_t is not None and moe.w_experts_down_t is not None
         routed_partial = qwen4_moe_bf16_grouped_matmul(
@@ -1633,7 +1678,7 @@ class Qwen4AscendStepRunner:
                 self.sp_ag_buf[rows:rows_pad].zero_()
                 return _finish_sp_moe(self.sp_ag_buf[:rows_pad])
             return _finish_sp_moe(moe_partial)
-        return comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
+        return _finish_ar_moe(moe_partial)
 
     def _hc_pre_mix(
         self, h_norm: torch.Tensor, hc: _HcWeights

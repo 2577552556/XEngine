@@ -1959,6 +1959,33 @@ def test_qwen4_p2p_ar_hc_fusion_policy_and_contracts() -> None:
         select_qwen4_p2p_ar_mode(208, 2560, 8, p2p_enabled=True, is_atlas_a2=False, is_moe=False)
         == "hccl"
     )
+    # Ascend 950 (CCU_SCHED) uses P2P up through 512 KiB total (T<=32 @ TP4/H=2048), HCCL above
+    for rows in (1, 4, 16, 32):
+        assert (
+            select_qwen4_p2p_ar_mode(
+                rows, 2048, 4, p2p_enabled=True, is_ascend_950=True, is_moe=False
+            )
+            == "p2p"
+        )
+        assert (
+            select_qwen4_p2p_ar_mode(
+                rows, 2048, 4, p2p_enabled=True, is_ascend_950=True, is_moe=True
+            )
+            == "p2p"
+        )
+    for rows in (48, 64, 128, 256):
+        assert (
+            select_qwen4_p2p_ar_mode(
+                rows, 2048, 4, p2p_enabled=True, is_ascend_950=True, is_moe=False
+            )
+            == "hccl"
+        )
+        assert (
+            select_qwen4_p2p_ar_mode(
+                rows, 2048, 4, p2p_enabled=True, is_ascend_950=True, is_moe=True
+            )
+            == "hccl"
+        )
     # Disabled P2P, world_size=1, or unaligned H falls back to HCCL
     assert (
         select_qwen4_p2p_ar_mode(4, 2560, 8, p2p_enabled=False, is_atlas_a2=True, is_moe=False)
@@ -2767,6 +2794,13 @@ def test_qwen4_atlas_a2_sp_hc_collective_contracts() -> None:
     assert (
         select_qwen4_p2p_ag_mode(2560 * 1024, 8, p2p_mc_enabled=True, is_atlas_a2=False) == "p2p_mc"
     )
+    # Ascend 950 (CCU_SCHED) routes SP-HC AllGather >128 KiB/rank to hardware CCU.
+    assert (
+        select_qwen4_p2p_ag_mode(128 * 1024, 4, p2p_mc_enabled=True, is_ascend_950=True) == "p2p_mc"
+    )
+    assert (
+        select_qwen4_p2p_ag_mode(256 * 1024, 4, p2p_mc_enabled=True, is_ascend_950=True) == "hccl"
+    )
     assert (
         select_qwen4_p2p_ag_mode(
             2560 * 1024, 8, p2p_mc_enabled=True, is_atlas_a2=True, has_hccl_group=False
@@ -2781,11 +2815,12 @@ def test_qwen4_atlas_a2_sp_hc_collective_contracts() -> None:
     comm_src = (worker_root / "kernels_ascend" / "hccl_collectives.py").read_text(encoding="utf-8")
     runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
 
-    # Ratchet: ReduceScatter stays on FP32-accumulated MC-P2P (never capped to BF16 ring HCCL)
-    # and uses 2-slot ping-pong MTE2/V/MTE3 double-buffering in 136 KB UB.
+    # Ratchet: Atlas A2/A3 ReduceScatter stays on FP32-accumulated MC-P2P (`None` cap outside
+    # Ascend 950 CCU_SCHED), while Ascend 950 routes >128 KiB/rank SP-HC AG/RS to CCU.
     assert "max_mc_ag_chunk_bytes" in comm_src
+    assert "max_p2p_ar_total_bytes" in comm_src
     assert "QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES" in runner_src
-    assert "max_mc_rs_chunk_bytes=" not in runner_src
+    assert "QWEN4_ASCEND_950_MC_P2P_RS_MAX_CHUNK_BYTES if self._is_ascend_950 else None" in runner_src
     assert "pipe.InitBuffer(ub, 136 * 1024);" in dsv_src
     assert "auto inAll1 = ub.Get<bfloat16_t>()[20480];" in dsv_src
 
