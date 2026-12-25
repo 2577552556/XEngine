@@ -647,8 +647,10 @@ impl XeLedger {
         self.bind_private_to_fence_batch(&[page_id], req_id, fence)
     }
 
-    /// Bind a slice of owned `Private` pages to an active `InflightGpu` slot fence,
-    /// validating the slot fence and conservation once for the batch.
+    /// Atomically bind a slice of owned `Private` pages to an active `InflightGpu` slot fence.
+    ///
+    /// Validates the slot fence and every page before mutating any state or recording trace
+    /// events, so mid-batch failures leave the ledger completely unchanged.
     pub fn bind_private_to_fence_batch(
         &mut self,
         page_ids: &[i32],
@@ -672,18 +674,11 @@ impl XeLedger {
                 });
             }
         }
-        let slot_idx = usize::from(fence.slot);
-        let tracing = self.trace_id.is_some();
+        // Pass 1: validate every page before applying any mutation.
         for &page_id in page_ids {
             let idx = self.page_index(page_id)?;
             match self.pages[idx] {
-                KvPageState::Private { owner_req, .. } if owner_req == req_id => {
-                    self.pages[idx] = KvPageState::Private {
-                        owner_req,
-                        inflight_fence: Some(fence),
-                    };
-                    self.slot_bound_pages[slot_idx].push(page_id);
-                }
+                KvPageState::Private { owner_req, .. } if owner_req == req_id => {}
                 KvPageState::Private { owner_req, .. } => {
                     return Err(LedgerViolation::OwnerMismatch {
                         page_id,
@@ -699,6 +694,17 @@ impl XeLedger {
                     });
                 }
             }
+        }
+        // Pass 2: infallible commit (Private -> Private keeps owner_req invariant even for duplicates).
+        let slot_idx = usize::from(fence.slot);
+        let tracing = self.trace_id.is_some();
+        for &page_id in page_ids {
+            let idx = page_id as usize;
+            self.pages[idx] = KvPageState::Private {
+                owner_req: req_id,
+                inflight_fence: Some(fence),
+            };
+            self.slot_bound_pages[slot_idx].push(page_id);
             if tracing {
                 self.record_event("bind_fence", Some(page_id), Some(req_id), Some(fence));
             }
@@ -754,8 +760,10 @@ impl XeLedger {
         self.acquire_shared_readers_batch(&[page_id])
     }
 
-    /// Increment shared reader counts across a slice of `Shared` APC pages,
-    /// preserving all state checks, conservation, and optional trace records.
+    /// Atomically increment shared reader counts across a slice of `Shared` APC pages.
+    ///
+    /// Validates every page before mutating any state or recording trace events, so mid-batch
+    /// failures never leak `inflight_readers` on earlier pages.
     pub fn acquire_shared_readers_batch(
         &mut self,
         page_ids: &[i32],
@@ -763,26 +771,30 @@ impl XeLedger {
         if page_ids.is_empty() {
             return Ok(());
         }
-        let tracing = self.trace_id.is_some();
+        // Pass 1: validate every page before applying any mutation.
         for &page_id in page_ids {
             let idx = self.page_index(page_id)?;
-            match self.pages[idx] {
-                KvPageState::Shared {
+            if !matches!(self.pages[idx], KvPageState::Shared { .. }) {
+                return Err(LedgerViolation::IllegalPageTransition {
+                    page_id,
+                    from: Self::state_label(self.pages[idx]),
+                    action: "acquire_shared_reader",
+                });
+            }
+        }
+        // Pass 2: infallible commit (Shared -> Shared stays valid even for duplicates).
+        let tracing = self.trace_id.is_some();
+        for &page_id in page_ids {
+            let idx = page_id as usize;
+            if let KvPageState::Shared {
+                ref_count,
+                inflight_readers,
+            } = self.pages[idx]
+            {
+                self.pages[idx] = KvPageState::Shared {
                     ref_count,
-                    inflight_readers,
-                } => {
-                    self.pages[idx] = KvPageState::Shared {
-                        ref_count,
-                        inflight_readers: inflight_readers + 1,
-                    };
-                }
-                other => {
-                    return Err(LedgerViolation::IllegalPageTransition {
-                        page_id,
-                        from: Self::state_label(other),
-                        action: "acquire_shared_reader",
-                    });
-                }
+                    inflight_readers: inflight_readers + 1,
+                };
             }
             if tracing {
                 self.record_event("acquire_shared_reader", Some(page_id), None, None);
@@ -797,8 +809,12 @@ impl XeLedger {
         self.release_shared_readers_batch(&[page_id])
     }
 
-    /// Decrement shared reader counts across a slice of `Shared` APC pages,
+    /// Atomically decrement shared reader counts across a slice of `Shared` APC pages,
     /// reclaiming any unreferenced page (`ref_count == 0 && inflight_readers == 0`) to `Free`.
+    ///
+    /// Validates every page up front and rolls back prior decrements if duplicate page IDs in the
+    /// batch would over-release a page, so any error leaves page states, `free_queue`, counts,
+    /// and trace events completely unchanged.
     pub fn release_shared_readers_batch(
         &mut self,
         page_ids: &[i32],
@@ -806,9 +822,25 @@ impl XeLedger {
         if page_ids.is_empty() {
             return Ok(());
         }
-        let tracing = self.trace_id.is_some();
+        // Pass 1: validate every page is in-bounds and currently has `inflight_readers > 0`.
         for &page_id in page_ids {
             let idx = self.page_index(page_id)?;
+            match self.pages[idx] {
+                KvPageState::Shared {
+                    inflight_readers, ..
+                } if inflight_readers > 0 => {}
+                other => {
+                    return Err(LedgerViolation::IllegalPageTransition {
+                        page_id,
+                        from: Self::state_label(other),
+                        action: "release_shared_reader",
+                    });
+                }
+            }
+        }
+        // Pass 2: apply decrements; roll back in reverse order if a duplicate page ID over-releases.
+        for (applied, &page_id) in page_ids.iter().enumerate() {
+            let idx = page_id as usize;
             match self.pages[idx] {
                 KvPageState::Shared {
                     ref_count,
@@ -826,6 +858,33 @@ impl XeLedger {
                     }
                 }
                 other => {
+                    for &prev_pid in page_ids[..applied].iter().rev() {
+                        let prev_idx = prev_pid as usize;
+                        match self.pages[prev_idx] {
+                            KvPageState::Free => {
+                                let popped = self.free_queue.pop_back();
+                                debug_assert_eq!(popped, Some(prev_pid));
+                                self.in_free_queue[prev_idx] = false;
+                                self.set_page_state(
+                                    prev_idx,
+                                    KvPageState::Shared {
+                                        ref_count: 0,
+                                        inflight_readers: 1,
+                                    },
+                                );
+                            }
+                            KvPageState::Shared {
+                                ref_count,
+                                inflight_readers,
+                            } => {
+                                self.pages[prev_idx] = KvPageState::Shared {
+                                    ref_count,
+                                    inflight_readers: inflight_readers + 1,
+                                };
+                            }
+                            _ => unreachable!("rollback only visits pages decremented in pass 2"),
+                        }
+                    }
                     return Err(LedgerViolation::IllegalPageTransition {
                         page_id,
                         from: Self::state_label(other),
@@ -833,7 +892,9 @@ impl XeLedger {
                     });
                 }
             }
-            if tracing {
+        }
+        if self.trace_id.is_some() {
+            for &page_id in page_ids {
                 self.record_event("release_shared_reader", Some(page_id), None, None);
             }
         }
@@ -1704,5 +1765,117 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn batch_ops_are_atomic_on_mid_batch_and_duplicate_failures() {
+        let mut ledger = XeLedger::new(8, 2, true)
+            .expect("ledger")
+            .with_tracing("batch_atomic");
+        let priv_a = ledger.allocate_private(10, 1).expect("priv_a")[0];
+        let priv_b = ledger.allocate_private(20, 1).expect("priv_b")[0];
+        let shared_a = ledger.allocate_private(30, 1).expect("shared_a")[0];
+        let shared_b = ledger.allocate_private(30, 1).expect("shared_b")[0];
+        ledger.promote_to_shared(shared_a, 30).expect("promote a");
+        ledger.promote_to_shared(shared_b, 30).expect("promote b");
+
+        // 1) acquire_shared_readers_batch mid-batch failure leaves shared_a at inflight_readers=0.
+        let traces_before = ledger.trace_events().len();
+        assert!(matches!(
+            ledger.acquire_shared_readers_batch(&[shared_a, priv_a]),
+            Err(LedgerViolation::IllegalPageTransition {
+                page_id,
+                from: "private",
+                action: "acquire_shared_reader",
+            }) if page_id == priv_a
+        ));
+        assert_eq!(
+            ledger.page_state(shared_a).expect("shared_a"),
+            KvPageState::Shared {
+                ref_count: 1,
+                inflight_readers: 0,
+            }
+        );
+        assert_eq!(ledger.trace_events().len(), traces_before);
+
+        // 2) bind_private_to_fence_batch mid-batch failure leaves priv_a unfenced and slot unbound.
+        let tok = ledger.acquire_slot().expect("slot");
+        let traces_before = ledger.trace_events().len();
+        assert!(matches!(
+            ledger.bind_private_to_fence_batch(&[priv_a, priv_b], 10, tok),
+            Err(LedgerViolation::OwnerMismatch {
+                page_id,
+                expected_req: 20,
+                got_req: 10,
+            }) if page_id == priv_b
+        ));
+        assert_eq!(
+            ledger.page_state(priv_a).expect("priv_a"),
+            KvPageState::Private {
+                owner_req: 10,
+                inflight_fence: None,
+            }
+        );
+        assert!(ledger.slot_bound_pages[usize::from(tok.slot)].is_empty());
+        assert_eq!(ledger.trace_events().len(), traces_before);
+
+        // 3) release_shared_readers_batch mid-batch failure leaves shared_a untouched.
+        ledger
+            .acquire_shared_readers_batch(&[shared_a])
+            .expect("acquire shared_a");
+        let traces_before = ledger.trace_events().len();
+        assert!(matches!(
+            ledger.release_shared_readers_batch(&[shared_a, shared_b]),
+            Err(LedgerViolation::IllegalPageTransition {
+                page_id,
+                from: "shared",
+                action: "release_shared_reader",
+            }) if page_id == shared_b
+        ));
+        assert_eq!(
+            ledger.page_state(shared_a).expect("shared_a still reading"),
+            KvPageState::Shared {
+                ref_count: 1,
+                inflight_readers: 1,
+            }
+        );
+        assert_eq!(ledger.trace_events().len(), traces_before);
+
+        // 4) release_shared_readers_batch duplicate over-release (including ref_count==0 reclaim)
+        // rolls back page state, counts, free_queue, and emits zero trace events.
+        ledger
+            .release_shared_ref(shared_a)
+            .expect("drop ref while inflight");
+        let free_len_before = ledger.free_queue_len();
+        let counts_before = ledger.counts();
+        let traces_before = ledger.trace_events().len();
+        assert!(matches!(
+            ledger.release_shared_readers_batch(&[shared_a, shared_a]),
+            Err(LedgerViolation::IllegalPageTransition {
+                page_id,
+                from: "free",
+                action: "release_shared_reader",
+            }) if page_id == shared_a
+        ));
+        assert_eq!(
+            ledger.page_state(shared_a).expect("shared_a rolled back"),
+            KvPageState::Shared {
+                ref_count: 0,
+                inflight_readers: 1,
+            }
+        );
+        assert_eq!(ledger.free_queue_len(), free_len_before);
+        assert_eq!(ledger.counts(), counts_before);
+        assert_eq!(ledger.trace_events().len(), traces_before);
+
+        // Releasing once now reclaims cleanly to Free.
+        ledger
+            .release_shared_readers_batch(&[shared_a])
+            .expect("release shared_a cleanly");
+        assert_eq!(
+            ledger.page_state(shared_a).expect("shared_a freed"),
+            KvPageState::Free
+        );
+        ledger.verify_full_conservation().expect("conservation");
     }
 }
