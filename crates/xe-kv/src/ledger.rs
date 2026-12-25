@@ -263,6 +263,7 @@ pub struct XeLedger {
     pages: Vec<KvPageState>,
     free_queue: VecDeque<i32>,
     in_free_queue: Vec<bool>,
+    scratch_release_counts: Vec<u32>,
     counts: LedgerCounts,
     slots: Vec<SlotState>,
     slot_bound_pages: Vec<Vec<i32>>,
@@ -290,6 +291,7 @@ impl XeLedger {
         let pages = vec![KvPageState::Free; capacity];
         let free_queue: VecDeque<i32> = (0..capacity as i32).collect();
         let in_free_queue = vec![true; capacity];
+        let scratch_release_counts = vec![0u32; capacity];
         let slots = vec![SlotState::Free { last_generation: 0 }; num_slots];
         let slot_bound_pages = vec![Vec::new(); num_slots];
         let counts = LedgerCounts {
@@ -304,6 +306,7 @@ impl XeLedger {
             pages,
             free_queue,
             in_free_queue,
+            scratch_release_counts,
             counts,
             slots,
             slot_bound_pages,
@@ -812,9 +815,9 @@ impl XeLedger {
     /// Atomically decrement shared reader counts across a slice of `Shared` APC pages,
     /// reclaiming any unreferenced page (`ref_count == 0 && inflight_readers == 0`) to `Free`.
     ///
-    /// Validates every page up front and rolls back prior decrements if duplicate page IDs in the
-    /// batch would over-release a page, so any error leaves page states, `free_queue`, counts,
-    /// and trace events completely unchanged.
+    /// Pre-validates every page's cumulative release count against `inflight_readers` before
+    /// mutating any state, so invalid batches (including duplicate over-releases under
+    /// `sync_allocate_private`) fail closed with zero state, `free_queue`, or trace mutation.
     pub fn release_shared_readers_batch(
         &mut self,
         page_ids: &[i32],
@@ -822,79 +825,77 @@ impl XeLedger {
         if page_ids.is_empty() {
             return Ok(());
         }
-        // Pass 1: validate every page is in-bounds and currently has `inflight_readers > 0`.
+        // Pass 1: validate every page and its cumulative release count before any mutation.
+        let mut validation_err: Option<LedgerViolation> = None;
+        let mut checked = 0usize;
         for &page_id in page_ids {
-            let idx = self.page_index(page_id)?;
-            match self.pages[idx] {
-                KvPageState::Shared {
-                    inflight_readers, ..
-                } if inflight_readers > 0 => {}
-                other => {
-                    return Err(LedgerViolation::IllegalPageTransition {
-                        page_id,
-                        from: Self::state_label(other),
-                        action: "release_shared_reader",
-                    });
+            let idx = match self.page_index(page_id) {
+                Ok(idx) => idx,
+                Err(err) => {
+                    validation_err = Some(err);
+                    break;
                 }
-            }
-        }
-        // Pass 2: apply decrements; roll back in reverse order if a duplicate page ID over-releases.
-        for (applied, &page_id) in page_ids.iter().enumerate() {
-            let idx = page_id as usize;
+            };
             match self.pages[idx] {
                 KvPageState::Shared {
                     ref_count,
                     inflight_readers,
-                } if inflight_readers > 0 => {
-                    let next_readers = inflight_readers - 1;
-                    if ref_count == 0 && next_readers == 0 {
-                        self.set_page_state(idx, KvPageState::Free);
-                        self.push_free_queue(page_id, idx);
-                    } else {
-                        self.pages[idx] = KvPageState::Shared {
-                            ref_count,
-                            inflight_readers: next_readers,
+                } => {
+                    let seen = self.scratch_release_counts[idx];
+                    if seen >= inflight_readers {
+                        let from = if seen > 0 && ref_count == 0 {
+                            "free"
+                        } else {
+                            "shared"
                         };
+                        validation_err = Some(LedgerViolation::IllegalPageTransition {
+                            page_id,
+                            from,
+                            action: "release_shared_reader",
+                        });
+                        break;
                     }
+                    self.scratch_release_counts[idx] = seen + 1;
+                    checked += 1;
                 }
                 other => {
-                    for &prev_pid in page_ids[..applied].iter().rev() {
-                        let prev_idx = prev_pid as usize;
-                        match self.pages[prev_idx] {
-                            KvPageState::Free => {
-                                let popped = self.free_queue.pop_back();
-                                debug_assert_eq!(popped, Some(prev_pid));
-                                self.in_free_queue[prev_idx] = false;
-                                self.set_page_state(
-                                    prev_idx,
-                                    KvPageState::Shared {
-                                        ref_count: 0,
-                                        inflight_readers: 1,
-                                    },
-                                );
-                            }
-                            KvPageState::Shared {
-                                ref_count,
-                                inflight_readers,
-                            } => {
-                                self.pages[prev_idx] = KvPageState::Shared {
-                                    ref_count,
-                                    inflight_readers: inflight_readers + 1,
-                                };
-                            }
-                            _ => unreachable!("rollback only visits pages decremented in pass 2"),
-                        }
-                    }
-                    return Err(LedgerViolation::IllegalPageTransition {
+                    validation_err = Some(LedgerViolation::IllegalPageTransition {
                         page_id,
                         from: Self::state_label(other),
                         action: "release_shared_reader",
                     });
+                    break;
                 }
             }
         }
-        if self.trace_id.is_some() {
-            for &page_id in page_ids {
+        for &page_id in &page_ids[..checked] {
+            self.scratch_release_counts[page_id as usize] = 0;
+        }
+        if let Some(err) = validation_err {
+            return Err(err);
+        }
+
+        // Pass 2: infallible commit (cumulative count <= inflight_readers for every page).
+        let tracing = self.trace_id.is_some();
+        for &page_id in page_ids {
+            let idx = page_id as usize;
+            if let KvPageState::Shared {
+                ref_count,
+                inflight_readers,
+            } = self.pages[idx]
+            {
+                let next_readers = inflight_readers - 1;
+                if ref_count == 0 && next_readers == 0 {
+                    self.set_page_state(idx, KvPageState::Free);
+                    self.push_free_queue(page_id, idx);
+                } else {
+                    self.pages[idx] = KvPageState::Shared {
+                        ref_count,
+                        inflight_readers: next_readers,
+                    };
+                }
+            }
+            if tracing {
                 self.record_event("release_shared_reader", Some(page_id), None, None);
             }
         }
@@ -1876,6 +1877,75 @@ mod tests {
             ledger.page_state(shared_a).expect("shared_a freed"),
             KvPageState::Free
         );
+        ledger.verify_full_conservation().expect("conservation");
+    }
+
+    #[test]
+    fn release_shared_readers_batch_preserves_free_queue_under_sync_allocate_private() {
+        let cap = 8usize;
+        let mut ledger = XeLedger::new(cap, 2, true)
+            .expect("ledger")
+            .with_tracing("sync_alloc_dup_release");
+        // Production BlockPool path: `sync_allocate_private` leaves `in_free_queue[pid] == true`.
+        let p0 = 2i32;
+        let p1 = 5i32;
+        ledger
+            .sync_allocate_private(100, &[p0, p1])
+            .expect("sync alloc");
+        ledger.promote_to_shared(p0, 100).expect("promote p0");
+        ledger.promote_to_shared(p1, 100).expect("promote p1");
+        ledger
+            .acquire_shared_readers_batch(&[p0, p1])
+            .expect("acquire readers");
+        // Drop cache refs while readers are in flight so a valid release transitions to Free.
+        ledger.release_shared_ref(p0).expect("drop ref p0");
+        ledger.release_shared_ref(p1).expect("drop ref p1");
+
+        let queue_before = ledger.free_queue.clone();
+        let in_queue_before = ledger.in_free_queue.clone();
+        let counts_before = ledger.counts();
+        let traces_before = ledger.trace_events().len();
+
+        // Duplicate over-release `[p0, p1, p0]` must reject up front without touching `free_queue`.
+        assert!(matches!(
+            ledger.release_shared_readers_batch(&[p0, p1, p0]),
+            Err(LedgerViolation::IllegalPageTransition {
+                page_id,
+                from: "free",
+                action: "release_shared_reader",
+            }) if page_id == p0
+        ));
+        assert_eq!(ledger.free_queue, queue_before);
+        assert_eq!(ledger.in_free_queue, in_queue_before);
+        assert_eq!(ledger.counts(), counts_before);
+        assert_eq!(ledger.trace_events().len(), traces_before);
+        assert_eq!(
+            ledger.page_state(p0).expect("p0 unchanged"),
+            KvPageState::Shared {
+                ref_count: 0,
+                inflight_readers: 1,
+            }
+        );
+        assert_eq!(
+            ledger.page_state(p1).expect("p1 unchanged"),
+            KvPageState::Shared {
+                ref_count: 0,
+                inflight_readers: 1,
+            }
+        );
+
+        // Legitimate multi-release works cleanly when readers >= occurrences.
+        ledger.acquire_shared_reader(p0).expect("second reader p0");
+        ledger
+            .release_shared_readers_batch(&[p0, p1, p0])
+            .expect("valid release with 2 readers on p0 and 1 on p1");
+        assert_eq!(ledger.page_state(p0).expect("p0 free"), KvPageState::Free);
+        assert_eq!(ledger.page_state(p1).expect("p1 free"), KvPageState::Free);
+
+        // Exhausting all `cap` pages via `allocate_private` proves zero free_queue corruption.
+        let all = ledger.allocate_private(200, cap).expect("allocate all cap");
+        assert_eq!(all.len(), cap);
+        assert_eq!(ledger.free_queue_len(), 0);
         ledger.verify_full_conservation().expect("conservation");
     }
 }
