@@ -36,6 +36,8 @@ class VerifiedSequence:
     rows: tuple[int, ...]
     accepted_tokens: list[int]
     accepted_logprobs_bits: list[int]
+    runner_up_token: int = -1
+    runner_up_logprob_bits: int = 0
 
 
 def verify_greedy(
@@ -60,6 +62,8 @@ def verify_batch(
     sample_rows: np.ndarray,
     query_start_loc: np.ndarray,
     req_slot_ids: np.ndarray,
+    runner_up_tokens: np.ndarray | None = None,
+    runner_up_logprob_bits: np.ndarray | None = None,
 ) -> list[VerifiedSequence]:
     """Group sampled varlen rows by sequence and verify each independently."""
     n_tok = len(token_ids)
@@ -91,6 +95,12 @@ def verify_batch(
                 int(logprob_bits[r]) & 0xFFFF_FFFF
                 for r in range(begin, begin + len(accepted))
             ]
+            ru_tok = int(runner_up_tokens[begin]) if runner_up_tokens is not None else -1
+            ru_bits = (
+                int(runner_up_logprob_bits[begin]) & 0xFFFF_FFFF
+                if runner_up_logprob_bits is not None
+                else 0
+            )
         else:
             assert sample_lookup is not None
             rows = tuple(row for row in range(begin, end) if row in sample_lookup)
@@ -104,6 +114,16 @@ def verify_batch(
                 int(logprob_bits[index]) & 0xFFFF_FFFF
                 for index in sample_indices[: len(accepted)]
             ]
+            ru_tok = (
+                int(runner_up_tokens[sample_indices[0]])
+                if runner_up_tokens is not None
+                else -1
+            )
+            ru_bits = (
+                int(runner_up_logprob_bits[sample_indices[0]]) & 0xFFFF_FFFF
+                if runner_up_logprob_bits is not None
+                else 0
+            )
         verified.append(
             VerifiedSequence(
                 req_slot=int(req_slot_ids[rows[0]]),
@@ -111,6 +131,8 @@ def verify_batch(
                 rows=rows,
                 accepted_tokens=accepted,
                 accepted_logprobs_bits=accepted_bits,
+                runner_up_token=ru_tok,
+                runner_up_logprob_bits=ru_bits,
             )
         )
     return verified
@@ -125,16 +147,28 @@ def seq_results(
         accepted = sequence.accepted_tokens
         logprobs = sequence.accepted_logprobs_bits
         next_drafts = drafts.get(sequence.req_slot, [])
-        outputs.append(
-            SeqResult(
-                req_slot=sequence.req_slot,
-                accepted_token=accepted[0],
-                accepted_logprob_bits=logprobs[0],
-                accepted_tokens=accepted,
-                accepted_logprobs_bits=logprobs,
-                next_draft_tokens=next_drafts,
+        if len(accepted) == 1 and sequence.runner_up_token >= 0:
+            outputs.append(
+                SeqResult(
+                    req_slot=sequence.req_slot,
+                    accepted_token=accepted[0],
+                    accepted_logprob_bits=logprobs[0],
+                    runner_up_token=sequence.runner_up_token,
+                    runner_up_logprob_bits=sequence.runner_up_logprob_bits,
+                    next_draft_tokens=next_drafts,
+                )
             )
-        )
+        else:
+            outputs.append(
+                SeqResult(
+                    req_slot=sequence.req_slot,
+                    accepted_token=accepted[0],
+                    accepted_logprob_bits=logprobs[0],
+                    accepted_tokens=accepted,
+                    accepted_logprobs_bits=logprobs,
+                    next_draft_tokens=next_drafts,
+                )
+            )
     return outputs
 
 

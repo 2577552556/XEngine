@@ -1168,10 +1168,15 @@ impl ServeArgs {
                     self.page_block_tokens
                 ));
             }
-            let max_ckpts = match self.world_size {
+            let default_ckpts = match self.world_size {
                 1 => 63,
                 _ => 255,
             };
+            let max_ckpts = std::env::var("XENGINE_APC_RECURRENT_CHECKPOINTS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .map(|v| v.clamp(1, 255))
+                .unwrap_or(default_ckpts);
             Ok((
                 (gdn_node_tokens / self.page_block_tokens) as usize,
                 max_ckpts,

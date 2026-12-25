@@ -387,6 +387,9 @@ impl ActiveSequence {
 
     fn refresh_draft_tokens(&mut self, neural_drafts: &[i32], config: &SpeculativeConfig) {
         self.pending_draft_tokens.clear();
+        if self.sampling.logprobs && self.sampling.top_logprobs >= 2 {
+            return;
+        }
         if config.method == SpeculativeMethod::Dspark && !self.dspark_ctx_valid {
             return;
         }
@@ -413,13 +416,119 @@ impl ActiveSequence {
                 );
             }
             SpeculativeMethod::Ngram => {
-                self.pending_draft_tokens =
-                    ngram_draft_tokens_chained(&self.prompt_tokens, &self.generated_tokens, config);
+                self.pending_draft_tokens = ngram_draft_tokens_fast(
+                    self.request_id,
+                    &self.prompt_tokens,
+                    &self.generated_tokens,
+                    config,
+                );
             }
         }
     }
 }
 
+#[inline]
+fn pack_3gram(a: i32, b: i32, c: i32) -> u64 {
+    ((a as u32 as u64) & 0x1F_FFFF)
+        | (((b as u32 as u64) & 0x1F_FFFF) << 21)
+        | (((c as u32 as u64) & 0x1F_FFFF) << 42)
+}
+
+struct LongCtxNgramIndex {
+    request_id: usize,
+    prompt_len: usize,
+    indexed_end: usize,
+    /// Maps packed 3-gram -> latest start index `pos` (where `pos + 3 + k <= indexed_end`).
+    map: std::collections::HashMap<u64, u32>,
+}
+
+thread_local! {
+    static LONG_CTX_NGRAM_CACHE: std::cell::RefCell<Option<LongCtxNgramIndex>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn ngram_draft_tokens_fast(
+    request_id: usize,
+    prompt: &[i32],
+    generated: &[i32],
+    config: &SpeculativeConfig,
+) -> Vec<i32> {
+    let total_len = prompt.len() + generated.len();
+    let k = config.num_speculative_tokens;
+    if total_len <= 4096 || config.prompt_lookup_min < 3 || k == 0 {
+        return ngram_draft_tokens_chained(prompt, generated, config);
+    }
+    let min_n = config.prompt_lookup_min;
+    if total_len < min_n + k {
+        return Vec::new();
+    }
+    let get = |idx: usize| -> i32 {
+        if idx < prompt.len() {
+            prompt[idx]
+        } else {
+            generated[idx - prompt.len()]
+        }
+    };
+    let tail_key = pack_3gram(get(total_len - 3), get(total_len - 2), get(total_len - 1));
+    LONG_CTX_NGRAM_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let rebuild = match slot.as_ref() {
+            Some(idx) => {
+                idx.request_id != request_id
+                    || idx.prompt_len != prompt.len()
+                    || idx.indexed_end > total_len
+            }
+            None => true,
+        };
+        if rebuild {
+            let mut map = std::collections::HashMap::with_capacity(total_len.min(65536));
+            let limit = total_len.saturating_sub(3 + k);
+            for pos in 0..=limit {
+                let key = pack_3gram(get(pos), get(pos + 1), get(pos + 2));
+                map.insert(key, pos as u32);
+            }
+            *slot = Some(LongCtxNgramIndex {
+                request_id,
+                prompt_len: prompt.len(),
+                indexed_end: limit + 1,
+                map,
+            });
+        } else if let Some(idx) = slot.as_mut() {
+            let new_end = total_len.saturating_sub(3 + k) + 1;
+            for pos in idx.indexed_end..new_end {
+                let key = pack_3gram(get(pos), get(pos + 1), get(pos + 2));
+                idx.map.insert(key, pos as u32);
+            }
+            idx.indexed_end = new_end;
+        }
+        let Some(idx) = slot.as_ref() else {
+            return Vec::new();
+        };
+        let Some(&hit_u32) = idx.map.get(&tail_key) else {
+            return Vec::new();
+        };
+        let hit = hit_u32 as usize;
+        if hit + 3 + k > total_len {
+            return Vec::new();
+        }
+        // Verify exact match of `min_n` tokens (handles min_n >= 3 and any hash collision)
+        if hit + 3 < min_n {
+            return Vec::new();
+        }
+        let match_start = hit + 3 - min_n;
+        for j in 0..min_n {
+            if get(match_start + j) != get(total_len - min_n + j) {
+                return Vec::new();
+            }
+        }
+        let draft_start = hit + 3;
+        let mut out = Vec::with_capacity(k);
+        for j in 0..k {
+            out.push(get(draft_start + j));
+        }
+        out
+    })
+}
 #[derive(Debug, Clone, Default)]
 pub struct GenerationScheduleStats {
     pub prefill_steps: u64,
@@ -950,8 +1059,16 @@ impl ServingEngine {
                 accepted_logprobs_bits: output.accepted_logprobs_bits,
                 next_draft_tokens,
                 next_draft_len,
-                runner_up_token: output.accepted_tokens[1],
-                runner_up_logprob_bits: output.accepted_logprobs_bits[1],
+                runner_up_token: if count == 1 {
+                    output.accepted_tokens[1]
+                } else {
+                    -1
+                },
+                runner_up_logprob_bits: if count == 1 {
+                    output.accepted_logprobs_bits[1]
+                } else {
+                    0
+                },
             });
         }
         Ok(())

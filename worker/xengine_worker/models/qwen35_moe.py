@@ -332,6 +332,32 @@ class _Tp8ArgmaxShmChannel:
         out_tokens[:, 1].fill_(-1)
         out_logprob_bits[:, 1].zero_()
 
+    def gather_argmax_from_top2(
+        self,
+        rows: int,
+        *,
+        local_top2_vals: torch.Tensor,
+        local_top2_ids: torch.Tensor,
+        out_tokens: torch.Tensor,
+        out_logprob_bits: torch.Tensor,
+        vocab_per_rank: int,
+    ) -> None:
+        stream_handle = torch.cuda.current_stream(self.device).cuda_stream
+        self._qwen_ext.launch_tp8_argmax_gather_shm(
+            local_top2_vals,
+            local_top2_ids,
+            out_tokens,
+            out_logprob_bits,
+            self.step_counter,
+            self._dev_addr,
+            rows,
+            self.max_rows_per_step,
+            self.rank,
+            self.world_size,
+            vocab_per_rank,
+            stream_handle,
+        )
+
     def signal_abort(self) -> None:
         mm = getattr(self, "_mapping", None)
         if mm is not None and not mm.closed and len(mm) >= ARGMAX_SHM_ABORT_OFFSET + 8:

@@ -1472,8 +1472,14 @@ fn online_step(
                 let overlap_kv_fits =
                     decode_extra_kv_pages_needed(&online.active, page_block_tokens, 1)
                         <= engine.reclaimable_kv_pages();
+                let has_pending_drafts = online
+                    .active
+                    .iter()
+                    .any(|seq| !seq.pending_draft_tokens.is_empty());
                 let spec_active_for_overlap = engine.speculative.enabled()
-                    && !engine.speculative.is_batch_bypassed(online.active.len());
+                    && !engine.speculative.is_batch_bypassed(online.active.len())
+                    && (engine.speculative.method != SpeculativeMethod::Ngram
+                        || has_pending_drafts);
                 let promise = engine.device_token_overlap
                     && !spec_active_for_overlap
                     && !stop_overlap
@@ -1495,6 +1501,15 @@ fn online_step(
         };
 
         if publish_next {
+            let has_pending_drafts_next = online
+                .active
+                .iter()
+                .any(|seq| !seq.pending_draft_tokens.is_empty());
+            if engine.speculative.method == SpeculativeMethod::Ngram && has_pending_drafts_next {
+                for seq in &mut online.active {
+                    seq.pending_draft_tokens.clear();
+                }
+            }
             let next_sid = engine.step_cursor + 1;
             engine.step_cursor = next_sid;
             engine.stage_decode_step(
@@ -1508,7 +1523,9 @@ fn online_step(
                 decode_extra_kv_pages_needed(&online.active, page_block_tokens, 1)
                     <= engine.reclaimable_kv_pages();
             let spec_active_for_next = engine.speculative.enabled()
-                && !engine.speculative.is_batch_bypassed(online.active.len());
+                && !engine.speculative.is_batch_bypassed(online.active.len())
+                && (engine.speculative.method != SpeculativeMethod::Ngram
+                    || has_pending_drafts_next);
             let next_promise = !spec_active_for_next
                 && !stop_overlap
                 && next_overlap_kv_fits

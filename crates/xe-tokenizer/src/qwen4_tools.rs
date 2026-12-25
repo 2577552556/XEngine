@@ -23,8 +23,9 @@ use crate::{Result, Tokenizer, TokenizerError};
 
 pub const QWEN4_TOOL_OPEN: &str = "<tool_call>";
 pub const QWEN4_TOOL_CLOSE: &str = "</tool_call>";
-const FUNCTION_HEADERS: [&str; 2] = ["\n<function=", "\r\n<function="];
+const FUNCTION_HEADERS: [&str; 3] = ["\n<function=", "\r\n<function=", "<function="];
 const MAX_HEADER_LEN: usize = 13; // "\r\n<function=".len()
+const CALL_END_COMPACT: &str = "</function></tool_call>";
 const CALL_END_LF: &str = "</function>\n</tool_call>";
 const CALL_END_CRLF: &str = "</function>\r\n</tool_call>";
 const CALL_END_OVERLAP: usize = CALL_END_CRLF.len() - 1; // 24 bytes
@@ -810,9 +811,19 @@ struct ParsedParams {
     embedded: HashSet<String>,
 }
 
+fn parameter_open_prefix(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("<parameter=")?;
+    let gt = rest.find('>')?;
+    if gt == 0 {
+        return None;
+    }
+    Some((&rest[..gt], &rest[gt + 1..]))
+}
+
 fn parameter_open_key(line: &str) -> Option<&str> {
     if line.starts_with("<parameter=") && line.ends_with('>') && line.len() > 12 {
-        Some(&line[11..line.len() - 1])
+        let key = &line[11..line.len() - 1];
+        (!key.contains('>') && !key.contains('<')).then_some(key)
     } else {
         None
     }
@@ -848,13 +859,24 @@ fn read_parameter_lines(
                 value_lines.clear();
                 continue;
             }
+            if let Some(prefix) = line.strip_suffix("</parameter>") {
+                if !prefix.is_empty() {
+                    value_lines.push(prefix);
+                }
+                let joined = value_lines.join("\n");
+                if let Some(key_done) = active_key.take() {
+                    upsert_param(&mut values, key_done, joined);
+                }
+                value_lines.clear();
+                continue;
+            }
             if repair
                 && line.starts_with("</parameter")
                 && !value_lines.is_empty()
                 && lines[idx + 1..]
                     .iter()
                     .find(|rem| !rem.trim().is_empty())
-                    .is_none_or(|next| parameter_open_key(next).is_some())
+                    .is_none_or(|next| parameter_open_prefix(next).is_some())
             {
                 let joined = value_lines.join("\n");
                 if let Some(key_done) = active_key.take() {
@@ -882,12 +904,37 @@ fn read_parameter_lines(
             }
             value_lines.push(line);
         } else {
-            if line.trim().is_empty() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
             }
             if let Some(k) = parameter_open_key(line) {
                 active_key = Some(k.to_owned());
                 value_lines.clear();
+            } else if parameter_open_prefix(line).is_some() {
+                // Support compact inline `<parameter=k>val</parameter>` (one or more per line)
+                // as well as inline-start `<parameter=k>first_line`.
+                let mut cursor = line;
+                while !cursor.trim().is_empty() {
+                    let cur_trim = cursor.trim_start();
+                    let Some((k, after_gt)) = parameter_open_prefix(cur_trim) else {
+                        return Err(Qwen4ToolError::Malformed(
+                            "unexpected text outside <parameter=...> block",
+                        ));
+                    };
+                    if let Some(close_pos) = after_gt.find("</parameter>") {
+                        let inline_val = &after_gt[..close_pos];
+                        upsert_param(&mut values, k.to_owned(), inline_val.to_owned());
+                        cursor = &after_gt[close_pos + "</parameter>".len()..];
+                    } else {
+                        active_key = Some(k.to_owned());
+                        value_lines.clear();
+                        if !after_gt.is_empty() {
+                            value_lines.push(after_gt);
+                        }
+                        break;
+                    }
+                }
             } else {
                 return Err(Qwen4ToolError::Malformed(
                     "unexpected text outside <parameter=...> block",
@@ -1135,18 +1182,17 @@ impl Qwen4ToolStreamScanner {
 
     fn find_call_end(body: &str, search_from: usize) -> Option<(usize, usize)> {
         let slice = &body[search_from..];
-        let lf = slice
-            .find(CALL_END_LF)
-            .map(|p| (search_from + p, CALL_END_LF.len()));
-        let crlf = slice
-            .find(CALL_END_CRLF)
-            .map(|p| (search_from + p, CALL_END_CRLF.len()));
-        match (lf, crlf) {
-            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        let mut best: Option<(usize, usize)> = None;
+        for marker in [CALL_END_COMPACT, CALL_END_LF, CALL_END_CRLF] {
+            if let Some(p) = slice.find(marker) {
+                let cand = (search_from + p, marker.len());
+                best = Some(match best {
+                    Some(prev) if prev.0 <= cand.0 => prev,
+                    _ => cand,
+                });
+            }
         }
+        best
     }
 
     pub fn push(&mut self, chunk: &str) -> Vec<StreamToolEvent> {
@@ -1159,11 +1205,40 @@ impl Qwen4ToolStreamScanner {
         loop {
             if self.in_block {
                 if self.name_line.is_none() {
-                    let Some(nl_idx) = self.pending.find('\n') else {
-                        break;
-                    };
-                    self.name_line = Some(self.pending[..nl_idx].to_owned());
-                    self.pending.drain(..nl_idx + 1);
+                    let nl_idx = self.pending.find('\n');
+                    let gt_idx = self.pending.find('>');
+                    match (gt_idx, nl_idx) {
+                        (Some(g), Some(n)) if g < n => {
+                            self.name_line = Some(self.pending[..=g].to_owned());
+                            let mut drain_to = g + 1;
+                            if self.pending[drain_to..].starts_with("\r\n") {
+                                drain_to += 2;
+                            } else if self.pending[drain_to..].starts_with('\n') {
+                                drain_to += 1;
+                            }
+                            self.pending.drain(..drain_to);
+                        }
+                        (Some(g), None) => {
+                            // Compact header `<function=name><parameter=...>` with no newline yet:
+                            // if there is a following byte that isn't `\r`/`\n`, close header immediately;
+                            // otherwise wait briefly for `\n` or EOF.
+                            let rest = &self.pending[g + 1..];
+                            if !rest.is_empty()
+                                && !rest.starts_with('\r')
+                                && !rest.starts_with('\n')
+                            {
+                                self.name_line = Some(self.pending[..=g].to_owned());
+                                self.pending.drain(..=g);
+                            } else {
+                                break;
+                            }
+                        }
+                        (_, Some(n)) => {
+                            self.name_line = Some(self.pending[..n].to_owned());
+                            self.pending.drain(..n + 1);
+                        }
+                        (None, None) => break,
+                    }
                 }
                 let prev_len = self.body_buf.len();
                 self.body_buf.push_str(&self.pending);
@@ -1606,5 +1681,41 @@ mod tests {
         assert_eq!(scanner.error(), None);
         assert_eq!(stream_content, "pre ");
         assert_eq!(stream_calls.len(), 2);
+    }
+
+    #[test]
+    fn qwen4_parses_compact_mimo_qwen35_tool_calls_batch_and_streaming() {
+        let tools = sample_tools();
+        for raw in [
+            "<tool_call>\n<function=get_weather>\n<parameter=zip>07501</parameter>\n<parameter=days>3</parameter>\n</function></tool_call>",
+            "<tool_call><function=get_weather><parameter=zip>07501</parameter><parameter=days>3</parameter></function></tool_call>",
+        ] {
+            let (parsed, err) = parse_qwen4_tool_calls(raw, Some(&tools));
+            assert_eq!(err, None, "raw={raw}");
+            assert_eq!(parsed.tool_calls.len(), 1, "raw={raw}");
+            assert_eq!(parsed.tool_calls[0].function.name, "get_weather");
+            let args: Value =
+                serde_json::from_str(&parsed.tool_calls[0].function.arguments).unwrap();
+            assert_eq!(args["zip"], Value::String("07501".to_owned()));
+            assert_eq!(args["days"], json!(3));
+
+            let mut scanner = Qwen4ToolStreamScanner::new(Some(tools.clone()));
+            let mut stream_calls = Vec::new();
+            for ch in raw.chars() {
+                let mut b = [0u8; 4];
+                for ev in scanner.push(ch.encode_utf8(&mut b)) {
+                    if let StreamToolEvent::ToolCall { call, .. } = ev {
+                        stream_calls.push(call);
+                    }
+                }
+            }
+            for ev in scanner.finish() {
+                if let StreamToolEvent::ToolCall { call, .. } = ev {
+                    stream_calls.push(call);
+                }
+            }
+            assert_eq!(scanner.error(), None, "stream raw={raw}");
+            assert_eq!(stream_calls.len(), 1, "stream raw={raw}");
+        }
     }
 }

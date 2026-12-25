@@ -304,6 +304,7 @@ class WorkerRuntimeConfig:
     qwen4_ple_offload: str = "auto"
     qwen4_expert_offload_layers: int = -1
     disable_vision: bool = False
+    qwen35_dense_fp8: bool = False
     dsv41_host_expert_layers: int = 0
     dsv41_stage_min_rows: int = 0
     dsv41_pxb_prefill: bool = False
@@ -684,6 +685,7 @@ class WorkerRuntimeConfig:
             qwen4_ple_offload=_parse_qwen4_ple_offload(env),
             qwen4_expert_offload_layers=_parse_qwen4_expert_offload_layers(env),
             disable_vision=env_flag("XENGINE_DISABLE_VISION", default=False, environ=env),
+            qwen35_dense_fp8=env_flag("XENGINE_QWEN35_DENSE_FP8", default=False, environ=env),
             dsv41_host_expert_layers=host_layers,
             dsv41_stage_min_rows=stage_rows,
             dsv41_pxb_prefill=bool(pxb_prefill),
