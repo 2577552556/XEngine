@@ -125,6 +125,7 @@ def select_qwen4_mtp_full_bucket(
     num_draft_tokens: int,
     max_ctx: int,
     captured_buckets: Mapping[int, object],
+    short_kv_cap: int = 0,
 ) -> int:
     """Return smallest captured single-replay MTP full-graph bucket, or 0 for eager."""
     if num_active <= 0 or not captured_buckets:
@@ -132,6 +133,8 @@ def select_qwen4_mtp_full_bucket(
     if max_m <= 0 or max_m > num_draft_tokens + 1:
         return 0
     if max_last_pos + num_draft_tokens >= max_ctx:
+        return 0
+    if short_kv_cap > 0 and max_last_pos + num_draft_tokens > short_kv_cap:
         return 0
     for b in QWEN4_VERIFY_GRAPH_BUCKETS:
         if num_active <= b and b in captured_buckets:
@@ -146,6 +149,7 @@ def classify_qwen4_mtp_tail_regime(
     max_ctx: int,
     indexer_budget: int = 2048,
     disable_sparse_indexer: bool = False,
+    short_kv_cap: int = 0,
 ) -> bool | None:
     """Classify post-prefill MTP tail steps `1..K-1` as short-ctx (`False`), long-ctx (`True`),
     or eager-only (`None`) when context bounds or the sparse-indexer threshold would change mid-tail.
@@ -153,11 +157,15 @@ def classify_qwen4_mtp_tail_regime(
     if num_draft_tokens <= 1 or max_last_pos + num_draft_tokens >= max_ctx:
         return None
     if disable_sparse_indexer:
+        if short_kv_cap > 0 and max_last_pos + num_draft_tokens > short_kv_cap:
+            return None
         return False
     threshold = indexer_budget + 3
     first_lc = (max_last_pos + 2) > threshold
     last_lc = (max_last_pos + num_draft_tokens) > threshold
     if first_lc != last_lc:
+        return None
+    if not last_lc and short_kv_cap > 0 and max_last_pos + num_draft_tokens > short_kv_cap:
         return None
     return last_lc
 
@@ -194,6 +202,7 @@ def classify_qwen4_fused_verify_mtp_regime(
     indexer_budget: int = 2048,
     disable_sparse_indexer: bool = False,
     longctx_tiers: Sequence[int] = (),
+    short_kv_cap: int = 0,
 ) -> tuple[bool, int] | None:
     """Return `(is_longctx, lc_tier)` when the MTP full-graph regime is invariant
     across every possible greedy acceptance length `1..q_len`, else `None` (CPU fallback).
@@ -207,6 +216,8 @@ def classify_qwen4_fused_verify_mtp_regime(
     ):
         return None
     if disable_sparse_indexer:
+        if short_kv_cap > 0 and max_last_pos_ub + num_draft_tokens > short_kv_cap:
+            return None
         return (False, 0)
     threshold = indexer_budget + 3
     min_lc = (min_last_pos + num_draft_tokens) > threshold
@@ -214,6 +225,8 @@ def classify_qwen4_fused_verify_mtp_regime(
     if min_lc != max_lc:
         return None
     if not max_lc:
+        if short_kv_cap > 0 and max_last_pos_ub + num_draft_tokens > short_kv_cap:
+            return None
         return (False, 0)
     tier_min = next(
         (int(t) for t in longctx_tiers if min_last_pos + num_draft_tokens + 1 <= int(t)),
@@ -238,6 +251,7 @@ def classify_qwen4_fused_prefill_mtp_regime(
     lc_tier: int = 0,
     indexer_budget: int = 2048,
     disable_sparse_indexer: bool = False,
+    short_kv_cap: int = 0,
 ) -> tuple[bool, int] | None:
     """Return `(is_longctx, lc_tier)` when post-prefill MTP Step 0 and Tail `1..K-1`
     stay cleanly inside a single captured short-ctx or long-ctx prefill MTP NPUGraph regime,
@@ -251,10 +265,14 @@ def classify_qwen4_fused_prefill_mtp_regime(
     ):
         return None
     if disable_sparse_indexer:
+        if short_kv_cap > 0 and max_last_pos + num_draft_tokens > short_kv_cap:
+            return None
         return (False, 0)
     threshold = indexer_budget + 3
     if not is_longctx:
         if (max_last_pos + num_draft_tokens) > threshold:
+            return None
+        if short_kv_cap > 0 and max_last_pos + num_draft_tokens > short_kv_cap:
             return None
         return (False, 0)
     if min_pos < indexer_budget + 4 or lc_tier <= 0:
@@ -413,6 +431,11 @@ def choose_qwen4_gdn_v_splits(
     return best_vs
 
 
+QWEN4_ASCEND_950_P2P_AR_MAX_TOTAL_BYTES: int = 192 * 1024  # M<=12 @ TP4/H=2048
+QWEN4_ASCEND_950_MC_P2P_AG_MAX_CHUNK_BYTES: int = 128 * 1024  # M<=128 @ TP4/H=2048
+QWEN4_ASCEND_950_MC_P2P_RS_MAX_CHUNK_BYTES: int = 128 * 1024  # M<=128 @ TP4/H=2048
+
+
 def select_qwen4_p2p_ar_mode(
     rows: int,
     hidden_size: int,
@@ -420,21 +443,30 @@ def select_qwen4_p2p_ar_mode(
     *,
     p2p_enabled: bool,
     is_atlas_a2: bool = False,
+    is_ascend_950: bool = False,
     is_moe: bool = False,
 ) -> str:
-    """Select AllReduce transport mode: `"p2p"` (fused HCCS P2P) or `"hccl"` (HCCL AIV ring).
+    """Select AllReduce transport mode: `"p2p"` (fused HCCS P2P) or `"hccl"` (HCCL ring/CCU).
 
     Atlas A2 (`Ascend910B*`) has narrower per-link HCCS bandwidth than Atlas A3 (`910C`), so
     HCCL AIV ring AllReduce (`1.75x` link traffic) outperforms all-to-all P2P (`7x` traffic)
     above 320 KiB total for Attention (`T <= 8` at TP8/H=2560) and 1280 KiB total for fused
     40-core MoE Stage 5b (`T <= 32`).
+    Ascend 950 (`Ascend950*`, `HCCL_OP_EXPANSION_MODE=CCU_SCHED`) offloads larger collectives to
+    hardware CCU; paired with 4-stream row-owned `qwen4_hc_combine_and_rmsnorm_prefill`, HCCL+HC
+    beats 4-core AIV P2P above 192 KiB total (`T > 12` at TP4/H=2048).
     """
     if rows <= 0 or hidden_size <= 0 or world_size <= 1 or not p2p_enabled:
         return "hccl"
     if (hidden_size & 63) != 0:
         return "hccl"
     total_bytes = int(world_size) * int(rows) * int(hidden_size) * 2
-    cap = ((1280 if is_moe else 320) * 1024) if is_atlas_a2 else (8 * 1024 * 1024)
+    if is_ascend_950:
+        cap = QWEN4_ASCEND_950_P2P_AR_MAX_TOTAL_BYTES
+    elif is_atlas_a2:
+        cap = (1280 if is_moe else 320) * 1024
+    else:
+        cap = 8 * 1024 * 1024
     return "p2p" if total_bytes <= cap else "hccl"
 
 
@@ -447,6 +479,7 @@ def select_qwen4_p2p_ag_mode(
     *,
     p2p_mc_enabled: bool,
     is_atlas_a2: bool = False,
+    is_ascend_950: bool = False,
     has_hccl_group: bool = True,
 ) -> str:
     """Select SP-HC AllGather transport: `"p2p_mc"` or `"hccl"` (0-ULP bit-exact copy).
@@ -455,11 +488,18 @@ def select_qwen4_p2p_ag_mode(
     1.5 MiB/rank (T<=2048 at TP8/H=2560), while pre-warmed HCCL AllGather (0-ULP exact)
     beats MC-P2P for T>=2816 (-3.35 ms @ T=2816, -2.52 ms @ T=4096). ReduceScatter stays
     on FP32-accumulated MC-P2P to avoid CANN HCCL BF16 ring-hop rounding (0.125 max_diff).
+    On 4x Ascend 950 (`CCU_SCHED`), hardware CCU beats MC-P2P above 128 KiB/rank (`T > 128`).
     """
     if chunk_bytes <= 0 or world_size <= 1 or not p2p_mc_enabled:
         return "hccl"
     if not has_hccl_group:
         return "p2p_mc"
+    if is_ascend_950:
+        return (
+            "p2p_mc"
+            if int(chunk_bytes) <= QWEN4_ASCEND_950_MC_P2P_AG_MAX_CHUNK_BYTES
+            else "hccl"
+        )
     if is_atlas_a2:
         return "p2p_mc" if int(chunk_bytes) <= QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES else "hccl"
     return "p2p_mc" if int(world_size) * int(chunk_bytes) <= 32 * 1024 * 1024 else "hccl"
@@ -585,6 +625,8 @@ def compute_qwen4_d2h_pack_len(
 QWEN4_HC_PREFILL_MIN_ROWS: int = 64
 QWEN4_APC_GDN_NODE_TOKENS: int = 128
 QWEN4_APC_GDN_GRAPH_SEG_COUNTS: tuple[int, ...] = (32, 24, 16, 8, 4, 2, 1)
+QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS: tuple[int, ...] = (40, 36, 32, 24, 16, 12, 8, 5, 4, 2, 1)
+QWEN4_WY_PREFILL_SHORT_SCAN_LIMIT: int = 8
 QWEN4_SHORT_KV_GQA_MAX_LEN: int = 512
 QWEN4_LONGCTX_PREFILL_TILE_M: int = 128
 
@@ -818,6 +860,153 @@ def plan_qwen4_apc_gdn_wy_padded_chunks(
             plan.append(("eager", i, 1, 0))
             i += 1
     return plan
+
+
+def plan_qwen4_wy_prefill_groups(
+    req_slots: Sequence[int],
+    q_lens: Sequence[int],
+    start_pos: Sequence[int],
+    *,
+    graph_ks: Sequence[int] = QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS,
+    chunk_tokens: int = QWEN4_APC_GDN_NODE_TOKENS,
+) -> list[
+    tuple[
+        int,
+        int,
+        int,
+        int,
+        bool,
+        list[int],
+        list[float],
+        list[int],
+        list[int],
+        int,
+    ]
+]:
+    """Partition prefill sequences into batched multi-sequence WY-128 graph groups.
+
+    Each returned group tuple is:
+      `(graph_k, used_chunks, max_seq_chunks, init_slot, init_from_state,
+        chunk_meta_flat, keep_mask_list, save_slots, save_chunk_indices, group_valid_tokens)`.
+
+    Within a group, sequence 0 may start from an existing recurrent state (`init_from_state=True`
+    when `start_pos > 0`), while all subsequent sequences in the same group have `start_pos == 0`
+    and are isolated by `keep_mask_list[c0] = 0.0` so one Hillis-Steele parallel prefix scan
+    processes all sequences simultaneously with zero cross-sequence leakage. Sequences longer
+    than `max(graph_ks) * chunk_tokens` are split into chained `max_k`-chunk segments.
+    """
+    n_seqs = len(req_slots)
+    if n_seqs != len(q_lens) or n_seqs != len(start_pos):
+        raise ValueError("req_slots, q_lens, and start_pos must have equal length")
+    ks_asc = sorted(int(k) for k in graph_ks if int(k) > 0)
+    if not ks_asc:
+        raise ValueError("graph_ks must contain at least one positive chunk count")
+    max_k = ks_asc[-1]
+    ct = int(chunk_tokens)
+    groups: list[
+        tuple[int, int, int, int, bool, list[int], list[float], list[int], list[int], int]
+    ] = []
+
+    cur_init_slot = -1
+    cur_init_from_state = False
+    cur_meta: list[int] = []
+    cur_keep: list[float] = []
+    cur_save_slots: list[int] = []
+    cur_save_chunks: list[int] = []
+    cur_used = 0
+    cur_max_seq_c = 0
+    cur_valid_toks = 0
+
+    def _flush() -> None:
+        nonlocal cur_init_slot, cur_init_from_state, cur_meta, cur_keep
+        nonlocal cur_save_slots, cur_save_chunks, cur_used, cur_max_seq_c, cur_valid_toks
+        if cur_used <= 0:
+            return
+        chosen_k = next(k for k in ks_asc if k >= cur_used)
+        pad_c = chosen_k - cur_used
+        if pad_c > 0:
+            cur_meta.extend([0, 0] * pad_c)
+            cur_keep.extend([1.0] * pad_c)
+        groups.append(
+            (
+                chosen_k,
+                cur_used,
+                cur_max_seq_c,
+                cur_init_slot,
+                cur_init_from_state,
+                cur_meta,
+                cur_keep,
+                cur_save_slots,
+                cur_save_chunks,
+                cur_valid_toks,
+            )
+        )
+        cur_init_slot = -1
+        cur_init_from_state = False
+        cur_meta = []
+        cur_keep = []
+        cur_save_slots = []
+        cur_save_chunks = []
+        cur_used = 0
+        cur_max_seq_c = 0
+        cur_valid_toks = 0
+
+    tok_beg = 0
+    for si in range(n_seqs):
+        slot = int(req_slots[si])
+        q_len = int(q_lens[si])
+        spos = int(start_pos[si])
+        if q_len <= 0:
+            continue
+        nc_s = (q_len + ct - 1) // ct
+        if nc_s > max_k:
+            _flush()
+            seg_off = 0
+            seg_spos = spos
+            while seg_off < q_len:
+                seg_len = min(max_k * ct, q_len - seg_off)
+                seg_nc = (seg_len + ct - 1) // ct
+                cur_init_slot = slot
+                cur_init_from_state = seg_spos > 0
+                for c in range(seg_nc):
+                    c_t0 = tok_beg + seg_off + c * ct
+                    c_val = min(ct, seg_len - c * ct)
+                    cur_meta.extend((c_t0, c_val))
+                    cur_keep.append(1.0)
+                cur_save_slots.append(slot)
+                cur_save_chunks.append(seg_nc - 1)
+                cur_used = seg_nc
+                cur_max_seq_c = seg_nc
+                cur_valid_toks = seg_len
+                _flush()
+                seg_off += seg_len
+                seg_spos += seg_len
+            tok_beg += q_len
+            continue
+
+        if cur_used > 0 and (spos > 0 or cur_used + nc_s > max_k):
+            _flush()
+        if cur_used == 0:
+            cur_init_slot = slot
+            cur_init_from_state = spos > 0
+            first_keep = 1.0
+        else:
+            first_keep = 0.0
+        for c in range(nc_s):
+            c_t0 = tok_beg + c * ct
+            c_val = min(ct, q_len - c * ct)
+            cur_meta.extend((c_t0, c_val))
+            cur_keep.append(first_keep if c == 0 else 1.0)
+        cur_save_slots.append(slot)
+        cur_save_chunks.append(cur_used + nc_s - 1)
+        cur_used += nc_s
+        if nc_s > cur_max_seq_c:
+            cur_max_seq_c = nc_s
+        cur_valid_toks += q_len
+        tok_beg += q_len
+
+    _flush()
+    return groups
 
 
 def plan_qwen4_qsa_prefill_sparse_split(

@@ -1774,6 +1774,128 @@ def test_qwen4_ascend_prefill_graph_policy_and_contracts() -> None:
     assert "longctx_mtp_prefill_full_graphs" in runner_src
 
 
+def test_qwen4_mtp_contig_kv_cap_blocks_short_graph_truncation() -> None:
+    """When sparse indexer is disabled and contiguous-KV FIA caps short graphs (~2080 tokens),
+    4K/8K/32K requests must fall back to eager instead of replaying a truncated short MTP graph.
+    """
+    from xengine_worker.models._qwen4_common import (
+        classify_qwen4_fused_prefill_mtp_regime,
+        classify_qwen4_fused_verify_mtp_regime,
+        classify_qwen4_mtp_tail_regime,
+        select_qwen4_mtp_full_bucket,
+    )
+
+    cap = 2080
+    buckets = {1: object(), 8: object(), 32: object()}
+
+    # Boundary: max_last_pos + k == cap (2077 + 3 == 2080) fits cleanly without truncation
+    assert (
+        select_qwen4_mtp_full_bucket(
+            num_active=1,
+            max_m=4,
+            max_last_pos=2077,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            captured_buckets=buckets,
+            short_kv_cap=cap,
+        )
+        == 1
+    )
+    assert (
+        classify_qwen4_mtp_tail_regime(
+            max_last_pos=2077,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            disable_sparse_indexer=True,
+            short_kv_cap=cap,
+        )
+        is False
+    )
+    assert classify_qwen4_fused_verify_mtp_regime(
+        min_pos=2074,
+        min_last_pos=2074,
+        max_last_pos_ub=2077,
+        num_draft_tokens=3,
+        max_ctx=32768,
+        disable_sparse_indexer=True,
+        short_kv_cap=cap,
+    ) == (False, 0)
+    assert classify_qwen4_fused_prefill_mtp_regime(
+        min_pos=0,
+        max_last_pos=2077,
+        num_draft_tokens=3,
+        max_ctx=32768,
+        is_longctx=False,
+        disable_sparse_indexer=True,
+        short_kv_cap=cap,
+    ) == (False, 0)
+
+    # Exceeding cap (2078+3=2081, plus 4K / 8K / 32K contexts) MUST fall back to eager/CPU
+    for pos, ctx in ((2078, 4096), (3900, 4096), (7800, 8192), (31000, 32768)):
+        assert (
+            select_qwen4_mtp_full_bucket(
+                num_active=1,
+                max_m=4,
+                max_last_pos=pos,
+                num_draft_tokens=3,
+                max_ctx=ctx,
+                captured_buckets=buckets,
+                short_kv_cap=cap,
+            )
+            == 0
+        )
+        assert (
+            classify_qwen4_mtp_tail_regime(
+                max_last_pos=pos,
+                num_draft_tokens=3,
+                max_ctx=ctx,
+                disable_sparse_indexer=True,
+                short_kv_cap=cap,
+            )
+            is None
+        )
+        assert (
+            classify_qwen4_fused_verify_mtp_regime(
+                min_pos=pos - 3,
+                min_last_pos=pos - 3,
+                max_last_pos_ub=pos,
+                num_draft_tokens=3,
+                max_ctx=ctx,
+                disable_sparse_indexer=True,
+                short_kv_cap=cap,
+            )
+            is None
+        )
+        assert (
+            classify_qwen4_fused_prefill_mtp_regime(
+                min_pos=0,
+                max_last_pos=pos,
+                num_draft_tokens=3,
+                max_ctx=ctx,
+                is_longctx=False,
+                disable_sparse_indexer=True,
+                short_kv_cap=cap,
+            )
+            is None
+        )
+
+    runner_src = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "models"
+        / "qwen4_ascend.py"
+    ).read_text(encoding="utf-8")
+    mtp_src = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "models"
+        / "qwen4_mtp_ascend.py"
+    ).read_text(encoding="utf-8")
+    assert "short_kv_cap=self._fia_contig_kv_cap if self.use_fia_contig_kv else 0" in runner_src
+    assert "short_kv_cap=r._fia_contig_kv_cap if (not full_is_lc and r.use_fia_contig_kv) else 0" in mtp_src
+    assert "short_kv_cap=r._fia_contig_kv_cap if r.use_fia_contig_kv else 0" in mtp_src
+
+
 def test_qwen4_ascend_gdn_splitv_policy_and_contracts() -> None:
     """Verify Dv-split GDN selection policy and Ascend C/Python wiring contracts."""
     from xengine_worker.models._qwen4_common import choose_qwen4_gdn_v_splits
@@ -1959,6 +2081,33 @@ def test_qwen4_p2p_ar_hc_fusion_policy_and_contracts() -> None:
         select_qwen4_p2p_ar_mode(208, 2560, 8, p2p_enabled=True, is_atlas_a2=False, is_moe=False)
         == "hccl"
     )
+    # Ascend 950 (CCU_SCHED) uses P2P up through 192 KiB total (T<=12 @ TP4/H=2048), HCCL above
+    for rows in (1, 4, 8, 12):
+        assert (
+            select_qwen4_p2p_ar_mode(
+                rows, 2048, 4, p2p_enabled=True, is_ascend_950=True, is_moe=False
+            )
+            == "p2p"
+        )
+        assert (
+            select_qwen4_p2p_ar_mode(
+                rows, 2048, 4, p2p_enabled=True, is_ascend_950=True, is_moe=True
+            )
+            == "p2p"
+        )
+    for rows in (16, 24, 32, 48, 64, 128, 256):
+        assert (
+            select_qwen4_p2p_ar_mode(
+                rows, 2048, 4, p2p_enabled=True, is_ascend_950=True, is_moe=False
+            )
+            == "hccl"
+        )
+        assert (
+            select_qwen4_p2p_ar_mode(
+                rows, 2048, 4, p2p_enabled=True, is_ascend_950=True, is_moe=True
+            )
+            == "hccl"
+        )
     # Disabled P2P, world_size=1, or unaligned H falls back to HCCL
     assert (
         select_qwen4_p2p_ar_mode(4, 2560, 8, p2p_enabled=False, is_atlas_a2=True, is_moe=False)
@@ -2554,8 +2703,12 @@ def test_qwen4_ascend_fused_parallel_scan_wy_apc_gdn_contract() -> None:
     assert "qwen4_gdn_wy_unpack_add_rmsnorm_gated" in k_src
     assert "xengine_launch_qwen4_gdn_wy_pack_from_conv" in bridge_src
     assert "xengine_launch_qwen4_gdn_wy_neg_add_diag" in bridge_src
+    assert "xengine_launch_qwen4_gdn_wy_neg_add_diag_masked" in bridge_src
     assert "xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated" in bridge_src
     assert "has_gdn_wy_fused_kernels" in ops_src
+    assert "has_gdn_wy_neg_add_diag_masked" in ops_src
+    assert "lColIdx" in k_src
+    assert "repUnpackT16" in k_src
     assert "gdn_wy_pack_from_conv" in ops_src
     assert "gdn_wy_unpack_add_rmsnorm_gated" in ops_src
     assert "plan_qwen4_apc_gdn_wy_padded_chunks" in runner_src
@@ -2723,8 +2876,11 @@ def test_qwen4_sort32_prefill_router_and_cube_idx_score_contracts() -> None:
         assert ((f32_u32 & 0x7FFF0000) >> 7) == ((bf16_u16 & 0x7FFF) * 512)
 
     assert "qwen4_router_softmax_topk8_shared_prefill" in k_src
-    assert "Q4RouterPrefillRun<8, true>(" in k_src
-    assert "Q4RouterPrefillRun<4, false>(" in k_src
+    assert "Q4RouterPrefillRun<256, 8, true>(" in k_src
+    assert "Q4RouterPrefillRun<256, 4, false>(" in k_src
+    assert "Q4RouterPrefillRun<512, 8, true>(" in k_src
+    assert "Q4RouterPrefillRun<512, 4, false>(" in k_src
+    assert "q4_ple_signed_sqrt_gate_norm_row_owned(" in k_src
     assert "AscendC::Sort32(" in k_src
     assert "AscendC::MrgSort<float>(" in k_src
     assert "AscendC::Extract(" in k_src
@@ -2732,7 +2888,8 @@ def test_qwen4_sort32_prefill_router_and_cube_idx_score_contracts() -> None:
     assert "AscendC::WholeReduceSum(" in k_src
     assert "AscendC::Gather(invWBcast, invW, invWBcastOff" in k_src
     assert "aclrtlaunch_qwen4_router_softmax_topk8_shared_prefill.h" in bridge_src
-    assert "num_rows > 512 && num_experts == 512" in bridge_src
+    assert "(num_experts == 256 && num_rows >= 768)" in bridge_src
+    assert "(num_experts == 512 && num_rows > 512)" in bridge_src
     assert "should_use_qwen4_qsa_cube_idx_score(" in ops_src
     assert "plan.cube_bt_flat" in ops_src
     assert "qwen4_qsa_cube_idx_score_epilogue" in k_src
@@ -2767,6 +2924,13 @@ def test_qwen4_atlas_a2_sp_hc_collective_contracts() -> None:
     assert (
         select_qwen4_p2p_ag_mode(2560 * 1024, 8, p2p_mc_enabled=True, is_atlas_a2=False) == "p2p_mc"
     )
+    # Ascend 950 (CCU_SCHED) routes SP-HC AllGather >128 KiB/rank to hardware CCU.
+    assert (
+        select_qwen4_p2p_ag_mode(128 * 1024, 4, p2p_mc_enabled=True, is_ascend_950=True) == "p2p_mc"
+    )
+    assert (
+        select_qwen4_p2p_ag_mode(256 * 1024, 4, p2p_mc_enabled=True, is_ascend_950=True) == "hccl"
+    )
     assert (
         select_qwen4_p2p_ag_mode(
             2560 * 1024, 8, p2p_mc_enabled=True, is_atlas_a2=True, has_hccl_group=False
@@ -2781,11 +2945,12 @@ def test_qwen4_atlas_a2_sp_hc_collective_contracts() -> None:
     comm_src = (worker_root / "kernels_ascend" / "hccl_collectives.py").read_text(encoding="utf-8")
     runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
 
-    # Ratchet: ReduceScatter stays on FP32-accumulated MC-P2P (never capped to BF16 ring HCCL)
-    # and uses 2-slot ping-pong MTE2/V/MTE3 double-buffering in 136 KB UB.
+    # Ratchet: Atlas A2/A3 ReduceScatter stays on FP32-accumulated MC-P2P (`None` cap outside
+    # Ascend 950 CCU_SCHED), while Ascend 950 routes >128 KiB/rank SP-HC AG/RS to CCU.
     assert "max_mc_ag_chunk_bytes" in comm_src
+    assert "max_p2p_ar_total_bytes" in comm_src
     assert "QWEN4_ATLAS_A2_MC_P2P_AG_MAX_CHUNK_BYTES" in runner_src
-    assert "max_mc_rs_chunk_bytes=" not in runner_src
+    assert "QWEN4_ASCEND_950_MC_P2P_RS_MAX_CHUNK_BYTES if self._is_ascend_950 else None" in runner_src
     assert "pipe.InitBuffer(ub, 136 * 1024);" in dsv_src
     assert "auto inAll1 = ub.Get<bfloat16_t>()[20480];" in dsv_src
 
@@ -3429,3 +3594,179 @@ def test_qwen4_ascend_pipelined_fia_sync_and_queue_drained_ratchet() -> None:
     assert "self._pipeline_sync.record_fia_prev_done()" in runner_src
     assert "self._pipeline_sync.on_step_finished()" in runner_src
     assert "self._fia_prev_done = " not in runner_src
+
+
+def test_qwen4_moe_unpermute_add_shared_wiring_and_ratchet() -> None:
+    """Verify fused Ascend C MoE unpermute+shared kernel, bridge, ops wrapper, and runner wiring."""
+    from pathlib import Path
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    k_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    bridge_src = (
+        worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp"
+    ).read_text(encoding="utf-8")
+    ops_src = (
+        worker_root / "kernels_ascend" / "qwen4_ascend_ops.py"
+    ).read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    assert 'extern "C" __global__ __aicore__ void qwen4_moe_unpermute_add_shared(' in k_src
+    assert '#include "aclrtlaunch_qwen4_moe_unpermute_add_shared.h"' in bridge_src
+    assert "void xengine_launch_qwen4_moe_unpermute_add_shared(" in bridge_src
+    assert 'XENGINE_DISPATCH_STREAM(stream, "xe_q4_moe_unp", [=](aclrtStream _xe_s)' in bridge_src
+    assert "self.has_moe_unpermute_add_shared = hasattr(" in ops_src
+    assert "def moe_unpermute_add_shared(" in ops_src
+    assert "ops.moe_unpermute_add_shared(" in ops_src
+    assert "shared_partial=shared_partial," in runner_src
+    assert "shared_gate=sg," in runner_src
+    assert "out=out_buf," in runner_src
+
+
+def test_qwen4_batched_wy_prefill_planner_and_wiring() -> None:
+    """Verify multi-sequence Pure-BMM WY-128 prefill group planner and Ascend wiring."""
+    from pathlib import Path
+
+    from xengine_worker.models._qwen4_common import (
+        QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS,
+        plan_qwen4_wy_prefill_groups,
+    )
+
+    # Single 616-token prompt -> 1 group with K=5, 5 used chunks, tail=104
+    g1 = plan_qwen4_wy_prefill_groups(
+        [7], [616], [0], graph_ks=QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS
+    )
+    assert len(g1) == 1
+    k, used, max_c, init_s, init_st, meta, keep, slots, s_chunks, vtok = g1[0]
+    assert (k, used, max_c, init_s, init_st, vtok) == (5, 5, 5, 7, False, 616)
+    assert meta == [0, 128, 128, 128, 256, 128, 384, 128, 512, 104]
+    assert keep == [1.0, 1.0, 1.0, 1.0, 1.0]
+    assert slots == [7] and s_chunks == [4]
+
+    # 6 x 616 batched fresh prefill -> 1 single K=32 group (30 used chunks + 2 zero-pad)
+    g6 = plan_qwen4_wy_prefill_groups(
+        [0, 1, 2, 3, 4, 5], [616] * 6, [0] * 6, graph_ks=QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS
+    )
+    assert len(g6) == 1
+    k, used, max_c, init_s, init_st, meta, keep, slots, s_chunks, vtok = g6[0]
+    assert (k, used, max_c, init_s, init_st, vtok) == (32, 30, 5, 0, False, 3696)
+    assert len(meta) == 64 and meta[-4:] == [0, 0, 0, 0]
+    assert [i for i, v in enumerate(keep) if v == 0.0] == [5, 10, 15, 20, 25]
+    assert slots == [0, 1, 2, 3, 4, 5] and s_chunks == [4, 9, 14, 19, 24, 29]
+
+    # Continuation sequence (spos > 0) flushes prior group and starts a new group with init_from_state=True
+    gm = plan_qwen4_wy_prefill_groups(
+        [1, 2, 3], [200, 300, 150], [0, 512, 0], graph_ks=QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS
+    )
+    assert len(gm) == 2
+    assert gm[0][3] == 1 and gm[0][4] is False and gm[0][7] == [1]
+    assert gm[1][3] == 2 and gm[1][4] is True and gm[1][7] == [2, 3]
+    assert gm[1][6][3] == 0.0  # seq 3 (spos=0) isolated at chunk 3
+
+    # 6 x 616 + 400 (4096-token chunk, 34 chunks) packs into 1 single K=36 group
+    g7 = plan_qwen4_wy_prefill_groups(
+        [0, 1, 2, 3, 4, 5, 6], [616] * 6 + [400], [0] * 7, graph_ks=QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS
+    )
+    assert len(g7) == 1
+    assert g7[0][0] == 36 and g7[0][1] == 34 and g7[0][9] == 4096
+
+    # Long sequence > max_k*128 splits into chained segments
+    gl = plan_qwen4_wy_prefill_groups([9], [5500], [0], graph_ks=QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS)
+    assert len(gl) == 2
+    assert gl[0][0] == 40 and gl[0][4] is False and gl[0][8] == [39]
+    assert gl[1][0] == 4 and gl[1][4] is True and gl[1][8] == [2]
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    k_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    ops_src = (
+        worker_root / "kernels_ascend" / "qwen4_ascend_ops.py"
+    ).read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    assert "GM_ADDR chunk_meta_gm," in k_src
+    assert "def qwen4_gdn_wy_prefill_npu(" in ops_src
+    assert "wy_prefill_plan" in runner_src
+    assert "qwen4_wy_cube_supported(self._soc_version)" in runner_src
+
+
+def test_qwen4_ascend_950_explicit_nz_int8_weights_contract() -> None:
+    """Ratchet: Ascend 950 separates allow_internal_format from explicit FRACTAL_NZ INT8 weights."""
+    from pathlib import Path
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    weights_src = (worker_root / "models" / "_qwen4_ascend_weights.py").read_text(encoding="utf-8")
+    mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
+    dsv_src = (worker_root / "kernels_ascend" / "dsv41_ascend_ops.py").read_text(encoding="utf-8")
+
+    assert "self.use_nz_int8_weights =" in runner_src
+    assert 'getattr(self, "use_nz_int8_weights", nz)' in weights_src
+    assert "use_nz=nz_i8" in weights_src
+    assert 'getattr(r, "use_nz_int8_weights", r.use_nz_weights)' in mtp_src
+    assert 'if not _detect_soc_version().startswith("Ascend950"):' in dsv_src
+
+
+def test_qwen4_qsa_gather_contig_kv_and_mtp_masked_fia_contract() -> None:
+    """Ratchet: exact-length contig-KV gather + 32B-aligned masked FIA for MTP-3 graphs."""
+    from pathlib import Path
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    k_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    bridge_src = (
+        worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp"
+    ).read_text(encoding="utf-8")
+    ops_src = (
+        worker_root / "kernels_ascend" / "qwen4_ascend_ops.py"
+    ).read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
+
+    assert "void qwen4_qsa_gather_contig_kv(" in k_src
+    assert "(max_contig_kv & 31) == 0" in k_src
+    assert "xengine_launch_qwen4_qsa_gather_contig_kv(" in bridge_src
+    assert "def qsa_gather_contig_kv(" in ops_src
+    assert "(_raw_contig_pages * self.page_block_tokens) % 32 != 0" in runner_src
+    assert "self._fia_contig_mask_buf" in runner_src
+    assert "ops.qsa_gather_contig_kv(" in runner_src
+    assert "mtp.update_contig_fia_tasks(" in runner_src
+    assert "def update_contig_fia_tasks(" in mtp_src
+    assert "ops.qsa_gather_contig_kv(" in mtp_src
+    assert '"mtp_full_fia_tasks"' in runner_src
+    assert '"mtp_tail_fia_tasks"' in runner_src
+
+
+def test_qwen4_gdn_muladddst_and_delta_rollback_contract() -> None:
+    """Ratchet: MulAddDst GDN verify + async single-save S_0 + parallel delta-replay rollback."""
+    from pathlib import Path
+
+    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
+    k_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    mix_src = (
+        worker_root / "kernels_ascend" / "csrc" / "qwen4_mix_kernels.cpp"
+    ).read_text(encoding="utf-8")
+    bridge_src = (
+        worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp"
+    ).read_text(encoding="utf-8")
+    ops_src = (
+        worker_root / "kernels_ascend" / "qwen4_ascend_ops.py"
+    ).read_text(encoding="utf-8")
+    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+
+    assert "AscendC::MulAddDst(" in k_src
+    assert "AscendC::MulAddDst(" in mix_src
+    assert "GM_ADDR save_ssm_deltas_gm," in k_src
+    assert "GM_ADDR save_ssm_deltas_gm," in mix_src
+    assert "xengine_launch_qwen4_gdn_delta_recurrence_delta_gated_norm(" in bridge_src
+    assert "xengine_launch_qwen4_gdn_delta_recurrence_splitv_delta_gated_norm(" in bridge_src
+    assert "xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_delta_gated_norm(" in bridge_src
+    assert "xengine_launch_qwen4_batch_rollback_states_delta(" in bridge_src
+    assert "has_gdn_delta_rollback" in ops_src
+    assert "self._use_gdn_delta_rollback" in runner_src
+    assert "self.save_gdn_ssm_deltas" in runner_src
+    assert "gdn_drb=" in runner_src

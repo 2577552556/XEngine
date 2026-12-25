@@ -51,6 +51,10 @@ ascendc_library(xengine_dsv41_kernels STATIC
     qwen4_mix_prefill_kernels.cpp
 )
 
+if(SOC_VERSION MATCHES "^Ascend950")
+    ascendc_compile_definitions(xengine_dsv41_kernels PRIVATE XENGINE_ASCEND_950=1)
+endif()
+
 add_library(xengine_ascend_ops SHARED
     aclrt_thin_runtime.cpp
     torch_bridge.cpp

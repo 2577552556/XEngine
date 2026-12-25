@@ -314,6 +314,7 @@ def load_qwen4_ascend_moe_weights(self: Any, prefix: str) -> _MoeWeights:
     rd = self._reader
     dev = self.device
     nz = self.use_nz_weights
+    nz_i8 = bool(getattr(self, "use_nz_int8_weights", nz))
     r = self.rank
     sh_lo = r * self.sh_inter_local
     sh_hi = sh_lo + self.sh_inter_local
@@ -424,10 +425,10 @@ def load_qwen4_ascend_moe_weights(self: Any, prefix: str) -> _MoeWeights:
             )
             if self.use_hybrid_w8a8_gmm_prefill:
                 w13_nz, w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = pack_qwen4_prequant_w8a8_nz(
-                    gu_i8.to(dev), gu_sc.to(dev), return_gmm=True, use_nz=nz
+                    gu_i8.to(dev), gu_sc.to(dev), return_gmm=True, use_nz=nz_i8
                 )
                 w2_nz, w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = pack_qwen4_prequant_w8a8_nz(
-                    dn_i8.to(dev), dn_sc.to(dev), return_gmm=True, use_nz=nz
+                    dn_i8.to(dev), dn_sc.to(dev), return_gmm=True, use_nz=nz_i8
                 )
             else:
                 w13_nz, w13_sc = pack_qwen4_prequant_w8a8_nz(gu_i8.to(dev), gu_sc.to(dev))
@@ -440,10 +441,10 @@ def load_qwen4_ascend_moe_weights(self: Any, prefix: str) -> _MoeWeights:
             assert gu_slice is not None and dn_slice is not None
             if self.use_hybrid_w8a8_gmm_prefill:
                 w13_nz, w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
-                    gu_slice.to(dev), return_gmm=True, use_nz=nz
+                    gu_slice.to(dev), return_gmm=True, use_nz=nz_i8
                 )
                 w2_nz, w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
-                    dn_slice.to(dev), return_gmm=True, use_nz=nz
+                    dn_slice.to(dev), return_gmm=True, use_nz=nz_i8
                 )
             else:
                 w13_nz, w13_sc = quant_pack_qwen4_w8a8_nz(gu_slice.to(dev))
@@ -476,18 +477,18 @@ def load_qwen4_ascend_moe_weights(self: Any, prefix: str) -> _MoeWeights:
                 and dn_sc is not None
             )
             w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = pack_qwen4_prequant_w8a8_nz(
-                gu_i8.to(dev), gu_sc.to(dev), gmm_only=True, use_nz=nz
+                gu_i8.to(dev), gu_sc.to(dev), gmm_only=True, use_nz=nz_i8
             )
             w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = pack_qwen4_prequant_w8a8_nz(
-                dn_i8.to(dev), dn_sc.to(dev), gmm_only=True, use_nz=nz
+                dn_i8.to(dev), dn_sc.to(dev), gmm_only=True, use_nz=nz_i8
             )
         else:
             assert gu_slice is not None and dn_slice is not None
             w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
-                gu_slice.to(dev), gmm_only=True, use_nz=nz
+                gu_slice.to(dev), gmm_only=True, use_nz=nz_i8
             )
             w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
-                dn_slice.to(dev), gmm_only=True, use_nz=nz
+                dn_slice.to(dev), gmm_only=True, use_nz=nz_i8
             )
         return _MoeWeights(
             w_router_shared_t=w_router_shared_t,

@@ -511,6 +511,7 @@ def test_ascend_runtime_config_roundtrip_all_fields() -> None:
         "XENGINE_ASCEND_OBSERVE_PATH": "/tmp/obs_test.json",
         "XENGINE_ASCEND_GRAPH_TIERS": "512,4096",
         "XENGINE_ASCEND_NO_ACLNN": "1",
+        "XENGINE_ASCEND_DISABLE_FIA": "1",
         "XENGINE_ASCEND_AOT_OPS_LIB": "/opt/xengine/libxengine_ascend_ops.so",
         "XENGINE_ASCEND_P2P_BOOTSTRAP": "file",
         "XENGINE_SCHEDULER_ATTENTION_DP_WIDTH": "2",

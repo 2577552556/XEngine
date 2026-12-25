@@ -242,6 +242,9 @@ __aicore__ inline void xengine_mix_cube_gmm_pass(
     }
 }
 
+// Ascend 950 (dav_3510 / __DAV_C310__) uses native MXFP4 MegaMoE/GMM and does not
+// instantiate 910C int4b_t LoadData<int4b_t> cube bit-split instructions.
+#if !defined(__DAV_C310__) && !defined(XENGINE_ASCEND_950)
 __aicore__ inline void xengine_mix_cube_w4a8_gmm_pass(
     int32_t bid,
     int32_t nblocks,
@@ -443,6 +446,7 @@ __aicore__ inline void xengine_mix_cube_w4a8_gmm_pass(
         inQB1.FreeTensor(x1LocBytes);
     }
 }
+#endif
 
 }  // namespace
 
@@ -1644,6 +1648,7 @@ extern "C" __global__ __aicore__ void dsv41_mix_w4a8_moe(
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
 
+#if !defined(__DAV_C310__) && !defined(XENGINE_ASCEND_950)
     // ========================================================================
     // AIC PATH (20 Cube Cores): Native 4-bit mad_s4 W4A8 GMM13 + GMM2
     //   Exact signed 4-bit activation bit-split: x = 16 * x_hi + x_lo
@@ -2836,4 +2841,41 @@ extern "C" __global__ __aicore__ void dsv41_mix_w4a8_moe(
             }
         }
     }
+#else
+    (void)x_slice_gm;
+    (void)topk_ids_gm;
+    (void)topk_w_gm;
+    (void)w13_nz_gm;
+    (void)w13_sc_gm;
+    (void)w2_nz_gm;
+    (void)w2_sc_gm;
+    (void)peer_ptrs_gm;
+    (void)epoch_gm;
+    (void)x_pack_gm;
+    (void)x_ag_gm;
+    (void)slot_eid_gm;
+    (void)slot_cnt_gm;
+    (void)slot_tok_gm;
+    (void)slot_xsc_gm;
+    (void)tok_map_gm;
+    (void)num_act_gm;
+    (void)route_ws_gm;
+    (void)a13_zz_gm;
+    (void)c13_i32_gm;
+    (void)a2_zz_gm;
+    (void)a2_sc_gm;
+    (void)c2_i32_gm;
+    (void)y_all_gm;
+    (void)moe_out_gm;
+    (void)M;
+    (void)H;
+    (void)I;
+    (void)rank;
+    (void)world_size;
+    (void)e_lo;
+    (void)E_loc;
+    (void)top_k;
+    (void)max_slots;
+    (void)swiglu_limit;
+#endif
 }

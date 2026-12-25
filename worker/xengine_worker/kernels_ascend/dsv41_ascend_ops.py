@@ -2398,7 +2398,10 @@ class _AscendCOpsBridge:
         return hasattr(self._lib, "xengine_launch_mix_w8a8_moe")
 
     def has_mix_w4a8_moe(self) -> bool:
-        return hasattr(self._lib, "xengine_launch_mix_w4a8_moe")
+        return (
+            hasattr(self._lib, "xengine_launch_mix_w4a8_moe")
+            and not _detect_soc_version().startswith("Ascend950")
+        )
 
     def mix_w4a8_moe(
         self,
@@ -3095,7 +3098,7 @@ def last_ascendc_error() -> str:
 
 
 def cast_weight_nz(weight: torch.Tensor, *, enable: bool = True) -> torch.Tensor:
-    """Optionally cast 2D/3D BF16 linear weights to Ascend FRACTAL_NZ (format=29)."""
+    """Optionally cast 2D/3D linear/MoE weights to Ascend FRACTAL_NZ (format=29)."""
     if not enable or weight.device.type != "npu":
         return weight
     if not get_ascend_op_dispatch().nz_format_cast:
@@ -3103,7 +3106,8 @@ def cast_weight_nz(weight: torch.Tensor, *, enable: bool = True) -> torch.Tensor
     with suppress(Exception):
         import torch_npu
 
-        torch.npu.config.allow_internal_format = True
+        if not _detect_soc_version().startswith("Ascend950"):
+            torch.npu.config.allow_internal_format = True
         return torch_npu.npu_format_cast(weight.contiguous(), 29)
     return weight
 

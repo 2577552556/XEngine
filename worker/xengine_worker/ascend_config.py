@@ -174,6 +174,7 @@ class AscendRuntimeConfig:
     observe_path: str = ""
     graph_tiers: tuple[int, ...] = (256, 512, 2048, 4096, 8192, 16384, 32768, 65536)
     no_aclnn: bool = False
+    disable_fia: bool = False
     aot_ops_lib: str = ""
     p2p_bootstrap_mode: str = "auto"
     scheduler_attention_dp_width: int = 0
@@ -305,6 +306,7 @@ class AscendRuntimeConfig:
             environ=env,
         )
         no_aclnn = _parse_flag("XENGINE_ASCEND_NO_ACLNN", False, environ=env)
+        disable_fia = _parse_flag("XENGINE_ASCEND_DISABLE_FIA", False, environ=env)
         aot_ops_lib = env.get("XENGINE_ASCEND_AOT_OPS_LIB", "").strip()
         p2p_bootstrap_mode = env.get("XENGINE_ASCEND_P2P_BOOTSTRAP", "auto").strip().lower() or "auto"
         if p2p_bootstrap_mode not in VALID_ASCEND_P2P_BOOTSTRAP_MODES:
@@ -344,6 +346,7 @@ class AscendRuntimeConfig:
             observe_path=observe_path,
             graph_tiers=graph_tiers,
             no_aclnn=no_aclnn,
+            disable_fia=disable_fia,
             aot_ops_lib=aot_ops_lib,
             p2p_bootstrap_mode=p2p_bootstrap_mode,
             scheduler_attention_dp_width=scheduler_attention_dp_width,
@@ -378,6 +381,7 @@ class AscendRuntimeConfig:
             f"ascend_flash_hot={self.flash_offload_hot_pages} "
             f"ascend_tiers={','.join(str(t) for t in self.graph_tiers)} "
             f"ascend_no_aclnn={int(self.no_aclnn)} "
+            f"ascend_disable_fia={int(self.disable_fia)} "
             f"ascend_p2p_boot={self.p2p_bootstrap_mode}"
         )
 
@@ -499,6 +503,58 @@ def resolve_sparse_attn_backend(requested: str, *, soc_version: str) -> str:
     if requested == "auto" and str(soc_version).startswith("Ascend950"):
         return "eager_bf16"
     return requested
+
+
+def fia_supports_block_size(block_size: int, *, soc_version: str) -> bool:
+    """Return True if CANN `FusedInferAttentionScore` supports paged `block_size` on `soc_version`.
+
+    On Ascend 950 (`dav_3510`, CANN 9.3.x), `aclnnFusedInferAttentionScoreV5` enforces
+    `block_size` to be a multiple of 128 in `[128, 1024]` and fails tiling on `block_size=16`.
+    """
+    blk = int(block_size)
+    if blk <= 0:
+        return False
+    if str(soc_version).startswith("Ascend950"):
+        return 128 <= blk <= 1024 and (blk % 128) == 0
+    return True
+
+
+def chunk_gdn_supported(soc_version: str) -> bool:
+    """Return True if CANN `npu_chunk_gated_delta_rule` is safe on `soc_version`.
+
+    On Ascend 950 (`dav_3510`, CANN 9.3.0.P253), `aclnnChunkGatedDeltaRule` segfaults
+    inside native `torch_npu._C` on `DT_INT32` `actual_seq_lengths`; fall back to
+    the Ascend C AOT GDN prefill recurrence path.
+    """
+    return not str(soc_version).startswith("Ascend950")
+
+
+def qwen4_mix_w8a8_supported(soc_version: str) -> bool:
+    """Return True if 910C (`dav-2201`) `qwen4_mix_w8a8_moe` Cube fractal layout matches `soc_version`.
+
+    On Ascend 950 (`dav_3510`), the 910C direct-L0A zZ fractal layout diverges numerically
+    (`cos ~ 0.005`), whereas non-NZ CANN `w8a8_gmm` achieves `cos > 0.9997` vs BF16.
+    """
+    return not str(soc_version).startswith("Ascend950")
+
+
+def qwen4_qsa_splitk_supported(soc_version: str) -> bool:
+    """Return True if `qwen4_qsa_paged_gqa_splitk_reduce` is numerically verified on `soc_version`.
+
+    On Ascend 950 (`dav_3510`), stage-2 split-K reduce drops `sp=0` on head 0 (`max_diff ~ 0.34`),
+    while single-pass `qsa_paged_gqa_gated` (`num_splits=1`) is bit-exact.
+    """
+    return not str(soc_version).startswith("Ascend950")
+
+
+def qwen4_wy_cube_supported(soc_version: str) -> bool:
+    """Return True if 910C (`dav-2201`) Cube fractal WY-128 kernels match `soc_version`.
+
+    On Ascend 950 (`dav_3510`), the 910C Cube fractal `qwen4_cube_wy_kernels` diverge
+    (`cos ~ 0.58` / `NaN`), whereas Pure-BMM + AIV WY-128 parallel scan achieves
+    `y_cos > 0.99998` and `s_cos > 0.99998` vs FP32 recurrence.
+    """
+    return not str(soc_version).startswith("Ascend950")
 
 
 def wrap_guarded_mega_moe(raw_fn: Callable[..., Any], *, soc_version: str) -> Callable[..., Any]:
