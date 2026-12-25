@@ -1741,6 +1741,7 @@ class Qwen4MtpAscendDrafter:
                 num_draft_tokens=k,
                 max_ctx=max_ctx,
                 captured_buckets=active_full_graphs,
+                short_kv_cap=r._fia_contig_kv_cap if (not full_is_lc and r.use_fia_contig_kv) else 0,
             )
             if target_multi_hidden is r.target_multi_hidden_buf
             else 0
@@ -2006,6 +2007,7 @@ class Qwen4MtpAscendDrafter:
                 max_ctx=max_ctx,
                 indexer_budget=self.cfg.indexer_budget,
                 disable_sparse_indexer=r.disable_sparse_indexer,
+                short_kv_cap=r._fia_contig_kv_cap if r.use_fia_contig_kv else 0,
             )
             tail_bucket = 0
             active_tail_graphs: dict[int, torch.npu.NPUGraph] = {}

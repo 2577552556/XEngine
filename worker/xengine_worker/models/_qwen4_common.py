@@ -125,6 +125,7 @@ def select_qwen4_mtp_full_bucket(
     num_draft_tokens: int,
     max_ctx: int,
     captured_buckets: Mapping[int, object],
+    short_kv_cap: int = 0,
 ) -> int:
     """Return smallest captured single-replay MTP full-graph bucket, or 0 for eager."""
     if num_active <= 0 or not captured_buckets:
@@ -132,6 +133,8 @@ def select_qwen4_mtp_full_bucket(
     if max_m <= 0 or max_m > num_draft_tokens + 1:
         return 0
     if max_last_pos + num_draft_tokens >= max_ctx:
+        return 0
+    if short_kv_cap > 0 and max_last_pos + num_draft_tokens > short_kv_cap:
         return 0
     for b in QWEN4_VERIFY_GRAPH_BUCKETS:
         if num_active <= b and b in captured_buckets:
@@ -146,6 +149,7 @@ def classify_qwen4_mtp_tail_regime(
     max_ctx: int,
     indexer_budget: int = 2048,
     disable_sparse_indexer: bool = False,
+    short_kv_cap: int = 0,
 ) -> bool | None:
     """Classify post-prefill MTP tail steps `1..K-1` as short-ctx (`False`), long-ctx (`True`),
     or eager-only (`None`) when context bounds or the sparse-indexer threshold would change mid-tail.
@@ -153,11 +157,15 @@ def classify_qwen4_mtp_tail_regime(
     if num_draft_tokens <= 1 or max_last_pos + num_draft_tokens >= max_ctx:
         return None
     if disable_sparse_indexer:
+        if short_kv_cap > 0 and max_last_pos + num_draft_tokens > short_kv_cap:
+            return None
         return False
     threshold = indexer_budget + 3
     first_lc = (max_last_pos + 2) > threshold
     last_lc = (max_last_pos + num_draft_tokens) > threshold
     if first_lc != last_lc:
+        return None
+    if not last_lc and short_kv_cap > 0 and max_last_pos + num_draft_tokens > short_kv_cap:
         return None
     return last_lc
 
@@ -194,6 +202,7 @@ def classify_qwen4_fused_verify_mtp_regime(
     indexer_budget: int = 2048,
     disable_sparse_indexer: bool = False,
     longctx_tiers: Sequence[int] = (),
+    short_kv_cap: int = 0,
 ) -> tuple[bool, int] | None:
     """Return `(is_longctx, lc_tier)` when the MTP full-graph regime is invariant
     across every possible greedy acceptance length `1..q_len`, else `None` (CPU fallback).
@@ -207,6 +216,8 @@ def classify_qwen4_fused_verify_mtp_regime(
     ):
         return None
     if disable_sparse_indexer:
+        if short_kv_cap > 0 and max_last_pos_ub + num_draft_tokens > short_kv_cap:
+            return None
         return (False, 0)
     threshold = indexer_budget + 3
     min_lc = (min_last_pos + num_draft_tokens) > threshold
@@ -214,6 +225,8 @@ def classify_qwen4_fused_verify_mtp_regime(
     if min_lc != max_lc:
         return None
     if not max_lc:
+        if short_kv_cap > 0 and max_last_pos_ub + num_draft_tokens > short_kv_cap:
+            return None
         return (False, 0)
     tier_min = next(
         (int(t) for t in longctx_tiers if min_last_pos + num_draft_tokens + 1 <= int(t)),
@@ -238,6 +251,7 @@ def classify_qwen4_fused_prefill_mtp_regime(
     lc_tier: int = 0,
     indexer_budget: int = 2048,
     disable_sparse_indexer: bool = False,
+    short_kv_cap: int = 0,
 ) -> tuple[bool, int] | None:
     """Return `(is_longctx, lc_tier)` when post-prefill MTP Step 0 and Tail `1..K-1`
     stay cleanly inside a single captured short-ctx or long-ctx prefill MTP NPUGraph regime,
@@ -251,10 +265,14 @@ def classify_qwen4_fused_prefill_mtp_regime(
     ):
         return None
     if disable_sparse_indexer:
+        if short_kv_cap > 0 and max_last_pos + num_draft_tokens > short_kv_cap:
+            return None
         return (False, 0)
     threshold = indexer_budget + 3
     if not is_longctx:
         if (max_last_pos + num_draft_tokens) > threshold:
+            return None
+        if short_kv_cap > 0 and max_last_pos + num_draft_tokens > short_kv_cap:
             return None
         return (False, 0)
     if min_pos < indexer_budget + 4 or lc_tier <= 0:

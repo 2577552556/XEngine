@@ -1774,6 +1774,128 @@ def test_qwen4_ascend_prefill_graph_policy_and_contracts() -> None:
     assert "longctx_mtp_prefill_full_graphs" in runner_src
 
 
+def test_qwen4_mtp_contig_kv_cap_blocks_short_graph_truncation() -> None:
+    """When sparse indexer is disabled and contiguous-KV FIA caps short graphs (~2080 tokens),
+    4K/8K/32K requests must fall back to eager instead of replaying a truncated short MTP graph.
+    """
+    from xengine_worker.models._qwen4_common import (
+        classify_qwen4_fused_prefill_mtp_regime,
+        classify_qwen4_fused_verify_mtp_regime,
+        classify_qwen4_mtp_tail_regime,
+        select_qwen4_mtp_full_bucket,
+    )
+
+    cap = 2080
+    buckets = {1: object(), 8: object(), 32: object()}
+
+    # Boundary: max_last_pos + k == cap (2077 + 3 == 2080) fits cleanly without truncation
+    assert (
+        select_qwen4_mtp_full_bucket(
+            num_active=1,
+            max_m=4,
+            max_last_pos=2077,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            captured_buckets=buckets,
+            short_kv_cap=cap,
+        )
+        == 1
+    )
+    assert (
+        classify_qwen4_mtp_tail_regime(
+            max_last_pos=2077,
+            num_draft_tokens=3,
+            max_ctx=32768,
+            disable_sparse_indexer=True,
+            short_kv_cap=cap,
+        )
+        is False
+    )
+    assert classify_qwen4_fused_verify_mtp_regime(
+        min_pos=2074,
+        min_last_pos=2074,
+        max_last_pos_ub=2077,
+        num_draft_tokens=3,
+        max_ctx=32768,
+        disable_sparse_indexer=True,
+        short_kv_cap=cap,
+    ) == (False, 0)
+    assert classify_qwen4_fused_prefill_mtp_regime(
+        min_pos=0,
+        max_last_pos=2077,
+        num_draft_tokens=3,
+        max_ctx=32768,
+        is_longctx=False,
+        disable_sparse_indexer=True,
+        short_kv_cap=cap,
+    ) == (False, 0)
+
+    # Exceeding cap (2078+3=2081, plus 4K / 8K / 32K contexts) MUST fall back to eager/CPU
+    for pos, ctx in ((2078, 4096), (3900, 4096), (7800, 8192), (31000, 32768)):
+        assert (
+            select_qwen4_mtp_full_bucket(
+                num_active=1,
+                max_m=4,
+                max_last_pos=pos,
+                num_draft_tokens=3,
+                max_ctx=ctx,
+                captured_buckets=buckets,
+                short_kv_cap=cap,
+            )
+            == 0
+        )
+        assert (
+            classify_qwen4_mtp_tail_regime(
+                max_last_pos=pos,
+                num_draft_tokens=3,
+                max_ctx=ctx,
+                disable_sparse_indexer=True,
+                short_kv_cap=cap,
+            )
+            is None
+        )
+        assert (
+            classify_qwen4_fused_verify_mtp_regime(
+                min_pos=pos - 3,
+                min_last_pos=pos - 3,
+                max_last_pos_ub=pos,
+                num_draft_tokens=3,
+                max_ctx=ctx,
+                disable_sparse_indexer=True,
+                short_kv_cap=cap,
+            )
+            is None
+        )
+        assert (
+            classify_qwen4_fused_prefill_mtp_regime(
+                min_pos=0,
+                max_last_pos=pos,
+                num_draft_tokens=3,
+                max_ctx=ctx,
+                is_longctx=False,
+                disable_sparse_indexer=True,
+                short_kv_cap=cap,
+            )
+            is None
+        )
+
+    runner_src = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "models"
+        / "qwen4_ascend.py"
+    ).read_text(encoding="utf-8")
+    mtp_src = (
+        Path(__file__).resolve().parents[1]
+        / "xengine_worker"
+        / "models"
+        / "qwen4_mtp_ascend.py"
+    ).read_text(encoding="utf-8")
+    assert "short_kv_cap=self._fia_contig_kv_cap if self.use_fia_contig_kv else 0" in runner_src
+    assert "short_kv_cap=r._fia_contig_kv_cap if (not full_is_lc and r.use_fia_contig_kv) else 0" in mtp_src
+    assert "short_kv_cap=r._fia_contig_kv_cap if r.use_fia_contig_kv else 0" in mtp_src
+
+
 def test_qwen4_ascend_gdn_splitv_policy_and_contracts() -> None:
     """Verify Dv-split GDN selection policy and Ascend C/Python wiring contracts."""
     from xengine_worker.models._qwen4_common import choose_qwen4_gdn_v_splits

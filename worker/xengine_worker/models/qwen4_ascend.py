@@ -5202,6 +5202,7 @@ class Qwen4AscendStepRunner:
                     indexer_budget=self.cfg.indexer_budget,
                     disable_sparse_indexer=self.disable_sparse_indexer,
                     longctx_tiers=self.longctx_tiers,
+                    short_kv_cap=self._fia_contig_kv_cap if self.use_fia_contig_kv else 0,
                 )
                 if regime is not None and mtp_k <= QWEN4_FUSED_VERIFY_MAX_MTP_K:
                     mtp_is_lc, mtp_lc_tier = regime
@@ -5306,6 +5307,7 @@ class Qwen4AscendStepRunner:
                         lc_tier=lc_tier,
                         indexer_budget=self.cfg.indexer_budget,
                         disable_sparse_indexer=self.disable_sparse_indexer,
+                        short_kv_cap=self._fia_contig_kv_cap if self.use_fia_contig_kv else 0,
                     )
                     if pf_regime is not None:
                         pf_is_lc, _ = pf_regime
