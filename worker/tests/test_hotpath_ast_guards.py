@@ -1503,3 +1503,31 @@ def test_sm120_certified_head_preserves_top2_and_clears_runner_up_slot() -> None
             "Prevents stale runner-up logit bits | "
             "Fix: add `out_logprob_bits[:, 1].zero_()` after reduction"
         )
+
+
+def test_qwen35_dense_graph_sampling_requires_fresh_logits() -> None:
+    src = WORKER_PKG / "models" / "qwen35_dense_sm120.py"
+    tree = ast.parse(src.read_text(encoding="utf-8"))
+    launch = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "launch")
+    graph = next(
+        n for n in ast.walk(launch)
+        if isinstance(n, ast.If) and isinstance(n.test, ast.Name) and n.test.id == "use_graph"
+    )
+    calls = [n for n in ast.walk(graph) if isinstance(n, ast.Call)]
+    message = (
+        "[XEngine-SM120-Logits-01] graph sampling needs current full logits "
+        "| Exact12 Top-2 replay can leave the TP logits buffer untouched "
+        "| Fix: project normed_buf with return_local_logits=True and skip_argmax=True."
+    )
+    assert not any(
+        isinstance(n, ast.Attribute) and n.attr == "local_logits_buf" for n in ast.walk(graph)
+    ), message
+    assert any(
+        isinstance(call.func, ast.Attribute)
+        and call.func.attr == "_sample_rows_into_argmax"
+        and ast.unparse(call.args[0]) == "self.normed_buf"
+        and {"return_local_logits", "skip_argmax"} <= {
+            kw.arg for kw in call.keywords if isinstance(kw.value, ast.Constant) and kw.value.value is True
+        }
+        for call in calls
+    ), message

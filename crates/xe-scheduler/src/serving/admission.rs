@@ -299,6 +299,7 @@ pub(super) fn admit_request_into_sequence(
         last_token,
         generated_tokens: Vec::with_capacity(req.target_output_len),
         generated_top2: Vec::new(),
+        ngram_index: None,
         pending_draft_tokens: Vec::new(),
         dspark_ctx_valid: true,
         staged_verify: None,

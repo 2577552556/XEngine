@@ -2891,11 +2891,11 @@ class Qwen35DenseSm120StepRunner:
                 sample_slots_arr = np.asarray(
                     [int(slot_np[int(r_i)]) for r_i in sample_rows_np], dtype=np.int32
                 )
-                local_logits = (
-                    self._lm_head_f32(self.normed_buf[:num_sample]).to(torch.bfloat16)
-                    if self.argmax_channel is None
-                    else self.local_logits_buf[:num_sample]
+                # Exact12 graph replay can write only top-2, leaving local_logits_buf stale.
+                local_logits = self._sample_rows_into_argmax(
+                    self.normed_buf, None, num_sample, return_local_logits=True, skip_argmax=True
                 )
+                assert local_logits is not None
                 self._apply_stochastic_sampling(
                     plan=plan,
                     local_logits=local_logits,

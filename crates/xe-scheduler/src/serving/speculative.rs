@@ -51,6 +51,68 @@ pub(super) fn ngram_draft_tokens_chained(
     Vec::new()
 }
 
+/// Owned by one append-only sequence. Each entry links to the previous occurrence
+/// of the same suffix, so a recent short match cannot hide an older long match.
+#[derive(Default)]
+pub(super) struct LongCtxNgramIndex {
+    latest: std::collections::HashMap<[i32; 3], usize>,
+    previous: Vec<Option<std::num::NonZeroUsize>>,
+}
+
+pub(super) fn ngram_draft_tokens_fast(
+    index: &mut Option<Box<LongCtxNgramIndex>>,
+    prompt: &[i32],
+    generated: &[i32],
+    config: &SpeculativeConfig,
+) -> Vec<i32> {
+    let len = prompt.len() + generated.len();
+    if len <= 4096 || config.prompt_lookup_min < 3 || config.num_speculative_tokens == 0 {
+        return ngram_draft_tokens_chained(prompt, generated, config);
+    }
+    let token = |i: usize| {
+        if i < prompt.len() {
+            prompt[i]
+        } else {
+            generated[i - prompt.len()]
+        }
+    };
+    let key = |end: usize| [token(end - 3), token(end - 2), token(end - 1)];
+    let idx = index.get_or_insert_with(Box::default);
+    // Index exclusive ends 3..len. The final suffix has no continuation yet.
+    for end in idx.previous.len() + 3..len {
+        let prev = idx.latest.insert(key(end), end);
+        idx.previous
+            .push(prev.and_then(std::num::NonZeroUsize::new));
+    }
+    let max_n = config.prompt_lookup_max.min(len - 1);
+    let mut best_len = config.prompt_lookup_min - 1;
+    let mut best_end = None;
+    let mut cursor = idx.latest.get(&key(len)).copied();
+    while let Some(end) = cursor {
+        if end <= best_len {
+            break;
+        }
+        let mut n = 3;
+        while n < max_n && n < end && token(end - n - 1) == token(len - n - 1) {
+            n += 1;
+        }
+        if n > best_len {
+            best_len = n;
+            best_end = Some(end);
+            if n == max_n {
+                break;
+            }
+        }
+        cursor = idx.previous[end - 3].map(std::num::NonZeroUsize::get);
+    }
+    match best_end {
+        Some(end) => (end..len.min(end + config.num_speculative_tokens))
+            .map(token)
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
 impl ServingEngine {
     pub(super) fn stage_speculative_decode_step(
         &mut self,
@@ -326,5 +388,95 @@ impl ServingEngine {
             seq.current_seq_len = start_pos + k_eff + 1;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ngram_index_tests {
+    use super::*;
+    use crate::coordinator::SpeculativeMethod;
+
+    #[test]
+    fn interleaved_indices_preserve_longest_then_latest_and_partial_drafts() {
+        let mut prompts = [vec![0; 4096], vec![0; 4096]];
+        for (i, p) in prompts.iter_mut().enumerate() {
+            p.extend([
+                1,
+                2,
+                3,
+                4,
+                5,
+                7,
+                8,
+                9,
+                1,
+                2,
+                3,
+                4,
+                5,
+                10 + i as i32,
+                11,
+                12,
+                9,
+                9,
+                3,
+                4,
+                5,
+                20,
+                21,
+                22,
+                1,
+                2,
+                3,
+                4,
+                5,
+            ]);
+        }
+        for min in [3, 4, 5] {
+            let cfg = SpeculativeConfig {
+                method: SpeculativeMethod::Ngram,
+                num_speculative_tokens: 3,
+                prompt_lookup_min: min,
+                prompt_lookup_max: 5,
+                ..SpeculativeConfig::default()
+            };
+            let mut indices = [None, None];
+            let suffix = [4, 5, 6, 6, 6, 6, 6, 6, 3, 4, 5, 1, 2, 3, 4, 5];
+            for n in 0..=suffix.len() {
+                for (i, prompt) in prompts.iter().enumerate() {
+                    let tokens = &suffix[..n];
+                    let draft = ngram_draft_tokens_fast(&mut indices[i], prompt, tokens, &cfg);
+                    if n == 0 {
+                        assert_eq!(draft, [10 + i as i32, 11, 12]);
+                    }
+                    assert_eq!(draft, ngram_draft_tokens_chained(prompt, tokens, &cfg));
+                    let idx = indices[i].as_ref().expect("active index");
+                    assert_eq!(idx.previous.len(), prompt.len() + n - 3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn index_crosses_threshold_and_keeps_overlapping_one_token_continuation() {
+        let cfg = SpeculativeConfig {
+            method: SpeculativeMethod::Ngram,
+            num_speculative_tokens: 3,
+            prompt_lookup_min: 3,
+            prompt_lookup_max: 5,
+            ..SpeculativeConfig::default()
+        };
+        let prompt = vec![42; 4096];
+        let mut index = None;
+        assert_eq!(
+            ngram_draft_tokens_fast(&mut index, &prompt, &[], &cfg),
+            [42]
+        );
+        assert!(index.is_none());
+        assert_eq!(
+            ngram_draft_tokens_fast(&mut index, &prompt, &[42], &cfg),
+            [42]
+        );
+        assert!(index.is_some());
     }
 }
