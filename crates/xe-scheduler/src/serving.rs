@@ -280,7 +280,7 @@ impl ActiveSequence {
         max_pages_per_seq: usize,
         kv_pool: &BlockPool,
         shadow_page_table: &mut [i32],
-        dirty_pt_slots: &mut [DirtyPtMask; 2],
+        dirty_pt_slots: &mut DirtyPtSlots,
     ) -> Result<()> {
         let mut ignored_evictions = 0u64;
         self.ensure_kv_pages_with_cache(
@@ -310,7 +310,7 @@ impl ActiveSequence {
         evictions_pages: &mut u64,
         ledger: Option<&mut XeLedger>,
         shadow_page_table: &mut [i32],
-        dirty_pt_slots: &mut [DirtyPtMask; 2],
+        dirty_pt_slots: &mut DirtyPtSlots,
     ) -> Result<()> {
         let needed_pages = target_seq_len.div_ceil(page_block_tokens);
         if needed_pages > max_pages_per_seq {
@@ -336,12 +336,13 @@ impl ActiveSequence {
             })?;
             let slot_id = self.slot_lease.id() as usize;
             let slot_row_base = slot_id * max_pages_per_seq;
+            let start_col = self.page_ids.len();
             for &pid in lease.ids() {
                 let page_col = self.page_ids.len();
                 self.page_ids.push(pid);
                 shadow_page_table[slot_row_base + page_col] = pid;
             }
-            mark_dirty_pt_slot(dirty_pt_slots, slot_id);
+            mark_dirty_pt_range(dirty_pt_slots, slot_id, start_col, self.page_ids.len());
             if lease.len() == 1 {
                 self.kv_leases.push(lease);
             } else {
@@ -447,6 +448,7 @@ pub struct ServingEngine {
     pub(crate) ledger: XeLedger,
     inflight_step_fences: [Option<(u64, SlotToken)>; 2],
     inflight_shared_readers: [Vec<i32>; 2],
+    seen_prefix_leaves_scratch: Vec<usize>,
     prefix_tree: Option<PrefixTree>,
     dram_cache: Option<DramPrefixCache>,
     shared_l2: Option<SharedL2Config>,
@@ -464,7 +466,7 @@ pub struct ServingEngine {
     prefix_cache_hits_tokens: u64,
     prefix_cache_evictions_pages: u64,
     shadow_page_table: Vec<i32>,
-    dirty_pt_slots: [DirtyPtMask; 2],
+    dirty_pt_slots: DirtyPtSlots,
     decode_scratch: DecodeScratch,
     decode_mask_scratch: Vec<u32>,
     step_cursor: u64,
@@ -497,6 +499,62 @@ fn validate_serving_max_seqs(max_seqs: u32) -> Result<()> {
         return Err(EngineError::Protocol(format!(
             "max_seqs={max_seqs} is outside supported decode CUDA Graph range 1..={MAX_DECODE_GRAPH_SEQS}"
         )));
+    }
+    Ok(())
+}
+
+/// Bind all private KV leases and deduplicated shared prefix leases for one GPU step fence.
+///
+/// Sequences sharing an identical `PrefixLease::leaf_node_id()` (with no sequence-exclusive
+/// retained private blocks) pin the exact same ancestor chain of immutable `Shared` pages;
+/// acquiring one step-scoped reader reference per unique leaf keeps `inflight_readers >= 1`
+/// across the entire GPU step while avoiding O(batch * prefix_pages) redundant ledger transitions.
+fn bind_step_pages_fenced(
+    ledger: &mut XeLedger,
+    active: &[ActiveSequence],
+    token: SlotToken,
+    shared_readers: &mut Vec<i32>,
+    seen_prefix_leaves: &mut Vec<usize>,
+) -> Result<()> {
+    shared_readers.clear();
+    seen_prefix_leaves.clear();
+    for seq in active {
+        let req_id = seq.request_id as u64;
+        for lease in &seq.kv_leases {
+            ledger
+                .bind_private_to_fence_batch(lease.ids(), req_id, token)
+                .map_err(ledger_err)?;
+        }
+        if let Some(ref prefix) = seq.prefix_lease {
+            let block_ids = prefix.block_ids();
+            if block_ids.is_empty() {
+                continue;
+            }
+            if !prefix.has_retained_blocks() {
+                let leaf_id = prefix.leaf_node_id();
+                if leaf_id != 0 && seen_prefix_leaves.contains(&leaf_id) {
+                    continue;
+                }
+                if leaf_id != 0 {
+                    seen_prefix_leaves.push(leaf_id);
+                }
+                ledger
+                    .acquire_shared_readers_batch(block_ids)
+                    .map_err(ledger_err)?;
+                shared_readers.extend_from_slice(block_ids);
+            } else {
+                for &pid in block_ids {
+                    if prefix.has_retained_block(pid) {
+                        ledger
+                            .bind_private_to_fence(pid, req_id, token)
+                            .map_err(ledger_err)?;
+                    } else {
+                        ledger.acquire_shared_reader(pid).map_err(ledger_err)?;
+                        shared_readers.push(pid);
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -537,6 +595,7 @@ impl ServingEngine {
             ledger,
             inflight_step_fences: [None, None],
             inflight_shared_readers: [Vec::new(), Vec::new()],
+            seen_prefix_leaves_scratch: Vec::with_capacity(geometry.max_seqs as usize),
             prefix_tree: None,
             dram_cache: None,
             shared_l2: None,
@@ -603,30 +662,13 @@ impl ServingEngine {
     fn publish_step_fenced(&mut self, step_id: u64, active: &[ActiveSequence]) -> Result<()> {
         let token = self.ledger.acquire_slot().map_err(ledger_err)?;
         let slot_idx = (step_id & 1) as usize;
-        let shared_readers = &mut self.inflight_shared_readers[slot_idx];
-        shared_readers.clear();
-        for seq in active {
-            let req_id = seq.request_id as u64;
-            for lease in &seq.kv_leases {
-                for &pid in lease.ids() {
-                    self.ledger
-                        .bind_private_to_fence(pid, req_id, token)
-                        .map_err(ledger_err)?;
-                }
-            }
-            if let Some(ref prefix) = seq.prefix_lease {
-                for &pid in prefix.block_ids() {
-                    if prefix.has_retained_block(pid) {
-                        self.ledger
-                            .bind_private_to_fence(pid, req_id, token)
-                            .map_err(ledger_err)?;
-                    } else {
-                        self.ledger.acquire_shared_reader(pid).map_err(ledger_err)?;
-                        shared_readers.push(pid);
-                    }
-                }
-            }
-        }
+        bind_step_pages_fenced(
+            &mut self.ledger,
+            active,
+            token,
+            &mut self.inflight_shared_readers[slot_idx],
+            &mut self.seen_prefix_leaves_scratch,
+        )?;
         self.inflight_step_fences[slot_idx] = Some((step_id, token));
         self.coordinator.publish_step(step_id)
     }
@@ -645,9 +687,9 @@ impl ServingEngine {
             && stored_sid == step_id
         {
             self.inflight_step_fences[slot_idx] = None;
-            for &pid in &self.inflight_shared_readers[slot_idx] {
-                self.ledger.release_shared_reader(pid).map_err(ledger_err)?;
-            }
+            self.ledger
+                .release_shared_readers_batch(&self.inflight_shared_readers[slot_idx])
+                .map_err(ledger_err)?;
             self.inflight_shared_readers[slot_idx].clear();
             self.ledger.mark_gpu_done(token).map_err(ledger_err)?;
             let _drained = self.ledger.finish_slot(token).map_err(ledger_err)?;
@@ -1636,7 +1678,7 @@ impl ServingEngine {
                     let row_start = freed_slot * max_pages_per_seq;
                     self.shadow_page_table[row_start..row_start + max_pages_per_seq]
                         .fill(dummy_page);
-                    mark_dirty_pt_slot(&mut self.dirty_pt_slots, freed_slot);
+                    mark_dirty_pt_range(&mut self.dirty_pt_slots, freed_slot, 0, max_pages_per_seq);
                     if idx < active.len() {
                         let moved_slot = active[idx].slot_lease.id() as usize;
                         slot_to_active[moved_slot] = idx;

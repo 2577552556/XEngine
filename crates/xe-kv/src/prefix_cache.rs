@@ -1441,6 +1441,14 @@ impl PrefixLease {
         &self.block_ids
     }
 
+    /// Node index of the matched prefix leaf in [`PrefixTree`] (`0` if empty).
+    ///
+    /// Live leases sharing the same non-zero `leaf_node_id` with `!has_retained_blocks()`
+    /// pin the same ancestor chain (`pin_count >= 2`), so their `block_ids()` are identical.
+    pub fn leaf_node_id(&self) -> usize {
+        self.leaf_node
+    }
+
     pub fn matched_nodes(&self) -> usize {
         self.matched_nodes
     }
@@ -1472,6 +1480,11 @@ impl PrefixLease {
             .iter()
             .flat_map(|lease| lease.ids().iter().copied())
             .collect()
+    }
+
+    /// Returns `true` if this lease holds any sequence-exclusive private blocks in `retained_blocks`.
+    pub fn has_retained_blocks(&self) -> bool {
+        !self.retained_blocks.is_empty()
     }
 
     /// Returns `true` if `page_id` is held exclusively inside `retained_blocks` on this lease.

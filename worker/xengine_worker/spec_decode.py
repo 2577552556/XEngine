@@ -62,22 +62,48 @@ def verify_batch(
     req_slot_ids: np.ndarray,
 ) -> list[VerifiedSequence]:
     """Group sampled varlen rows by sequence and verify each independently."""
-    sample_lookup = {int(row): index for index, row in enumerate(sample_rows)}
+    n_tok = len(token_ids)
+    n_samp = len(sample_rows)
+    identity_samples = (
+        n_samp == n_tok
+        and n_samp > 0
+        and int(sample_rows[0]) == 0
+        and int(sample_rows[-1]) == n_samp - 1
+        and bool(np.all(np.diff(sample_rows) == 1))
+    )
+    sample_lookup = (
+        None
+        if identity_samples
+        else {int(row): index for index, row in enumerate(sample_rows)}
+    )
     verified: list[VerifiedSequence] = []
     for seq_idx in range(len(query_start_loc) - 1):
         begin = int(query_start_loc[seq_idx])
         end = int(query_start_loc[seq_idx + 1])
-        rows = tuple(row for row in range(begin, end) if row in sample_lookup)
-        if not rows:
-            continue
-        sample_indices = [sample_lookup[row] for row in rows]
-        row_predictions = [int(predictions[index]) for index in sample_indices]
-        row_inputs = [int(token_ids[row]) for row in rows]
-        accepted = verify_greedy(row_predictions, row_inputs)
-        accepted_bits = [
-            int(logprob_bits[index]) & 0xFFFF_FFFF
-            for index in sample_indices[: len(accepted)]
-        ]
+        if identity_samples:
+            if end <= begin:
+                continue
+            rows = tuple(range(begin, end))
+            row_predictions = [int(predictions[r]) for r in rows]
+            row_inputs = [int(token_ids[r]) for r in rows]
+            accepted = verify_greedy(row_predictions, row_inputs)
+            accepted_bits = [
+                int(logprob_bits[r]) & 0xFFFF_FFFF
+                for r in range(begin, begin + len(accepted))
+            ]
+        else:
+            assert sample_lookup is not None
+            rows = tuple(row for row in range(begin, end) if row in sample_lookup)
+            if not rows:
+                continue
+            sample_indices = [sample_lookup[row] for row in rows]
+            row_predictions = [int(predictions[index]) for index in sample_indices]
+            row_inputs = [int(token_ids[row]) for row in rows]
+            accepted = verify_greedy(row_predictions, row_inputs)
+            accepted_bits = [
+                int(logprob_bits[index]) & 0xFFFF_FFFF
+                for index in sample_indices[: len(accepted)]
+            ]
         verified.append(
             VerifiedSequence(
                 req_slot=int(req_slot_ids[rows[0]]),

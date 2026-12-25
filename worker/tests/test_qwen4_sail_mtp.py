@@ -404,7 +404,7 @@ def test_mtp_full_graph_bucket_selection_and_ratchet() -> None:
     assert "qwen4_batch_rollback_states(" in sail_src
     assert "qwen4_ple_ngram_varlen(" in sail_src
     assert "is_qwen4_verify_graph_eligible(" in sail_src
-    assert "pt_np[:, :mtp_active_pages].copy()" in sail_src
+    assert "mtp_pt_view[mtp_slots] = pt_np[mtp_slots, :mtp_active_pages]" in sail_src
     assert "pt_np=pt_np.copy()" not in sail_src
     assert "select_qwen4_mtp_full_bucket(" in mtp_src
     assert "self.block_table_gpu[:b, :pt_cols].copy_(" in mtp_src
@@ -814,3 +814,19 @@ def test_apc_prefill_warms_short_gdn_paths_before_serving() -> None:
         "| a prefix hit can leave fewer than four GDN chunks "
         "| Fix: exercise scalar and single-kernel WY paths before the regular warmup."
     )
+
+
+def test_mtp_page_table_snapshot_reuses_preallocated_active_slot_buffer() -> None:
+    sail_src = QWEN4_SAIL_PATH.read_text(encoding="utf-8")
+    mtp_src = QWEN4_MTP_SAIL_PATH.read_text(encoding="utf-8")
+    assert "self._mtp_pt_buf = np.full(" in sail_src
+    assert "pt_np[:, :mtp_active_pages].copy()" not in sail_src, (
+        "[XEngine-SAIL-MTP-PT-01] avoid full-table per-step page-table heap copy in launch() "
+        "| copying all rows allocates/frees ~1 MB per step across 8 ranks at 60K context "
+        "| Fix: copy only active mtp_slots into preallocated double-buffered self._mtp_pt_buf."
+    )
+    assert "mtp_pt_view[mtp_slots] = pt_np[mtp_slots, :mtp_active_pages]" in sail_src
+    assert "class _PackedH2DSlab:" in sail_src
+    assert "self._vg_slab.copy_to_device()" in sail_src
+    assert "self._rb_slab.copy_to_device()" in sail_src
+    assert "self._full_slab.copy_to_device()" in mtp_src

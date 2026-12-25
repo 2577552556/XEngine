@@ -8,11 +8,13 @@ use crate::select_graph_bucket;
 
 #[test]
 fn dirty_pt_mask_detects_every_row() {
-    assert!(dirty_pt_mask_is_empty(&EMPTY_DIRTY_PT_SLOTS[0]));
+    assert!(dirty_pt_mask_is_empty(&[0; DIRTY_PT_WORDS]));
     for row in 0..MAX_DECODE_GRAPH_SEQS as usize {
         let mut slots = EMPTY_DIRTY_PT_SLOTS;
-        mark_dirty_pt_slot(&mut slots, row);
-        assert!(!dirty_pt_mask_is_empty(&slots[0]), "row {row}");
+        mark_dirty_pt_range(&mut slots, row, 3, 5);
+        assert!(slots.is_dirty(0, row), "row {row}");
+        assert!(slots.is_dirty(1, row), "row {row}");
+        assert_eq!(slots.range(0, row), Some((3, 5)), "row {row}");
     }
     assert!(!dirty_pt_mask_is_empty(&[u128::MAX; DIRTY_PT_WORDS]));
 }
@@ -124,8 +126,8 @@ fn active_sequence_kv_page_growth_and_raii_release() {
         assert_eq!(kv_pool.available(), 6);
         assert_eq!(shadow_pt[0], seq.page_ids[0]);
         assert_eq!(shadow_pt[1], seq.page_ids[1]);
-        assert!(is_dirty_pt_slot(&dirty_pt_slots[0], 0));
-        assert!(is_dirty_pt_slot(&dirty_pt_slots[1], 0));
+        assert_eq!(dirty_pt_slots.range(0, 0), Some((0, 2)));
+        assert_eq!(dirty_pt_slots.range(1, 0), Some((0, 2)));
 
         dirty_pt_slots = EMPTY_DIRTY_PT_SLOTS;
         // Growing from 17 -> 32 stays within the existing 2 pages (2 * 16 = 32)
@@ -139,8 +141,8 @@ fn active_sequence_kv_page_growth_and_raii_release() {
             .expect("allocate 3rd page");
         assert_eq!(seq.page_ids.len(), 3);
         assert_eq!(kv_pool.available(), 5);
-        assert!(is_dirty_pt_slot(&dirty_pt_slots[0], 0));
-        assert!(is_dirty_pt_slot(&dirty_pt_slots[1], 0));
+        assert_eq!(dirty_pt_slots.range(0, 0), Some((2, 3)));
+        assert_eq!(dirty_pt_slots.range(1, 0), Some((2, 3)));
     }
 
     // Dropping `seq` releases all 3 KV blocks and the sequence slot
@@ -161,19 +163,19 @@ fn max_seqs_above_decode_graph_limit_is_rejected() {
 #[test]
 fn dirty_pt_slot_bitset_handles_slots_above_127_without_aliasing() {
     let mut dirty = EMPTY_DIRTY_PT_SLOTS;
-    mark_dirty_pt_slot(&mut dirty, 0);
-    mark_dirty_pt_slot(&mut dirty, 127);
-    mark_dirty_pt_slot(&mut dirty, 128);
-    mark_dirty_pt_slot(&mut dirty, 255);
-    mark_dirty_pt_slot(&mut dirty, 384);
-    mark_dirty_pt_slot(&mut dirty, 511);
+    mark_dirty_pt_range(&mut dirty, 0, 0, 1);
+    mark_dirty_pt_range(&mut dirty, 127, 0, 1);
+    mark_dirty_pt_range(&mut dirty, 128, 0, 1);
+    mark_dirty_pt_range(&mut dirty, 255, 0, 1);
+    mark_dirty_pt_range(&mut dirty, 384, 0, 1);
+    mark_dirty_pt_range(&mut dirty, 511, 0, 1);
     for slot in [0usize, 127, 128, 255, 384, 511] {
-        assert!(is_dirty_pt_slot(&dirty[0], slot));
-        assert!(is_dirty_pt_slot(&dirty[1], slot));
+        assert!(dirty.is_dirty(0, slot));
+        assert!(dirty.is_dirty(1, slot));
     }
     for slot in [1usize, 64, 126, 129, 200, 254, 383, 385, 510] {
-        assert!(!is_dirty_pt_slot(&dirty[0], slot));
-        assert!(!is_dirty_pt_slot(&dirty[1], slot));
+        assert!(!dirty.is_dirty(0, slot));
+        assert!(!dirty.is_dirty(1, slot));
     }
 }
 
@@ -1101,7 +1103,7 @@ fn duplicate_cold_promotion_canonicalizes_pages_and_hybrid_checkpoints_roundtrip
         &shadow_pt[slot1 * 8..slot1 * 8 + 2],
         &active[0].page_ids[..2]
     );
-    assert!(is_dirty_pt_slot(&dirty[0], slot1));
+    assert!(dirty.is_dirty(0, slot1));
     active.clear();
     assert_eq!(kv_pool.available(), 14); // 2 prefix pages stay cached in `tree`
     assert_eq!(tree.evictable_kv_pages(), 2);
@@ -1321,7 +1323,7 @@ fn rewind_rejected_suffix_pages_reclaims_exclusive_pages_after_prefix_promotion(
     assert_eq!(kv_pool.available(), 6);
     let slot = active[0].slot_lease.id() as usize;
     assert_eq!(shadow_pt[slot * 8 + 2], 99);
-    assert!(is_dirty_pt_slot(&dirty[0], slot));
+    assert!(dirty.is_dirty(0, slot));
 }
 
 #[test]
@@ -3089,4 +3091,161 @@ fn slot_pool_dp_filter_balances_and_routes_to_fitting_dp_group() {
     assert_eq!(pool.available_by_dp(2), [3, 2, 0, 0]);
     drop((s0, s1, s2));
     assert_eq!(pool.available_by_dp(2), [4, 4, 0, 0]);
+}
+
+#[test]
+fn dirty_pt_slots_coalesces_column_ranges_and_syncs_only_dirty_slice() {
+    let mut dst0 = vec![-1i32; 4 * 8];
+    let mut dst1 = vec![-1i32; 4 * 8];
+    let mut shadow_pt = vec![99i32; 4 * 8];
+    let mut dirty = EMPTY_DIRTY_PT_SLOTS;
+
+    // Row 1 updates column 5, then columns [3..5) -> coalesced range [3, 6).
+    shadow_pt[8 + 5] = 50;
+    mark_dirty_pt_range(&mut dirty, 1, 5, 6);
+    shadow_pt[8 + 3] = 30;
+    shadow_pt[8 + 4] = 40;
+    mark_dirty_pt_range(&mut dirty, 1, 3, 5);
+    assert_eq!(dirty.range(0, 1), Some((3, 6)));
+    assert_eq!(dirty.range(1, 1), Some((3, 6)));
+
+    // Syncing step 0 copies ONLY columns [3..6) of row 1 into slot 0, leaving untouched
+    // sentinel columns (-1) and slot 1 pending.
+    sync_dirty_page_table_slice(&mut dst0, 0, 8, &shadow_pt, &mut dirty);
+    assert_eq!(&dst0[8..16], &[-1, -1, -1, 30, 40, 50, -1, -1]);
+    assert!(!dirty.is_dirty(0, 1));
+    assert_eq!(dirty.range(1, 1), Some((3, 6)));
+
+    // Syncing step 1 copies the pending range into slot 1 and clears it completely.
+    sync_dirty_page_table_slice(&mut dst1, 1, 8, &shadow_pt, &mut dirty);
+    assert_eq!(&dst1[8..16], &[-1, -1, -1, 30, 40, 50, -1, -1]);
+    assert_eq!(dirty, EMPTY_DIRTY_PT_SLOTS);
+}
+
+#[test]
+fn bind_step_pages_fenced_deduplicates_shared_prefix_leaves_while_keeping_pages_pinned() {
+    let slot_pool = SlotPool::new(4);
+    let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
+    let tree = PrefixTree::new(16).expect("tree");
+    let mut ledger = XeLedger::new(16, 2, true).expect("ledger");
+
+    // Populate 3 shared prefix nodes (3 physical pages) and promote them in ledger.
+    let prefix_tokens: Vec<i32> = (0..48).collect();
+    let shared_leases: Vec<BlockLease> = (0..3)
+        .map(|_| {
+            let l = kv_pool.allocate(1).expect("page");
+            ledger
+                .sync_allocate_private(1, l.ids())
+                .expect("alloc private");
+            ledger.promote_to_shared(l.ids()[0], 1).expect("promote");
+            l
+        })
+        .collect();
+    let seed_lease = tree
+        .extend_prefix(tree.match_prefix(&[]), &prefix_tokens, shared_leases)
+        .expect("seed prefix");
+    let shared_ids = seed_lease.block_ids().to_vec();
+    drop(seed_lease);
+
+    // Admit 3 concurrent sequences matching the exact same shared prefix leaf plus 1 private page each.
+    let mut active = Vec::new();
+    let now = Instant::now();
+    for i in 0..3usize {
+        let req_id = 10 + i;
+        let p_lease = tree.match_prefix(&prefix_tokens);
+        assert_eq!(p_lease.block_ids(), shared_ids.as_slice());
+        assert!(!p_lease.has_retained_blocks());
+        let priv_lease = kv_pool.allocate(1).expect("private page");
+        ledger
+            .sync_allocate_private(req_id as u64, priv_lease.ids())
+            .expect("sync private");
+        let mut page_ids = shared_ids.clone();
+        page_ids.extend_from_slice(priv_lease.ids());
+        active.push(ActiveSequence {
+            request_id: req_id,
+            slot_lease: slot_pool.allocate().expect("slot"),
+            prefix_lease: Some(p_lease),
+            kv_leases: vec![priv_lease],
+            page_ids,
+            prompt_tokens: prefix_tokens.clone(),
+            cache_key_tokens: None,
+            multimodal: None,
+            prefilled_tokens: 48,
+            computed_prompt_tokens: 48,
+            cached_prefix_tokens: 48,
+            initial_uncached_prompt_tokens: 0,
+            chunk_share_ceded_tokens: 0,
+            restore_checkpoint_id: -1,
+            pending_checkpoints: Vec::new(),
+            checkpoint_alloc_stopped: false,
+            current_seq_len: 49,
+            last_token: 1,
+            generated_tokens: Vec::new(),
+            generated_top2: Vec::new(),
+            pending_draft_tokens: Vec::new(),
+            dspark_ctx_valid: true,
+            staged_verify: None,
+            sampling: SamplingParams::default(),
+            constraint: None,
+            target_output_len: 4,
+            reserved_pages: 1,
+            permit_time: now,
+            submit_time: now,
+            first_token_time: None,
+            last_token_time: None,
+        });
+    }
+
+    let token = ledger.acquire_slot().expect("slot fence");
+    let mut shared_readers = Vec::new();
+    let mut seen_leaves = Vec::new();
+    bind_step_pages_fenced(
+        &mut ledger,
+        &active,
+        token,
+        &mut shared_readers,
+        &mut seen_leaves,
+    )
+    .expect("bind fenced step");
+
+    // Deduplication records each shared page exactly once for the step (3, not 3 * 3 = 9),
+    // while every shared page is protected by `inflight_readers == 1` and every private page is fenced.
+    assert_eq!(shared_readers, shared_ids);
+    for &pid in &shared_ids {
+        assert_eq!(
+            ledger.page_state(pid).expect("state"),
+            xe_kv::KvPageState::Shared {
+                ref_count: 1,
+                inflight_readers: 1,
+            }
+        );
+    }
+    for seq in &active {
+        let priv_pid = seq.kv_leases[0].ids()[0];
+        assert_eq!(
+            ledger.page_state(priv_pid).expect("priv state"),
+            xe_kv::KvPageState::Private {
+                owner_req: seq.request_id as u64,
+                inflight_fence: Some(token),
+            }
+        );
+    }
+
+    // Releasing the step restores `inflight_readers == 0` and clears all private fences.
+    ledger
+        .release_shared_readers_batch(&shared_readers)
+        .expect("release shared");
+    ledger.mark_gpu_done(token).expect("gpu done");
+    let drained = ledger.finish_slot(token).expect("finish");
+    assert!(drained.is_empty());
+    for &pid in &shared_ids {
+        assert_eq!(
+            ledger.page_state(pid).expect("state"),
+            xe_kv::KvPageState::Shared {
+                ref_count: 1,
+                inflight_readers: 0,
+            }
+        );
+    }
+    ledger.verify_full_conservation().expect("conservation");
 }

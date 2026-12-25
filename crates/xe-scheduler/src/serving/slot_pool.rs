@@ -137,7 +137,60 @@ impl Drop for SlotLease {
 
 pub(super) const DIRTY_PT_WORDS: usize = (MAX_DECODE_GRAPH_SEQS as usize).div_ceil(128);
 pub(super) type DirtyPtMask = [u128; DIRTY_PT_WORDS];
-pub(super) const EMPTY_DIRTY_PT_SLOTS: [DirtyPtMask; 2] = [[0; DIRTY_PT_WORDS]; 2];
+
+/// Per-buffer dirty row bitmask and inclusive-exclusive `[lo, hi)` column range for the
+/// shadow KV page table, avoiding full-row (`32 KiB`) SHM copies on single-page growth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DirtyPtSlots {
+    masks: [DirtyPtMask; 2],
+    ranges: [[(u32, u32); MAX_DECODE_GRAPH_SEQS as usize]; 2],
+}
+
+impl DirtyPtSlots {
+    pub(super) const fn empty() -> Self {
+        Self {
+            masks: [[0; DIRTY_PT_WORDS]; 2],
+            ranges: [[(0, 0); MAX_DECODE_GRAPH_SEQS as usize]; 2],
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_range(&mut self, slot_id: usize, col_lo: usize, col_hi: usize) {
+        if col_lo >= col_hi {
+            return;
+        }
+        let word = slot_id >> 7;
+        let bit = 1u128 << (slot_id & 127);
+        let lo = col_lo as u32;
+        let hi = col_hi as u32;
+        for buf in 0..2 {
+            if (self.masks[buf][word] & bit) == 0 {
+                self.masks[buf][word] |= bit;
+                self.ranges[buf][slot_id] = (lo, hi);
+            } else {
+                let (cur_lo, cur_hi) = self.ranges[buf][slot_id];
+                self.ranges[buf][slot_id] = (cur_lo.min(lo), cur_hi.max(hi));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn is_dirty(&self, buf: usize, slot_id: usize) -> bool {
+        (self.masks[buf][slot_id >> 7] & (1u128 << (slot_id & 127))) != 0
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn range(&self, buf: usize, slot_id: usize) -> Option<(usize, usize)> {
+        self.is_dirty(buf, slot_id).then(|| {
+            let (lo, hi) = self.ranges[buf][slot_id];
+            (lo as usize, hi as usize)
+        })
+    }
+}
+
+pub(super) const EMPTY_DIRTY_PT_SLOTS: DirtyPtSlots = DirtyPtSlots::empty();
 
 #[inline]
 pub(super) fn dirty_pt_mask_is_empty(words: &DirtyPtMask) -> bool {
@@ -145,19 +198,21 @@ pub(super) fn dirty_pt_mask_is_empty(words: &DirtyPtMask) -> bool {
 }
 
 #[inline]
-pub(super) fn mark_dirty_pt_slot(dirty_pt_slots: &mut [DirtyPtMask; 2], slot_id: usize) {
-    let word = slot_id >> 7;
-    let bit = 1u128 << (slot_id & 127);
-    dirty_pt_slots[0][word] |= bit;
-    dirty_pt_slots[1][word] |= bit;
+pub(super) fn mark_dirty_pt_range(
+    dirty_pt_slots: &mut DirtyPtSlots,
+    slot_id: usize,
+    col_lo: usize,
+    col_hi: usize,
+) {
+    dirty_pt_slots.mark_range(slot_id, col_lo, col_hi);
 }
 
-/// Controlled mutable handle coupling shadow page-table writes with atomic dirty-slot marking.
+/// Controlled mutable handle coupling shadow page-table writes with atomic dirty-range marking.
 ///
-/// Prevents forgetting `mark_dirty_pt_slot(...)` after mutating `shadow_page_table` (Issue #60 AN-5a).
+/// Prevents forgetting `mark_dirty_pt_range(...)` after mutating `shadow_page_table` (Issue #60 AN-5a).
 pub(crate) struct ShadowPageTableHandle<'a> {
     shadow_page_table: &'a mut [i32],
-    dirty_pt_slots: &'a mut [DirtyPtMask; 2],
+    dirty_pt_slots: &'a mut DirtyPtSlots,
     page_block_tokens: usize,
     max_pages_per_seq: usize,
     dummy_page: i32,
@@ -167,7 +222,7 @@ impl<'a> ShadowPageTableHandle<'a> {
     #[inline]
     pub(crate) fn new(
         shadow_page_table: &'a mut [i32],
-        dirty_pt_slots: &'a mut [DirtyPtMask; 2],
+        dirty_pt_slots: &'a mut DirtyPtSlots,
         page_block_tokens: usize,
         max_pages_per_seq: usize,
         dummy_page: i32,
@@ -188,9 +243,12 @@ impl<'a> ShadowPageTableHandle<'a> {
 
     #[inline]
     pub(crate) fn clear_suffix(&mut self, slot_id: usize, from_col: usize, to_col: usize) {
+        if from_col >= to_col {
+            return;
+        }
         let row_base = slot_id * self.max_pages_per_seq;
         self.shadow_page_table[row_base + from_col..row_base + to_col].fill(self.dummy_page);
-        mark_dirty_pt_slot(self.dirty_pt_slots, slot_id);
+        mark_dirty_pt_range(self.dirty_pt_slots, slot_id, from_col, to_col);
     }
 
     #[inline]
@@ -199,10 +257,35 @@ impl<'a> ShadowPageTableHandle<'a> {
     }
 }
 
-#[cfg(test)]
-#[inline]
-pub(super) fn is_dirty_pt_slot(mask: &DirtyPtMask, slot_id: usize) -> bool {
-    (mask[slot_id >> 7] & (1u128 << (slot_id & 127))) != 0
+pub(super) fn sync_dirty_page_table_slice(
+    dst_table: &mut [i32],
+    step_id: u64,
+    max_pages_per_seq: usize,
+    shadow_page_table: &[i32],
+    dirty_pt_slots: &mut DirtyPtSlots,
+) {
+    let slot_idx = (step_id & 1) as usize;
+    let words = dirty_pt_slots.masks[slot_idx];
+    if dirty_pt_mask_is_empty(&words) {
+        return;
+    }
+    for (word_idx, mut mask) in words.into_iter().enumerate() {
+        let base_row = word_idx * 128;
+        while mask != 0 {
+            let row = base_row + mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let (raw_lo, raw_hi) = dirty_pt_slots.ranges[slot_idx][row];
+            let lo = (raw_lo as usize).min(max_pages_per_seq);
+            let hi = (raw_hi as usize).min(max_pages_per_seq);
+            if lo < hi {
+                let row_base = row * max_pages_per_seq;
+                dst_table[row_base + lo..row_base + hi]
+                    .copy_from_slice(&shadow_page_table[row_base + lo..row_base + hi]);
+            }
+            dirty_pt_slots.ranges[slot_idx][row] = (0, 0);
+        }
+    }
+    dirty_pt_slots.masks[slot_idx] = [0; DIRTY_PT_WORDS];
 }
 
 pub(super) fn sync_dirty_page_table_rows(
@@ -210,24 +293,19 @@ pub(super) fn sync_dirty_page_table_rows(
     step_id: u64,
     max_pages_per_seq: usize,
     shadow_page_table: &[i32],
-    dirty_pt_slots: &mut [DirtyPtMask; 2],
+    dirty_pt_slots: &mut DirtyPtSlots,
 ) -> Result<()> {
     let slot_idx = (step_id & 1) as usize;
-    let words = dirty_pt_slots[slot_idx];
-    if dirty_pt_mask_is_empty(&words) {
+    if dirty_pt_mask_is_empty(&dirty_pt_slots.masks[slot_idx]) {
         return Ok(());
     }
     let dst_table = plan.global_kv_page_table_mut()?;
-    for (word_idx, mut mask) in words.into_iter().enumerate() {
-        let base_row = word_idx * 128;
-        while mask != 0 {
-            let row = base_row + mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let start = row * max_pages_per_seq;
-            let end = start + max_pages_per_seq;
-            dst_table[start..end].copy_from_slice(&shadow_page_table[start..end]);
-        }
-    }
-    dirty_pt_slots[slot_idx] = [0; DIRTY_PT_WORDS];
+    sync_dirty_page_table_slice(
+        dst_table,
+        step_id,
+        max_pages_per_seq,
+        shadow_page_table,
+        dirty_pt_slots,
+    );
     Ok(())
 }
