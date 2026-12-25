@@ -31,5 +31,8 @@ xe-scheduler = { path = "../xe-scheduler" }
 xe-tokenizer = { path = "../xe-tokenizer" }
 xe-wire = { path = "../xe-wire" }
 
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
 [lints]
 workspace = true

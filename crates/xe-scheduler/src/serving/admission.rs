@@ -9,8 +9,8 @@ use std::time::Instant;
 use xe_kv::{BlockPool, PrefixTree, XeLedger};
 
 use super::{
-    ActiveSequence, DirtyPtMask, PendingRequest, ShadowPageTableHandle, SlotLease, SlotPool,
-    ledger_err, mark_dirty_pt_slot,
+    ActiveSequence, DirtyPtSlots, PendingRequest, ShadowPageTableHandle, SlotLease, SlotPool,
+    ledger_err, mark_dirty_pt_range,
 };
 use crate::coordinator::{EngineError, Result};
 
@@ -223,7 +223,7 @@ pub(super) fn admit_request_into_sequence(
     queries_tokens: &mut u64,
     hits_tokens: &mut u64,
     shadow_page_table: &mut [i32],
-    dirty_pt_slots: &mut [DirtyPtMask; 2],
+    dirty_pt_slots: &mut DirtyPtSlots,
 ) -> Result<ActiveSequence> {
     let slot_id = slot_lease.id() as usize;
     let last_token = *req.prompt_tokens.last().unwrap_or(&0);
@@ -269,7 +269,7 @@ pub(super) fn admit_request_into_sequence(
             page_ids.extend_from_slice(lease.block_ids());
             let row_base = slot_id * max_pages_per_seq;
             shadow_page_table[row_base..row_base + page_ids.len()].copy_from_slice(&page_ids);
-            mark_dirty_pt_slot(dirty_pt_slots, slot_id);
+            mark_dirty_pt_range(dirty_pt_slots, slot_id, 0, page_ids.len());
         }
         prefix_lease = Some(lease);
     }

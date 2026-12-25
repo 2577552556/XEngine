@@ -18,8 +18,8 @@ use xe_wire::{
 };
 
 use super::{
-    ActiveSequence, DirtyPtMask, PendingRequest, ServingEngine, ShadowPageTableHandle,
-    mark_dirty_pt_slot, peek_request_admission_with_mode, preempt_active_sequence_for_recompute,
+    ActiveSequence, DirtyPtSlots, PendingRequest, ServingEngine, ShadowPageTableHandle,
+    mark_dirty_pt_range, peek_request_admission_with_mode, preempt_active_sequence_for_recompute,
     select_next_waiting_candidate, select_preemption_victim, step_extra_kv_pages_needed,
 };
 use crate::coordinator::{EngineError, Result, SpeculativeMethod};
@@ -108,7 +108,7 @@ pub(super) fn promote_completed_prefixes_in_batch(
     max_pages_per_seq: usize,
     ledger: Option<&mut XeLedger>,
     shadow_page_table: &mut [i32],
-    dirty_pt_slots: &mut [DirtyPtMask; 2],
+    dirty_pt_slots: &mut DirtyPtSlots,
 ) -> Result<()> {
     let _ = promote_completed_prefixes_in_batch_with_l2(
         active,
@@ -138,7 +138,7 @@ pub(super) fn promote_completed_prefixes_in_batch_with_l2(
     max_pages_per_seq: usize,
     mut ledger: Option<&mut XeLedger>,
     shadow_page_table: &mut [i32],
-    dirty_pt_slots: &mut [DirtyPtMask; 2],
+    dirty_pt_slots: &mut DirtyPtSlots,
     shared_l2_seed: Option<&str>,
 ) -> Result<Vec<(i32, [u8; 32])>> {
     let mut newly_promoted_blocks: Vec<(i32, [u8; 32])> = Vec::new();
@@ -260,7 +260,7 @@ pub(super) fn promote_completed_prefixes_in_batch_with_l2(
             seq.page_ids[..canonical_pages.len()].copy_from_slice(canonical_pages);
             shadow_page_table[row_base..row_base + canonical_pages.len()]
                 .copy_from_slice(canonical_pages);
-            mark_dirty_pt_slot(dirty_pt_slots, slot_id);
+            mark_dirty_pt_range(dirty_pt_slots, slot_id, 0, canonical_pages.len());
         }
         if let Some(seed) = shared_l2_seed
             && pages_per_node == 1
