@@ -1929,14 +1929,14 @@ fn engine_activity_state_tracks_idle_busy_transitions_and_timestamps_lock_free()
     assert!((s1.draining_seconds_total - 0.0).abs() < 1e-9);
 
     // Executing -> Draining stays non-idle (no idle transition increment),
-    // and accumulates live draining time distinctly from active execution.
+    // and accumulates live draining time mutually exclusively from active execution.
     let t2 = t1 + Duration::from_millis(300);
     metrics.transition_activity_at(EngineActivityState::Draining, t2);
     let s2_live = metrics.activity_snapshot_at(t2 + Duration::from_millis(60));
     assert!(!s2_live.is_idle);
     assert_eq!(s2_live.idle_transitions_total, 1);
     assert!(s2_live.draining_seconds_total >= 0.055 && s2_live.draining_seconds_total < 0.12);
-    assert!(s2_live.busy_seconds_total >= 0.35);
+    assert!(s2_live.busy_seconds_total >= 0.29 && s2_live.busy_seconds_total < 0.35);
 
     // Draining -> Idle after 100ms increments idle transitions to 2.
     let t3 = t2 + Duration::from_millis(100);
@@ -1946,11 +1946,11 @@ fn engine_activity_state_tracks_idle_busy_transitions_and_timestamps_lock_free()
     let s3 = metrics.activity_snapshot_at(t3 + Duration::from_millis(100));
     assert!(s3.is_idle);
     assert_eq!(s3.idle_transitions_total, 2);
-    assert!(s3.busy_seconds_total >= 0.39 && s3.busy_seconds_total < 0.55);
+    assert!(s3.busy_seconds_total >= 0.29 && s3.busy_seconds_total < 0.40);
     assert!(s3.draining_seconds_total >= 0.09 && s3.draining_seconds_total < 0.20);
-    let active_exec_secs = s3.busy_seconds_total - s3.draining_seconds_total;
-    assert!((0.29..0.40).contains(&active_exec_secs));
     assert!(s3.idle_seconds_total >= 0.29);
+    let total_secs = s3.idle_seconds_total + s3.busy_seconds_total + s3.draining_seconds_total;
+    assert!((0.68..0.85).contains(&total_secs));
     assert!((s3.last_completed_step_timestamp_seconds - 1_735_000_000.5).abs() < 1e-6);
 }
 

@@ -148,10 +148,11 @@ pub struct EngineActivitySnapshot {
     pub state: u8,
     pub is_idle: bool,
     pub idle_seconds_total: f64,
-    /// Cumulative non-idle seconds (`Executing` + `Draining`); subtract `draining_seconds_total`
-    /// to obtain pure active execution time.
+    /// Cumulative seconds spent actively executing steps (`EngineActivityState::Executing`).
+    /// Mutually exclusive with `idle_seconds_total` and `draining_seconds_total`.
     pub busy_seconds_total: f64,
-    /// Cumulative seconds spent in `EngineActivityState::Draining` (subset of `busy_seconds_total`).
+    /// Cumulative seconds spent in `EngineActivityState::Draining`.
+    /// Mutually exclusive with `idle_seconds_total` and `busy_seconds_total`.
     pub draining_seconds_total: f64,
     pub idle_transitions_total: u64,
     pub last_completed_step_timestamp_seconds: f64,
@@ -201,7 +202,6 @@ impl EngineActivityTracker {
                 self.busy_ns_total.fetch_add(elapsed_ns, Ordering::Relaxed);
             }
             EngineActivityState::Draining => {
-                self.busy_ns_total.fetch_add(elapsed_ns, Ordering::Relaxed);
                 self.draining_ns_total
                     .fetch_add(elapsed_ns, Ordering::Relaxed);
             }
@@ -243,10 +243,10 @@ impl EngineActivityTracker {
             } else {
                 base_idle
             };
-            busy_ns = if st == EngineActivityState::Idle {
-                base_busy
-            } else {
+            busy_ns = if st == EngineActivityState::Executing {
                 base_busy.saturating_add(live_ns)
+            } else {
+                base_busy
             };
             draining_ns = if st == EngineActivityState::Draining {
                 base_draining.saturating_add(live_ns)

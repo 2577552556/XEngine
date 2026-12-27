@@ -97,12 +97,12 @@ fn append_engine_activity_metrics(out: &mut String, snap: xe_scheduler::EngineAc
     );
     let _ = writeln!(
         out,
-        "# HELP xengine:engine_busy_seconds_total Cumulative non-idle seconds spent executing or draining (subtract engine_draining_seconds_total for active execution)\n# TYPE xengine:engine_busy_seconds_total counter\nxengine:engine_busy_seconds_total {:.6}",
+        "# HELP xengine:engine_busy_seconds_total Cumulative seconds spent actively executing steps (mutually exclusive with idle and draining)\n# TYPE xengine:engine_busy_seconds_total counter\nxengine:engine_busy_seconds_total {:.6}",
         snap.busy_seconds_total
     );
     let _ = writeln!(
         out,
-        "# HELP xengine:engine_draining_seconds_total Cumulative seconds spent in the draining state (subset of engine_busy_seconds_total)\n# TYPE xengine:engine_draining_seconds_total counter\nxengine:engine_draining_seconds_total {:.6}",
+        "# HELP xengine:engine_draining_seconds_total Cumulative seconds spent in the draining state (mutually exclusive with idle and busy)\n# TYPE xengine:engine_draining_seconds_total counter\nxengine:engine_draining_seconds_total {:.6}",
         snap.draining_seconds_total
     );
     let _ = writeln!(
