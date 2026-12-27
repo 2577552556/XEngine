@@ -65,7 +65,7 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --spec-high-batch-tokens K     Draft tokens per step when batch >= threshold (default: 0 = off)\n\
   --spec-adaptive-policy PATH    Optional Evolith adaptive draft policy JSON (or XENGINE_SPEC_ADAPTIVE_POLICY)\n\
   --spec-adaptive-approval-registry PATH Optional trusted policy approval registry JSON (or XENGINE_SPEC_ADAPTIVE_APPROVAL_REGISTRY)\n\
-  --spec-adaptive-actual-wheel PATH Optional actual loaded wheel artifact path for SHA-256 verification (or XENGINE_ACTUAL_WHEEL_PATH)\n\
+  --spec-adaptive-actual-wheel PATH Wheel required for active policies (or XENGINE_ACTUAL_WHEEL_PATH)\n\
   --hardware NAME                Optional hardware identity override for policy verification (or XENGINE_HARDWARE)\n\
   --prompt-lookup-max N          Maximum ngram suffix window (default: 5)\n\
   --prompt-lookup-min N          Minimum ngram suffix window (default: 2)\n";
@@ -125,6 +125,7 @@ pub struct ServeArgs {
     pub drain_timeout: Duration,
     pub python: String,
     pub worker_root: PathBuf,
+    pub adaptive_wheel: Option<PathBuf>,
     pub ready_timeout: Duration,
     pub step_timeout: Duration,
     pub max_mixed_step_tokens: Option<usize>,
@@ -495,7 +496,8 @@ fn resolve_actual_wheel_sha256(
         }
         return Ok(Some(computed));
     }
-    Ok(preverified_sha)
+    // An environment digest can corroborate the artifact but cannot replace it.
+    Ok(None)
 }
 
 impl ServeArgs {
@@ -1452,6 +1454,7 @@ impl ServeArgs {
                 .cloned()
                 .unwrap_or_else(default_python_executable),
             worker_root,
+            adaptive_wheel: actual_wheel_path,
             ready_timeout: Duration::from_secs(ready_timeout_secs),
             step_timeout: Duration::from_secs(step_timeout_secs),
             max_mixed_step_tokens: values
@@ -1674,6 +1677,7 @@ impl ServeArgs {
             launch: WorkerLaunchConfig {
                 python_executable: PathBuf::from(&self.python),
                 worker_root: self.worker_root.clone(),
+                adaptive_wheel: self.adaptive_wheel.clone(),
                 hidden_size: 5120,
                 output_features: 129_280,
                 router_experts: 384,

@@ -5608,7 +5608,11 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
     let dir = std::env::temp_dir().join(format!("xe_cli_adapt_{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("mkdir");
     std::fs::write(dir.join("config.json"), r#"{"model_type": "qwen4"}"#).expect("cfg");
-    let pinned_sha = "3834b9bf21babd2f4322329d1151bde902261da4c6bdcd441a80b7dca7036d96";
+    let vendor = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/third_party");
+    let pin = std::fs::read_to_string(vendor.join("evokernels.sha256")).expect("read pin");
+    let mut fields = pin.split_whitespace();
+    let pinned_sha = fields.next().expect("wheel digest");
+    let pinned_wheel = vendor.join(fields.next().expect("wheel filename"));
     let pinned_rev = "f60e986c5f1599282e64003a681ec5f026f23a1a";
     let write_policy = |name: &str, body: &str| -> PathBuf {
         let p = dir.join(name);
@@ -5874,7 +5878,7 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
         env_hardware: Some("RTX 5090".to_owned()),
         engine_revision: Some(pinned_rev.to_owned()),
         wheel_sha256: Some(pinned_sha.to_owned()),
-        actual_wheel_path: None,
+        actual_wheel_path: Some(pinned_wheel.to_string_lossy().into_owned()),
         actual_wheel_sha256: Some(pinned_sha.to_owned()),
         auto_probe_wheel_sha256: false,
     };
@@ -6143,7 +6147,7 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
     )
     .expect_err("declared wheel pin vs actual loaded wheel mismatch must fail closed on CLI");
     assert!(
-        wheel_pin_err.contains("does not match actual loaded wheel"),
+        wheel_pin_err.contains("disagrees with `XENGINE_ACTUAL_WHEEL_SHA256`"),
         "err={wheel_pin_err}"
     );
 
@@ -6152,11 +6156,8 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
     //     MUST be rejected on CLI and fall back safely to static draft width on env.
     let fake_worker_root = dir.join("fake_worker");
     std::fs::create_dir_all(fake_worker_root.join("third_party")).expect("mkdir third_party");
-    std::fs::write(
-        fake_worker_root.join("third_party/evokernels.sha256"),
-        format!("{pinned_sha}  evokernels-0.2.10-py3-none-any.whl\n"),
-    )
-    .expect("write evokernels.sha256");
+    std::fs::write(fake_worker_root.join("third_party/evokernels.sha256"), &pin)
+        .expect("write evokernels.sha256");
 
     let mut pin_only_cli_ctx = runtime_ctx(None);
     pin_only_cli_ctx.wheel_sha256 = None;
@@ -6195,7 +6196,8 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
     let mut pin_only_env_ctx = runtime_ctx(Some(&valid_path));
     pin_only_env_ctx.wheel_sha256 = None;
     pin_only_env_ctx.actual_wheel_path = None;
-    pin_only_env_ctx.actual_wheel_sha256 = None;
+    // A claimed digest without an artifact must also fall back to static mode.
+    pin_only_env_ctx.actual_wheel_sha256 = Some(pinned_sha.to_owned());
     pin_only_env_ctx.auto_probe_wheel_sha256 = true;
     let pin_only_env = ServeArgs::parse_with_adaptive_runtime_context(
         &base_argv(&[

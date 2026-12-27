@@ -819,6 +819,7 @@ fn run_engine(args: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         launch: WorkerLaunchConfig {
             python_executable: args.python,
             worker_root: args.worker_root,
+            adaptive_wheel: None,
             hidden_size: args.hidden_size,
             output_features: args.output_features,
             router_experts: args.router_experts,

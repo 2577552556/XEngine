@@ -1165,6 +1165,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--allreduce-threads-explicit", action="store_true")
     parser.add_argument("--model-dir", default="")
     parser.add_argument("--num-kv-pages", default=32768, type=int)
+    parser.add_argument("--adaptive-wheel", nargs=2, metavar=("PATH", "SHA256"))
     return parser.parse_args()
 
 
@@ -1172,6 +1173,10 @@ def main() -> int:
     _set_parent_death_signal()
     _install_signal_handlers()
     args = _parse_args()
+    if args.adaptive_wheel:
+        from xengine_worker.wheel_identity import verify_worker_wheel
+
+        verify_worker_wheel(*args.adaptive_wheel)
     base_triton_cache = os.environ.get("TRITON_CACHE_DIR", "").strip()
     if not base_triton_cache:
         base_triton_cache = os.path.join(os.path.expanduser("~"), ".triton", "cache")

@@ -2850,6 +2850,7 @@ fn make_in_memory_engine_config(
         launch: crate::WorkerLaunchConfig {
             python_executable: std::path::PathBuf::from("python3"),
             worker_root: std::path::PathBuf::from("."),
+            adaptive_wheel: None,
             hidden_size: 64,
             output_features: 64,
             router_experts: 4,

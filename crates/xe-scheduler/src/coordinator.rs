@@ -535,7 +535,7 @@ impl AdaptiveDraftPolicy {
     /// - Active policies (`enabled == true && advisory_only == false`) MUST provide non-empty
     ///   `approval_id`, non-empty `hardware`, `tp_size >= 1`, valid 64-hex `wheel_sha256`, and
     ///   match all runtime expectations (`model`, `backend`, `hardware`, `tp_size`,
-    ///   `engine_revision`, verified `actual_wheel_sha256`, and optional declared pin `wheel_sha256`).
+    ///   `engine_revision`, verified `actual_wheel_sha256`, and required declared pin `wheel_sha256`).
     /// - `kv_bucket_unit` is mandatory (`"per_request_mean_tokens"` or `"batch_total_tokens"`).
     pub fn load_from_json_file(
         path: &Path,
@@ -1064,17 +1064,16 @@ fn verify_active_policy_governance(
             "active adaptive draft policy requires valid 64-hex `actual_wheel_sha256` (got `{actual_wheel}`)"
         ));
     }
-    if let Some(pinned) = exp_wheel {
-        if !is_hex_sha256(pinned) {
-            return Err(format!(
-                "runtime declared wheel pin `wheel_sha256` `{pinned}` is invalid (expected 64 hex chars)"
-            ));
-        }
-        if !pinned.eq_ignore_ascii_case(actual_wheel) {
-            return Err(format!(
-                "declared wheel pin `{pinned}` does not match actual loaded wheel `{actual_wheel}`"
-            ));
-        }
+    let pinned = exp_wheel.ok_or("active adaptive draft policy requires a declared wheel pin")?;
+    if !is_hex_sha256(pinned) {
+        return Err(format!(
+            "runtime declared wheel pin `wheel_sha256` `{pinned}` is invalid (expected 64 hex chars)"
+        ));
+    }
+    if !pinned.eq_ignore_ascii_case(actual_wheel) {
+        return Err(format!(
+            "declared wheel pin `{pinned}` does not match actual loaded wheel `{actual_wheel}`"
+        ));
     }
     let Some(policy_wheel) = policy_wheel_sha256 else {
         return Err(format!(
@@ -1086,16 +1085,9 @@ fn verify_active_policy_governance(
             "adaptive draft policy `wheel_sha256` `{policy_wheel}` is invalid (expected 64 hex chars)"
         ));
     }
-    if let Some(pinned) = exp_wheel
-        && !policy_wheel.eq_ignore_ascii_case(pinned)
-    {
+    if !policy_wheel.eq_ignore_ascii_case(pinned) {
         return Err(format!(
             "adaptive draft policy wheel_sha256 `{policy_wheel}` does not match expected wheel_sha256 `{pinned}`"
-        ));
-    }
-    if !policy_wheel.eq_ignore_ascii_case(actual_wheel) {
-        return Err(format!(
-            "adaptive draft policy wheel_sha256 `{policy_wheel}` does not match actual loaded wheel `{actual_wheel}`"
         ));
     }
 
@@ -1233,14 +1225,8 @@ fn verify_active_policy_governance(
             "approval record `{policy_approval_id}` wheel_sha256 `{rec_wheel}` does not match policy wheel_sha256 `{policy_wheel}`"
         ));
     }
-    if !rec_wheel.eq_ignore_ascii_case(actual_wheel) {
-        return Err(format!(
-            "approval record `{policy_approval_id}` wheel_sha256 `{rec_wheel}` does not match actual loaded wheel `{actual_wheel}`"
-        ));
-    }
-    if let Some(pinned) = exp_wheel
-        && !rec_wheel.eq_ignore_ascii_case(pinned)
-    {
+
+    if !rec_wheel.eq_ignore_ascii_case(pinned) {
         return Err(format!(
             "approval record `{policy_approval_id}` wheel_sha256 `{rec_wheel}` does not match runtime wheel_sha256 `{pinned}`"
         ));
@@ -1459,6 +1445,7 @@ impl KvCalibration {
 pub struct WorkerLaunchConfig {
     pub python_executable: PathBuf,
     pub worker_root: PathBuf,
+    pub adaptive_wheel: Option<PathBuf>,
     pub hidden_size: u32,
     pub output_features: u32,
     pub router_experts: u32,
@@ -2207,6 +2194,20 @@ fn spawn_workers(
             .arg(config.launch.num_kv_pages.to_string());
         if config.launch.allreduce_blocks_explicit {
             command.arg("--allreduce-blocks-explicit");
+        }
+        if config.speculative.adaptive.enabled {
+            let wheel = config.launch.adaptive_wheel.as_ref().ok_or_else(|| {
+                EngineError::Protocol("active adaptive policy requires a worker wheel".into())
+            })?;
+            let sha = config
+                .speculative
+                .adaptive
+                .wheel_sha256
+                .as_ref()
+                .ok_or_else(|| {
+                    EngineError::Protocol("active adaptive policy requires a wheel digest".into())
+                })?;
+            command.arg("--adaptive-wheel").arg(wheel).arg(sha);
         }
         if config.launch.allreduce_threads_explicit {
             command.arg("--allreduce-threads-explicit");
@@ -3399,6 +3400,7 @@ mod tests {
             "err={no_wheel_none_err}"
         );
         no_wheel_exp.actual_wheel_sha256 = Some(good_sha.to_owned());
+        no_wheel_exp.wheel_sha256 = Some(good_sha.to_owned());
         let missing_policy_wheel_err =
             AdaptiveDraftPolicy::load_from_json_file(&no_wheel_policy_path, &no_wheel_exp)
                 .expect_err("R32: policy missing wheel_sha256 must fail");
@@ -3414,14 +3416,11 @@ mod tests {
             "err={missing_rec_wheel_err}"
         );
 
-        // 6e. R32: verified `actual_wheel_sha256` matching policy & approval record activates
-        //     even when optional declared pin `wheel_sha256` is omitted.
         let mut actual_only_exp = base_exp.clone();
         actual_only_exp.wheel_sha256 = None;
-        let actual_only_loaded =
-            AdaptiveDraftPolicy::load_from_json_file(&genuine_path, &actual_only_exp)
-                .expect("verified actual_wheel_sha256 matching policy & record must activate");
-        assert!(actual_only_loaded.enabled);
+        let err = AdaptiveDraftPolicy::load_from_json_file(&genuine_path, &actual_only_exp)
+            .expect_err("verified artifact without declared pin must fail closed");
+        assert!(err.contains("requires a declared wheel pin"), "{err}");
 
         // 7. Genuine approved policy with matching registry record & runtime identity activates (`enabled=true`).
         let loaded = AdaptiveDraftPolicy::load_from_json_file(&genuine_path, &base_exp)
