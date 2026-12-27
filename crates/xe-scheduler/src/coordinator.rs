@@ -73,6 +73,34 @@ impl SpeculativeMethod {
 /// Schema identifier for Evolith-calibrated adaptive speculative draft width policy artifacts.
 pub const ADAPTIVE_DRAFT_POLICY_SCHEMA: &str = "evolith.adaptive_draft_policy.v1";
 
+/// Mandatory unit contract for `(batch_size, kv_bucket)` entries in an adaptive draft policy.
+///
+/// Prevents silent per-request vs batch-total KV unit drift between Evolith policy synthesis
+/// and XEngine runtime table lookup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KvBucketUnit {
+    /// `kv_bucket` specifies per-request KV length (queried via `ceil(decode_kv_tokens / num_seqs)`),
+    /// matching Evolith's `AdaptiveDraftPolicyTable`.
+    #[default]
+    #[serde(rename = "per_request_mean_tokens")]
+    PerRequestMeanTokens,
+    /// `kv_bucket` specifies aggregate batch KV tokens summed across all active decode sequences.
+    #[serde(rename = "batch_total_tokens")]
+    BatchTotalTokens,
+}
+
+/// Runtime identity and governance expectations validated when loading an adaptive draft policy.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdaptiveDraftPolicyExpectations {
+    pub model: Option<String>,
+    pub backend: Option<String>,
+    pub hardware: Option<String>,
+    pub tp_size: Option<usize>,
+    pub engine_revision: Option<String>,
+    pub wheel_sha256: Option<String>,
+    pub allow_advisory_shadow: bool,
+}
+
 /// Optional precomputed `(batch_size, kv_bucket) -> optimal_draft_width` lookup entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdaptiveDraftTableEntry {
@@ -81,13 +109,31 @@ pub struct AdaptiveDraftTableEntry {
     pub optimal_draft_width: usize,
 }
 
+fn default_advisory_only() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 struct AdaptiveDraftPolicyFile {
     schema: String,
+    enabled: bool,
+    #[serde(default = "default_advisory_only")]
+    advisory_only: bool,
+    #[serde(default)]
+    approval_id: Option<String>,
     model: String,
     backend: String,
     #[serde(default)]
     hardware: String,
+    #[serde(default)]
+    tp_size: Option<usize>,
+    #[serde(default)]
+    engine_revision: Option<String>,
+    #[serde(default)]
+    wheel_sha256: Option<String>,
+    kv_bucket_unit: KvBucketUnit,
+    #[serde(default)]
+    allow_mixed_step_adaptive: bool,
     max_draft_tokens: usize,
     #[serde(default)]
     cudagraph_limit: usize,
@@ -120,6 +166,24 @@ struct AdaptiveDraftPolicyFile {
 pub struct AdaptiveDraftPolicy {
     /// Opt-in flag (`false` preserves exact legacy static threshold behavior).
     pub enabled: bool,
+    /// True when an `advisory_only` policy was explicitly loaded in read-only shadow mode.
+    pub shadow_only: bool,
+    /// Governance marker from policy artifact (`true` policies can never activate live execution).
+    pub advisory_only: bool,
+    /// Independent approval identifier required for live (`advisory_only = false`) policies.
+    pub approval_id: Option<String>,
+    /// Target hardware identifier validated against runtime expectations.
+    pub hardware: Option<String>,
+    /// Target tensor-parallel width validated against runtime expectations.
+    pub tp_size: Option<usize>,
+    /// Target engine revision (commit SHA or version) validated when expected.
+    pub engine_revision: Option<String>,
+    /// Target EvoKernels wheel SHA-256 validated when expected.
+    pub wheel_sha256: Option<String>,
+    /// Explicit unit contract for `table.kv_bucket` (`per_request_mean_tokens` vs `batch_total_tokens`).
+    pub kv_bucket_unit: KvBucketUnit,
+    /// Whether this policy is calibrated for mixed prefill+decode steps (`false` falls back to static width).
+    pub allow_mixed_step_adaptive: bool,
     /// Optional policy-declared maximum draft width (`0` = inherit `SpeculativeConfig::num_speculative_tokens`).
     pub max_draft_tokens: usize,
     /// Sorted captured CUDA/NPU graph token bucket sizes.
@@ -149,6 +213,15 @@ impl Default for AdaptiveDraftPolicy {
     fn default() -> Self {
         Self {
             enabled: false,
+            shadow_only: false,
+            advisory_only: false,
+            approval_id: None,
+            hardware: None,
+            tp_size: None,
+            engine_revision: None,
+            wheel_sha256: None,
+            kv_bucket_unit: KvBucketUnit::PerRequestMeanTokens,
+            allow_mixed_step_adaptive: false,
             max_draft_tokens: 0,
             graph_buckets: xe_wire::DECODE_GRAPH_BUCKETS
                 .iter()
@@ -165,6 +238,13 @@ impl Default for AdaptiveDraftPolicy {
             table: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableLookupOutcome {
+    ExactOrCeiling(usize),
+    KvAboveMaxBucket { largest_bucket_width: usize },
+    OutOfRange,
 }
 
 fn median_f64(values: &mut [f64]) -> f64 {
@@ -377,13 +457,17 @@ impl AdaptiveDraftPolicy {
 
     /// Load and validate an Evolith-format `evolith.adaptive_draft_policy.v1` JSON artifact.
     ///
-    /// Validates schema version, model/backend compatibility (when `expected_model` or
-    /// `expected_backend` is provided and non-empty), finite positive curve costs, non-empty
-    /// graph buckets, and optional lookup table entries.
+    /// Enforces strict governance and identity contracts:
+    /// - `enabled == false` stays disabled (`enabled = false`) and never activates live execution.
+    /// - `advisory_only == true` (default when omitted) is rejected for live execution unless
+    ///   `expectations.allow_advisory_shadow` is true (in which case `enabled = false, shadow_only = true`).
+    /// - Active policies (`enabled == true && advisory_only == false`) MUST provide non-empty
+    ///   `approval_id`, non-empty `hardware`, `tp_size >= 1`, and match all non-empty runtime
+    ///   expectations (`model`, `backend`, `hardware`, `tp_size`, `engine_revision`, `wheel_sha256`).
+    /// - `kv_bucket_unit` is mandatory (`"per_request_mean_tokens"` or `"batch_total_tokens"`).
     pub fn load_from_json_file(
         path: &Path,
-        expected_model: Option<&str>,
-        expected_backend: Option<&str>,
+        expectations: &AdaptiveDraftPolicyExpectations,
     ) -> std::result::Result<Self, String> {
         let raw = fs::read_to_string(path).map_err(|err| {
             format!(
@@ -407,7 +491,11 @@ impl AdaptiveDraftPolicy {
         if policy_model.is_empty() {
             return Err("adaptive draft policy `model` must be non-empty".to_owned());
         }
-        if let Some(exp_model) = expected_model.map(str::trim).filter(|s| !s.is_empty())
+        if let Some(exp_model) = expectations
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             && !policy_model.eq_ignore_ascii_case(exp_model)
         {
             return Err(format!(
@@ -418,7 +506,12 @@ impl AdaptiveDraftPolicy {
         if policy_backend.is_empty() {
             return Err("adaptive draft policy `backend` must be non-empty".to_owned());
         }
-        if let Some(exp_backend) = expected_backend.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(exp_backend) = expectations
+            .backend
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let norm_exp = normalize_policy_backend(exp_backend);
             if norm_exp != "auto" && policy_backend != norm_exp {
                 return Err(format!(
@@ -427,7 +520,6 @@ impl AdaptiveDraftPolicy {
                 ));
             }
         }
-        let _ = parsed.hardware.trim();
         if !(1..=7).contains(&parsed.max_draft_tokens) {
             return Err(format!(
                 "adaptive draft policy `max_draft_tokens` must be in 1..=7 (got {})",
@@ -488,8 +580,130 @@ impl AdaptiveDraftPolicy {
             }
         }
 
+        let approval_id = parsed
+            .approval_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let hardware = {
+            let trimmed = parsed.hardware.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        };
+        let engine_revision = parsed
+            .engine_revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let wheel_sha256 = parsed
+            .wheel_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let (effective_enabled, shadow_only) = if !parsed.enabled {
+            (false, parsed.advisory_only)
+        } else if parsed.advisory_only {
+            if !expectations.allow_advisory_shadow {
+                return Err(
+                    "advisory_only adaptive draft policy is read-only and cannot be activated for live execution; \
+                     use shadow/offline evaluation or provide an independently approved runtime policy with \
+                     advisory_only=false and approval_id"
+                        .to_owned(),
+                );
+            }
+            (false, true)
+        } else {
+            if approval_id.is_none() {
+                return Err(
+                    "active adaptive draft policy (`advisory_only=false`, `enabled=true`) requires non-empty `approval_id`"
+                        .to_owned(),
+                );
+            }
+            let Some(policy_hw) = hardware.as_deref() else {
+                return Err(
+                    "active adaptive draft policy (`advisory_only=false`, `enabled=true`) requires non-empty `hardware`"
+                        .to_owned(),
+                );
+            };
+            if let Some(exp_hw) = expectations
+                .hardware
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !policy_hw.eq_ignore_ascii_case(exp_hw)
+            {
+                return Err(format!(
+                    "adaptive draft policy hardware `{policy_hw}` does not match expected hardware `{exp_hw}`"
+                ));
+            }
+            let Some(policy_tp) = parsed.tp_size.filter(|&tp| tp >= 1) else {
+                return Err(
+                    "active adaptive draft policy (`advisory_only=false`, `enabled=true`) requires `tp_size >= 1`"
+                        .to_owned(),
+                );
+            };
+            if let Some(exp_tp) = expectations.tp_size
+                && policy_tp != exp_tp
+            {
+                return Err(format!(
+                    "adaptive draft policy tp_size `{policy_tp}` does not match expected tp_size `{exp_tp}`"
+                ));
+            }
+            if let Some(exp_rev) = expectations
+                .engine_revision
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let Some(policy_rev) = engine_revision.as_deref() else {
+                    return Err(format!(
+                        "adaptive draft policy missing required `engine_revision` (expected `{exp_rev}`)"
+                    ));
+                };
+                if !policy_rev.eq_ignore_ascii_case(exp_rev) {
+                    return Err(format!(
+                        "adaptive draft policy engine_revision `{policy_rev}` does not match expected engine_revision `{exp_rev}`"
+                    ));
+                }
+            }
+            if let Some(exp_wheel) = expectations
+                .wheel_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let Some(policy_wheel) = wheel_sha256.as_deref() else {
+                    return Err(format!(
+                        "adaptive draft policy missing required `wheel_sha256` (expected `{exp_wheel}`)"
+                    ));
+                };
+                if !policy_wheel.eq_ignore_ascii_case(exp_wheel) {
+                    return Err(format!(
+                        "adaptive draft policy wheel_sha256 `{policy_wheel}` does not match expected wheel_sha256 `{exp_wheel}`"
+                    ));
+                }
+            }
+            (true, false)
+        };
+
         let policy = Self {
-            enabled: true,
+            enabled: effective_enabled,
+            shadow_only,
+            advisory_only: parsed.advisory_only,
+            approval_id,
+            hardware,
+            tp_size: parsed.tp_size,
+            engine_revision,
+            wheel_sha256,
+            kv_bucket_unit: parsed.kv_bucket_unit,
+            allow_mixed_step_adaptive: parsed.allow_mixed_step_adaptive,
             max_draft_tokens: parsed.max_draft_tokens,
             graph_buckets,
             cudagraph_limit: parsed.cudagraph_limit,
@@ -510,62 +724,71 @@ impl AdaptiveDraftPolicy {
     ///
     /// Returns `(policy, None)` on success, or `(AdaptiveDraftPolicy::default(), Some(reason))`
     /// (with `enabled = false`, preserving static draft width) if the file is missing, malformed,
-    /// or incompatible with the current model/backend.
+    /// advisory-only, unapproved, or incompatible with runtime identity expectations.
     pub fn load_from_json_file_or_fallback(
         path: &Path,
-        expected_model: Option<&str>,
-        expected_backend: Option<&str>,
+        expectations: &AdaptiveDraftPolicyExpectations,
     ) -> (Self, Option<String>) {
-        match Self::load_from_json_file(path, expected_model, expected_backend) {
+        match Self::load_from_json_file(path, expectations) {
             Ok(policy) => (policy, None),
             Err(reason) => (Self::default(), Some(reason)),
         }
     }
 
-    fn lookup_table_draft_width(&self, num_seqs: usize, decode_kv_tokens: u64) -> Option<usize> {
-        if self.table.is_empty() {
-            return None;
+    /// Convert aggregate decode KV tokens into the policy's declared `kv_bucket_unit`.
+    ///
+    /// For `PerRequestMeanTokens`, computes `ceil(decode_kv_tokens / max(1, num_seqs))` so
+    /// heterogeneous request lengths map to their ceiling mean per-request KV length (note:
+    /// a single very long outlier sequence raises the mean rather than forcing every short
+    /// sequence onto max-KV; policies needing worst-case total KV gating can use
+    /// `BatchTotalTokens` or `max_decode_kv_tokens`).
+    pub fn table_query_kv(&self, num_seqs: usize, decode_kv_tokens: u64) -> u64 {
+        match self.kv_bucket_unit {
+            KvBucketUnit::PerRequestMeanTokens => decode_kv_tokens.div_ceil(num_seqs.max(1) as u64),
+            KvBucketUnit::BatchTotalTokens => decode_kv_tokens,
         }
-        // Choose the smallest declared batch_size >= num_seqs (or the largest declared batch_size).
-        let target_batch = self
+    }
+
+    fn lookup_table_draft_width(
+        &self,
+        num_seqs: usize,
+        decode_kv_tokens: u64,
+    ) -> TableLookupOutcome {
+        if self.table.is_empty() {
+            return TableLookupOutcome::OutOfRange;
+        }
+        // Choose the smallest declared batch_size >= num_seqs; never silently pick a smaller batch.
+        let Some(target_batch) = self
             .table
             .iter()
             .map(|e| e.batch_size)
             .filter(|&b| b >= num_seqs)
             .min()
-            .or_else(|| self.table.iter().map(|e| e.batch_size).max())?;
-        let mut chosen: Option<AdaptiveDraftTableEntry> = None;
+        else {
+            return TableLookupOutcome::OutOfRange;
+        };
+        let query_kv = self.table_query_kv(num_seqs, decode_kv_tokens);
+        let mut largest_for_batch: Option<AdaptiveDraftTableEntry> = None;
         for &entry in self.table.iter().filter(|e| e.batch_size == target_batch) {
-            if entry.kv_bucket >= decode_kv_tokens {
-                return Some(entry.optimal_draft_width);
+            if entry.kv_bucket >= query_kv {
+                return TableLookupOutcome::ExactOrCeiling(entry.optimal_draft_width);
             }
-            chosen = Some(entry);
+            largest_for_batch = Some(entry);
         }
-        chosen.map(|e| e.optimal_draft_width)
+        match largest_for_batch {
+            Some(entry) => TableLookupOutcome::KvAboveMaxBucket {
+                largest_bucket_width: entry.optimal_draft_width,
+            },
+            None => TableLookupOutcome::OutOfRange,
+        }
     }
 
-    /// Select optimal draft width `K in 0..=max_k` maximizing expected effective throughput.
-    pub fn select_draft_width(
+    fn select_draft_width_from_curves(
         &self,
         num_seqs: usize,
         decode_kv_tokens: u64,
-        max_k: usize,
+        capped_max_k: usize,
     ) -> usize {
-        if num_seqs == 0 || max_k == 0 {
-            return 0;
-        }
-        if self.max_decode_kv_tokens > 0 && decode_kv_tokens > self.max_decode_kv_tokens {
-            return 0;
-        }
-        let policy_cap = if self.max_draft_tokens > 0 {
-            max_k.min(self.max_draft_tokens)
-        } else {
-            max_k
-        };
-        let capped_max_k = policy_cap.min(self.acceptance_by_pos.len());
-        if let Some(table_k) = self.lookup_table_draft_width(num_seqs, decode_kv_tokens) {
-            return table_k.min(capped_max_k);
-        }
         let mut best_k = 0usize;
         let mut best_tps = f64::NEG_INFINITY;
         for k in 0..=capped_max_k {
@@ -580,6 +803,65 @@ impl AdaptiveDraftPolicy {
             }
         }
         best_k
+    }
+
+    /// Select optimal draft width `K in 0..=max_k` maximizing expected effective throughput
+    /// for a pure-decode step (`is_mixed_step = false`).
+    pub fn select_draft_width(
+        &self,
+        num_seqs: usize,
+        decode_kv_tokens: u64,
+        max_k: usize,
+    ) -> usize {
+        self.select_draft_width_for_step(num_seqs, decode_kv_tokens, max_k, false)
+    }
+
+    /// Select optimal draft width `K in 0..=max_k` for a step, explicitly handling mixed
+    /// prefill+decode steps (which fall back to static `max_k` unless `allow_mixed_step_adaptive`
+    /// is explicitly enabled).
+    pub fn select_draft_width_for_step(
+        &self,
+        num_seqs: usize,
+        decode_kv_tokens: u64,
+        max_k: usize,
+        is_mixed_step: bool,
+    ) -> usize {
+        if num_seqs == 0 || max_k == 0 {
+            return 0;
+        }
+        if is_mixed_step && !self.allow_mixed_step_adaptive {
+            return max_k;
+        }
+        if self.max_decode_kv_tokens > 0 && decode_kv_tokens > self.max_decode_kv_tokens {
+            return 0;
+        }
+        let policy_cap = if self.max_draft_tokens > 0 {
+            max_k.min(self.max_draft_tokens)
+        } else {
+            max_k
+        };
+        let capped_max_k = policy_cap.min(self.acceptance_by_pos.len());
+        match self.lookup_table_draft_width(num_seqs, decode_kv_tokens) {
+            TableLookupOutcome::ExactOrCeiling(table_k) => table_k.min(capped_max_k),
+            TableLookupOutcome::KvAboveMaxBucket {
+                largest_bucket_width,
+            } => {
+                let cap = largest_bucket_width.min(capped_max_k);
+                if self.verify_dense_curve.is_empty() {
+                    cap
+                } else {
+                    self.select_draft_width_from_curves(num_seqs, decode_kv_tokens, capped_max_k)
+                        .min(cap)
+                }
+            }
+            TableLookupOutcome::OutOfRange => {
+                if !self.table.is_empty() && self.verify_dense_curve.is_empty() {
+                    0
+                } else {
+                    self.select_draft_width_from_curves(num_seqs, decode_kv_tokens, capped_max_k)
+                }
+            }
+        }
     }
 
     /// Update live per-position conditional acceptance probability EMA after verifying
@@ -604,6 +886,12 @@ impl AdaptiveDraftPolicy {
     pub fn validate(&self) -> std::result::Result<(), String> {
         if !self.enabled {
             return Ok(());
+        }
+        if self.advisory_only {
+            return Err(
+                "advisory_only adaptive draft policy cannot be enabled for live execution"
+                    .to_owned(),
+            );
         }
         if self.graph_buckets.is_empty() || self.graph_buckets.contains(&0) {
             return Err("adaptive.graph_buckets must be non-empty positive integers".to_owned());
@@ -736,20 +1024,31 @@ impl SpeculativeConfig {
         }
     }
 
-    /// Select effective draft width for a decode step with `active_batch_size` decode sequences
-    /// and `decode_kv_tokens` total KV context tokens. When `self.adaptive.enabled` is `false`,
-    /// behaves identically to [`Self::effective_num_tokens`].
+    /// Select effective draft width for a step with `active_batch_size` decode sequences,
+    /// `decode_kv_tokens` aggregate KV context tokens, and `is_mixed_step` indicator.
+    ///
+    /// When `self.adaptive.enabled` is `false`, behaves identically to
+    /// [`Self::effective_num_tokens`]. On mixed prefill+decode steps (`is_mixed_step == true`),
+    /// falls back to the static width unless `adaptive.allow_mixed_step_adaptive` is true.
     pub fn effective_num_tokens_for_step(
         &self,
         active_batch_size: usize,
         decode_kv_tokens: u64,
+        is_mixed_step: bool,
     ) -> usize {
         let static_k = self.effective_num_tokens(active_batch_size);
         if static_k == 0 || !self.adaptive.enabled {
             return static_k;
         }
-        self.adaptive
-            .select_draft_width(active_batch_size, decode_kv_tokens, static_k)
+        if is_mixed_step && !self.adaptive.allow_mixed_step_adaptive {
+            return static_k;
+        }
+        self.adaptive.select_draft_width_for_step(
+            active_batch_size,
+            decode_kv_tokens,
+            static_k,
+            is_mixed_step,
+        )
     }
 
     /// Record one verified sequence's speculative outcome into the live adaptive acceptance EMA.
@@ -2132,6 +2431,7 @@ mod tests {
             acceptance_by_pos: [0.35, 0.35, 0.35, 0.1, 0.1, 0.1, 0.1],
             ema_alpha: 0.2,
             table: Vec::new(),
+            ..AdaptiveDraftPolicy::default()
         };
         // Step function inside graph buckets: 2, 3, and 4 tokens all pad to bucket 4 (1.5 ms).
         assert_eq!(policy.bucket_tokens(2), 4);
@@ -2170,6 +2470,7 @@ mod tests {
             acceptance_by_pos: [0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02],
             ema_alpha: 0.1,
             table: Vec::new(),
+            ..AdaptiveDraftPolicy::default()
         };
         assert_eq!(low_acc.select_draft_width(1, 1024, 5), 0);
 
@@ -2187,6 +2488,7 @@ mod tests {
             acceptance_by_pos: [0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.1],
             ema_alpha: 0.1,
             table: Vec::new(),
+            ..AdaptiveDraftPolicy::default()
         };
         // Short KV -> drafts aggressively.
         assert!(high_kv_cost.select_draft_width(1, 512, 5) >= 2);
@@ -2238,8 +2540,8 @@ mod tests {
         };
         assert!(cfg.validate().is_ok());
         // Disabled adaptive preserves exact static behavior regardless of decode_kv_tokens.
-        assert_eq!(cfg.effective_num_tokens_for_step(4, 999_999), 4);
-        assert_eq!(cfg.effective_num_tokens_for_step(8, 999_999), 2);
+        assert_eq!(cfg.effective_num_tokens_for_step(4, 999_999, false), 4);
+        assert_eq!(cfg.effective_num_tokens_for_step(8, 999_999, false), 2);
         cfg.observe_acceptance(4, 0);
         assert_eq!(cfg.adaptive.acceptance_by_pos[0], 0.5);
 
@@ -2250,5 +2552,360 @@ mod tests {
         assert!((cfg.adaptive.acceptance_by_pos[1] - 0.75).abs() < 1e-9);
         assert!((cfg.adaptive.acceptance_by_pos[2] - 0.25).abs() < 1e-9);
         assert!((cfg.adaptive.acceptance_by_pos[3] - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn adaptive_draft_policy_r19_governance_and_identity_gates() {
+        let dir = std::env::temp_dir().join(format!(
+            "xe_r19_gov_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let write = |name: &str, content: &str| -> PathBuf {
+            let p = dir.join(name);
+            std::fs::write(&p, content).expect("write policy");
+            p
+        };
+        let expected = AdaptiveDraftPolicyExpectations {
+            model: Some("qwen4-test".to_owned()),
+            backend: Some("sm120".to_owned()),
+            hardware: Some("RTX 5090".to_owned()),
+            tp_size: Some(8),
+            engine_revision: Some("f60e986c5f1599282e64003a681ec5f026f23a1a".to_owned()),
+            wheel_sha256: Some(
+                "3834b9bf21babd2f4322329d1151bde902261da4c6bdcd441a80b7dca7036d96".to_owned(),
+            ),
+            allow_advisory_shadow: false,
+        };
+
+        // 1. enabled=false stays disabled (even with advisory_only=true & unrelated hardware).
+        let disabled_path = write(
+            "disabled.json",
+            r#"{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": false,
+                "advisory_only": true,
+                "model": "qwen4-test",
+                "backend": "sm120",
+                "hardware": "unrelated-device",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 32,
+                "graph_buckets": [1, 8, 32],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [8, 2.0], [32, 6.0]]
+            }"#,
+        );
+        let disabled = AdaptiveDraftPolicy::load_from_json_file(&disabled_path, &expected)
+            .expect("disabled policy loads without activating");
+        assert!(!disabled.enabled);
+        assert!(disabled.advisory_only);
+
+        // 2. advisory_only=true (or omitted) is rejected for live execution, and shadow-only when allowed.
+        let advisory_path = write(
+            "advisory.json",
+            r#"{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": true,
+                "model": "qwen4-test",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 8,
+                "approval_id": "apr-001",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 32,
+                "graph_buckets": [1, 8, 32],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [8, 2.0], [32, 6.0]]
+            }"#,
+        );
+        let adv_err = AdaptiveDraftPolicy::load_from_json_file(&advisory_path, &expected)
+            .expect_err("advisory_only=true must be rejected for live execution");
+        assert!(adv_err.contains("advisory_only"), "err={adv_err}");
+
+        let mut shadow_expected = expected.clone();
+        shadow_expected.allow_advisory_shadow = true;
+        let shadow = AdaptiveDraftPolicy::load_from_json_file(&advisory_path, &shadow_expected)
+            .expect("advisory shadow loads read-only");
+        assert!(!shadow.enabled);
+        assert!(shadow.shadow_only);
+        assert!(shadow.advisory_only);
+
+        // Omitted advisory_only defaults fail-safe to true -> rejected for live execution.
+        let omitted_adv_path = write(
+            "omitted_adv.json",
+            r#"{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "model": "qwen4-test",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 8,
+                "approval_id": "apr-001",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 32,
+                "graph_buckets": [1, 8, 32],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [8, 2.0], [32, 6.0]]
+            }"#,
+        );
+        let omitted_err = AdaptiveDraftPolicy::load_from_json_file(&omitted_adv_path, &expected)
+            .expect_err("omitted advisory_only must fail-safe reject live activation");
+        assert!(omitted_err.contains("advisory_only"), "err={omitted_err}");
+
+        // 3. Active policy requires approval_id, hardware match, tp_size match, engine_revision match, wheel_sha256 match.
+        let make_active = |approval: &str, hw: &str, tp: usize, rev: &str, sha: &str| -> String {
+            format!(
+                r#"{{
+                    "schema": "evolith.adaptive_draft_policy.v1",
+                    "enabled": true,
+                    "advisory_only": false,
+                    "approval_id": "{approval}",
+                    "model": "qwen4-test",
+                    "backend": "sm120",
+                    "hardware": "{hw}",
+                    "tp_size": {tp},
+                    "engine_revision": "{rev}",
+                    "wheel_sha256": "{sha}",
+                    "kv_bucket_unit": "per_request_mean_tokens",
+                    "max_draft_tokens": 3,
+                    "cudagraph_limit": 32,
+                    "graph_buckets": [1, 8, 32],
+                    "kv_ms_per_token": 0.0001,
+                    "dense_ms_curve": [[1, 1.0], [8, 2.0], [32, 6.0]]
+                }}"#
+            )
+        };
+        let good_rev = "f60e986c5f1599282e64003a681ec5f026f23a1a";
+        let good_sha = "3834b9bf21babd2f4322329d1151bde902261da4c6bdcd441a80b7dca7036d96";
+
+        let no_approval = write(
+            "no_approval.json",
+            &make_active("  ", "RTX 5090", 8, good_rev, good_sha),
+        );
+        assert!(
+            AdaptiveDraftPolicy::load_from_json_file(&no_approval, &expected)
+                .expect_err("missing approval_id")
+                .contains("approval_id")
+        );
+
+        let wrong_hw = write(
+            "wrong_hw.json",
+            &make_active("apr-1", "unrelated-device", 8, good_rev, good_sha),
+        );
+        assert!(
+            AdaptiveDraftPolicy::load_from_json_file(&wrong_hw, &expected)
+                .expect_err("wrong hardware")
+                .contains("hardware")
+        );
+
+        let wrong_tp = write(
+            "wrong_tp.json",
+            &make_active("apr-1", "RTX 5090", 4, good_rev, good_sha),
+        );
+        assert!(
+            AdaptiveDraftPolicy::load_from_json_file(&wrong_tp, &expected)
+                .expect_err("wrong tp_size")
+                .contains("tp_size")
+        );
+
+        let wrong_rev = write(
+            "wrong_rev.json",
+            &make_active("apr-1", "RTX 5090", 8, "deadbeef", good_sha),
+        );
+        assert!(
+            AdaptiveDraftPolicy::load_from_json_file(&wrong_rev, &expected)
+                .expect_err("wrong engine_revision")
+                .contains("engine_revision")
+        );
+
+        let wrong_sha = write(
+            "wrong_sha.json",
+            &make_active(
+                "apr-1",
+                "RTX 5090",
+                8,
+                good_rev,
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+        );
+        assert!(
+            AdaptiveDraftPolicy::load_from_json_file(&wrong_sha, &expected)
+                .expect_err("wrong wheel_sha256")
+                .contains("wheel_sha256")
+        );
+
+        let valid_path = write(
+            "valid.json",
+            &make_active("apr-2026-01", "RTX 5090", 8, good_rev, good_sha),
+        );
+        let active = AdaptiveDraftPolicy::load_from_json_file(&valid_path, &expected)
+            .expect("fully governed active policy must load");
+        assert!(active.enabled);
+        assert!(!active.advisory_only);
+        assert!(!active.shadow_only);
+        assert_eq!(active.approval_id.as_deref(), Some("apr-2026-01"));
+        assert_eq!(active.tp_size, Some(8));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adaptive_draft_policy_r20_kv_unit_contract_boundaries_heterogeneous_mixed_and_out_of_range()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "xe_r20_unit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let expected = AdaptiveDraftPolicyExpectations {
+            model: Some("qwen4-test".to_owned()),
+            backend: Some("sm120".to_owned()),
+            hardware: Some("RTX 5090".to_owned()),
+            tp_size: Some(8),
+            ..AdaptiveDraftPolicyExpectations::default()
+        };
+
+        // 1. Missing or unknown kv_bucket_unit MUST be rejected.
+        let missing_unit = dir.join("missing_unit.json");
+        std::fs::write(
+            &missing_unit,
+            r#"{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": false,
+                "approval_id": "apr-r20",
+                "model": "qwen4-test",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 8,
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 32,
+                "graph_buckets": [1, 8, 32],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [8, 2.0], [32, 6.0]]
+            }"#,
+        )
+        .expect("write");
+        assert!(
+            AdaptiveDraftPolicy::load_from_json_file(&missing_unit, &expected)
+                .expect_err("missing kv_bucket_unit must fail")
+                .contains("kv_bucket_unit")
+        );
+
+        let unknown_unit = dir.join("unknown_unit.json");
+        std::fs::write(
+            &unknown_unit,
+            r#"{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": false,
+                "approval_id": "apr-r20",
+                "model": "qwen4-test",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 8,
+                "kv_bucket_unit": "mystery_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 32,
+                "graph_buckets": [1, 8, 32],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [8, 2.0], [32, 6.0]]
+            }"#,
+        )
+        .expect("write");
+        assert!(AdaptiveDraftPolicy::load_from_json_file(&unknown_unit, &expected).is_err());
+
+        // 2. Exact R20 case: table=[(8, 1024)->3, (8, 8192)->0] with per_request_mean_tokens.
+        let per_req_path = dir.join("per_req.json");
+        std::fs::write(
+            &per_req_path,
+            r#"{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": false,
+                "approval_id": "apr-r20",
+                "model": "qwen4-test",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 8,
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 32,
+                "graph_buckets": [1, 8, 32],
+                "kv_ms_per_token": 0.0001,
+                "draft_kv_ms_per_token": 0.0005,
+                "dense_ms_curve": [[1, 1.0], [8, 2.0], [32, 6.0], [64, 20.0]],
+                "draft_ms_curve": [[1, 0.1], [8, 0.3], [16, 4.0]],
+                "acceptance_by_position": [0.5, 0.3, 0.2],
+                "table": [
+                    {"batch_size": 8, "kv_bucket": 1024, "optimal_draft_width": 3},
+                    {"batch_size": 8, "kv_bucket": 8192, "optimal_draft_width": 0}
+                ]
+            }"#,
+        )
+        .expect("write");
+        let per_req = AdaptiveDraftPolicy::load_from_json_file(&per_req_path, &expected)
+            .expect("load per_request_mean_tokens policy");
+        assert_eq!(per_req.kv_bucket_unit, KvBucketUnit::PerRequestMeanTokens);
+
+        // Exact R20 parity: 8 reqs x 1024 KV = 8192 total -> query_kv = 1024 -> K=3 (matches Evolith!).
+        assert_eq!(per_req.table_query_kv(8, 8 * 1024), 1024);
+        assert_eq!(per_req.select_draft_width(8, 8 * 1024, 3), 3);
+        // Boundary 1025: 8 * 1024 + 1 = 8193 -> ceil(8193 / 8) = 1025 -> ceiling bucket 8192 -> K=0.
+        assert_eq!(per_req.table_query_kv(8, 8 * 1024 + 1), 1025);
+        assert_eq!(per_req.select_draft_width(8, 8 * 1024 + 1, 3), 0);
+        // Boundary 8192: 8 * 8192 = 65536 -> query_kv = 8192 -> K=0.
+        assert_eq!(per_req.select_draft_width(8, 8 * 8192, 3), 0);
+        // Above max bucket (8193): 8 * 8193 = 65544 -> conservative cap <= largest bucket (0) -> K=0.
+        assert_eq!(per_req.select_draft_width(8, 8 * 8193, 3), 0);
+
+        // 3. Heterogeneous contexts: 7*512 + 1*4096 = 7680 total -> mean 960 <= 1024 -> K=3,
+        //    whereas 7*512 + 1*16384 = 19968 total -> mean 2496 -> ceiling 8192 -> K=0.
+        assert_eq!(per_req.table_query_kv(8, 7 * 512 + 4096), 960);
+        assert_eq!(per_req.select_draft_width(8, 7 * 512 + 4096, 3), 3);
+        assert_eq!(per_req.table_query_kv(8, 7 * 512 + 16_384), 2496);
+        assert_eq!(per_req.select_draft_width(8, 7 * 512 + 16_384, 3), 0);
+
+        // 4. Explicit batch_total_tokens unit treats decode_kv_tokens directly as total batch KV.
+        let mut batch_total = per_req.clone();
+        batch_total.kv_bucket_unit = KvBucketUnit::BatchTotalTokens;
+        assert_eq!(batch_total.table_query_kv(8, 8192), 8192);
+        assert_eq!(batch_total.select_draft_width(8, 8192, 3), 0);
+        assert_eq!(batch_total.select_draft_width(8, 1024, 3), 3);
+
+        // 5. Mixed steps fall back to static max_k unless allow_mixed_step_adaptive is true.
+        assert_eq!(
+            per_req.select_draft_width_for_step(8, 8 * 8192, 3, true),
+            3,
+            "mixed step must fall back to static width by default"
+        );
+        let mut allow_mixed = per_req.clone();
+        allow_mixed.allow_mixed_step_adaptive = true;
+        assert_eq!(
+            allow_mixed.select_draft_width_for_step(8, 8 * 8192, 3, true),
+            0
+        );
+
+        // 6. Out-of-range batch size (num_seqs=16 > max declared batch_size=8):
+        //    must NOT silently reuse batch=8's K=3; falls back to cost curve (heavy draft cost -> K=0).
+        assert_eq!(
+            per_req.select_draft_width(16, 16 * 512, 3),
+            0,
+            "out-of-range batch_size must evaluate cost curve instead of silently reusing batch=8"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

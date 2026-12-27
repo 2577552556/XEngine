@@ -302,23 +302,34 @@ class KernelWarmupEntry:
     backend: str
     model_family: str
     specs_provider: KernelSpecsProvider
-    warmup_fn: KernelWarmupCallback
+    warmup_fn: KernelWarmupCallback | None = None
 
 
 @dataclass(frozen=True)
 class WarmupRunSummary:
     """Structured summary of executing registered kernel warmups."""
 
+    runner_present: bool
+    declared_entries: tuple[str, ...]
     executed_entries: tuple[str, ...]
+    declaration_only_entries: tuple[str, ...]
+    declared_specs: tuple[KernelSpecializationSpec, ...]
+    executed_specs: tuple[KernelSpecializationSpec, ...]
+    verified_specs: tuple[KernelSpecializationSpec, ...]
+    failed_specs: tuple[tuple[KernelSpecializationSpec, str], ...]
     warmed_specs: tuple[KernelSpecializationSpec, ...]
     results: dict[str, Any]
 
 
 class WarmupCoverageManifest:
-    """Tracks pre-warmed vs runtime-observed kernel specializations for Evolith.
+    """Tracks declared, executed, verified, failed, and runtime-observed specializations.
 
-    Enables automatic discovery of warmup gaps (runtime specializations that were
-    never pre-warmed) and zero-runtime-JIT verification.
+    Enforces honest evidence accounting:
+    - Declaration-only entries (no live runner or no kernel warmup executor) are recorded
+      only in `declared_specs`, never in `executed_specs`, `verified_specs`, or `warmed_specs`.
+    - `coverage_ratio` is `None` when zero runtime dispatches have been observed.
+    - `zero_runtime_jit_ok` is `True` only when a live runner verified warmups with zero
+      failures, observed runtime dispatches with 100% coverage, and recorded zero runtime JIT.
     """
 
     def __init__(
@@ -326,28 +337,77 @@ class WarmupCoverageManifest:
         *,
         backend: str = "common",
         model_family: str = "",
+        runner_present: bool = False,
     ) -> None:
         self.backend: str = backend
         self.model_family: str = model_family
-        self._warmed_specs: dict[str, KernelSpecializationSpec] = {}
-        self._warmed_counts: dict[str, int] = {}
+        self.runner_present: bool = bool(runner_present)
+        self._declared_specs: dict[str, KernelSpecializationSpec] = {}
+        self._executed_specs: dict[str, KernelSpecializationSpec] = {}
+        self._executed_counts: dict[str, int] = {}
+        self._verified_specs: dict[str, KernelSpecializationSpec] = {}
+        self._verified_counts: dict[str, int] = {}
+        self._failed_specs: dict[str, tuple[KernelSpecializationSpec, str]] = {}
         self._observed_specs: dict[str, KernelSpecializationSpec] = {}
         self._observed_counts: dict[str, int] = {}
         self._runtime_jit_compilations: dict[str, int] = {}
         self._total_capture_descs: int = 0
         self._warmed_capture_descs: list[CaptureDescriptor] = []
 
-    def record_warmed(self, spec: KernelSpecializationSpec, *, count: int = 1) -> str:
+    def record_declared(self, spec: KernelSpecializationSpec) -> str:
         key = spec.canonical_key()
-        self._warmed_specs[key] = spec
-        self._warmed_counts[key] = self._warmed_counts.get(key, 0) + int(count)
+        self._declared_specs[key] = spec
         return key
+
+    def record_executed(self, spec: KernelSpecializationSpec, *, count: int = 1) -> str:
+        key = spec.canonical_key()
+        self._declared_specs[key] = spec
+        self._executed_specs[key] = spec
+        self._executed_counts[key] = self._executed_counts.get(key, 0) + int(count)
+        return key
+
+    def record_verified(self, spec: KernelSpecializationSpec, *, count: int = 1) -> str:
+        key = spec.canonical_key()
+        self._declared_specs[key] = spec
+        if key not in self._executed_specs:
+            self._executed_specs[key] = spec
+            self._executed_counts[key] = self._executed_counts.get(key, 0) + int(count)
+        self._verified_specs[key] = spec
+        self._verified_counts[key] = self._verified_counts.get(key, 0) + int(count)
+        self._failed_specs.pop(key, None)
+        return key
+
+    def record_failed(self, spec: KernelSpecializationSpec, *, reason: str) -> str:
+        key = spec.canonical_key()
+        self._declared_specs[key] = spec
+        self._verified_specs.pop(key, None)
+        self._verified_counts.pop(key, None)
+        clean_reason = str(reason).strip() or "unknown warmup failure"
+        self._failed_specs[key] = (spec, clean_reason)
+        return key
+
+    def record_warmed(self, spec: KernelSpecializationSpec, *, count: int = 1) -> str:
+        """Record a verified pre-warmed specialization (alias for `record_verified`)."""
+        return self.record_verified(spec, count=count)
 
     def record_observed(self, spec: KernelSpecializationSpec, *, count: int = 1) -> str:
         key = spec.canonical_key()
-        self._observed_specs[key] = spec
-        self._observed_counts[key] = self._observed_counts.get(key, 0) + int(count)
-        return key
+        return self.record_observed_fast(key, spec, count=count)
+
+    def record_observed_fast(
+        self,
+        canonical_key: str,
+        spec: KernelSpecializationSpec,
+        *,
+        count: int = 1,
+    ) -> str:
+        """O(1) steady-state observation recording using a precomputed canonical key."""
+        if canonical_key not in self._observed_specs:
+            self._observed_specs[canonical_key] = spec
+            self._observed_counts[canonical_key] = int(count)
+        else:
+            self._observed_counts[canonical_key] += int(count)
+        return canonical_key
 
     def record_capture_plan(
         self,
@@ -366,48 +426,83 @@ class WarmupCoverageManifest:
         )
 
     def warmup_gaps(self) -> list[str]:
-        """Return sorted runtime-observed specialization keys that were NOT pre-warmed."""
-        return sorted(set(self._observed_specs) - set(self._warmed_specs))
+        """Return sorted runtime-observed specialization keys that were NOT verified pre-warmed."""
+        return sorted(set(self._observed_specs) - set(self._verified_specs))
 
     def overwarmed_specs(self) -> list[str]:
-        """Return sorted pre-warmed specialization keys never observed at runtime."""
-        return sorted(set(self._warmed_specs) - set(self._observed_specs))
+        """Return sorted verified pre-warmed specialization keys never observed at runtime."""
+        return sorted(set(self._verified_specs) - set(self._observed_specs))
 
     @property
     def total_runtime_jit_compilations(self) -> int:
         return sum(self._runtime_jit_compilations.values())
 
     @property
-    def coverage_ratio(self) -> float:
+    def coverage_ratio(self) -> float | None:
         if not self._observed_specs:
-            return 1.0
-        covered = len(set(self._observed_specs) & set(self._warmed_specs))
+            return None
+        covered = len(set(self._observed_specs) & set(self._verified_specs))
         return round(covered / float(len(self._observed_specs)), 6)
 
     @property
+    def evidence_status(self) -> str:
+        if self._failed_specs:
+            return "partial_warmup_failure"
+        if not self.runner_present or not self._verified_specs:
+            return "unexecuted_declaration_only"
+        if self.total_runtime_jit_compilations > 0:
+            return "runtime_jit_detected"
+        if not self._observed_specs:
+            return "no_runtime_observations"
+        if self.warmup_gaps() or self.coverage_ratio != 1.0:
+            return "warmup_gaps_detected"
+        return "verified_full"
+
+    @property
     def zero_runtime_jit_ok(self) -> bool:
-        return not self.warmup_gaps() and self.total_runtime_jit_compilations == 0
+        return self.evidence_status == "verified_full"
 
     def to_dict(self) -> dict[str, Any]:
         gaps = self.warmup_gaps()
         unused = self.overwarmed_specs()
         deduped = max(0, self._total_capture_descs - len(self._warmed_capture_descs))
+        verified_list = [
+            {
+                **self._verified_specs[k].to_dict(),
+                "warmup_calls": self._verified_counts[k],
+            }
+            for k in sorted(self._verified_specs)
+        ]
         return {
             "schema_version": WARMUP_MANIFEST_SCHEMA_VERSION,
             "backend": self.backend,
             "model_family": self.model_family,
-            "warmed_specs": [
-                {
-                    **self._warmed_specs[k].to_dict(),
-                    "warmup_calls": self._warmed_counts[k],
-                }
-                for k in sorted(self._warmed_specs)
+            "runner_present": self.runner_present,
+            "evidence_status": self.evidence_status,
+            "declared_specs": [
+                self._declared_specs[k].to_dict() for k in sorted(self._declared_specs)
             ],
+            "executed_specs": [
+                {
+                    **self._executed_specs[k].to_dict(),
+                    "executed_calls": self._executed_counts[k],
+                }
+                for k in sorted(self._executed_specs)
+            ],
+            "verified_specs": verified_list,
+            "failed_specs": [
+                {
+                    **self._failed_specs[k][0].to_dict(),
+                    "error": self._failed_specs[k][1],
+                }
+                for k in sorted(self._failed_specs)
+            ],
+            "warmed_specs": [dict(item) for item in verified_list],
             "observed_dispatches": [
                 {
                     **self._observed_specs[k].to_dict(),
                     "observed_calls": self._observed_counts[k],
-                    "prewarmed": k in self._warmed_specs,
+                    "prewarmed": k in self._verified_specs,
                 }
                 for k in sorted(self._observed_specs)
             ],
@@ -442,13 +537,26 @@ class WarmupCoverageManifest:
                 f"Unsupported warmup manifest schema_version={schema!r}; "
                 f"expected {WARMUP_MANIFEST_SCHEMA_VERSION!r}"
             )
+        has_verified_field = "verified_specs" in data
+        verified_raw = data.get("verified_specs") if has_verified_field else data.get("warmed_specs")
+        runner_present_raw = data.get("runner_present")
+        inferred_runner = bool(verified_raw) if runner_present_raw is None else bool(runner_present_raw)
         manifest = cls(
             backend=str(data.get("backend", "common")),
             model_family=str(data.get("model_family", "")),
+            runner_present=inferred_runner,
         )
-        for item in data.get("warmed_specs") or ():
+        for item in data.get("declared_specs") or ():
+            manifest.record_declared(KernelSpecializationSpec.from_dict(item))
+        for item in data.get("executed_specs") or ():
             spec = KernelSpecializationSpec.from_dict(item)
-            manifest.record_warmed(spec, count=int(item.get("warmup_calls", 1)))
+            manifest.record_executed(spec, count=int(item.get("executed_calls", 1)))
+        for item in verified_raw or ():
+            spec = KernelSpecializationSpec.from_dict(item)
+            manifest.record_verified(spec, count=int(item.get("warmup_calls", 1)))
+        for item in data.get("failed_specs") or ():
+            spec = KernelSpecializationSpec.from_dict(item)
+            manifest.record_failed(spec, reason=str(item.get("error", "unknown warmup failure")))
         for item in data.get("observed_dispatches") or ():
             spec = KernelSpecializationSpec.from_dict(item)
             manifest.record_observed(spec, count=int(item.get("observed_calls", 1)))
@@ -516,15 +624,12 @@ class KernelWarmupRegistry:
             provider: KernelSpecsProvider = specs
         else:
             provider = _static_specs_provider(tuple(specs))
-        callback: KernelWarmupCallback = (
-            warmup_fn if warmup_fn is not None else _noop_warmup_callback
-        )
         entry = KernelWarmupEntry(
             name=norm_name,
             backend=backend.strip().lower(),
             model_family=model_family.strip().lower(),
             specs_provider=provider,
-            warmup_fn=callback,
+            warmup_fn=warmup_fn,
         )
         self._entries[norm_name] = entry
         return entry
@@ -571,21 +676,127 @@ class KernelWarmupRegistry:
         context: Any = None,
         manifest: WarmupCoverageManifest | None = None,
     ) -> WarmupRunSummary:
-        executed: list[str] = []
-        warmed: list[KernelSpecializationSpec] = []
+        runner_present = context is not None
+        if manifest is not None:
+            manifest.runner_present = runner_present
+
+        declared_entries: list[str] = []
+        executed_entries: list[str] = []
+        declaration_only_entries: list[str] = []
+        declared_specs: list[KernelSpecializationSpec] = []
+        executed_specs: list[KernelSpecializationSpec] = []
+        verified_specs: list[KernelSpecializationSpec] = []
+        failed_specs: list[tuple[KernelSpecializationSpec, str]] = []
         results: dict[str, Any] = {}
+
+        runner_executor = getattr(context, "warm_spec", None) if runner_present else None
+        runner_verifier = getattr(context, "verify_warm_spec", None) if runner_present else None
+        has_runner_executor = callable(runner_executor)
+        has_runner_verifier = callable(runner_verifier)
+
         for entry in self.entries(backend=backend, model_family=model_family):
             specs = tuple(entry.specs_provider(context))
-            res = entry.warmup_fn(specs, context)
-            executed.append(entry.name)
+            declared_entries.append(entry.name)
+            for spec in specs:
+                declared_specs.append(spec)
+                if manifest is not None:
+                    manifest.record_declared(spec)
+
+            if not runner_present:
+                declaration_only_entries.append(entry.name)
+                results[entry.name] = "declaration_only:no_runner"
+                continue
+
+            if entry.warmup_fn is None:
+                if not has_runner_executor:
+                    declaration_only_entries.append(entry.name)
+                    results[entry.name] = "declaration_only:no_warm_spec"
+                    continue
+                executed_entries.append(entry.name)
+                ok_count = 0
+                fail_count = 0
+                for spec in specs:
+                    try:
+                        exec_res = runner_executor(spec)
+                    except Exception as exc:
+                        reason = f"{type(exc).__name__}: {exc}"
+                        failed_specs.append((spec, reason))
+                        if manifest is not None:
+                            manifest.record_failed(spec, reason=reason)
+                        fail_count += 1
+                        continue
+                    executed_specs.append(spec)
+                    if manifest is not None:
+                        manifest.record_executed(spec)
+                    if exec_res is False:
+                        reason = "warm_spec returned False"
+                        failed_specs.append((spec, reason))
+                        if manifest is not None:
+                            manifest.record_failed(spec, reason=reason)
+                        fail_count += 1
+                        continue
+                    if has_runner_verifier:
+                        try:
+                            verify_res = runner_verifier(spec)
+                        except Exception as exc:
+                            reason = f"verify_warm_spec failed: {type(exc).__name__}: {exc}"
+                            failed_specs.append((spec, reason))
+                            if manifest is not None:
+                                manifest.record_failed(spec, reason=reason)
+                            fail_count += 1
+                            continue
+                        if verify_res is False:
+                            reason = "verify_warm_spec returned False"
+                            failed_specs.append((spec, reason))
+                            if manifest is not None:
+                                manifest.record_failed(spec, reason=reason)
+                            fail_count += 1
+                            continue
+                    verified_specs.append(spec)
+                    if manifest is not None:
+                        manifest.record_verified(spec)
+                    ok_count += 1
+                results[entry.name] = {"verified": ok_count, "failed": fail_count}
+                continue
+
+            executed_entries.append(entry.name)
+            try:
+                res = entry.warmup_fn(specs, context)
+            except Exception as exc:
+                reason = f"{type(exc).__name__}: {exc}"
+                for spec in specs:
+                    failed_specs.append((spec, reason))
+                    if manifest is not None:
+                        manifest.record_failed(spec, reason=reason)
+                results[entry.name] = {"error": reason}
+                continue
             results[entry.name] = res
             for spec in specs:
-                warmed.append(spec)
+                executed_specs.append(spec)
                 if manifest is not None:
-                    manifest.record_warmed(spec)
+                    manifest.record_executed(spec)
+            if res is False:
+                reason = "warmup_fn returned False"
+                for spec in specs:
+                    failed_specs.append((spec, reason))
+                    if manifest is not None:
+                        manifest.record_failed(spec, reason=reason)
+            else:
+                for spec in specs:
+                    verified_specs.append(spec)
+                    if manifest is not None:
+                        manifest.record_verified(spec)
+
         return WarmupRunSummary(
-            executed_entries=tuple(executed),
-            warmed_specs=tuple(warmed),
+            runner_present=runner_present,
+            declared_entries=tuple(declared_entries),
+            executed_entries=tuple(executed_entries),
+            declaration_only_entries=tuple(declaration_only_entries),
+            declared_specs=tuple(declared_specs),
+            executed_specs=tuple(executed_specs),
+            verified_specs=tuple(verified_specs),
+            failed_specs=tuple(failed_specs),
+            warmed_specs=tuple(verified_specs),
             results=results,
         )
 
@@ -594,17 +805,6 @@ class KernelWarmupRegistry:
 
     def __contains__(self, name: object) -> bool:
         return isinstance(name, str) and name in self._entries
-
-
-def _noop_warmup_callback(
-    specs: Sequence[KernelSpecializationSpec],
-    context: Any,
-) -> int:
-    executor = getattr(context, "warm_spec", None)
-    if callable(executor):
-        for spec in specs:
-            executor(spec)
-    return len(specs)
 
 
 def _static_specs_provider(
@@ -830,21 +1030,21 @@ def _register_builtin_kernel_warmups(registry: KernelWarmupRegistry) -> None:
             backend=backend,
             model_family="qwen4",
             specs=_static_specs_provider(gdn_specs),
-            warmup_fn=_noop_warmup_callback,
+            warmup_fn=None,
         )
         registry.register(
             f"qwen4_qsa_{backend}",
             backend=backend,
             model_family="qwen4",
             specs=_static_specs_provider(qsa_specs),
-            warmup_fn=_noop_warmup_callback,
+            warmup_fn=None,
         )
         registry.register(
             f"moe_{backend}",
             backend=backend,
             model_family="all",
             specs=_static_specs_provider(moe_specs),
-            warmup_fn=_noop_warmup_callback,
+            warmup_fn=None,
         )
 
 
@@ -1169,7 +1369,11 @@ def run_and_export_warmup_manifest(
     norm_family = normalize_warmup_model_family(inferred_family)
     reg = DEFAULT_KERNEL_WARMUP_REGISTRY if registry is None else registry
 
-    manifest = WarmupCoverageManifest(backend=norm_backend, model_family=norm_family)
+    manifest = WarmupCoverageManifest(
+        backend=norm_backend,
+        model_family=norm_family,
+        runner_present=runner is not None,
+    )
     reg.run_warmups(
         backend=norm_backend,
         model_family=norm_family,
@@ -1202,3 +1406,177 @@ def run_and_export_warmup_manifest(
         manifest.export_json(out_path)
 
     return manifest
+
+
+def record_step_warmup_observation(
+    manifest: WarmupCoverageManifest | None,
+    *,
+    header: Any = None,
+    spec: KernelSpecializationSpec | None = None,
+    kernel_name: str | None = None,
+    dtype: str = "bf16",
+    shape_bucket: str | None = None,
+    alignment: int | None = None,
+    has_aux_save_states: bool | None = None,
+    mixed_step: bool | None = None,
+    spec_width: int | None = None,
+    graph_mode: str | None = None,
+    triton_recomp_deltas: Mapping[str, int] | None = None,
+    cache: dict[tuple[Any, ...], tuple[str, KernelSpecializationSpec]] | None = None,
+    max_cache_entries: int = 256,
+) -> str | None:
+    """Zero-sync O(1) steady-state helper recording runtime step dispatches and JIT deltas.
+
+    Uses pure-Python header metadata and a bounded deduplicating cache so repeated steady-state
+    shapes perform a single dict lookup with zero GPU synchronization or host tensor copies.
+    """
+    if manifest is None:
+        return None
+
+    observed_key: str | None = None
+    if spec is not None:
+        if cache is not None:
+            cache_key = ("spec", spec)
+            cached = cache.get(cache_key)
+            if cached is not None:
+                canonical_key, cached_spec = cached
+                observed_key = manifest.record_observed_fast(canonical_key, cached_spec)
+            else:
+                canonical_key = spec.canonical_key()
+                if len(cache) < max_cache_entries:
+                    cache[cache_key] = (canonical_key, spec)
+                observed_key = manifest.record_observed_fast(canonical_key, spec)
+        else:
+            observed_key = manifest.record_observed(spec)
+    elif header is not None or kernel_name is not None:
+        flags = int(getattr(header, "flags", 0)) if header is not None else 0
+        is_decode = (flags & 1) != 0
+        num_seqs = int(getattr(header, "num_seqs", 0)) if header is not None else 0
+        num_tokens = int(getattr(header, "num_encoder_tokens", 0)) if header is not None else 0
+        enc_bucket = int(getattr(header, "encoder_graph_bucket", 0)) if header is not None else 0
+        dec_bucket = int(getattr(header, "decoder_graph_bucket", 0)) if header is not None else 0
+        is_verify_flag = bool(getattr(header, "is_dspark_verify", 0)) if header is not None else False
+
+        eff_spec_width = (
+            int(spec_width)
+            if spec_width is not None
+            else (
+                max(0, (num_tokens // max(1, num_seqs)) - 1)
+                if (is_verify_flag or (is_decode and num_seqs > 0 and num_tokens > num_seqs))
+                else 0
+            )
+        )
+        eff_mixed = (
+            bool(mixed_step)
+            if mixed_step is not None
+            else ((not is_decode) and num_seqs > 1 and num_tokens > num_seqs)
+        )
+        if graph_mode is not None:
+            eff_graph_mode = str(graph_mode)
+        elif enc_bucket > 0 and dec_bucket > 0:
+            eff_graph_mode = "full"
+        elif enc_bucket > 0 or dec_bucket > 0:
+            eff_graph_mode = "piecewise"
+        else:
+            eff_graph_mode = "eager"
+
+        if alignment is not None:
+            eff_alignment = int(alignment)
+        elif (is_decode and eff_spec_width == 0) or (eff_spec_width > 0 and not eff_mixed):
+            eff_alignment = 1
+        else:
+            eff_alignment = 16 if (num_tokens > 0 and num_tokens % 16 == 0) else 1
+
+        if shape_bucket is not None:
+            eff_shape_bucket = str(shape_bucket)
+        elif eff_mixed:
+            eff_shape_bucket = "mixed_prefill_decode"
+        elif eff_spec_width > 0:
+            eff_shape_bucket = f"verify_q{1 + eff_spec_width}"
+        elif is_decode:
+            eff_shape_bucket = "decode_q1"
+        elif num_tokens >= 128 and num_tokens % 16 == 0:
+            eff_shape_bucket = "rows>=128_aligned16"
+        elif num_tokens >= 128:
+            eff_shape_bucket = "rows>=128_unaligned"
+        else:
+            eff_shape_bucket = f"prefill_rows={max(1, num_tokens)}"
+
+        if has_aux_save_states is not None:
+            eff_aux = bool(has_aux_save_states)
+        else:
+            eff_aux = (not is_decode) or (eff_spec_width > 0) or eff_mixed
+
+        if kernel_name is not None:
+            eff_kernel_name = str(kernel_name)
+        elif manifest.model_family == "qwen4":
+            if eff_mixed:
+                eff_kernel_name = "qwen4_gdn_mixed_prefill_decode"
+            elif eff_spec_width > 0:
+                eff_kernel_name = "qwen4_gdn_spec_verify"
+            elif is_decode:
+                eff_kernel_name = "qwen4_gdn_decode"
+            else:
+                eff_kernel_name = "qwen4_gdn_grouped_prefill"
+        else:
+            if eff_mixed:
+                eff_kernel_name = "step_mixed_prefill_decode"
+            elif eff_spec_width > 0:
+                eff_kernel_name = "step_spec_verify"
+            elif is_decode:
+                eff_kernel_name = "step_decode"
+            else:
+                eff_kernel_name = "step_prefill"
+
+        cache_key = (
+            manifest.backend,
+            eff_kernel_name,
+            dtype,
+            eff_shape_bucket,
+            eff_alignment,
+            eff_aux,
+            eff_mixed,
+            eff_spec_width,
+            eff_graph_mode,
+        )
+        if cache is not None:
+            cached = cache.get(cache_key)
+            if cached is not None:
+                canonical_key, cached_spec = cached
+                observed_key = manifest.record_observed_fast(canonical_key, cached_spec)
+            else:
+                spec_obj = KernelSpecializationSpec(
+                    backend=manifest.backend,
+                    kernel_name=eff_kernel_name,
+                    dtype=dtype,
+                    shape_bucket=eff_shape_bucket,
+                    alignment=eff_alignment,
+                    has_aux_save_states=eff_aux,
+                    mixed_step=eff_mixed,
+                    spec_width=eff_spec_width,
+                    graph_mode=eff_graph_mode,
+                )
+                canonical_key = spec_obj.canonical_key()
+                if len(cache) < max_cache_entries:
+                    cache[cache_key] = (canonical_key, spec_obj)
+                observed_key = manifest.record_observed_fast(canonical_key, spec_obj)
+        else:
+            spec_obj = KernelSpecializationSpec(
+                backend=manifest.backend,
+                kernel_name=eff_kernel_name,
+                dtype=dtype,
+                shape_bucket=eff_shape_bucket,
+                alignment=eff_alignment,
+                has_aux_save_states=eff_aux,
+                mixed_step=eff_mixed,
+                spec_width=eff_spec_width,
+                graph_mode=eff_graph_mode,
+            )
+            observed_key = manifest.record_observed(spec_obj)
+
+    if triton_recomp_deltas:
+        for jit_kernel, delta in triton_recomp_deltas.items():
+            if int(delta) > 0:
+                manifest.record_runtime_jit(str(jit_kernel), count=int(delta))
+
+    return observed_key

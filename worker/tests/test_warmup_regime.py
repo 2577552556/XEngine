@@ -17,6 +17,7 @@ from xengine_worker.dsv41_capture import plan_capture_descriptors
 from xengine_worker.env_config import WorkerRuntimeConfig
 from xengine_worker.exec_audit import ExecutionPathAuditor
 from xengine_worker.graph_lifecycle import GraphLifecycleRegistry, select_warmup_descriptors
+from xengine_worker.shm_bridge import STEP_FLAG_DECODE_ONLY, StepHeader
 from xengine_worker.warmup_regime import (
     DEFAULT_KERNEL_WARMUP_REGISTRY,
     WARMUP_MANIFEST_SCHEMA_VERSION,
@@ -28,7 +29,9 @@ from xengine_worker.warmup_regime import (
     WarmupCoverageManifest,
     WarmupRegime,
     preserve_serving_state,
+    record_step_warmup_observation,
     register_kernel_warmup,
+    run_and_export_warmup_manifest,
     select_descs_to_warm,
     warmup_regime_for,
 )
@@ -452,7 +455,15 @@ def test_real_worker_startup_and_graph_recapture_export_warmup_manifest(tmp_path
     assert raw["schema_version"] == WARMUP_MANIFEST_SCHEMA_VERSION
     assert raw["backend"] == "sm120"
     assert raw["model_family"] == "qwen4"
-    assert len(raw["warmed_specs"]) > 0
+    assert raw["runner_present"] is True
+    assert len(raw["declared_specs"]) == 15
+    assert len(raw["executed_specs"]) == 15
+    assert len(raw["verified_specs"]) == 15
+    assert len(raw["warmed_specs"]) == 15
+    assert raw["failed_specs"] == []
+    assert raw["coverage_ratio"] is None
+    assert raw["zero_runtime_jit_ok"] is False
+    assert raw["evidence_status"] == "no_runtime_observations"
     assert len(runner.warmed_specs_seen) == len(raw["warmed_specs"])
     assert raw["capture_plan"]["total_descriptors"] == 5
     assert raw["capture_plan"]["warmed_descriptors"] < 5
@@ -485,6 +496,200 @@ def test_real_worker_startup_and_graph_recapture_export_warmup_manifest(tmp_path
     assert recap_manifest_file.is_file()
     recap_raw = json.loads(recap_manifest_file.read_text(encoding="utf-8"))
     assert recap_raw["schema_version"] == WARMUP_MANIFEST_SCHEMA_VERSION
-    assert len(recap_raw["warmed_specs"]) > 0
+    assert len(recap_raw["warmed_specs"]) == 15
+    assert recap_raw["coverage_ratio"] is None
+    assert recap_raw["evidence_status"] == "no_runtime_observations"
     assert recap_raw["capture_plan"]["total_descriptors"] == 3
     assert runner.exec_auditor.build_report()["warmup_coverage"]["capture_plan"]["total_descriptors"] == 3
+
+
+def test_warmup_manifest_r18_declaration_only_failure_observation_and_jit_evidence(
+    tmp_path: Path,
+) -> None:
+    """Issue #221 R18: strictly separate declared/executed/verified/failed/observed with zero fake coverage."""
+    from xengine_worker.runtime_loop import RuntimeLoop
+
+    # 1. runner=None: declaration-only -> 15 declared, 0 executed/verified/warmed, coverage_ratio=None, ok=False.
+    no_runner_manifest = run_and_export_warmup_manifest(
+        runner=None,
+        backend="sm120",
+        model_family="qwen4",
+    )
+    no_runner = no_runner_manifest.to_dict()
+    assert no_runner["runner_present"] is False
+    assert len(no_runner["declared_specs"]) == 15
+    assert len(no_runner["executed_specs"]) == 0
+    assert len(no_runner["verified_specs"]) == 0
+    assert len(no_runner["warmed_specs"]) == 0
+    assert len(no_runner["failed_specs"]) == 0
+    assert len(no_runner["observed_dispatches"]) == 0
+    assert no_runner["coverage_ratio"] is None
+    assert no_runner["zero_runtime_jit_ok"] is False
+    assert no_runner["evidence_status"] == "unexecuted_declaration_only"
+    assert WarmupCoverageManifest.from_dict(no_runner).to_dict() == no_runner
+
+    # 1b. Live runner object lacking `warm_spec` is ALSO declaration-only (never fake warmed).
+    class _DeclarationOnlyRunner:
+        backend_name = "sm120"
+        model_type = "qwen4_moe"
+
+    decl_only = run_and_export_warmup_manifest(
+        runner=_DeclarationOnlyRunner(),
+        backend="sm120",
+        model_family="qwen4",
+    ).to_dict()
+    assert decl_only["runner_present"] is True
+    assert len(decl_only["declared_specs"]) == 15
+    assert len(decl_only["executed_specs"]) == 0
+    assert len(decl_only["verified_specs"]) == 0
+    assert len(decl_only["warmed_specs"]) == 0
+    assert decl_only["coverage_ratio"] is None
+    assert decl_only["zero_runtime_jit_ok"] is False
+    assert decl_only["evidence_status"] == "unexecuted_declaration_only"
+
+    # 2. Partial warmup failure -> failed_specs non-empty, zero_runtime_jit_ok=False, partial_warmup_failure.
+    class _PartiallyFailingRunner:
+        backend_name = "sm120"
+        model_type = "qwen4_moe"
+
+        def warm_spec(self, spec: KernelSpecializationSpec) -> None:
+            if spec.kernel_name == "qwen4_gdn_spec_verify":
+                raise RuntimeError("synthetic cubin compile failure")
+
+    partial_manifest = run_and_export_warmup_manifest(
+        runner=_PartiallyFailingRunner(),
+        backend="sm120",
+        model_family="qwen4",
+    )
+    partial = partial_manifest.to_dict()
+    assert partial["runner_present"] is True
+    assert len(partial["declared_specs"]) == 15
+    assert len(partial["executed_specs"]) == 14
+    assert len(partial["verified_specs"]) == 14
+    assert len(partial["warmed_specs"]) == 14
+    assert len(partial["failed_specs"]) == 1
+    assert "synthetic cubin compile failure" in partial["failed_specs"][0]["error"]
+    assert partial["zero_runtime_jit_ok"] is False
+    assert partial["evidence_status"] == "partial_warmup_failure"
+    assert WarmupCoverageManifest.from_dict(partial).to_dict() == partial
+
+    # 3. Live runner executes & verifies warmup with 0 runtime observations -> no_runtime_observations.
+    class _HealthyRunner:
+        backend_name = "sm120"
+        model_type = "qwen4_moe"
+
+        def __init__(self) -> None:
+            self.warmed: list[str] = []
+
+        def warm_spec(self, spec: KernelSpecializationSpec) -> bool:
+            self.warmed.append(spec.canonical_key())
+            return True
+
+        def verify_warm_spec(self, spec: KernelSpecializationSpec) -> bool:
+            return spec.canonical_key() in self.warmed
+
+    healthy_runner = _HealthyRunner()
+    live_manifest = run_and_export_warmup_manifest(
+        runner=healthy_runner,
+        backend="sm120",
+        model_family="qwen4",
+    )
+    before_obs = live_manifest.to_dict()
+    assert before_obs["runner_present"] is True
+    assert len(before_obs["declared_specs"]) == 15
+    assert len(before_obs["executed_specs"]) == 15
+    assert len(before_obs["verified_specs"]) == 15
+    assert len(before_obs["warmed_specs"]) == 15
+    assert before_obs["coverage_ratio"] is None
+    assert before_obs["zero_runtime_jit_ok"] is False
+    assert before_obs["evidence_status"] == "no_runtime_observations"
+
+    # 4. Covered runtime step via zero-sync record_step_warmup_observation -> verified_full.
+    step_cache: dict[tuple[object, ...], tuple[str, KernelSpecializationSpec]] = {}
+    decode_hdr = StepHeader(
+        step_id=1,
+        opcode=1,
+        num_seqs=4,
+        num_encoder_tokens=4,
+        encoder_graph_bucket=4,
+        num_decoder_rows=4,
+        decoder_graph_bucket=4,
+        num_sample_rows=4,
+        is_dspark_verify=0,
+        flags=STEP_FLAG_DECODE_ONLY,
+    )
+    verify_k3_hdr = StepHeader(
+        step_id=2,
+        opcode=1,
+        num_seqs=2,
+        num_encoder_tokens=8,
+        encoder_graph_bucket=8,
+        num_decoder_rows=8,
+        decoder_graph_bucket=8,
+        num_sample_rows=2,
+        is_dspark_verify=1,
+        flags=STEP_FLAG_DECODE_ONLY,
+    )
+    k1 = record_step_warmup_observation(live_manifest, header=decode_hdr, cache=step_cache)
+    k2 = record_step_warmup_observation(live_manifest, header=decode_hdr, cache=step_cache)
+    k3 = record_step_warmup_observation(live_manifest, header=verify_k3_hdr, cache=step_cache)
+    assert k1 == k2
+    assert k3 != k1
+    assert len(step_cache) == 2
+
+    covered = live_manifest.to_dict()
+    assert covered["coverage_ratio"] == 1.0
+    assert covered["zero_runtime_jit_ok"] is True
+    assert covered["evidence_status"] == "verified_full"
+    assert len(covered["observed_dispatches"]) == 2
+    assert covered["unwarmed_runtime_dispatches"] == []
+
+    # 5a. First unwarmed runtime specialization (spec_width=5 verify) -> warmup_gaps_detected.
+    unwarmed_hdr = StepHeader(
+        step_id=3,
+        opcode=1,
+        num_seqs=2,
+        num_encoder_tokens=12,
+        encoder_graph_bucket=16,
+        num_decoder_rows=12,
+        decoder_graph_bucket=16,
+        num_sample_rows=2,
+        is_dspark_verify=1,
+        flags=STEP_FLAG_DECODE_ONLY,
+    )
+    record_step_warmup_observation(live_manifest, header=unwarmed_hdr, cache=step_cache)
+    with_gap = live_manifest.to_dict()
+    assert with_gap["coverage_ratio"] is not None
+    assert with_gap["coverage_ratio"] < 1.0
+    assert with_gap["zero_runtime_jit_ok"] is False
+    assert with_gap["evidence_status"] == "warmup_gaps_detected"
+    assert len(with_gap["unwarmed_runtime_dispatches"]) == 1
+
+    # 5b. Runtime Triton JIT recompilation delta via RuntimeLoop._observe_step_warmup -> runtime_jit_detected.
+    class _Spy:
+        def __init__(self, count: int) -> None:
+            self.call_count = count
+
+    class _FakeLoop:
+        _collect_triton_recomp_deltas = staticmethod(RuntimeLoop._collect_triton_recomp_deltas)
+        _observe_step_warmup = RuntimeLoop._observe_step_warmup
+
+        def __init__(self, manifest: WarmupCoverageManifest) -> None:
+            self._warmup_manifest = manifest
+
+    fake_loop = _FakeLoop(live_manifest)
+    spy = _Spy(0)
+    prev_recomps: dict[str, int] = {}
+    fake_loop._observe_step_warmup(decode_hdr, [("qwen4_gdn_spec_verify", spy)], [], step_cache, prev_recomps)
+    assert live_manifest.total_runtime_jit_compilations == 0
+
+    spy.call_count = 2
+    fake_loop._observe_step_warmup(decode_hdr, [("qwen4_gdn_spec_verify", spy)], [], step_cache, prev_recomps)
+    after_jit = live_manifest.to_dict()
+    assert after_jit["total_runtime_jit_compilations"] == 2
+    assert after_jit["runtime_jit_compilations"] == {"qwen4_gdn_spec_verify": 2}
+    assert after_jit["zero_runtime_jit_ok"] is False
+    assert after_jit["evidence_status"] == "runtime_jit_detected"
+
+    out_path = live_manifest.export_json(tmp_path / "r18_final.json")
+    assert WarmupCoverageManifest.load_json(out_path).to_dict() == after_jit

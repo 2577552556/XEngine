@@ -1333,15 +1333,20 @@ fn online_step(
             page_block_tokens,
             step_now,
         )?;
-        let active_decode_kv: u64 = online
-            .active
-            .iter()
-            .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
-            .map(|seq| seq.current_seq_len as u64)
-            .sum();
-        let eff_spec_k = engine
-            .speculative
-            .effective_num_tokens_for_step(online.active.len(), active_decode_kv);
+        let mut active_decode_count = 0usize;
+        let mut active_decode_kv = 0u64;
+        for seq in &online.active {
+            if seq.prefilled_tokens == seq.prompt_tokens.len() {
+                active_decode_count += 1;
+                active_decode_kv = active_decode_kv.saturating_add(seq.current_seq_len as u64);
+            }
+        }
+        let has_partial_prefill_for_reclaim = active_decode_count != online.active.len();
+        let eff_spec_k = engine.speculative.effective_num_tokens_for_step(
+            online.active.len(),
+            active_decode_kv,
+            has_partial_prefill_for_reclaim,
+        );
         let spec_active_for_step = engine.speculative.enabled()
             && !engine.speculative.is_batch_bypassed(online.active.len())
             && eff_spec_k > 0;
@@ -1401,9 +1406,11 @@ fn online_step(
                 SpecMixedStepGate {
                     spec_enabled: engine.speculative.enabled(),
                     spec_mixed_prefill: engine.spec_mixed_prefill,
-                    num_spec_tokens: engine
-                        .speculative
-                        .effective_num_tokens_for_step(decode_active_count, decode_active_kv),
+                    num_spec_tokens: engine.speculative.effective_num_tokens_for_step(
+                        decode_active_count,
+                        decode_active_kv,
+                        true,
+                    ),
                     decode_active_count,
                     total_active_count: online.active.len(),
                     has_partial_prefill,

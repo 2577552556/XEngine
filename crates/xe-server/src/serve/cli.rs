@@ -64,6 +64,7 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --spec-high-batch-threshold N  Active batch threshold for reduced speculative width (default: 0 = off)\n\
   --spec-high-batch-tokens K     Draft tokens per step when batch >= threshold (default: 0 = off)\n\
   --spec-adaptive-policy PATH    Optional Evolith adaptive draft policy JSON (or XENGINE_SPEC_ADAPTIVE_POLICY)\n\
+  --hardware NAME                Optional hardware identity override for policy verification (or XENGINE_HARDWARE)\n\
   --prompt-lookup-max N          Maximum ngram suffix window (default: 5)\n\
   --prompt-lookup-min N          Minimum ngram suffix window (default: 2)\n";
 
@@ -229,6 +230,7 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--spec-high-batch-threshold",
         "--spec-high-batch-tokens",
         "--spec-adaptive-policy",
+        "--hardware",
         "--prompt-lookup-max",
         "--prompt-lookup-min",
     ];
@@ -338,6 +340,64 @@ fn parse_map_number<T: std::str::FromStr>(
     }
 }
 
+/// Runtime identity context used to verify adaptive draft policy artifacts.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AdaptivePolicyRuntimeContext {
+    pub env_policy_path: Option<String>,
+    pub env_hardware: Option<String>,
+    pub engine_revision: Option<String>,
+    pub wheel_sha256: Option<String>,
+    pub auto_probe_wheel_sha256: bool,
+}
+
+fn probe_runtime_hardware(is_ascend_backend: bool, is_ascend_950_host: bool) -> Option<String> {
+    if is_ascend_backend {
+        return Some(
+            if is_ascend_950_host {
+                "Ascend 950PR"
+            } else {
+                "Ascend 910"
+            }
+            .to_owned(),
+        );
+    }
+    let entries = std::fs::read_dir("/proc/driver/nvidia/gpus").ok()?;
+    let mut gpu_dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .collect();
+    gpu_dirs.sort();
+    for dir in gpu_dirs {
+        let info_path = dir.join("information");
+        if let Ok(raw) = std::fs::read_to_string(info_path) {
+            for line in raw.lines() {
+                if let Some(model) = line.strip_prefix("Model:") {
+                    let trimmed = model.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_runtime_engine_revision() -> String {
+    xe_wire::BUILD_GIT_SHA
+        .map(str::to_owned)
+        .unwrap_or_else(|| version::ENGINE_VERSION.to_owned())
+}
+
+pub(crate) fn read_pinned_evokernels_sha256(worker_root: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(worker_root.join("third_party/evokernels.sha256")).ok()?;
+    let token = raw.split_whitespace().next()?.trim();
+    if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 impl ServeArgs {
     pub fn parse(argv: &[String]) -> Result<Self, String> {
         let env_api_key = std::env::var("XENGINE_API_KEY").ok();
@@ -366,8 +426,21 @@ impl ServeArgs {
         );
         let (env_ascend_dp_attn, env_ascend_dp_size) =
             xe_scheduler::parse_ascend_dp_env_from_process()?;
-        let env_spec_adaptive_policy = std::env::var("XENGINE_SPEC_ADAPTIVE_POLICY").ok();
-        Self::parse_with_ascend_dp_env_and_adaptive_policy(
+        let is_ascend_950 = host_has_ascend_950_npu();
+        let is_ascend_backend = xe_scheduler::is_ascend_backend_name(env_backend.as_deref());
+        let env_hardware = std::env::var("XENGINE_HARDWARE")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| probe_runtime_hardware(is_ascend_backend, is_ascend_950));
+        let adaptive_ctx = AdaptivePolicyRuntimeContext {
+            env_policy_path: std::env::var("XENGINE_SPEC_ADAPTIVE_POLICY").ok(),
+            env_hardware,
+            engine_revision: Some(resolve_runtime_engine_revision()),
+            wheel_sha256: None,
+            auto_probe_wheel_sha256: true,
+        };
+        Self::parse_with_adaptive_runtime_context(
             argv,
             env_api_key.as_deref(),
             env_remote_metrics,
@@ -376,8 +449,8 @@ impl ServeArgs {
             env_backend.as_deref(),
             env_ascend_dp_attn,
             env_ascend_dp_size,
-            host_has_ascend_950_npu(),
-            env_spec_adaptive_policy.as_deref(),
+            is_ascend_950,
+            &adaptive_ctx,
         )
     }
 
@@ -459,6 +532,7 @@ impl ServeArgs {
         )
     }
 
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "CLI runtime environment bundle for deterministic test injection"
@@ -474,6 +548,40 @@ impl ServeArgs {
         env_ascend_dp_size: usize,
         is_ascend_950_host: bool,
         env_spec_adaptive_policy: Option<&str>,
+    ) -> Result<Self, String> {
+        let adaptive_ctx = AdaptivePolicyRuntimeContext {
+            env_policy_path: env_spec_adaptive_policy.map(str::to_owned),
+            ..AdaptivePolicyRuntimeContext::default()
+        };
+        Self::parse_with_adaptive_runtime_context(
+            argv,
+            env_api_key,
+            env_remote_metrics,
+            env_swa_kv_pages,
+            env_disable_vision,
+            env_backend,
+            env_ascend_dp_attn,
+            env_ascend_dp_size,
+            is_ascend_950_host,
+            &adaptive_ctx,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "CLI runtime environment bundle for deterministic test injection"
+    )]
+    pub(crate) fn parse_with_adaptive_runtime_context(
+        argv: &[String],
+        env_api_key: Option<&str>,
+        env_remote_metrics: Option<bool>,
+        env_swa_kv_pages: Option<&str>,
+        env_disable_vision: Option<bool>,
+        env_backend: Option<&str>,
+        env_ascend_dp_attn: bool,
+        env_ascend_dp_size: usize,
+        is_ascend_950_host: bool,
+        adaptive_ctx: &AdaptivePolicyRuntimeContext,
     ) -> Result<Self, String> {
         let values = validate_known_flags(argv)?;
         let model_dir_raw = values
@@ -861,6 +969,44 @@ impl ServeArgs {
             && !is_dcu_backend
             && !matches!(normalized_backend.as_deref(), Some("sail" | "ppu"));
         let effective_policy_backend = normalized_backend.as_deref().unwrap_or("sm120");
+        let worker_root = values
+            .get("--worker-root")
+            .map(PathBuf::from)
+            .unwrap_or_else(default_worker_root);
+        let expected_hardware = values
+            .get("--hardware")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                adaptive_ctx
+                    .env_hardware
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        let expected_wheel_sha256 = adaptive_ctx
+            .wheel_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                if adaptive_ctx.auto_probe_wheel_sha256 {
+                    read_pinned_evokernels_sha256(&worker_root)
+                } else {
+                    None
+                }
+            });
+        let adaptive_expectations = xe_scheduler::AdaptiveDraftPolicyExpectations {
+            model: Some(served_model_name.clone()),
+            backend: Some(effective_policy_backend.to_owned()),
+            hardware: expected_hardware,
+            tp_size: Some((world_size as usize) / attention_dp_width),
+            engine_revision: adaptive_ctx.engine_revision.clone(),
+            wheel_sha256: expected_wheel_sha256,
+            allow_advisory_shadow: false,
+        };
         let adaptive_policy = if let Some(cli_policy_path) = values.get("--spec-adaptive-policy") {
             let trimmed = cli_policy_path.trim();
             if trimmed.is_empty() {
@@ -868,20 +1014,20 @@ impl ServeArgs {
             }
             xe_scheduler::AdaptiveDraftPolicy::load_from_json_file(
                 Path::new(trimmed),
-                Some(&served_model_name),
-                Some(effective_policy_backend),
+                &adaptive_expectations,
             )
             .map_err(|err| format!("--spec-adaptive-policy `{trimmed}`: {err}"))?
         } else if speculative_method != SpeculativeMethod::None
-            && let Some(env_policy_path) = env_spec_adaptive_policy
+            && let Some(env_policy_path) = adaptive_ctx
+                .env_policy_path
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
             let (policy, fallback_reason) =
                 xe_scheduler::AdaptiveDraftPolicy::load_from_json_file_or_fallback(
                     Path::new(env_policy_path),
-                    Some(&served_model_name),
-                    Some(effective_policy_backend),
+                    &adaptive_expectations,
                 );
             if let Some(reason) = fallback_reason {
                 eprintln!(
@@ -1154,10 +1300,7 @@ impl ServeArgs {
                 .get("--python")
                 .cloned()
                 .unwrap_or_else(default_python_executable),
-            worker_root: values
-                .get("--worker-root")
-                .map(PathBuf::from)
-                .unwrap_or_else(default_worker_root),
+            worker_root,
             ready_timeout: Duration::from_secs(ready_timeout_secs),
             step_timeout: Duration::from_secs(step_timeout_secs),
             max_mixed_step_tokens: values

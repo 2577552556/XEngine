@@ -3079,9 +3079,14 @@ fn adaptive_draft_policy_json_changes_scheduled_step_plan_draft_tokens_and_falls
     ));
     let policy_json = r#"{
         "schema": "evolith.adaptive_draft_policy.v1",
+        "enabled": true,
+        "advisory_only": false,
+        "approval_id": "apr-e2e-01",
         "model": "qwen4-test",
         "backend": "sm120",
         "hardware": "RTX 5090",
+        "tp_size": 1,
+        "kv_bucket_unit": "per_request_mean_tokens",
         "max_draft_tokens": 3,
         "cudagraph_limit": 16,
         "graph_buckets": [1, 4, 8, 16],
@@ -3153,23 +3158,32 @@ fn adaptive_draft_policy_json_changes_scheduled_step_plan_draft_tokens_and_falls
         };
 
     // 1. Static / incompatible policy fallback keeps full static draft width K=3 -> 2 * (1 + 3) = 8 rows.
+    let wrong_model_exp = crate::AdaptiveDraftPolicyExpectations {
+        model: Some("wrong-model".to_owned()),
+        backend: Some("sm120".to_owned()),
+        hardware: Some("RTX 5090".to_owned()),
+        tp_size: Some(1),
+        ..crate::AdaptiveDraftPolicyExpectations::default()
+    };
     let (incompat_policy, fallback_reason) =
-        crate::AdaptiveDraftPolicy::load_from_json_file_or_fallback(
-            &policy_path,
-            Some("wrong-model"),
-            Some("sm120"),
-        );
+        crate::AdaptiveDraftPolicy::load_from_json_file_or_fallback(&policy_path, &wrong_model_exp);
     assert!(!incompat_policy.enabled);
     assert!(
         fallback_reason
             .as_deref()
             .is_some_and(|r| r.contains("does not match expected model"))
     );
+    let valid_exp = crate::AdaptiveDraftPolicyExpectations {
+        model: Some("qwen4-test".to_owned()),
+        backend: Some("sm120".to_owned()),
+        hardware: Some("RTX 5090".to_owned()),
+        tp_size: Some(1),
+        ..crate::AdaptiveDraftPolicyExpectations::default()
+    };
     let (missing_policy, missing_reason) =
         crate::AdaptiveDraftPolicy::load_from_json_file_or_fallback(
             std::path::Path::new("/nonexistent/evolith_policy.json"),
-            Some("qwen4-test"),
-            Some("sm120"),
+            &valid_exp,
         );
     assert!(!missing_policy.enabled);
     assert!(missing_reason.is_some());
@@ -3200,12 +3214,8 @@ fn adaptive_draft_policy_json_changes_scheduled_step_plan_draft_tokens_and_falls
     );
 
     // 2. Valid Evolith JSON policy loaded: bucket-4 cliff reduces K=3 -> K=1 -> 2 * (1 + 1) = 4 rows!
-    let loaded_policy = crate::AdaptiveDraftPolicy::load_from_json_file(
-        &policy_path,
-        Some("qwen4-test"),
-        Some("sm120"),
-    )
-    .expect("load valid adaptive policy");
+    let loaded_policy = crate::AdaptiveDraftPolicy::load_from_json_file(&policy_path, &valid_exp)
+        .expect("load valid adaptive policy");
     assert!(loaded_policy.enabled);
     let adapt_spec = SpeculativeConfig {
         method: SpeculativeMethod::Mtp,
@@ -3258,6 +3268,171 @@ fn adaptive_draft_policy_json_changes_scheduled_step_plan_draft_tokens_and_falls
         "high-KV adaptive bypass must narrow draft width to K=0 (2 pure-decode rows)"
     );
     assert_eq!(bypass_header.is_dspark_verify, 0);
+
+    let _ = std::fs::remove_file(&policy_path);
+}
+
+#[test]
+fn adaptive_draft_policy_r20_step_plan_kv_unit_parity_heterogeneous_and_mixed_step() {
+    let policy_path =
+        std::env::temp_dir().join(format!("xe_r20_step_plan_{}.json", std::process::id()));
+    let policy_json = r#"{
+        "schema": "evolith.adaptive_draft_policy.v1",
+        "enabled": true,
+        "advisory_only": false,
+        "approval_id": "apr-r20-step-plan",
+        "model": "qwen4-test",
+        "backend": "sm120",
+        "hardware": "RTX 5090",
+        "tp_size": 8,
+        "kv_bucket_unit": "per_request_mean_tokens",
+        "max_draft_tokens": 3,
+        "cudagraph_limit": 32,
+        "graph_buckets": [1, 4, 8, 16, 32],
+        "kv_ms_per_token": 0.0001,
+        "dense_ms_curve": [[1, 1.0], [8, 2.0], [32, 6.0]],
+        "draft_ms_curve": [[1, 0.1], [8, 0.2]],
+        "table": [
+            {"batch_size": 8, "kv_bucket": 1024, "optimal_draft_width": 3},
+            {"batch_size": 8, "kv_bucket": 8192, "optimal_draft_width": 0}
+        ]
+    }"#;
+    std::fs::write(&policy_path, policy_json).expect("write policy");
+    let expectations = crate::AdaptiveDraftPolicyExpectations {
+        model: Some("qwen4-test".to_owned()),
+        backend: Some("sm120".to_owned()),
+        hardware: Some("RTX 5090".to_owned()),
+        tp_size: Some(8),
+        ..crate::AdaptiveDraftPolicyExpectations::default()
+    };
+    let policy = crate::AdaptiveDraftPolicy::load_from_json_file(&policy_path, &expectations)
+        .expect("load R20 policy");
+
+    let build_engine_and_seqs =
+        |tag: &str, seq_lens: &[usize]| -> (ServingEngine, Vec<ActiveSequence>) {
+            let mut cfg = make_in_memory_engine_config(
+                tag,
+                SpeculativeConfig {
+                    method: SpeculativeMethod::Mtp,
+                    num_speculative_tokens: 3,
+                    adaptive: policy.clone(),
+                    ..SpeculativeConfig::default()
+                },
+                64,
+                0,
+            );
+            cfg.geometry.max_seqs = 16;
+            cfg.geometry.max_pages_per_seq = 1024;
+            cfg.launch.num_kv_pages = 8192;
+            cfg.launch.max_model_len = Some(16_384);
+            let mut engine = ServingEngine::new_for_in_memory_test(cfg).expect("engine");
+            let mut seqs = Vec::with_capacity(seq_lens.len());
+            for (idx, &seq_len) in seq_lens.iter().enumerate() {
+                let slot = engine.slot_pool.allocate().expect("slot");
+                let mut seq = ActiveSequence {
+                    request_id: idx + 1,
+                    slot_lease: slot,
+                    prefix_lease: None,
+                    kv_leases: Vec::new(),
+                    page_ids: Vec::new(),
+                    prompt_tokens: vec![7; seq_len],
+                    cache_key_tokens: None,
+                    multimodal: None,
+                    prefilled_tokens: seq_len,
+                    computed_prompt_tokens: seq_len,
+                    cached_prefix_tokens: 0,
+                    initial_uncached_prompt_tokens: seq_len,
+                    chunk_share_ceded_tokens: 0,
+                    restore_checkpoint_id: -1,
+                    pending_checkpoints: Vec::new(),
+                    checkpoint_alloc_stopped: false,
+                    current_seq_len: seq_len,
+                    last_token: 42,
+                    generated_tokens: Vec::new(),
+                    generated_top2: Vec::new(),
+                    ngram_index: None,
+                    pending_draft_tokens: vec![101, 102, 103],
+                    dspark_ctx_valid: true,
+                    staged_verify: None,
+                    sampling: SamplingParams::default(),
+                    constraint: None,
+                    target_output_len: 16,
+                    reserved_pages: 600,
+                    permit_time: Instant::now(),
+                    submit_time: Instant::now(),
+                    first_token_time: None,
+                    last_token_time: None,
+                };
+                let mut evictions = 0u64;
+                seq.ensure_kv_pages_with_cache(
+                    seq_len,
+                    16,
+                    1024,
+                    &engine.kv_pool,
+                    None,
+                    &mut evictions,
+                    Some(&mut engine.ledger),
+                    &mut engine.shadow_page_table,
+                    &mut engine.dirty_pt_slots,
+                )
+                .expect("seed pages");
+                seqs.push(seq);
+            }
+            (engine, seqs)
+        };
+
+    // 1. Exact R20 case: 8 seqs x 1024 KV = 8192 total -> per-req mean 1024 -> K=3 -> 8*(1+3)=32 verify rows!
+    let (mut eng_1024, mut seqs_1024) = build_engine_and_seqs("r20_8x1024", &[1024; 8]);
+    eng_1024
+        .stage_decode_step(1, &mut seqs_1024, 16, 1024, true)
+        .expect("stage 8x1024");
+    let mut slot_1024 = eng_1024.coordinator.plan_slot_mut(1).expect("slot");
+    let hdr_1024 = slot_1024.header_mut().expect("hdr");
+    assert_eq!(hdr_1024.num_seqs, 8);
+    assert_eq!(
+        hdr_1024.num_encoder_tokens, 32,
+        "R20: 8 seqs x 1024 KV must select K=3 -> 8*(1+3)=32 verify rows (matching Evolith lookup(8, 1024)=3)"
+    );
+
+    // 2. High-KV case: 8 seqs x 8192 KV = 65536 total -> per-req mean 8192 -> K=0 -> 8 pure-decode rows!
+    let (mut eng_8192, mut seqs_8192) = build_engine_and_seqs("r20_8x8192", &[8192; 8]);
+    eng_8192
+        .stage_decode_step(1, &mut seqs_8192, 16, 1024, true)
+        .expect("stage 8x8192");
+    let mut slot_8192 = eng_8192.coordinator.plan_slot_mut(1).expect("slot");
+    let hdr_8192 = slot_8192.header_mut().expect("hdr");
+    assert_eq!(hdr_8192.num_seqs, 8);
+    assert_eq!(
+        hdr_8192.num_encoder_tokens, 8,
+        "R20: 8 seqs x 8192 KV must select K=0 -> 8 pure-decode rows"
+    );
+
+    // 3. Heterogeneous contexts: 7x512 + 1x4096 = 7680 total -> mean 960 <= 1024 -> K=3 -> 32 verify rows!
+    let (mut eng_het, mut seqs_het) =
+        build_engine_and_seqs("r20_het", &[512, 512, 512, 512, 512, 512, 512, 4096]);
+    eng_het
+        .stage_decode_step(1, &mut seqs_het, 16, 1024, true)
+        .expect("stage heterogeneous");
+    let mut slot_het = eng_het.coordinator.plan_slot_mut(1).expect("slot");
+    let hdr_het = slot_het.header_mut().expect("hdr");
+    assert_eq!(hdr_het.num_seqs, 8);
+    assert_eq!(
+        hdr_het.num_encoder_tokens, 32,
+        "R20 heterogeneous 7x512 + 1x4096 (mean 960) must select K=3 -> 32 verify rows"
+    );
+
+    // 4. Mixed-step fallback: even at 8x8192 KV where decode table selects K=0, mixed step falls back to static K=3.
+    let spec_cfg = SpeculativeConfig {
+        method: SpeculativeMethod::Mtp,
+        num_speculative_tokens: 3,
+        adaptive: policy,
+        ..SpeculativeConfig::default()
+    };
+    assert_eq!(
+        spec_cfg.effective_num_tokens_for_step(8, 8 * 8192, false),
+        0
+    );
+    assert_eq!(spec_cfg.effective_num_tokens_for_step(8, 8 * 8192, true), 3);
 
     let _ = std::fs::remove_file(&policy_path);
 }

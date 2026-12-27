@@ -5608,27 +5608,200 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
     let dir = std::env::temp_dir().join(format!("xe_cli_adapt_{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("mkdir");
     std::fs::write(dir.join("config.json"), r#"{"model_type": "qwen4"}"#).expect("cfg");
-    let valid_path = dir.join("adaptive_policy.json");
-    std::fs::write(
-        &valid_path,
-        r#"{
-            "schema": "evolith.adaptive_draft_policy.v1",
-            "model": "qwen4-served",
-            "backend": "sm120",
-            "hardware": "RTX 5090",
-            "max_draft_tokens": 3,
-            "cudagraph_limit": 16,
-            "graph_buckets": [1, 4, 8, 16],
-            "kv_ms_per_token": 0.0001,
-            "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]],
-            "draft_ms_curve": [[1, 0.1], [4, 0.15]],
-            "table": [
-                {"batch_size": 1, "kv_bucket": 4096, "optimal_draft_width": 3},
-                {"batch_size": 1, "kv_bucket": 32768, "optimal_draft_width": 1}
-            ]
-        }"#,
-    )
-    .expect("write policy");
+    let pinned_sha = "3834b9bf21babd2f4322329d1151bde902261da4c6bdcd441a80b7dca7036d96";
+    let pinned_rev = "f60e986c5f1599282e64003a681ec5f026f23a1a";
+    let write_policy = |name: &str, body: &str| -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, body).expect("write policy");
+        p
+    };
+    let valid_path = write_policy(
+        "adaptive_policy.json",
+        &format!(
+            r#"{{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": false,
+                "approval_id": "apr-cli-001",
+                "model": "qwen4-served",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 1,
+                "engine_revision": "{pinned_rev}",
+                "wheel_sha256": "{pinned_sha}",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 16,
+                "graph_buckets": [1, 4, 8, 16],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]],
+                "draft_ms_curve": [[1, 0.1], [4, 0.15]],
+                "table": [
+                    {{"batch_size": 1, "kv_bucket": 4096, "optimal_draft_width": 3}},
+                    {{"batch_size": 1, "kv_bucket": 32768, "optimal_draft_width": 1}}
+                ]
+            }}"#
+        ),
+    );
+    let disabled_path = write_policy(
+        "disabled_policy.json",
+        &format!(
+            r#"{{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": false,
+                "advisory_only": false,
+                "approval_id": "apr-cli-001",
+                "model": "qwen4-served",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 1,
+                "engine_revision": "{pinned_rev}",
+                "wheel_sha256": "{pinned_sha}",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 16,
+                "graph_buckets": [1, 4, 8, 16],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]]
+            }}"#
+        ),
+    );
+    let advisory_path = write_policy(
+        "advisory_policy.json",
+        &format!(
+            r#"{{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": true,
+                "model": "qwen4-served",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 1,
+                "engine_revision": "{pinned_rev}",
+                "wheel_sha256": "{pinned_sha}",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 16,
+                "graph_buckets": [1, 4, 8, 16],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]]
+            }}"#
+        ),
+    );
+    let wrong_hw_path = write_policy(
+        "wrong_hw_policy.json",
+        &format!(
+            r#"{{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": false,
+                "approval_id": "apr-cli-001",
+                "model": "qwen4-served",
+                "backend": "sm120",
+                "hardware": "unrelated-device",
+                "tp_size": 1,
+                "engine_revision": "{pinned_rev}",
+                "wheel_sha256": "{pinned_sha}",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 16,
+                "graph_buckets": [1, 4, 8, 16],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]]
+            }}"#
+        ),
+    );
+    let wrong_tp_path = write_policy(
+        "wrong_tp_policy.json",
+        &format!(
+            r#"{{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": false,
+                "approval_id": "apr-cli-001",
+                "model": "qwen4-served",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 8,
+                "engine_revision": "{pinned_rev}",
+                "wheel_sha256": "{pinned_sha}",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 16,
+                "graph_buckets": [1, 4, 8, 16],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]]
+            }}"#
+        ),
+    );
+    let wrong_rev_path = write_policy(
+        "wrong_rev_policy.json",
+        &format!(
+            r#"{{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": false,
+                "approval_id": "apr-cli-001",
+                "model": "qwen4-served",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 1,
+                "engine_revision": "deadbeef",
+                "wheel_sha256": "{pinned_sha}",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 16,
+                "graph_buckets": [1, 4, 8, 16],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]]
+            }}"#
+        ),
+    );
+    let wrong_sha_path = write_policy(
+        "wrong_sha_policy.json",
+        &format!(
+            r#"{{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": false,
+                "approval_id": "apr-cli-001",
+                "model": "qwen4-served",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 1,
+                "engine_revision": "{pinned_rev}",
+                "wheel_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 16,
+                "graph_buckets": [1, 4, 8, 16],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]]
+            }}"#
+        ),
+    );
+    let missing_approval_path = write_policy(
+        "missing_approval_policy.json",
+        &format!(
+            r#"{{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": false,
+                "model": "qwen4-served",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 1,
+                "engine_revision": "{pinned_rev}",
+                "wheel_sha256": "{pinned_sha}",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 16,
+                "graph_buckets": [1, 4, 8, 16],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]]
+            }}"#
+        ),
+    );
 
     let base_argv = |extra: &[&str]| -> Vec<String> {
         let mut argv = vec![
@@ -5646,9 +5819,16 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
         argv.extend(extra.iter().map(|s| (*s).to_owned()));
         argv
     };
+    let runtime_ctx = |env_policy: Option<&Path>| super::cli::AdaptivePolicyRuntimeContext {
+        env_policy_path: env_policy.map(|p| p.to_string_lossy().into_owned()),
+        env_hardware: Some("RTX 5090".to_owned()),
+        engine_revision: Some(pinned_rev.to_owned()),
+        wheel_sha256: Some(pinned_sha.to_owned()),
+        auto_probe_wheel_sha256: false,
+    };
 
-    // 1. Valid CLI `--spec-adaptive-policy` loads and enables adaptive policy + table lookup.
-    let ok_args = ServeArgs::parse_with_runtime_env(
+    // 1. Valid governed CLI `--spec-adaptive-policy` loads and enables adaptive policy + table lookup.
+    let ok_args = ServeArgs::parse_with_adaptive_runtime_context(
         &base_argv(&[
             "--speculative-method",
             "mtp",
@@ -5662,20 +5842,170 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
         None,
         None,
         Some("sm120"),
+        true,
+        0,
+        false,
+        &runtime_ctx(None),
     )
     .expect("valid adaptive policy CLI");
     assert!(ok_args.speculative.adaptive.enabled);
     assert_eq!(
-        ok_args.speculative.effective_num_tokens_for_step(1, 2048),
+        ok_args
+            .speculative
+            .effective_num_tokens_for_step(1, 2048, false),
         3
     );
     assert_eq!(
-        ok_args.speculative.effective_num_tokens_for_step(1, 16_384),
+        ok_args
+            .speculative
+            .effective_num_tokens_for_step(1, 16_384, false),
         1
     );
 
-    // 2. Explicit CLI `--spec-adaptive-policy` rejects incompatible backend, missing file, or no spec method.
-    let bad_backend = ServeArgs::parse_with_runtime_env(
+    // 2. enabled=false stays disabled via BOTH CLI and env.
+    let disabled_cli = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &disabled_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &runtime_ctx(None),
+    )
+    .expect("disabled policy CLI must stay disabled");
+    assert!(!disabled_cli.speculative.adaptive.enabled);
+
+    let disabled_env = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &runtime_ctx(Some(&disabled_path)),
+    )
+    .expect("disabled policy env must stay disabled");
+    assert!(!disabled_env.speculative.adaptive.enabled);
+
+    // 3. advisory_only=true is rejected on live CLI and falls back safely to static on env.
+    let adv_cli_err = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &advisory_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &runtime_ctx(None),
+    )
+    .expect_err("advisory_only=true must be rejected on live CLI");
+    assert!(adv_cli_err.contains("advisory_only"), "err={adv_cli_err}");
+
+    let adv_env = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &runtime_ctx(Some(&advisory_path)),
+    )
+    .expect("advisory_only=true env must fall back safely");
+    assert!(!adv_env.speculative.adaptive.enabled);
+
+    // 4. Wrong hardware, wrong tp_size, wrong engine_revision, wrong wheel_sha256, missing approval_id,
+    //    incompatible backend, and missing --speculative-method are ALL rejected on CLI.
+    for (label, bad_path, expected_needle) in [
+        ("hardware", &wrong_hw_path, "hardware"),
+        ("tp_size", &wrong_tp_path, "tp_size"),
+        ("engine_revision", &wrong_rev_path, "engine_revision"),
+        ("wheel_sha256", &wrong_sha_path, "wheel_sha256"),
+        ("approval_id", &missing_approval_path, "approval_id"),
+    ] {
+        let err = match ServeArgs::parse_with_adaptive_runtime_context(
+            &base_argv(&[
+                "--speculative-method",
+                "mtp",
+                "--num-speculative-tokens",
+                "3",
+                "--spec-adaptive-policy",
+                &bad_path.to_string_lossy(),
+            ]),
+            None,
+            None,
+            None,
+            None,
+            Some("sm120"),
+            true,
+            0,
+            false,
+            &runtime_ctx(None),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("{label} mismatch must be rejected on CLI"),
+        };
+        assert!(
+            err.contains(expected_needle),
+            "{label}: expected `{expected_needle}` in `{err}`"
+        );
+
+        let env_fb = ServeArgs::parse_with_adaptive_runtime_context(
+            &base_argv(&[
+                "--speculative-method",
+                "mtp",
+                "--num-speculative-tokens",
+                "3",
+            ]),
+            None,
+            None,
+            None,
+            None,
+            Some("sm120"),
+            true,
+            0,
+            false,
+            &runtime_ctx(Some(bad_path)),
+        )
+        .unwrap_or_else(|e| panic!("{label} mismatch on env must fall back safely: {e}"));
+        assert!(!env_fb.speculative.adaptive.enabled);
+    }
+
+    let bad_backend = ServeArgs::parse_with_adaptive_runtime_context(
         &base_argv(&[
             "--speculative-method",
             "mtp",
@@ -5689,21 +6019,29 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
         None,
         None,
         Some("ascend"),
+        true,
+        0,
+        false,
+        &runtime_ctx(None),
     );
     assert!(bad_backend.is_err());
 
-    let no_spec = ServeArgs::parse_with_runtime_env(
+    let no_spec = ServeArgs::parse_with_adaptive_runtime_context(
         &base_argv(&["--spec-adaptive-policy", &valid_path.to_string_lossy()]),
         None,
         None,
         None,
         None,
         Some("sm120"),
+        true,
+        0,
+        false,
+        &runtime_ctx(None),
     );
     assert!(no_spec.is_err());
 
-    // 3. Optional env `XENGINE_SPEC_ADAPTIVE_POLICY` loads when compatible and falls back safely when incompatible.
-    let env_ok = ServeArgs::parse_with_ascend_dp_env_and_adaptive_policy(
+    // 5. Optional env `XENGINE_SPEC_ADAPTIVE_POLICY` loads when governed & compatible, falls back on mismatch.
+    let env_ok = ServeArgs::parse_with_adaptive_runtime_context(
         &base_argv(&[
             "--speculative-method",
             "mtp",
@@ -5718,12 +6056,12 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
         true,
         0,
         false,
-        Some(&valid_path.to_string_lossy()),
+        &runtime_ctx(Some(&valid_path)),
     )
     .expect("valid env policy");
     assert!(env_ok.speculative.adaptive.enabled);
 
-    let env_fallback = ServeArgs::parse_with_ascend_dp_env_and_adaptive_policy(
+    let env_fallback = ServeArgs::parse_with_adaptive_runtime_context(
         &base_argv(&[
             "--speculative-method",
             "mtp",
@@ -5738,14 +6076,14 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
         true,
         0,
         false,
-        Some(&valid_path.to_string_lossy()),
+        &runtime_ctx(Some(&valid_path)),
     )
     .expect("incompatible env policy must fall back safely");
     assert!(!env_fallback.speculative.adaptive.enabled);
     assert_eq!(
         env_fallback
             .speculative
-            .effective_num_tokens_for_step(1, 16_384),
+            .effective_num_tokens_for_step(1, 16_384, false),
         3
     );
 

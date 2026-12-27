@@ -233,10 +233,11 @@ impl ServingEngine {
         }
         let spec_bypassed = self.speculative.is_batch_bypassed(decode_count)
             || (self.speculative.enabled()
-                && self
-                    .speculative
-                    .effective_num_tokens_for_step(decode_count, decode_kv_tokens)
-                    == 0);
+                && self.speculative.effective_num_tokens_for_step(
+                    decode_count,
+                    decode_kv_tokens,
+                    false,
+                ) == 0);
         let any_constraint = active
             .iter()
             .any(|seq| seq.prefilled_tokens == seq.prompt_tokens.len() && seq.constraint.is_some());
