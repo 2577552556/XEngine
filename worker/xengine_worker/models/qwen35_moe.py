@@ -44,6 +44,7 @@ import torch.distributed as dist
 from safetensors import safe_open
 
 from xengine_worker.exec_audit import ExecutionPathAuditor
+from xengine_worker.graph_lifecycle import PrivateCudaCaptureStream
 from evokernels.sm120.qwen35_ops import (
     fused_add_zero_centered_rmsnorm,
     get_qwen35_cuda_ext,
@@ -905,6 +906,7 @@ class Qwen35MoeStepRunner:
         self.end_events: list[torch.cuda.Event] = [
             torch.cuda.Event(enable_timing=True) for _ in range(2)
         ]
+        self._capture_stream = PrivateCudaCaptureStream()
         self.decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         verify_width = self.num_spec_tokens + 1
@@ -1534,12 +1536,13 @@ class Qwen35MoeStepRunner:
             buckets.append(self.max_graph_bucket)
 
         graph_pool = torch.cuda.graph_pool_handle()
-        capture_stream = torch.cuda.Stream(device=self.device)
+        capture_stream = self._capture_stream.stream(self.device)
         for b in buckets:
             self.dec_token_ids_gpu[:b].zero_()
             self.dec_positions_gpu[:b].zero_()
             self.dec_req_slot_ids_gpu[:b].fill_(self.dummy_slot)
             self.dec_seq_lens_gpu[:b].zero_()
+            capture_stream.wait_stream(torch.cuda.current_stream(self.device))
             with torch.cuda.stream(capture_stream):
                 for _ in range(2):
                     self._run_decode_bucket_forward(b)
@@ -1568,6 +1571,7 @@ class Qwen35MoeStepRunner:
                 if self.save_slot_ids_gpu is not None:
                     self.save_slot_ids_gpu[:rows].fill_(-1)
                 qsl_b = self.verify_qsl_gpu[: b + 1]
+                capture_stream.wait_stream(torch.cuda.current_stream(self.device))
                 with torch.cuda.stream(capture_stream):
                     for _ in range(2):
                         self._run_prefill_varlen_forward(
@@ -2129,6 +2133,7 @@ class Qwen35MoeStepRunner:
         if self.mtp_drafter is not None:
             self.mtp_drafter.close()
             self.mtp_drafter = None
+        self._capture_stream.close()
         self.argmax_channel.close(abort=abort)
         self.communicator.close(abort=abort)
         self.nccl_group = None

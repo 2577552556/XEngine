@@ -102,7 +102,7 @@ from xengine_worker.models._deepseek_v41_common import (
     stage_and_sample_stochastic_logits,
 )
 from xengine_worker.models.deepseek_v41_sm120_dspark import DeepSeekV41Sm120DSparkDrafter
-from xengine_worker.graph_lifecycle import GraphLifecycleRegistry
+from xengine_worker.graph_lifecycle import GraphLifecycleRegistry, PrivateCudaCaptureStream
 from xengine_worker.models._deepseek_v41_sm120_weights import (
     _Sm120CompressorWeights as _Sm120CompressorWeights,
     _Sm120EngramWeights as _Sm120EngramWeights,
@@ -636,9 +636,11 @@ class DeepSeekV41Sm120StepRunner:
         self.tail_seen: dict[TailKey, int] = {}
         self.tail_budget = self.runtime_config.dsv41_tail_graphs if self.dspark_enabled else 0
         self.tail_recent: deque[TailKey] = deque(maxlen=2 * self.tail_budget)
+        self._capture_stream = PrivateCudaCaptureStream()
+        self._tail_capture_stream = PrivateCudaCaptureStream()
         if self.tail_budget:
             self.tail_pool = torch.cuda.graph_pool_handle()
-            self.tail_stream = torch.cuda.Stream(device=self.device)
+            self.tail_stream = self._tail_capture_stream.stream(self.device)
         self.decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.all_keys_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.long_decode_tiers: list[tuple[int, dict[int, torch.cuda.CUDAGraph]]] = []
@@ -1975,7 +1977,7 @@ class DeepSeekV41Sm120StepRunner:
         if not self.decode_buckets:
             return
         graph_pool = torch.cuda.graph_pool_handle()
-        capture_stream = torch.cuda.Stream(device=self.device)
+        capture_stream = self._capture_stream.stream(self.device)
         if self.runtime_config.dsv41_decode_clusters:
             from flashinfer.experimental.b12x.moe.fused_moe import _impl
             from xengine_worker.dsv41_capture import decode_cluster_limit
@@ -2062,6 +2064,7 @@ class DeepSeekV41Sm120StepRunner:
                 uniform_width=0,
             )
 
+        capture_stream.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(capture_stream):
             warmed_rows: set[int] = set()
             for tier_len, row_buckets in tier_specs:
@@ -2105,7 +2108,7 @@ class DeepSeekV41Sm120StepRunner:
         if graph_pool is None:
             graph_pool = torch.cuda.graph_pool_handle()
         if capture_stream is None:
-            capture_stream = torch.cuda.Stream(device=self.device)
+            capture_stream = self._capture_stream.stream(self.device)
         max_b = max(self.decode_buckets)
         self.token_ids_gpu[:max_b].fill_(1)
         self.positions_gpu[:max_b].fill_(1)
@@ -2133,6 +2136,7 @@ class DeepSeekV41Sm120StepRunner:
             self._sample_rows_into_argmax(hidden, None, b, all_ranks=True, return_local_logits=False)
 
         capture_all_keys = not self.dspark_enabled and 0 < self.all_keys_bound < self.decode_graph_max_seq_len
+        capture_stream.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(capture_stream):
             for b in self.decode_buckets:
                 if capture_all_keys:
@@ -2197,6 +2201,7 @@ class DeepSeekV41Sm120StepRunner:
                 self.mla_bt_gpu[:vb].zero_()
                 self.swa_bt_gpu[:vb].zero_()
 
+                capture_stream.wait_stream(torch.cuda.current_stream(self.device))
                 with torch.cuda.stream(capture_stream):
                     for _ in range(2):
                         vh, _ = self._forward_backbone(
@@ -2248,6 +2253,7 @@ class DeepSeekV41Sm120StepRunner:
                     self.mla_bt_gpu[:vb].zero_()
                     self.swa_bt_gpu[:vb].zero_()
 
+                    capture_stream.wait_stream(torch.cuda.current_stream(self.device))
                     with torch.cuda.stream(capture_stream):
                         for _ in range(2):
                             vh, _ = self._forward_backbone(
@@ -3108,6 +3114,8 @@ class DeepSeekV41Sm120StepRunner:
         if abort:
             self.signal_abort()
         self._build_graph_registry().clear_all()
+        self._capture_stream.close()
+        self._tail_capture_stream.close()
         if self.shared_l2_client is not None:
             self.shared_l2_client.close()
         if self.dram_kv_tier is not None:

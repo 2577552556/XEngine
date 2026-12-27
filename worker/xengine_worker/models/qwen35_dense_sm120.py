@@ -32,6 +32,7 @@ from safetensors import safe_open
 
 from xengine_worker.env_config import WorkerRuntimeConfig
 from xengine_worker.exec_audit import ExecutionPathAuditor
+from xengine_worker.graph_lifecycle import PrivateCudaCaptureStream
 from evokernels.sm120.qwen35_bf16_exact12 import (
     Exact12Weight,
     compress_bf16_exact12,
@@ -499,6 +500,7 @@ class Qwen35DenseSm120StepRunner:
             self._warmup_prefill_kernels()
 
         # Capture decode & speculative verify CUDA Graphs
+        self._capture_stream = PrivateCudaCaptureStream()
         self.decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.verify_buckets: list[int] = []
@@ -2554,6 +2556,8 @@ class Qwen35DenseSm120StepRunner:
 
     def _capture_decode_graphs(self) -> None:
         buckets = [b for b in DECODE_GRAPH_BUCKETS if b <= self.max_seqs and b <= self.max_step_tokens]
+        graph_pool = torch.cuda.graph_pool_handle()
+        capture_stream = self._capture_stream.stream(self.device)
         for b in buckets:
             self.token_ids_gpu[:b].zero_()
             self.positions_gpu[:b].fill_(1)
@@ -2562,14 +2566,17 @@ class Qwen35DenseSm120StepRunner:
             self.slot_mapping_gpu[:b].fill_(self.dummy_page * self.page_block_tokens)
             self.seq_lens_gpu[:b].fill_(2)
             self.block_table_gpu[:b].fill_(self.dummy_page)
-            h = self._forward_backbone(rows=b, num_seqs=b, num_active_rows=b, is_decode=True)
-            self._sample_rows_into_argmax(h, None, b)
-            torch.cuda.synchronize(self.device)
+            capture_stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(capture_stream):
+                h = self._forward_backbone(rows=b, num_seqs=b, num_active_rows=b, is_decode=True)
+                self._sample_rows_into_argmax(h, None, b)
+            capture_stream.synchronize()
 
             g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g):
+            with torch.cuda.graph(g, pool=graph_pool, stream=capture_stream):
                 h_g = self._forward_backbone(rows=b, num_seqs=b, num_active_rows=b, is_decode=True)
                 self._sample_rows_into_argmax(h_g, None, b)
+            capture_stream.synchronize()
             self.decode_graphs[b] = g
 
         # Capture speculative verify CUDA Graphs (e.g. width=4 -> b in {1, 2, 4} -> M in {4, 8, 16})
@@ -2599,24 +2606,26 @@ class Qwen35DenseSm120StepRunner:
                 self.block_table_gpu[:b].fill_(self.dummy_page)
                 self._apc_save_slot_ids_gpu[:rows].fill_(-1)
                 qsl_b = self.verify_qsl_gpu[: b + 1]
-                for _ in range(2):
-                    h_v = self._forward_backbone(
-                        rows=rows,
-                        num_seqs=b,
-                        num_active_rows=rows,
-                        is_decode=False,
-                        is_verify=True,
-                        max_seq_len=width,
-                        qsl_override=qsl_b,
-                        save_slot_ids_gpu=self._apc_save_slot_ids_gpu[:rows],
-                        save_chunk_aligned=False,
-                        gdn_hybrid_plan=None,
-                    )
-                    self._sample_rows_into_argmax(h_v, None, rows)
-                torch.cuda.synchronize(self.device)
+                capture_stream.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(capture_stream):
+                    for _ in range(2):
+                        h_v = self._forward_backbone(
+                            rows=rows,
+                            num_seqs=b,
+                            num_active_rows=rows,
+                            is_decode=False,
+                            is_verify=True,
+                            max_seq_len=width,
+                            qsl_override=qsl_b,
+                            save_slot_ids_gpu=self._apc_save_slot_ids_gpu[:rows],
+                            save_chunk_aligned=False,
+                            gdn_hybrid_plan=None,
+                        )
+                        self._sample_rows_into_argmax(h_v, None, rows)
+                capture_stream.synchronize()
 
                 vg = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(vg):
+                with torch.cuda.graph(vg, pool=graph_pool, stream=capture_stream):
                     h_vg = self._forward_backbone(
                         rows=rows,
                         num_seqs=b,
@@ -2630,6 +2639,7 @@ class Qwen35DenseSm120StepRunner:
                         gdn_hybrid_plan=None,
                     )
                     self._sample_rows_into_argmax(h_vg, None, rows)
+                capture_stream.synchronize()
                 self.verify_graphs[b] = vg
             self.conv_states.zero_()
             self.ssm_states.zero_()
@@ -3141,6 +3151,9 @@ class Qwen35DenseSm120StepRunner:
         self._closed = True
         if abort:
             self.signal_abort()
+        self.decode_graphs.clear()
+        self.verify_graphs.clear()
+        self._capture_stream.close()
         if self.argmax_channel is not None:
             self.argmax_channel.close(abort=abort)
         if self.communicator is not None:

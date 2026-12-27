@@ -10,12 +10,15 @@ def test_qwen4_capture_survives_stream_pool_reuse():
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or torch.version.cuda is None:
         pytest.skip("requires NVIDIA CUDA")
+    from xengine_worker.graph_lifecycle import PrivateCudaCaptureStream
     from xengine_worker.models.qwen4_sm120 import Qwen4StepRunner
 
     runner = Qwen4StepRunner.__new__(Qwen4StepRunner)
     runner.device = torch.device("cuda", torch.cuda.current_device())
-    runner._capture_stream_owner = None
+    runner._capture_stream = PrivateCudaCaptureStream()
+    assert not runner._capture_stream.is_open
     stream = runner._graph_capture_stream()
+    assert runner._capture_stream.is_open
     assert runner._graph_capture_stream().cuda_stream == stream.cuda_stream
 
     x = torch.ones((2, 2048), device=runner.device, dtype=torch.bfloat16)
@@ -56,6 +59,7 @@ def test_qwen4_warmup_waits_for_delayed_producer_stream():
     if not torch.cuda.is_available() or torch.version.cuda is None:
         pytest.skip("requires NVIDIA CUDA")
     from types import SimpleNamespace
+    from xengine_worker.graph_lifecycle import PrivateCudaCaptureStream
     from xengine_worker.models.qwen4_mtp import Qwen4MtpDrafter
     from xengine_worker.models.qwen4_sm120 import Qwen4StepRunner
 
@@ -71,7 +75,7 @@ def test_qwen4_warmup_waits_for_delayed_producer_stream():
     # --- 1. Decode & Verify warmup/capture via Qwen4StepRunner ---
     runner = Qwen4StepRunner.__new__(Qwen4StepRunner)
     runner.device = dev
-    runner._capture_stream_owner = None
+    runner._capture_stream = PrivateCudaCaptureStream()
     runner.decode_graphs = {}
     runner.verify_graphs = {}
     runner.page_table_gpu = torch.zeros((4, 2), dtype=torch.int32, device=dev)
@@ -225,13 +229,15 @@ def test_qwen4_mtp_batch_tail_graphs_lifecycle_cleanup():
     mtp_batch_tail_graphs alongside mtp_graphs and mtp_tail_graph."""
     pytest.importorskip("torch")
     from types import SimpleNamespace
+    from xengine_worker.graph_lifecycle import PrivateCudaCaptureStream
     from xengine_worker.models.qwen4_mtp import Qwen4MtpDrafter
     from xengine_worker.models.qwen4_sm120 import Qwen4StepRunner
 
     runner = Qwen4StepRunner.__new__(Qwen4StepRunner)
     runner.decode_graphs = {1: object()}
     runner.verify_graphs = {1: object()}
-    runner._capture_stream_owner = object()
+    runner._capture_stream = PrivateCudaCaptureStream()
+    runner._capture_stream._owner = object()
     runner.exec_auditor = SimpleNamespace(enabled=False)
     runner.argmax_channel = SimpleNamespace(close=lambda abort=False: None)
     runner.communicator = None
@@ -289,4 +295,4 @@ def test_qwen4_mtp_batch_tail_graphs_lifecycle_cleanup():
     assert mtp.mtp_tail_graph is None
     assert mtp.mtp_batch_tail_graphs == {}
     assert runner.mtp_drafter is None
-    assert runner._capture_stream_owner is None
+    assert not runner._capture_stream.is_open

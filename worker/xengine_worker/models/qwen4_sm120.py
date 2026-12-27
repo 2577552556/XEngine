@@ -68,7 +68,7 @@ from evokernels.sm120.qwen4_ops import (
     widen_streams_4x,
 )
 from evokernels.sm120.shm_allreduce import HostMappedShmAllReduce
-from xengine_worker.graph_lifecycle import GraphLifecycleRegistry
+from xengine_worker.graph_lifecycle import GraphLifecycleRegistry, PrivateCudaCaptureStream
 from xengine_worker.models._qwen4_common import has_nvfp4_experts
 from xengine_worker.models._qwen4_mxfp8 import unpack_nvfp4_embedding
 from xengine_worker.models._qwen4_sm120_weights import (
@@ -902,7 +902,7 @@ class Qwen4StepRunner:
         ]
         self._mm_start_event: torch.cuda.Event = torch.cuda.Event(enable_timing=True)
         self._mm_end_event: torch.cuda.Event = torch.cuda.Event(enable_timing=True)
-        self._capture_stream_owner = None
+        self._capture_stream = PrivateCudaCaptureStream()
         self.decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         verify_width = self.num_spec_tokens + 1
@@ -3516,13 +3516,7 @@ class Qwen4StepRunner:
     def _graph_capture_stream(self) -> torch.cuda.ExternalStream:
         # A later capture on a recycled PyTorch stream can free cuBLAS workspace
         # still referenced by a live graph. Keep the stream outside that pool.
-        if self._capture_stream_owner is None:
-            from cuda.core import Device
-
-            device = Device(self.device.index)
-            device.set_current()
-            self._capture_stream_owner = device.create_stream()
-        return torch.cuda.ExternalStream(int(self._capture_stream_owner.handle), device=self.device)
+        return self._capture_stream.stream(self.device)
 
     def _build_graph_registry(self) -> GraphLifecycleRegistry:
         reg = GraphLifecycleRegistry(owner=self)
@@ -3578,7 +3572,7 @@ class Qwen4StepRunner:
         if self.mtp_drafter is not None:
             self.mtp_drafter.close()
             self.mtp_drafter = None
-        self._capture_stream_owner = None
+        self._capture_stream.close()
         self.argmax_channel.close(abort=abort)
         if self.communicator is not None:
             self.communicator.close(abort=abort)
