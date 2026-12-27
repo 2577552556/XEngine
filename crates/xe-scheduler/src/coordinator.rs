@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use xe_shm::{EventFd, SharedMemoryArena, ShmError, ShmLayout};
 use xe_wire::{
     MAX_WORKERS, StepHeader, StepOpcode, WORKER_STATUS_ERROR, WORKER_STATUS_READY,
@@ -73,6 +74,44 @@ impl SpeculativeMethod {
 /// Schema identifier for Evolith-calibrated adaptive speculative draft width policy artifacts.
 pub const ADAPTIVE_DRAFT_POLICY_SCHEMA: &str = "evolith.adaptive_draft_policy.v1";
 
+/// Schema identifier for trusted external adaptive draft policy approval registries.
+pub const POLICY_APPROVAL_REGISTRY_SCHEMA: &str = "evolith.policy_approval_registry.v1";
+
+/// Compute the canonical RFC 8785 SHA-256 hex digest of an adaptive draft policy JSON document.
+///
+/// Strips only the non-content envelope keys (`"approval_id"` and `"policy_sha256"`) so the
+/// digest cryptographically binds every semantic policy field (`schema`, `model`, `backend`,
+/// `hardware`, `tp_size`, `engine_revision`, `wheel_sha256`, `enabled`, `advisory_only`,
+/// `max_draft_tokens`, `cudagraph_limit`, `graph_buckets`, `kv_bucket_unit`, curves, `table`, ...).
+pub fn compute_adaptive_draft_policy_sha256(raw_json: &str) -> std::result::Result<String, String> {
+    let parsed: serde_json::Value = serde_json::from_str(raw_json)
+        .map_err(|err| format!("malformed adaptive draft policy JSON for digest: {err}"))?;
+    let mut obj = match parsed {
+        serde_json::Value::Object(map) => map,
+        _ => {
+            return Err(
+                "adaptive draft policy JSON root must be an object for canonical digest".to_owned(),
+            );
+        }
+    };
+    obj.remove("approval_id");
+    obj.remove("policy_sha256");
+    let canonical_bytes =
+        xe_tokenizer::fingerprint::canonical_json(&serde_json::Value::Object(obj))
+            .map_err(|err| format!("failed to canonicalize adaptive draft policy JSON: {err}"))?;
+    let digest = Sha256::digest(&canonical_bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+fn is_hex_sha256(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Mandatory unit contract for `(batch_size, kv_bucket)` entries in an adaptive draft policy.
 ///
 /// Prevents silent per-request vs batch-total KV unit drift between Evolith policy synthesis
@@ -98,7 +137,41 @@ pub struct AdaptiveDraftPolicyExpectations {
     pub tp_size: Option<usize>,
     pub engine_revision: Option<String>,
     pub wheel_sha256: Option<String>,
+    pub actual_wheel_sha256: Option<String>,
+    pub approval_registry_path: Option<PathBuf>,
     pub allow_advisory_shadow: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct PolicyApprovalRegistryFile {
+    schema: String,
+    records: Vec<PolicyApprovalRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PolicyApprovalRecord {
+    approval_id: String,
+    status: String,
+    policy_sha256: String,
+    model: String,
+    backend: String,
+    hardware: String,
+    tp_size: usize,
+    engine_revision: String,
+    #[serde(default)]
+    wheel_sha256: Option<String>,
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "deserialized for schema validation and audit provenance"
+    )]
+    approved_by: Option<String>,
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "deserialized for schema validation and audit provenance"
+    )]
+    issued_at: Option<String>,
 }
 
 /// Optional precomputed `(batch_size, kv_bucket) -> optimal_draft_width` lookup entry.
@@ -121,6 +194,8 @@ struct AdaptiveDraftPolicyFile {
     advisory_only: bool,
     #[serde(default)]
     approval_id: Option<String>,
+    #[serde(default)]
+    policy_sha256: Option<String>,
     model: String,
     backend: String,
     #[serde(default)]
@@ -172,6 +247,8 @@ pub struct AdaptiveDraftPolicy {
     pub advisory_only: bool,
     /// Independent approval identifier required for live (`advisory_only = false`) policies.
     pub approval_id: Option<String>,
+    /// Canonical RFC 8785 SHA-256 hex digest of the loaded policy artifact.
+    pub policy_sha256: Option<String>,
     /// Target hardware identifier validated against runtime expectations.
     pub hardware: Option<String>,
     /// Target tensor-parallel width validated against runtime expectations.
@@ -216,6 +293,7 @@ impl Default for AdaptiveDraftPolicy {
             shadow_only: false,
             advisory_only: false,
             approval_id: None,
+            policy_sha256: None,
             hardware: None,
             tp_size: None,
             engine_revision: None,
@@ -238,13 +316,6 @@ impl Default for AdaptiveDraftPolicy {
             table: Vec::new(),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TableLookupOutcome {
-    ExactOrCeiling(usize),
-    KvAboveMaxBucket { largest_bucket_width: usize },
-    OutOfRange,
 }
 
 fn median_f64(values: &mut [f64]) -> f64 {
@@ -475,6 +546,7 @@ impl AdaptiveDraftPolicy {
                 path.display()
             )
         })?;
+        let computed_policy_sha256 = compute_adaptive_draft_policy_sha256(&raw)?;
         let parsed: AdaptiveDraftPolicyFile = serde_json::from_str(&raw).map_err(|err| {
             format!(
                 "malformed adaptive draft policy JSON `{}`: {err}",
@@ -485,6 +557,17 @@ impl AdaptiveDraftPolicy {
             return Err(format!(
                 "unsupported adaptive draft policy schema `{}` (expected `{ADAPTIVE_DRAFT_POLICY_SCHEMA}`)",
                 parsed.schema
+            ));
+        }
+        if let Some(declared_sha) = parsed
+            .policy_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !declared_sha.eq_ignore_ascii_case(&computed_policy_sha256)
+        {
+            return Err(format!(
+                "adaptive draft policy embedded `policy_sha256` `{declared_sha}` does not match canonical digest `{computed_policy_sha256}`"
             ));
         }
         let policy_model = parsed.model.trim();
@@ -620,76 +703,18 @@ impl AdaptiveDraftPolicy {
             }
             (false, true)
         } else {
-            if approval_id.is_none() {
-                return Err(
-                    "active adaptive draft policy (`advisory_only=false`, `enabled=true`) requires non-empty `approval_id`"
-                        .to_owned(),
-                );
-            }
-            let Some(policy_hw) = hardware.as_deref() else {
-                return Err(
-                    "active adaptive draft policy (`advisory_only=false`, `enabled=true`) requires non-empty `hardware`"
-                        .to_owned(),
-                );
-            };
-            if let Some(exp_hw) = expectations
-                .hardware
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && !policy_hw.eq_ignore_ascii_case(exp_hw)
-            {
-                return Err(format!(
-                    "adaptive draft policy hardware `{policy_hw}` does not match expected hardware `{exp_hw}`"
-                ));
-            }
-            let Some(policy_tp) = parsed.tp_size.filter(|&tp| tp >= 1) else {
-                return Err(
-                    "active adaptive draft policy (`advisory_only=false`, `enabled=true`) requires `tp_size >= 1`"
-                        .to_owned(),
-                );
-            };
-            if let Some(exp_tp) = expectations.tp_size
-                && policy_tp != exp_tp
-            {
-                return Err(format!(
-                    "adaptive draft policy tp_size `{policy_tp}` does not match expected tp_size `{exp_tp}`"
-                ));
-            }
-            if let Some(exp_rev) = expectations
-                .engine_revision
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let Some(policy_rev) = engine_revision.as_deref() else {
-                    return Err(format!(
-                        "adaptive draft policy missing required `engine_revision` (expected `{exp_rev}`)"
-                    ));
-                };
-                if !policy_rev.eq_ignore_ascii_case(exp_rev) {
-                    return Err(format!(
-                        "adaptive draft policy engine_revision `{policy_rev}` does not match expected engine_revision `{exp_rev}`"
-                    ));
-                }
-            }
-            if let Some(exp_wheel) = expectations
-                .wheel_sha256
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let Some(policy_wheel) = wheel_sha256.as_deref() else {
-                    return Err(format!(
-                        "adaptive draft policy missing required `wheel_sha256` (expected `{exp_wheel}`)"
-                    ));
-                };
-                if !policy_wheel.eq_ignore_ascii_case(exp_wheel) {
-                    return Err(format!(
-                        "adaptive draft policy wheel_sha256 `{policy_wheel}` does not match expected wheel_sha256 `{exp_wheel}`"
-                    ));
-                }
-            }
+            verify_active_policy_governance(
+                &computed_policy_sha256,
+                approval_id.as_deref(),
+                policy_model,
+                &parsed.backend,
+                &policy_backend,
+                hardware.as_deref(),
+                parsed.tp_size,
+                engine_revision.as_deref(),
+                wheel_sha256.as_deref(),
+                expectations,
+            )?;
             (true, false)
         };
 
@@ -698,6 +723,7 @@ impl AdaptiveDraftPolicy {
             shadow_only,
             advisory_only: parsed.advisory_only,
             approval_id,
+            policy_sha256: Some(computed_policy_sha256),
             hardware,
             tp_size: parsed.tp_size,
             engine_revision,
@@ -749,38 +775,34 @@ impl AdaptiveDraftPolicy {
         }
     }
 
-    fn lookup_table_draft_width(
+    /// Look up the precomputed table draft width for `(num_seqs, decode_kv_tokens)`.
+    ///
+    /// Uses exact ceiling lookup within declared bounds:
+    /// - Picks the smallest declared `batch_size >= num_seqs`.
+    /// - Picks the smallest declared `kv_bucket >= table_query_kv(num_seqs, decode_kv_tokens)`.
+    /// - Returns `None` when `table` is empty, `num_seqs == 0`, `num_seqs > max_declared_batch`,
+    ///   or `query_kv > max_declared_kv` for the matched batch (explicitly uncovered / out-of-range,
+    ///   delegating to cost-curve evaluation in [`Self::select_draft_width_for_step`]).
+    pub fn lookup_table_draft_width(
         &self,
         num_seqs: usize,
         decode_kv_tokens: u64,
-    ) -> TableLookupOutcome {
-        if self.table.is_empty() {
-            return TableLookupOutcome::OutOfRange;
+    ) -> Option<usize> {
+        if self.table.is_empty() || num_seqs == 0 {
+            return None;
         }
-        // Choose the smallest declared batch_size >= num_seqs; never silently pick a smaller batch.
-        let Some(target_batch) = self
+        let target_batch = self
             .table
             .iter()
             .map(|e| e.batch_size)
             .filter(|&b| b >= num_seqs)
-            .min()
-        else {
-            return TableLookupOutcome::OutOfRange;
-        };
+            .min()?;
         let query_kv = self.table_query_kv(num_seqs, decode_kv_tokens);
-        let mut largest_for_batch: Option<AdaptiveDraftTableEntry> = None;
-        for &entry in self.table.iter().filter(|e| e.batch_size == target_batch) {
-            if entry.kv_bucket >= query_kv {
-                return TableLookupOutcome::ExactOrCeiling(entry.optimal_draft_width);
-            }
-            largest_for_batch = Some(entry);
-        }
-        match largest_for_batch {
-            Some(entry) => TableLookupOutcome::KvAboveMaxBucket {
-                largest_bucket_width: entry.optimal_draft_width,
-            },
-            None => TableLookupOutcome::OutOfRange,
-        }
+        self.table
+            .iter()
+            .filter(|e| e.batch_size == target_batch && e.kv_bucket >= query_kv)
+            .min_by_key(|e| e.kv_bucket)
+            .map(|e| e.optimal_draft_width)
     }
 
     fn select_draft_width_from_curves(
@@ -841,26 +863,13 @@ impl AdaptiveDraftPolicy {
             max_k
         };
         let capped_max_k = policy_cap.min(self.acceptance_by_pos.len());
-        match self.lookup_table_draft_width(num_seqs, decode_kv_tokens) {
-            TableLookupOutcome::ExactOrCeiling(table_k) => table_k.min(capped_max_k),
-            TableLookupOutcome::KvAboveMaxBucket {
-                largest_bucket_width,
-            } => {
-                let cap = largest_bucket_width.min(capped_max_k);
-                if self.verify_dense_curve.is_empty() {
-                    cap
-                } else {
-                    self.select_draft_width_from_curves(num_seqs, decode_kv_tokens, capped_max_k)
-                        .min(cap)
-                }
-            }
-            TableLookupOutcome::OutOfRange => {
-                if !self.table.is_empty() && self.verify_dense_curve.is_empty() {
-                    0
-                } else {
-                    self.select_draft_width_from_curves(num_seqs, decode_kv_tokens, capped_max_k)
-                }
-            }
+        if let Some(table_k) = self.lookup_table_draft_width(num_seqs, decode_kv_tokens) {
+            return table_k.min(capped_max_k);
+        }
+        if !self.table.is_empty() && self.verify_dense_curve.is_empty() {
+            0
+        } else {
+            self.select_draft_width_from_curves(num_seqs, decode_kv_tokens, capped_max_k)
         }
     }
 
@@ -916,6 +925,325 @@ impl AdaptiveDraftPolicy {
         }
         Ok(())
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies all parsed policy governance & identity fields against runtime expectations and external approval registry"
+)]
+fn verify_active_policy_governance(
+    computed_policy_sha256: &str,
+    approval_id: Option<&str>,
+    policy_model: &str,
+    policy_backend_raw: &str,
+    policy_backend: &str,
+    policy_hardware: Option<&str>,
+    policy_tp_size: Option<usize>,
+    policy_engine_revision: Option<&str>,
+    policy_wheel_sha256: Option<&str>,
+    expectations: &AdaptiveDraftPolicyExpectations,
+) -> std::result::Result<(), String> {
+    let Some(policy_approval_id) = approval_id else {
+        return Err(
+            "active adaptive draft policy (`advisory_only=false`, `enabled=true`) requires non-empty `approval_id`"
+                .to_owned(),
+        );
+    };
+    let Some(exp_model) = expectations
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(
+            "active adaptive draft policy requires known runtime identity `model` (fail-closed)"
+                .to_owned(),
+        );
+    };
+    let Some(exp_backend_raw) = expectations
+        .backend
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(
+            "active adaptive draft policy requires known runtime identity `backend` (fail-closed)"
+                .to_owned(),
+        );
+    };
+    let exp_backend = normalize_policy_backend(exp_backend_raw);
+    if exp_backend.is_empty() || exp_backend == "auto" {
+        return Err(format!(
+            "active adaptive draft policy requires resolved runtime identity `backend` (got `{exp_backend_raw}`, fail-closed)"
+        ));
+    }
+    if policy_backend != exp_backend {
+        return Err(format!(
+            "adaptive draft policy backend `{policy_backend_raw}` does not match expected backend `{exp_backend_raw}`"
+        ));
+    }
+    let Some(policy_hw) = policy_hardware else {
+        return Err(
+            "active adaptive draft policy (`advisory_only=false`, `enabled=true`) requires non-empty `hardware`"
+                .to_owned(),
+        );
+    };
+    let Some(exp_hw) = expectations
+        .hardware
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(
+            "active adaptive draft policy requires known runtime identity `hardware` (fail-closed)"
+                .to_owned(),
+        );
+    };
+    if !policy_hw.eq_ignore_ascii_case(exp_hw) {
+        return Err(format!(
+            "adaptive draft policy hardware `{policy_hw}` does not match expected hardware `{exp_hw}`"
+        ));
+    }
+    let Some(policy_tp) = policy_tp_size.filter(|&tp| tp >= 1) else {
+        return Err(
+            "active adaptive draft policy (`advisory_only=false`, `enabled=true`) requires `tp_size >= 1`"
+                .to_owned(),
+        );
+    };
+    let Some(exp_tp) = expectations.tp_size.filter(|&tp| tp >= 1) else {
+        return Err(
+            "active adaptive draft policy requires known runtime identity `tp_size >= 1` (fail-closed)"
+                .to_owned(),
+        );
+    };
+    if policy_tp != exp_tp {
+        return Err(format!(
+            "adaptive draft policy tp_size `{policy_tp}` does not match expected tp_size `{exp_tp}`"
+        ));
+    }
+    let Some(exp_rev) = expectations
+        .engine_revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(
+            "active adaptive draft policy requires known runtime identity `engine_revision` (fail-closed)"
+                .to_owned(),
+        );
+    };
+    let Some(policy_rev) = policy_engine_revision else {
+        return Err(format!(
+            "adaptive draft policy missing required `engine_revision` (expected `{exp_rev}`)"
+        ));
+    };
+    if !policy_rev.eq_ignore_ascii_case(exp_rev) {
+        return Err(format!(
+            "adaptive draft policy engine_revision `{policy_rev}` does not match expected engine_revision `{exp_rev}`"
+        ));
+    }
+    let exp_wheel = expectations
+        .wheel_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let actual_wheel = expectations
+        .actual_wheel_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(pinned), Some(actual)) = (exp_wheel, actual_wheel)
+        && !pinned.eq_ignore_ascii_case(actual)
+    {
+        return Err(format!(
+            "declared wheel pin `{pinned}` does not match actual loaded wheel `{actual}`"
+        ));
+    }
+    if let Some(pinned) = exp_wheel {
+        let Some(policy_wheel) = policy_wheel_sha256 else {
+            return Err(format!(
+                "adaptive draft policy missing required `wheel_sha256` (expected `{pinned}`)"
+            ));
+        };
+        if !policy_wheel.eq_ignore_ascii_case(pinned) {
+            return Err(format!(
+                "adaptive draft policy wheel_sha256 `{policy_wheel}` does not match expected wheel_sha256 `{pinned}`"
+            ));
+        }
+    }
+    if let Some(actual) = actual_wheel {
+        let Some(policy_wheel) = policy_wheel_sha256 else {
+            return Err(format!(
+                "adaptive draft policy missing required `wheel_sha256` for actual loaded wheel `{actual}`"
+            ));
+        };
+        if !policy_wheel.eq_ignore_ascii_case(actual) {
+            return Err(format!(
+                "adaptive draft policy wheel_sha256 `{policy_wheel}` does not match actual loaded wheel `{actual}`"
+            ));
+        }
+    }
+
+    let Some(registry_path) = expectations
+        .approval_registry_path
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+    else {
+        return Err(
+            "active adaptive draft policy requires trusted external `approval_registry_path` \
+             (`evolith.policy_approval_registry.v1`, via --spec-adaptive-approval-registry \
+             or XENGINE_SPEC_ADAPTIVE_APPROVAL_REGISTRY)"
+                .to_owned(),
+        );
+    };
+    let registry_raw = fs::read_to_string(registry_path).map_err(|err| {
+        format!(
+            "failed to read adaptive draft policy approval registry `{}`: {err}",
+            registry_path.display()
+        )
+    })?;
+    let registry: PolicyApprovalRegistryFile =
+        serde_json::from_str(&registry_raw).map_err(|err| {
+            format!(
+                "malformed adaptive draft policy approval registry JSON `{}`: {err}",
+                registry_path.display()
+            )
+        })?;
+    if registry.schema != POLICY_APPROVAL_REGISTRY_SCHEMA {
+        return Err(format!(
+            "unsupported adaptive draft policy approval registry schema `{}` (expected `{POLICY_APPROVAL_REGISTRY_SCHEMA}`)",
+            registry.schema
+        ));
+    }
+    let matching_records: Vec<&PolicyApprovalRecord> = registry
+        .records
+        .iter()
+        .filter(|rec| rec.approval_id.trim() == policy_approval_id)
+        .collect();
+    let record = match matching_records.as_slice() {
+        [] => {
+            return Err(format!(
+                "adaptive draft policy approval_id `{policy_approval_id}` not found in approval registry `{}`",
+                registry_path.display()
+            ));
+        }
+        [single] => *single,
+        _ => {
+            return Err(format!(
+                "duplicate approval_id `{policy_approval_id}` entries in approval registry `{}`",
+                registry_path.display()
+            ));
+        }
+    };
+    let status = record.status.trim();
+    if status.eq_ignore_ascii_case("revoked") {
+        return Err(format!(
+            "adaptive draft policy approval_id `{policy_approval_id}` has been revoked in approval registry"
+        ));
+    }
+    if status != "approved" {
+        return Err(format!(
+            "adaptive draft policy approval_id `{policy_approval_id}` has non-approved status `{status}` (expected `approved`)"
+        ));
+    }
+    let rec_sha = record.policy_sha256.trim();
+    if !is_hex_sha256(rec_sha) {
+        return Err(format!(
+            "approval record `{policy_approval_id}` has invalid `policy_sha256` `{rec_sha}` (expected 64 hex chars)"
+        ));
+    }
+    if !rec_sha.eq_ignore_ascii_case(computed_policy_sha256) {
+        return Err(format!(
+            "adaptive draft policy canonical `policy_sha256` mismatch for approval_id `{policy_approval_id}` \
+             (registry={rec_sha}, actual={computed_policy_sha256}); policy artifact was modified after approval"
+        ));
+    }
+    let rec_model = record.model.trim();
+    if rec_model.is_empty()
+        || !rec_model.eq_ignore_ascii_case(policy_model)
+        || !rec_model.eq_ignore_ascii_case(exp_model)
+    {
+        return Err(format!(
+            "approval record `{policy_approval_id}` model `{rec_model}` does not match policy `{policy_model}` and runtime `{exp_model}`"
+        ));
+    }
+    let rec_backend = normalize_policy_backend(&record.backend);
+    if rec_backend.is_empty() || rec_backend != policy_backend || rec_backend != exp_backend {
+        return Err(format!(
+            "approval record `{policy_approval_id}` backend `{}` does not match policy `{policy_backend_raw}` and runtime `{exp_backend_raw}`",
+            record.backend
+        ));
+    }
+    let rec_hw = record.hardware.trim();
+    if rec_hw.is_empty()
+        || !rec_hw.eq_ignore_ascii_case(policy_hw)
+        || !rec_hw.eq_ignore_ascii_case(exp_hw)
+    {
+        return Err(format!(
+            "approval record `{policy_approval_id}` hardware `{rec_hw}` does not match policy `{policy_hw}` and runtime `{exp_hw}`"
+        ));
+    }
+    if record.tp_size == 0 || record.tp_size != policy_tp || record.tp_size != exp_tp {
+        return Err(format!(
+            "approval record `{policy_approval_id}` tp_size `{}` does not match policy `{policy_tp}` and runtime `{exp_tp}`",
+            record.tp_size
+        ));
+    }
+    let rec_rev = record.engine_revision.trim();
+    if rec_rev.is_empty()
+        || !rec_rev.eq_ignore_ascii_case(policy_rev)
+        || !rec_rev.eq_ignore_ascii_case(exp_rev)
+    {
+        return Err(format!(
+            "approval record `{policy_approval_id}` engine_revision `{rec_rev}` does not match policy `{policy_rev}` and runtime `{exp_rev}`"
+        ));
+    }
+    let rec_wheel = record
+        .wheel_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if policy_wheel_sha256.is_some()
+        || rec_wheel.is_some()
+        || exp_wheel.is_some()
+        || actual_wheel.is_some()
+    {
+        let Some(pw) = policy_wheel_sha256 else {
+            return Err(format!(
+                "adaptive draft policy missing `wheel_sha256` required by approval record `{policy_approval_id}`"
+            ));
+        };
+        let Some(rw) = rec_wheel else {
+            return Err(format!(
+                "approval record `{policy_approval_id}` missing required `wheel_sha256`"
+            ));
+        };
+        if !rw.eq_ignore_ascii_case(pw) {
+            return Err(format!(
+                "approval record `{policy_approval_id}` wheel_sha256 `{rw}` does not match policy wheel_sha256 `{pw}`"
+            ));
+        }
+        if exp_wheel.is_none() && actual_wheel.is_none() {
+            return Err(format!(
+                "approval record `{policy_approval_id}` binds wheel_sha256 `{rw}` but runtime wheel identity is missing (fail-closed)"
+            ));
+        }
+        if let Some(pinned) = exp_wheel
+            && !rw.eq_ignore_ascii_case(pinned)
+        {
+            return Err(format!(
+                "approval record `{policy_approval_id}` wheel_sha256 `{rw}` does not match runtime wheel_sha256 `{pinned}`"
+            ));
+        }
+        if let Some(actual) = actual_wheel
+            && !rw.eq_ignore_ascii_case(actual)
+        {
+            return Err(format!(
+                "approval record `{policy_approval_id}` wheel_sha256 `{rw}` does not match actual loaded wheel `{actual}`"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn normalize_policy_backend(raw: &str) -> String {
@@ -2570,15 +2898,27 @@ mod tests {
             std::fs::write(&p, content).expect("write policy");
             p
         };
+        let good_rev = "f60e986c5f1599282e64003a681ec5f026f23a1a";
+        let good_sha = "3834b9bf21babd2f4322329d1151bde902261da4c6bdcd441a80b7dca7036d96";
+        let registry_path = dir.join("approval_registry.json");
+        let write_registry = |records_json: &str| {
+            std::fs::write(
+                &registry_path,
+                format!(
+                    r#"{{"schema": "{POLICY_APPROVAL_REGISTRY_SCHEMA}", "records": [{records_json}]}}"#
+                ),
+            )
+            .expect("write registry");
+        };
         let expected = AdaptiveDraftPolicyExpectations {
             model: Some("qwen4-test".to_owned()),
             backend: Some("sm120".to_owned()),
             hardware: Some("RTX 5090".to_owned()),
             tp_size: Some(8),
-            engine_revision: Some("f60e986c5f1599282e64003a681ec5f026f23a1a".to_owned()),
-            wheel_sha256: Some(
-                "3834b9bf21babd2f4322329d1151bde902261da4c6bdcd441a80b7dca7036d96".to_owned(),
-            ),
+            engine_revision: Some(good_rev.to_owned()),
+            wheel_sha256: Some(good_sha.to_owned()),
+            actual_wheel_sha256: Some(good_sha.to_owned()),
+            approval_registry_path: Some(registry_path.clone()),
             allow_advisory_shadow: false,
         };
 
@@ -2683,8 +3023,24 @@ mod tests {
                 }}"#
             )
         };
-        let good_rev = "f60e986c5f1599282e64003a681ec5f026f23a1a";
-        let good_sha = "3834b9bf21babd2f4322329d1151bde902261da4c6bdcd441a80b7dca7036d96";
+        let valid_json = make_active("apr-2026-01", "RTX 5090", 8, good_rev, good_sha);
+        let valid_digest =
+            compute_adaptive_draft_policy_sha256(&valid_json).expect("canonical digest");
+        write_registry(&format!(
+            r#"{{
+                "approval_id": "apr-2026-01",
+                "status": "approved",
+                "policy_sha256": "{valid_digest}",
+                "model": "qwen4-test",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 8,
+                "engine_revision": "{good_rev}",
+                "wheel_sha256": "{good_sha}",
+                "approved_by": "evolith-judge",
+                "issued_at": "2026-12-27T08:00:00Z"
+            }}"#
+        ));
 
         let no_approval = write(
             "no_approval.json",
@@ -2742,17 +3098,217 @@ mod tests {
                 .contains("wheel_sha256")
         );
 
-        let valid_path = write(
-            "valid.json",
-            &make_active("apr-2026-01", "RTX 5090", 8, good_rev, good_sha),
-        );
+        let valid_path = write("valid.json", &valid_json);
         let active = AdaptiveDraftPolicy::load_from_json_file(&valid_path, &expected)
             .expect("fully governed active policy must load");
         assert!(active.enabled);
         assert!(!active.advisory_only);
         assert!(!active.shadow_only);
         assert_eq!(active.approval_id.as_deref(), Some("apr-2026-01"));
+        assert_eq!(active.policy_sha256.as_deref(), Some(valid_digest.as_str()));
         assert_eq!(active.tp_size, Some(8));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adaptive_draft_policy_r26_external_approval_registry_digest_and_fail_closed_identity() {
+        let dir = std::env::temp_dir().join(format!(
+            "xe_r26_gov_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let good_rev = "b4d8e48de8dd1316f4ab18a6eaabf8ecdaa98819";
+        let good_sha = "3834b9bf21babd2f4322329d1151bde902261da4c6bdcd441a80b7dca7036d96";
+        let other_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+
+        let base_policy_json = |approval_id: &str, width_at_1024: usize| -> String {
+            format!(
+                r#"{{
+                    "schema": "evolith.adaptive_draft_policy.v1",
+                    "enabled": true,
+                    "advisory_only": false,
+                    "approval_id": "{approval_id}",
+                    "model": "qwen4-test",
+                    "backend": "sm120",
+                    "hardware": "RTX 5090",
+                    "tp_size": 8,
+                    "engine_revision": "{good_rev}",
+                    "wheel_sha256": "{good_sha}",
+                    "kv_bucket_unit": "per_request_mean_tokens",
+                    "max_draft_tokens": 3,
+                    "cudagraph_limit": 32,
+                    "graph_buckets": [1, 8, 32],
+                    "kv_ms_per_token": 0.0001,
+                    "dense_ms_curve": [[1, 1.0], [8, 2.0], [32, 6.0]],
+                    "table": [
+                        {{"batch_size": 8, "kv_bucket": 1024, "optimal_draft_width": {width_at_1024}}}
+                    ]
+                }}"#
+            )
+        };
+
+        let genuine_json = base_policy_json("apr-r26-approved", 3);
+        let genuine_digest =
+            compute_adaptive_draft_policy_sha256(&genuine_json).expect("canonical digest");
+        // Envelope keys (`approval_id`, `policy_sha256`) and key ordering / whitespace must not change canonical digest.
+        let reordered_json = format!(
+            r#"{{"table":[{{"optimal_draft_width":3,"kv_bucket":1024,"batch_size":8}}],"dense_ms_curve":[[1,1],[8,2],[32,6]],"kv_ms_per_token":0.0001,"graph_buckets":[1,8,32],"cudagraph_limit":32,"max_draft_tokens":3,"kv_bucket_unit":"per_request_mean_tokens","wheel_sha256":"{good_sha}","engine_revision":"{good_rev}","tp_size":8,"hardware":"RTX 5090","backend":"sm120","model":"qwen4-test","advisory_only":false,"enabled":true,"schema":"evolith.adaptive_draft_policy.v1","approval_id":"different-envelope-id","policy_sha256":"{genuine_digest}"}}"#
+        );
+        assert_eq!(
+            compute_adaptive_draft_policy_sha256(&reordered_json).expect("reordered digest"),
+            genuine_digest
+        );
+
+        let registry_path = dir.join("registry.json");
+        std::fs::write(
+            &registry_path,
+            format!(
+                r#"{{
+                    "schema": "{POLICY_APPROVAL_REGISTRY_SCHEMA}",
+                    "records": [
+                        {{
+                            "approval_id": "apr-r26-approved",
+                            "status": "approved",
+                            "policy_sha256": "{genuine_digest}",
+                            "model": "qwen4-test",
+                            "backend": "sm120",
+                            "hardware": "RTX 5090",
+                            "tp_size": 8,
+                            "engine_revision": "{good_rev}",
+                            "wheel_sha256": "{good_sha}",
+                            "approved_by": "evolith-judge",
+                            "issued_at": "2026-12-27T08:00:00Z"
+                        }},
+                        {{
+                            "approval_id": "apr-r26-revoked",
+                            "status": "revoked",
+                            "policy_sha256": "{genuine_digest}",
+                            "model": "qwen4-test",
+                            "backend": "sm120",
+                            "hardware": "RTX 5090",
+                            "tp_size": 8,
+                            "engine_revision": "{good_rev}",
+                            "wheel_sha256": "{good_sha}",
+                            "approved_by": "evolith-judge",
+                            "issued_at": "2026-12-27T08:00:00Z"
+                        }}
+                    ]
+                }}"#
+            ),
+        )
+        .expect("write registry");
+
+        let base_exp = AdaptiveDraftPolicyExpectations {
+            model: Some("qwen4-test".to_owned()),
+            backend: Some("sm120".to_owned()),
+            hardware: Some("RTX 5090".to_owned()),
+            tp_size: Some(8),
+            engine_revision: Some(good_rev.to_owned()),
+            wheel_sha256: Some(good_sha.to_owned()),
+            actual_wheel_sha256: Some(good_sha.to_owned()),
+            approval_registry_path: Some(registry_path.clone()),
+            allow_advisory_shadow: false,
+        };
+
+        let genuine_path = dir.join("genuine.json");
+        std::fs::write(&genuine_path, &genuine_json).expect("write genuine");
+
+        // 1. Forged `not-an-issued-approval` MUST be rejected.
+        let forged_path = dir.join("forged.json");
+        std::fs::write(&forged_path, base_policy_json("not-an-issued-approval", 3))
+            .expect("write forged");
+        let forged_err = AdaptiveDraftPolicy::load_from_json_file(&forged_path, &base_exp)
+            .expect_err("forged approval_id must be rejected");
+        assert!(
+            forged_err.contains("not found in approval registry"),
+            "err={forged_err}"
+        );
+
+        // 2. Missing approval registry path MUST be rejected even for an approved policy.
+        let mut no_reg_exp = base_exp.clone();
+        no_reg_exp.approval_registry_path = None;
+        let no_reg_err = AdaptiveDraftPolicy::load_from_json_file(&genuine_path, &no_reg_exp)
+            .expect_err("missing approval registry must be rejected");
+        assert!(
+            no_reg_err.contains("approval_registry_path"),
+            "err={no_reg_err}"
+        );
+
+        // 3. Revoked approval MUST be rejected.
+        let revoked_path = dir.join("revoked.json");
+        std::fs::write(&revoked_path, base_policy_json("apr-r26-revoked", 3))
+            .expect("write revoked");
+        let revoked_err = AdaptiveDraftPolicy::load_from_json_file(&revoked_path, &base_exp)
+            .expect_err("revoked approval must be rejected");
+        assert!(revoked_err.contains("revoked"), "err={revoked_err}");
+
+        // 4. Post-approval table tamper MUST be rejected via canonical policy_sha256 mismatch.
+        let tampered_path = dir.join("tampered.json");
+        std::fs::write(&tampered_path, base_policy_json("apr-r26-approved", 1))
+            .expect("write tampered");
+        let tamper_err = AdaptiveDraftPolicy::load_from_json_file(&tampered_path, &base_exp)
+            .expect_err("post-approval tamper must be rejected");
+        assert!(tamper_err.contains("policy_sha256"), "err={tamper_err}");
+
+        // 5. Missing runtime identity fields MUST fail closed.
+        for (label, mutate) in [
+            (
+                "model",
+                Box::new(|e: &mut AdaptiveDraftPolicyExpectations| e.model = None)
+                    as Box<dyn Fn(&mut AdaptiveDraftPolicyExpectations)>,
+            ),
+            (
+                "backend",
+                Box::new(|e: &mut AdaptiveDraftPolicyExpectations| e.backend = None),
+            ),
+            (
+                "hardware",
+                Box::new(|e: &mut AdaptiveDraftPolicyExpectations| e.hardware = None),
+            ),
+            (
+                "tp_size",
+                Box::new(|e: &mut AdaptiveDraftPolicyExpectations| e.tp_size = None),
+            ),
+            (
+                "engine_revision",
+                Box::new(|e: &mut AdaptiveDraftPolicyExpectations| e.engine_revision = None),
+            ),
+        ] {
+            let mut missing_exp = base_exp.clone();
+            mutate(&mut missing_exp);
+            let err = AdaptiveDraftPolicy::load_from_json_file(&genuine_path, &missing_exp)
+                .expect_err("missing runtime identity must fail closed");
+            assert!(
+                err.contains(label),
+                "missing runtime `{label}` should mention `{label}`, got: {err}"
+            );
+        }
+
+        // 6. Declared wheel pin vs actual loaded wheel mismatch MUST be rejected.
+        let mut wheel_mismatch_exp = base_exp.clone();
+        wheel_mismatch_exp.actual_wheel_sha256 = Some(other_sha.to_owned());
+        let wheel_err =
+            AdaptiveDraftPolicy::load_from_json_file(&genuine_path, &wheel_mismatch_exp)
+                .expect_err("declared wheel pin vs actual loaded wheel mismatch must be rejected");
+        assert!(
+            wheel_err.contains("does not match actual loaded wheel"),
+            "err={wheel_err}"
+        );
+
+        // 7. Genuine approved policy with matching registry record & runtime identity activates (`enabled=true`).
+        let loaded = AdaptiveDraftPolicy::load_from_json_file(&genuine_path, &base_exp)
+            .expect("genuine approved policy must activate");
+        assert!(loaded.enabled);
+        assert_eq!(loaded.approval_id.as_deref(), Some("apr-r26-approved"));
+        assert_eq!(
+            loaded.policy_sha256.as_deref(),
+            Some(genuine_digest.as_str())
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2769,11 +3325,64 @@ mod tests {
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
+        let r20_rev = "b4d8e48de8dd1316f4ab18a6eaabf8ecdaa98819";
+        let per_req_json = format!(
+            r#"{{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": false,
+                "approval_id": "apr-r20",
+                "model": "qwen4-test",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 8,
+                "engine_revision": "{r20_rev}",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 32,
+                "graph_buckets": [1, 8, 32],
+                "kv_ms_per_token": 0.0001,
+                "draft_kv_ms_per_token": 0.0005,
+                "dense_ms_curve": [[1, 1.0], [8, 2.0], [32, 6.0], [64, 20.0]],
+                "draft_ms_curve": [[1, 0.1], [8, 0.3], [16, 4.0]],
+                "acceptance_by_position": [0.5, 0.3, 0.2],
+                "table": [
+                    {{"batch_size": 8, "kv_bucket": 1024, "optimal_draft_width": 3}},
+                    {{"batch_size": 8, "kv_bucket": 8192, "optimal_draft_width": 0}}
+                ]
+            }}"#
+        );
+        let per_req_digest =
+            compute_adaptive_draft_policy_sha256(&per_req_json).expect("r20 digest");
+        let r20_registry = dir.join("r20_registry.json");
+        std::fs::write(
+            &r20_registry,
+            format!(
+                r#"{{
+                    "schema": "{POLICY_APPROVAL_REGISTRY_SCHEMA}",
+                    "records": [{{
+                        "approval_id": "apr-r20",
+                        "status": "approved",
+                        "policy_sha256": "{per_req_digest}",
+                        "model": "qwen4-test",
+                        "backend": "sm120",
+                        "hardware": "RTX 5090",
+                        "tp_size": 8,
+                        "engine_revision": "{r20_rev}",
+                        "approved_by": "evolith-judge",
+                        "issued_at": "2026-12-27T08:00:00Z"
+                    }}]
+                }}"#
+            ),
+        )
+        .expect("write r20 registry");
         let expected = AdaptiveDraftPolicyExpectations {
             model: Some("qwen4-test".to_owned()),
             backend: Some("sm120".to_owned()),
             hardware: Some("RTX 5090".to_owned()),
             tp_size: Some(8),
+            engine_revision: Some(r20_rev.to_owned()),
+            approval_registry_path: Some(r20_registry),
             ..AdaptiveDraftPolicyExpectations::default()
         };
 
@@ -2829,33 +3438,7 @@ mod tests {
 
         // 2. Exact R20 case: table=[(8, 1024)->3, (8, 8192)->0] with per_request_mean_tokens.
         let per_req_path = dir.join("per_req.json");
-        std::fs::write(
-            &per_req_path,
-            r#"{
-                "schema": "evolith.adaptive_draft_policy.v1",
-                "enabled": true,
-                "advisory_only": false,
-                "approval_id": "apr-r20",
-                "model": "qwen4-test",
-                "backend": "sm120",
-                "hardware": "RTX 5090",
-                "tp_size": 8,
-                "kv_bucket_unit": "per_request_mean_tokens",
-                "max_draft_tokens": 3,
-                "cudagraph_limit": 32,
-                "graph_buckets": [1, 8, 32],
-                "kv_ms_per_token": 0.0001,
-                "draft_kv_ms_per_token": 0.0005,
-                "dense_ms_curve": [[1, 1.0], [8, 2.0], [32, 6.0], [64, 20.0]],
-                "draft_ms_curve": [[1, 0.1], [8, 0.3], [16, 4.0]],
-                "acceptance_by_position": [0.5, 0.3, 0.2],
-                "table": [
-                    {"batch_size": 8, "kv_bucket": 1024, "optimal_draft_width": 3},
-                    {"batch_size": 8, "kv_bucket": 8192, "optimal_draft_width": 0}
-                ]
-            }"#,
-        )
-        .expect("write");
+        std::fs::write(&per_req_path, &per_req_json).expect("write");
         let per_req = AdaptiveDraftPolicy::load_from_json_file(&per_req_path, &expected)
             .expect("load per_request_mean_tokens policy");
         assert_eq!(per_req.kv_bucket_unit, KvBucketUnit::PerRequestMeanTokens);
@@ -2899,7 +3482,9 @@ mod tests {
         );
 
         // 6. Out-of-range batch size (num_seqs=16 > max declared batch_size=8):
-        //    must NOT silently reuse batch=8's K=3; falls back to cost curve (heavy draft cost -> K=0).
+        //    lookup_table_draft_width returns None; runtime evaluates cost curve (heavy draft cost -> K=0).
+        assert_eq!(per_req.lookup_table_draft_width(16, 16 * 512), None);
+        assert_eq!(per_req.lookup_table_draft_width(8, 8 * 8193), None);
         assert_eq!(
             per_req.select_draft_width(16, 16 * 512, 3),
             0,
@@ -2907,5 +3492,66 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adaptive_draft_policy_r27_out_of_range_lookup_and_runtime_curve_parity() {
+        // Exact R27 case: table=[(8, 1024 -> 3), (8, 8192 -> 0)], acceptance=[0.9, 0.8, 0.7],
+        // dense=[(8, 1.0), (32, 2.0)], draft=[(8, 0.1)], kv_ms=0.0, cudagraph_limit=32, max_k=3.
+        let policy = AdaptiveDraftPolicy {
+            enabled: true,
+            kv_bucket_unit: KvBucketUnit::PerRequestMeanTokens,
+            max_draft_tokens: 3,
+            graph_buckets: vec![8, 32],
+            cudagraph_limit: 32,
+            verify_dense_curve: vec![(8, 1.0), (32, 2.0)],
+            draft_curve: vec![(8, 0.1)],
+            kv_ms_per_token: 0.0,
+            draft_kv_ms_per_token: 0.0,
+            acceptance_by_pos: [0.9, 0.8, 0.7, 0.0, 0.0, 0.0, 0.0],
+            table: vec![
+                AdaptiveDraftTableEntry {
+                    batch_size: 8,
+                    kv_bucket: 1024,
+                    optimal_draft_width: 3,
+                },
+                AdaptiveDraftTableEntry {
+                    batch_size: 8,
+                    kv_bucket: 8192,
+                    optimal_draft_width: 0,
+                },
+            ],
+            ..AdaptiveDraftPolicy::default()
+        };
+
+        // In-range table cells match directly.
+        assert_eq!(policy.lookup_table_draft_width(8, 8 * 1024), Some(3));
+        assert_eq!(policy.select_draft_width_for_step(8, 8 * 1024, 3, false), 3);
+        assert_eq!(policy.lookup_table_draft_width(8, 8 * 8192), Some(0));
+        assert_eq!(policy.select_draft_width_for_step(8, 8 * 8192, 3, false), 0);
+
+        // Out-of-range batch (9 > max declared batch 8) with total_kv=73728:
+        // lookup_table_draft_width returns None, and select_draft_width_for_step evaluates cost curve -> K=3.
+        assert_eq!(policy.lookup_table_draft_width(9, 73_728), None);
+        assert_eq!(policy.select_draft_width_for_step(9, 73_728, 3, false), 3);
+
+        // Out-of-range KV (8 * 8193 = 65544 -> mean 8193 > max declared kv_bucket 8192):
+        // lookup_table_draft_width returns None, and runtime evaluates cost curve (kv_ms=0.0 -> K=3).
+        assert_eq!(policy.lookup_table_draft_width(8, 8 * 8193), None);
+        assert_eq!(policy.select_draft_width_for_step(8, 8 * 8193, 3, false), 3);
+
+        // Explicit unit comparison on 8 * 1024 = 8192 total KV:
+        // - PerRequestMeanTokens: query_kv = ceil(8192 / 8) = 1024 -> bucket 1024 -> Some(3)
+        // - BatchTotalTokens:     query_kv = 8192                  -> bucket 8192 -> Some(0)
+        let mut batch_total = policy.clone();
+        batch_total.kv_bucket_unit = KvBucketUnit::BatchTotalTokens;
+        assert_eq!(policy.table_query_kv(8, 8 * 1024), 1024);
+        assert_eq!(batch_total.table_query_kv(8, 8 * 1024), 8192);
+        assert_eq!(policy.lookup_table_draft_width(8, 8 * 1024), Some(3));
+        assert_eq!(batch_total.lookup_table_draft_width(8, 8 * 1024), Some(0));
+        assert_eq!(
+            batch_total.select_draft_width_for_step(8, 8 * 1024, 3, false),
+            0
+        );
     }
 }

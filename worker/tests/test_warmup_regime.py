@@ -20,6 +20,8 @@ from xengine_worker.graph_lifecycle import GraphLifecycleRegistry, select_warmup
 from xengine_worker.shm_bridge import STEP_FLAG_DECODE_ONLY, StepHeader
 from xengine_worker.warmup_regime import (
     DEFAULT_KERNEL_WARMUP_REGISTRY,
+    OBSERVATION_SOURCE_DIRECT,
+    OBSERVATION_SOURCE_STEP_HEADER,
     WARMUP_MANIFEST_SCHEMA_VERSION,
     CaptureDescriptor,
     CompileRange,
@@ -27,6 +29,7 @@ from xengine_worker.warmup_regime import (
     KernelWarmupRegistry,
     NullBlockKvTarget,
     WarmupCoverageManifest,
+    WarmupExecutionReceipt,
     WarmupRegime,
     preserve_serving_state,
     record_step_warmup_observation,
@@ -260,9 +263,16 @@ def test_register_kernel_warmup_decorator_and_manifest_gap_discovery(tmp_path: P
         specs=(spec_aligned, spec_unaligned),
         registry=reg,
     )
-    def _warm_custom_gdn(specs: tuple[KernelSpecializationSpec, ...], ctx: Any) -> int:
+    def _warm_custom_gdn(
+        specs: tuple[KernelSpecializationSpec, ...], ctx: Any
+    ) -> WarmupExecutionReceipt:
         invoked.append((str(ctx), len(specs)))
-        return len(specs)
+        return WarmupExecutionReceipt(
+            executed=True,
+            verified=True,
+            verifier="custom_gdn_verifier",
+            compile_count_delta=len(specs),
+        )
 
     manifest = WarmupCoverageManifest(backend="sm120", model_family="qwen4")
     summary = reg.run_warmups(
@@ -438,8 +448,14 @@ def test_real_worker_startup_and_graph_recapture_export_warmup_manifest(tmp_path
             self.verify_graphs: dict[tuple[int, int], str] = {(1, 3): "v1_3", (4, 3): "v4_3"}
             self.warmed_specs_seen: list[str] = []
 
-        def warm_spec(self, spec: KernelSpecializationSpec) -> None:
+        def warm_spec(self, spec: KernelSpecializationSpec) -> WarmupExecutionReceipt:
             self.warmed_specs_seen.append(spec.canonical_key())
+            return WarmupExecutionReceipt(
+                executed=True,
+                verified=True,
+                verifier="fake_runner_verifier",
+                compile_count_delta=1,
+            )
 
     runner = _FakeRunner()
     manifest = _finalize_runner_warmup_and_audit(
@@ -457,6 +473,7 @@ def test_real_worker_startup_and_graph_recapture_export_warmup_manifest(tmp_path
     assert raw["model_family"] == "qwen4"
     assert raw["runner_present"] is True
     assert len(raw["declared_specs"]) == 15
+    assert len(raw["invoked_specs"]) == 15
     assert len(raw["executed_specs"]) == 15
     assert len(raw["verified_specs"]) == 15
     assert len(raw["warmed_specs"]) == 15
@@ -518,6 +535,7 @@ def test_warmup_manifest_r18_declaration_only_failure_observation_and_jit_eviden
     no_runner = no_runner_manifest.to_dict()
     assert no_runner["runner_present"] is False
     assert len(no_runner["declared_specs"]) == 15
+    assert len(no_runner["invoked_specs"]) == 0
     assert len(no_runner["executed_specs"]) == 0
     assert len(no_runner["verified_specs"]) == 0
     assert len(no_runner["warmed_specs"]) == 0
@@ -540,6 +558,7 @@ def test_warmup_manifest_r18_declaration_only_failure_observation_and_jit_eviden
     ).to_dict()
     assert decl_only["runner_present"] is True
     assert len(decl_only["declared_specs"]) == 15
+    assert len(decl_only["invoked_specs"]) == 0
     assert len(decl_only["executed_specs"]) == 0
     assert len(decl_only["verified_specs"]) == 0
     assert len(decl_only["warmed_specs"]) == 0
@@ -547,14 +566,63 @@ def test_warmup_manifest_r18_declaration_only_failure_observation_and_jit_eviden
     assert decl_only["zero_runtime_jit_ok"] is False
     assert decl_only["evidence_status"] == "unexecuted_declaration_only"
 
+    # 1c. R28: Dummy no-op `def warm_spec(self, spec): pass` MUST NOT produce executed/verified/warmed specs.
+    class _DummyNoopRunner:
+        def warm_spec(self, spec: KernelSpecializationSpec) -> None:
+            pass
+
+    noop_dict = run_and_export_warmup_manifest(
+        runner=_DummyNoopRunner(),
+        backend="sm120",
+        model_family="qwen4",
+    ).to_dict()
+    assert noop_dict["runner_present"] is True
+    assert len(noop_dict["declared_specs"]) == 15
+    assert len(noop_dict["invoked_specs"]) == 15
+    assert len(noop_dict["executed_specs"]) == 0
+    assert len(noop_dict["verified_specs"]) == 0
+    assert len(noop_dict["warmed_specs"]) == 0
+    assert len(noop_dict["failed_specs"]) == 0
+    assert noop_dict["coverage_ratio"] is None
+    assert noop_dict["zero_runtime_jit_ok"] is False
+    assert noop_dict["evidence_status"] == "unverified_noop_execution"
+    assert WarmupCoverageManifest.from_dict(noop_dict).to_dict() == noop_dict
+
+    # 1d. R28: Bare `return True` without independent verifier yields executed_specs=15, verified_specs=0.
+    class _ExecutedUnverifiedRunner:
+        def warm_spec(self, spec: KernelSpecializationSpec) -> bool:
+            return True
+
+    exec_unverified = run_and_export_warmup_manifest(
+        runner=_ExecutedUnverifiedRunner(),
+        backend="sm120",
+        model_family="qwen4",
+    ).to_dict()
+    assert exec_unverified["runner_present"] is True
+    assert len(exec_unverified["declared_specs"]) == 15
+    assert len(exec_unverified["invoked_specs"]) == 15
+    assert len(exec_unverified["executed_specs"]) == 15
+    assert len(exec_unverified["verified_specs"]) == 0
+    assert len(exec_unverified["warmed_specs"]) == 0
+    assert exec_unverified["coverage_ratio"] is None
+    assert exec_unverified["zero_runtime_jit_ok"] is False
+    assert exec_unverified["evidence_status"] == "executed_unverified"
+    assert WarmupCoverageManifest.from_dict(exec_unverified).to_dict() == exec_unverified
+
     # 2. Partial warmup failure -> failed_specs non-empty, zero_runtime_jit_ok=False, partial_warmup_failure.
     class _PartiallyFailingRunner:
         backend_name = "sm120"
         model_type = "qwen4_moe"
 
-        def warm_spec(self, spec: KernelSpecializationSpec) -> None:
+        def warm_spec(self, spec: KernelSpecializationSpec) -> WarmupExecutionReceipt:
             if spec.kernel_name == "qwen4_gdn_spec_verify":
                 raise RuntimeError("synthetic cubin compile failure")
+            return WarmupExecutionReceipt(
+                executed=True,
+                verified=True,
+                verifier="partial_runner_verifier",
+                compile_count_delta=1,
+            )
 
     partial_manifest = run_and_export_warmup_manifest(
         runner=_PartiallyFailingRunner(),
@@ -564,6 +632,7 @@ def test_warmup_manifest_r18_declaration_only_failure_observation_and_jit_eviden
     partial = partial_manifest.to_dict()
     assert partial["runner_present"] is True
     assert len(partial["declared_specs"]) == 15
+    assert len(partial["invoked_specs"]) == 15
     assert len(partial["executed_specs"]) == 14
     assert len(partial["verified_specs"]) == 14
     assert len(partial["warmed_specs"]) == 14
@@ -573,20 +642,26 @@ def test_warmup_manifest_r18_declaration_only_failure_observation_and_jit_eviden
     assert partial["evidence_status"] == "partial_warmup_failure"
     assert WarmupCoverageManifest.from_dict(partial).to_dict() == partial
 
-    # 3. Live runner executes & verifies warmup with 0 runtime observations -> no_runtime_observations.
+    # 3. Live runner executes & independently verifies warmup with 0 runtime observations -> no_runtime_observations.
     class _HealthyRunner:
         backend_name = "sm120"
         model_type = "qwen4_moe"
 
         def __init__(self) -> None:
             self.warmed: list[str] = []
+            self.verified_receipts: list[WarmupExecutionReceipt] = []
 
-        def warm_spec(self, spec: KernelSpecializationSpec) -> bool:
+        def warm_spec(self, spec: KernelSpecializationSpec) -> WarmupExecutionReceipt:
             self.warmed.append(spec.canonical_key())
-            return True
+            return WarmupExecutionReceipt(executed=True, compile_count_delta=1)
 
-        def verify_warm_spec(self, spec: KernelSpecializationSpec) -> bool:
-            return spec.canonical_key() in self.warmed
+        def verify_warm_spec(
+            self,
+            spec: KernelSpecializationSpec,
+            receipt: WarmupExecutionReceipt,
+        ) -> bool:
+            self.verified_receipts.append(receipt)
+            return receipt.executed and spec.canonical_key() in self.warmed
 
     healthy_runner = _HealthyRunner()
     live_manifest = run_and_export_warmup_manifest(
@@ -597,14 +672,16 @@ def test_warmup_manifest_r18_declaration_only_failure_observation_and_jit_eviden
     before_obs = live_manifest.to_dict()
     assert before_obs["runner_present"] is True
     assert len(before_obs["declared_specs"]) == 15
+    assert len(before_obs["invoked_specs"]) == 15
     assert len(before_obs["executed_specs"]) == 15
     assert len(before_obs["verified_specs"]) == 15
     assert len(before_obs["warmed_specs"]) == 15
+    assert len(healthy_runner.verified_receipts) == 15
     assert before_obs["coverage_ratio"] is None
     assert before_obs["zero_runtime_jit_ok"] is False
     assert before_obs["evidence_status"] == "no_runtime_observations"
 
-    # 4. Covered runtime step via zero-sync record_step_warmup_observation -> verified_full.
+    # 4a. Step-header inferred observations alone stay tagged `step_header_inferred` and CANNOT claim `verified_full`.
     step_cache: dict[tuple[object, ...], tuple[str, KernelSpecializationSpec]] = {}
     decode_hdr = StepHeader(
         step_id=1,
@@ -637,11 +714,42 @@ def test_warmup_manifest_r18_declaration_only_failure_observation_and_jit_eviden
     assert k3 != k1
     assert len(step_cache) == 2
 
+    inferred_only = live_manifest.to_dict()
+    assert inferred_only["coverage_ratio"] == 1.0
+    assert inferred_only["zero_runtime_jit_ok"] is False
+    assert inferred_only["evidence_status"] == "step_header_inferred_only"
+    assert len(inferred_only["observed_dispatches"]) == 2
+    assert all(
+        item["observation_source"] == OBSERVATION_SOURCE_STEP_HEADER
+        for item in inferred_only["observed_dispatches"]
+    )
+    assert inferred_only["unwarmed_runtime_dispatches"] == []
+    assert WarmupCoverageManifest.from_dict(inferred_only).to_dict() == inferred_only
+
+    # 4b. Direct kernel dispatch observation matching verified specs with 0 JIT reaches `verified_full`.
+    direct_decode_spec = KernelSpecializationSpec(
+        backend="sm120",
+        kernel_name="qwen4_gdn_decode",
+        dtype="bf16",
+        shape_bucket="decode_q1",
+        alignment=1,
+        has_aux_save_states=False,
+        mixed_step=False,
+        spec_width=0,
+        graph_mode="full",
+    )
+    record_step_warmup_observation(
+        live_manifest,
+        spec=direct_decode_spec,
+        observation_source=OBSERVATION_SOURCE_DIRECT,
+        cache=step_cache,
+    )
     covered = live_manifest.to_dict()
     assert covered["coverage_ratio"] == 1.0
     assert covered["zero_runtime_jit_ok"] is True
     assert covered["evidence_status"] == "verified_full"
-    assert len(covered["observed_dispatches"]) == 2
+    obs_by_key = {item["key"]: item for item in covered["observed_dispatches"]}
+    assert obs_by_key[direct_decode_spec.canonical_key()]["observation_source"] == OBSERVATION_SOURCE_DIRECT
     assert covered["unwarmed_runtime_dispatches"] == []
 
     # 5a. First unwarmed runtime specialization (spec_width=5 verify) -> warmup_gaps_detected.

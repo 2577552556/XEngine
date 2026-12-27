@@ -64,6 +64,7 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --spec-high-batch-threshold N  Active batch threshold for reduced speculative width (default: 0 = off)\n\
   --spec-high-batch-tokens K     Draft tokens per step when batch >= threshold (default: 0 = off)\n\
   --spec-adaptive-policy PATH    Optional Evolith adaptive draft policy JSON (or XENGINE_SPEC_ADAPTIVE_POLICY)\n\
+  --spec-adaptive-approval-registry PATH Optional trusted policy approval registry JSON (or XENGINE_SPEC_ADAPTIVE_APPROVAL_REGISTRY)\n\
   --hardware NAME                Optional hardware identity override for policy verification (or XENGINE_HARDWARE)\n\
   --prompt-lookup-max N          Maximum ngram suffix window (default: 5)\n\
   --prompt-lookup-min N          Minimum ngram suffix window (default: 2)\n";
@@ -230,6 +231,7 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--spec-high-batch-threshold",
         "--spec-high-batch-tokens",
         "--spec-adaptive-policy",
+        "--spec-adaptive-approval-registry",
         "--hardware",
         "--prompt-lookup-max",
         "--prompt-lookup-min",
@@ -344,9 +346,11 @@ fn parse_map_number<T: std::str::FromStr>(
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AdaptivePolicyRuntimeContext {
     pub env_policy_path: Option<String>,
+    pub env_approval_registry_path: Option<String>,
     pub env_hardware: Option<String>,
     pub engine_revision: Option<String>,
     pub wheel_sha256: Option<String>,
+    pub actual_wheel_sha256: Option<String>,
     pub auto_probe_wheel_sha256: bool,
 }
 
@@ -433,11 +437,18 @@ impl ServeArgs {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .or_else(|| probe_runtime_hardware(is_ascend_backend, is_ascend_950));
+        let actual_wheel_sha256 = std::env::var("XENGINE_ACTUAL_WHEEL_SHA256")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         let adaptive_ctx = AdaptivePolicyRuntimeContext {
             env_policy_path: std::env::var("XENGINE_SPEC_ADAPTIVE_POLICY").ok(),
+            env_approval_registry_path: std::env::var("XENGINE_SPEC_ADAPTIVE_APPROVAL_REGISTRY")
+                .ok(),
             env_hardware,
             engine_revision: Some(resolve_runtime_engine_revision()),
             wheel_sha256: None,
+            actual_wheel_sha256,
             auto_probe_wheel_sha256: true,
         };
         Self::parse_with_adaptive_runtime_context(
@@ -998,6 +1009,27 @@ impl ServeArgs {
                     None
                 }
             });
+        let approval_registry_path =
+            if let Some(cli_reg) = values.get("--spec-adaptive-approval-registry") {
+                let trimmed = cli_reg.trim();
+                if trimmed.is_empty() {
+                    return Err("--spec-adaptive-approval-registry must not be empty".to_owned());
+                }
+                Some(PathBuf::from(trimmed))
+            } else {
+                adaptive_ctx
+                    .env_approval_registry_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            };
+        let actual_wheel_sha256 = adaptive_ctx
+            .actual_wheel_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let adaptive_expectations = xe_scheduler::AdaptiveDraftPolicyExpectations {
             model: Some(served_model_name.clone()),
             backend: Some(effective_policy_backend.to_owned()),
@@ -1005,6 +1037,8 @@ impl ServeArgs {
             tp_size: Some((world_size as usize) / attention_dp_width),
             engine_revision: adaptive_ctx.engine_revision.clone(),
             wheel_sha256: expected_wheel_sha256,
+            actual_wheel_sha256,
+            approval_registry_path,
             allow_advisory_shadow: false,
         };
         let adaptive_policy = if let Some(cli_policy_path) = values.get("--spec-adaptive-policy") {

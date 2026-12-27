@@ -1577,8 +1577,10 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "sha2",
  "xe-kv",
  "xe-shm",
+ "xe-tokenizer",
  "xe-wire",
 ]
 

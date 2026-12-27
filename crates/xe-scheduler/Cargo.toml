@@ -10,8 +10,10 @@ rust-version.workspace = true
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 xe-shm = { path = "../xe-shm" }
 xe-kv = { path = "../xe-kv" }
+xe-tokenizer = { path = "../xe-tokenizer" }
 xe-wire = { path = "../xe-wire" }
 
 [lints]

@@ -3077,7 +3077,13 @@ fn adaptive_draft_policy_json_changes_scheduled_step_plan_draft_tokens_and_falls
         "xe_adaptive_policy_e2e_{}.json",
         std::process::id()
     ));
-    let policy_json = r#"{
+    let registry_path = std::env::temp_dir().join(format!(
+        "xe_adaptive_policy_e2e_reg_{}.json",
+        std::process::id()
+    ));
+    let e2e_rev = "b4d8e48de8dd1316f4ab18a6eaabf8ecdaa98819";
+    let policy_json = format!(
+        r#"{{
         "schema": "evolith.adaptive_draft_policy.v1",
         "enabled": true,
         "advisory_only": false,
@@ -3086,6 +3092,7 @@ fn adaptive_draft_policy_json_changes_scheduled_step_plan_draft_tokens_and_falls
         "backend": "sm120",
         "hardware": "RTX 5090",
         "tp_size": 1,
+        "engine_revision": "{e2e_rev}",
         "kv_bucket_unit": "per_request_mean_tokens",
         "max_draft_tokens": 3,
         "cudagraph_limit": 16,
@@ -3097,8 +3104,33 @@ fn adaptive_draft_policy_json_changes_scheduled_step_plan_draft_tokens_and_falls
         "draft_ms_curve": [[1, 0.05], [4, 0.05], [8, 0.1]],
         "acceptance_by_pos": [0.35, 0.35, 0.35, 0.1, 0.1, 0.1, 0.1],
         "ema_alpha": 0.2
-    }"#;
-    std::fs::write(&policy_path, policy_json).expect("write policy");
+    }}"#
+    );
+    std::fs::write(&policy_path, &policy_json).expect("write policy");
+    let e2e_digest =
+        crate::compute_adaptive_draft_policy_sha256(&policy_json).expect("e2e policy digest");
+    std::fs::write(
+        &registry_path,
+        format!(
+            r#"{{
+                "schema": "{}",
+                "records": [{{
+                    "approval_id": "apr-e2e-01",
+                    "status": "approved",
+                    "policy_sha256": "{e2e_digest}",
+                    "model": "qwen4-test",
+                    "backend": "sm120",
+                    "hardware": "RTX 5090",
+                    "tp_size": 1,
+                    "engine_revision": "{e2e_rev}",
+                    "approved_by": "evolith-judge",
+                    "issued_at": "2026-12-27T08:00:00Z"
+                }}]
+            }}"#,
+            crate::POLICY_APPROVAL_REGISTRY_SCHEMA
+        ),
+    )
+    .expect("write e2e registry");
 
     let build_two_active_seqs =
         |engine: &mut ServingEngine, seq_len: usize| -> Vec<ActiveSequence> {
@@ -3163,6 +3195,8 @@ fn adaptive_draft_policy_json_changes_scheduled_step_plan_draft_tokens_and_falls
         backend: Some("sm120".to_owned()),
         hardware: Some("RTX 5090".to_owned()),
         tp_size: Some(1),
+        engine_revision: Some(e2e_rev.to_owned()),
+        approval_registry_path: Some(registry_path.clone()),
         ..crate::AdaptiveDraftPolicyExpectations::default()
     };
     let (incompat_policy, fallback_reason) =
@@ -3178,6 +3212,8 @@ fn adaptive_draft_policy_json_changes_scheduled_step_plan_draft_tokens_and_falls
         backend: Some("sm120".to_owned()),
         hardware: Some("RTX 5090".to_owned()),
         tp_size: Some(1),
+        engine_revision: Some(e2e_rev.to_owned()),
+        approval_registry_path: Some(registry_path.clone()),
         ..crate::AdaptiveDraftPolicyExpectations::default()
     };
     let (missing_policy, missing_reason) =
@@ -3270,13 +3306,18 @@ fn adaptive_draft_policy_json_changes_scheduled_step_plan_draft_tokens_and_falls
     assert_eq!(bypass_header.is_dspark_verify, 0);
 
     let _ = std::fs::remove_file(&policy_path);
+    let _ = std::fs::remove_file(&registry_path);
 }
 
 #[test]
 fn adaptive_draft_policy_r20_step_plan_kv_unit_parity_heterogeneous_and_mixed_step() {
     let policy_path =
         std::env::temp_dir().join(format!("xe_r20_step_plan_{}.json", std::process::id()));
-    let policy_json = r#"{
+    let registry_path =
+        std::env::temp_dir().join(format!("xe_r20_step_plan_reg_{}.json", std::process::id()));
+    let r20_rev = "b4d8e48de8dd1316f4ab18a6eaabf8ecdaa98819";
+    let policy_json = format!(
+        r#"{{
         "schema": "evolith.adaptive_draft_policy.v1",
         "enabled": true,
         "advisory_only": false,
@@ -3285,6 +3326,7 @@ fn adaptive_draft_policy_r20_step_plan_kv_unit_parity_heterogeneous_and_mixed_st
         "backend": "sm120",
         "hardware": "RTX 5090",
         "tp_size": 8,
+        "engine_revision": "{r20_rev}",
         "kv_bucket_unit": "per_request_mean_tokens",
         "max_draft_tokens": 3,
         "cudagraph_limit": 32,
@@ -3293,16 +3335,43 @@ fn adaptive_draft_policy_r20_step_plan_kv_unit_parity_heterogeneous_and_mixed_st
         "dense_ms_curve": [[1, 1.0], [8, 2.0], [32, 6.0]],
         "draft_ms_curve": [[1, 0.1], [8, 0.2]],
         "table": [
-            {"batch_size": 8, "kv_bucket": 1024, "optimal_draft_width": 3},
-            {"batch_size": 8, "kv_bucket": 8192, "optimal_draft_width": 0}
+            {{"batch_size": 8, "kv_bucket": 1024, "optimal_draft_width": 3}},
+            {{"batch_size": 8, "kv_bucket": 8192, "optimal_draft_width": 0}}
         ]
-    }"#;
-    std::fs::write(&policy_path, policy_json).expect("write policy");
+    }}"#
+    );
+    std::fs::write(&policy_path, &policy_json).expect("write policy");
+    let r20_digest =
+        crate::compute_adaptive_draft_policy_sha256(&policy_json).expect("r20 step plan digest");
+    std::fs::write(
+        &registry_path,
+        format!(
+            r#"{{
+                "schema": "{}",
+                "records": [{{
+                    "approval_id": "apr-r20-step-plan",
+                    "status": "approved",
+                    "policy_sha256": "{r20_digest}",
+                    "model": "qwen4-test",
+                    "backend": "sm120",
+                    "hardware": "RTX 5090",
+                    "tp_size": 8,
+                    "engine_revision": "{r20_rev}",
+                    "approved_by": "evolith-judge",
+                    "issued_at": "2026-12-27T08:00:00Z"
+                }}]
+            }}"#,
+            crate::POLICY_APPROVAL_REGISTRY_SCHEMA
+        ),
+    )
+    .expect("write r20 registry");
     let expectations = crate::AdaptiveDraftPolicyExpectations {
         model: Some("qwen4-test".to_owned()),
         backend: Some("sm120".to_owned()),
         hardware: Some("RTX 5090".to_owned()),
         tp_size: Some(8),
+        engine_revision: Some(r20_rev.to_owned()),
+        approval_registry_path: Some(registry_path.clone()),
         ..crate::AdaptiveDraftPolicyExpectations::default()
     };
     let policy = crate::AdaptiveDraftPolicy::load_from_json_file(&policy_path, &expectations)
@@ -3435,4 +3504,5 @@ fn adaptive_draft_policy_r20_step_plan_kv_unit_parity_heterogeneous_and_mixed_st
     assert_eq!(spec_cfg.effective_num_tokens_for_step(8, 8 * 8192, true), 3);
 
     let _ = std::fs::remove_file(&policy_path);
+    let _ = std::fs::remove_file(&registry_path);
 }

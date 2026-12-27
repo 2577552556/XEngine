@@ -5615,10 +5615,8 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
         std::fs::write(&p, body).expect("write policy");
         p
     };
-    let valid_path = write_policy(
-        "adaptive_policy.json",
-        &format!(
-            r#"{{
+    let valid_json = format!(
+        r#"{{
                 "schema": "evolith.adaptive_draft_policy.v1",
                 "enabled": true,
                 "advisory_only": false,
@@ -5641,6 +5639,57 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
                     {{"batch_size": 1, "kv_bucket": 32768, "optimal_draft_width": 1}}
                 ]
             }}"#
+    );
+    let valid_path = write_policy("adaptive_policy.json", &valid_json);
+    let valid_digest =
+        xe_scheduler::compute_adaptive_draft_policy_sha256(&valid_json).expect("cli valid digest");
+    let forged_path = write_policy(
+        "forged_approval_policy.json",
+        &valid_json.replace("apr-cli-001", "not-an-issued-approval"),
+    );
+    let revoked_path = write_policy(
+        "revoked_approval_policy.json",
+        &valid_json.replace("apr-cli-001", "apr-cli-revoked"),
+    );
+    let tampered_path = write_policy(
+        "tampered_table_policy.json",
+        &valid_json.replace("\"optimal_draft_width\": 1", "\"optimal_draft_width\": 3"),
+    );
+    let registry_path = write_policy(
+        "approval_registry.json",
+        &format!(
+            r#"{{
+                "schema": "{}",
+                "records": [
+                    {{
+                        "approval_id": "apr-cli-001",
+                        "status": "approved",
+                        "policy_sha256": "{valid_digest}",
+                        "model": "qwen4-served",
+                        "backend": "sm120",
+                        "hardware": "RTX 5090",
+                        "tp_size": 1,
+                        "engine_revision": "{pinned_rev}",
+                        "wheel_sha256": "{pinned_sha}",
+                        "approved_by": "evolith-judge",
+                        "issued_at": "2026-12-27T08:00:00Z"
+                    }},
+                    {{
+                        "approval_id": "apr-cli-revoked",
+                        "status": "revoked",
+                        "policy_sha256": "{valid_digest}",
+                        "model": "qwen4-served",
+                        "backend": "sm120",
+                        "hardware": "RTX 5090",
+                        "tp_size": 1,
+                        "engine_revision": "{pinned_rev}",
+                        "wheel_sha256": "{pinned_sha}",
+                        "approved_by": "evolith-judge",
+                        "issued_at": "2026-12-27T08:00:00Z"
+                    }}
+                ]
+            }}"#,
+            xe_scheduler::POLICY_APPROVAL_REGISTRY_SCHEMA
         ),
     );
     let disabled_path = write_policy(
@@ -5821,13 +5870,17 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
     };
     let runtime_ctx = |env_policy: Option<&Path>| super::cli::AdaptivePolicyRuntimeContext {
         env_policy_path: env_policy.map(|p| p.to_string_lossy().into_owned()),
+        env_approval_registry_path: Some(registry_path.to_string_lossy().into_owned()),
         env_hardware: Some("RTX 5090".to_owned()),
         engine_revision: Some(pinned_rev.to_owned()),
         wheel_sha256: Some(pinned_sha.to_owned()),
+        actual_wheel_sha256: Some(pinned_sha.to_owned()),
         auto_probe_wheel_sha256: false,
     };
 
-    // 1. Valid governed CLI `--spec-adaptive-policy` loads and enables adaptive policy + table lookup.
+    // 1. Valid governed CLI `--spec-adaptive-policy` + `--spec-adaptive-approval-registry` loads and enables adaptive policy.
+    let mut cli_reg_ctx = runtime_ctx(None);
+    cli_reg_ctx.env_approval_registry_path = None;
     let ok_args = ServeArgs::parse_with_adaptive_runtime_context(
         &base_argv(&[
             "--speculative-method",
@@ -5836,6 +5889,8 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
             "3",
             "--spec-adaptive-policy",
             &valid_path.to_string_lossy(),
+            "--spec-adaptive-approval-registry",
+            &registry_path.to_string_lossy(),
         ]),
         None,
         None,
@@ -5845,7 +5900,7 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
         true,
         0,
         false,
-        &runtime_ctx(None),
+        &cli_reg_ctx,
     )
     .expect("valid adaptive policy CLI");
     assert!(ok_args.speculative.adaptive.enabled);
@@ -5956,6 +6011,13 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
         ("engine_revision", &wrong_rev_path, "engine_revision"),
         ("wheel_sha256", &wrong_sha_path, "wheel_sha256"),
         ("approval_id", &missing_approval_path, "approval_id"),
+        (
+            "forged_approval_id",
+            &forged_path,
+            "not found in approval registry",
+        ),
+        ("revoked_approval", &revoked_path, "revoked"),
+        ("tampered_table", &tampered_path, "policy_sha256"),
     ] {
         let err = match ServeArgs::parse_with_adaptive_runtime_context(
             &base_argv(&[
@@ -6004,6 +6066,85 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
         .unwrap_or_else(|e| panic!("{label} mismatch on env must fall back safely: {e}"));
         assert!(!env_fb.speculative.adaptive.enabled);
     }
+
+    // 4b. R26 fail-closed CLI gates: missing approval registry, missing runtime hardware,
+    //     and declared wheel pin vs actual loaded wheel mismatch.
+    let no_reg_err = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &valid_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &cli_reg_ctx,
+    )
+    .expect_err("missing approval registry must fail closed on CLI");
+    assert!(
+        no_reg_err.contains("approval_registry_path"),
+        "err={no_reg_err}"
+    );
+
+    let mut no_hw_ctx = runtime_ctx(None);
+    no_hw_ctx.env_hardware = None;
+    let no_hw_err = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &valid_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &no_hw_ctx,
+    )
+    .expect_err("missing runtime hardware identity must fail closed on CLI");
+    assert!(no_hw_err.contains("hardware"), "err={no_hw_err}");
+
+    let mut actual_wheel_mismatch_ctx = runtime_ctx(None);
+    actual_wheel_mismatch_ctx.actual_wheel_sha256 =
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned());
+    let wheel_pin_err = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &valid_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &actual_wheel_mismatch_ctx,
+    )
+    .expect_err("declared wheel pin vs actual loaded wheel mismatch must fail closed on CLI");
+    assert!(
+        wheel_pin_err.contains("does not match actual loaded wheel"),
+        "err={wheel_pin_err}"
+    );
 
     let bad_backend = ServeArgs::parse_with_adaptive_runtime_context(
         &base_argv(&[
