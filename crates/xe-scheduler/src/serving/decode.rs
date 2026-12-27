@@ -222,11 +222,21 @@ impl ServingEngine {
         max_pages_per_seq: usize,
         commit_tokens_immediately: bool,
     ) -> Result<()> {
-        let decode_count = active
+        let mut decode_count = 0usize;
+        let mut decode_kv_tokens = 0u64;
+        for seq in active
             .iter()
             .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
-            .count();
-        let spec_bypassed = self.speculative.is_batch_bypassed(decode_count);
+        {
+            decode_count += 1;
+            decode_kv_tokens = decode_kv_tokens.saturating_add(seq.current_seq_len as u64);
+        }
+        let spec_bypassed = self.speculative.is_batch_bypassed(decode_count)
+            || (self.speculative.enabled()
+                && self
+                    .speculative
+                    .effective_num_tokens_for_step(decode_count, decode_kv_tokens)
+                    == 0);
         let any_constraint = active
             .iter()
             .any(|seq| seq.prefilled_tokens == seq.prompt_tokens.len() && seq.constraint.is_some());

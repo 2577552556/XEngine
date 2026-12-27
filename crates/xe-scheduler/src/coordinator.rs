@@ -69,6 +69,342 @@ impl SpeculativeMethod {
     }
 }
 
+/// Graph-bucket step-function adaptive speculative draft width policy (mirroring
+/// vLLM's `adaptive_verification.py`).
+///
+/// Chooses `K in 0..=max_k` maximizing expected effective batch throughput:
+/// `N * (1 + sum_{i=1..K} prod_{j=1..i} p_j) / (T_draft(N, K, kv) + T_verify(bucket(N * (1 + K)), kv))`
+/// where `T_verify` is a step function over captured graph buckets at or below
+/// `cudagraph_limit` (recognizing zero marginal dense compute inside a bucket) and
+/// piecewise-linear above `cudagraph_limit`, plus a linear KV-read cost term.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdaptiveDraftPolicy {
+    /// Opt-in flag (`false` preserves exact legacy static threshold behavior).
+    pub enabled: bool,
+    /// Sorted captured CUDA/NPU graph token bucket sizes.
+    pub graph_buckets: Vec<usize>,
+    /// Largest token count covered by captured graphs (`0` derives from `graph_buckets.last()`).
+    pub cudagraph_limit: usize,
+    /// Profiled `(num_tokens, dense_ms)` curve for target verification (sorted by token count).
+    pub verify_dense_curve: Vec<(usize, f64)>,
+    /// Profiled `(num_seqs, draft_ms)` curve for drafting `max_k` tokens per sequence.
+    pub draft_curve: Vec<(usize, f64)>,
+    /// Fitted linear KV-read verify cost in milliseconds per KV token read.
+    pub kv_ms_per_token: f64,
+    /// Optional linear KV-read draft cost in milliseconds per draft step per KV token read.
+    pub draft_kv_ms_per_token: f64,
+    /// Optional hard high-KV bypass threshold (`0` = disabled; when `decode_kv_tokens` exceeds
+    /// this limit, speculation bypasses to `K = 0`).
+    pub max_decode_kv_tokens: u64,
+    /// Live per-position conditional acceptance probability EMA (`p_1..p_7`).
+    pub acceptance_by_pos: [f64; 7],
+    /// Exponential moving average smoothing factor `alpha in (0.0, 1.0]`.
+    pub ema_alpha: f64,
+}
+
+impl Default for AdaptiveDraftPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            graph_buckets: xe_wire::DECODE_GRAPH_BUCKETS
+                .iter()
+                .map(|&b| b as usize)
+                .collect(),
+            cudagraph_limit: 0,
+            verify_dense_curve: Vec::new(),
+            draft_curve: Vec::new(),
+            kv_ms_per_token: 0.0,
+            draft_kv_ms_per_token: 0.0,
+            max_decode_kv_tokens: 0,
+            acceptance_by_pos: [0.5; 7],
+            ema_alpha: 0.1,
+        }
+    }
+}
+
+fn median_f64(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        0.5 * (values[mid - 1] + values[mid])
+    }
+}
+
+fn monotone_curve(points: &[(usize, f64)]) -> Vec<(usize, f64)> {
+    let mut sorted = points.to_vec();
+    sorted.sort_by_key(|&(x, _)| x);
+    let mut acc = 0.0f64;
+    for (_, y) in &mut sorted {
+        let clamped = if y.is_finite() { y.max(0.0) } else { 0.0 };
+        if clamped > acc {
+            acc = clamped;
+        }
+        *y = acc;
+    }
+    sorted
+}
+
+fn interpolate_piecewise(curve: &[(usize, f64)], x: usize) -> f64 {
+    if curve.is_empty() {
+        return 0.0;
+    }
+    if x <= curve[0].0 {
+        return curve[0].1;
+    }
+    for window in curve.windows(2) {
+        let (x0, y0) = window[0];
+        let (x1, y1) = window[1];
+        if x <= x1 {
+            if x1 == x0 {
+                return y1;
+            }
+            let frac = (x - x0) as f64 / (x1 - x0) as f64;
+            return y0 + frac * (y1 - y0);
+        }
+    }
+    let last = curve[curve.len() - 1];
+    if curve.len() >= 2 {
+        let prev = curve[curve.len() - 2];
+        if last.0 > prev.0 {
+            let slope = (last.1 - prev.1) / (last.0 - prev.0) as f64;
+            return (last.1 + slope * (x - last.0) as f64).max(last.1);
+        }
+    }
+    last.1
+}
+
+impl AdaptiveDraftPolicy {
+    /// Fit `forward_ms ~ dense_ms[num_target_tokens] + kv_ms * num_kv_tokens` from profiled
+    /// `(num_target_tokens, num_kv_tokens, forward_ms)` samples (matching vLLM's
+    /// `fit_verify_cost_model`).
+    pub fn fit_verify_cost_model(samples: &[(usize, u64, f64)]) -> (Vec<(usize, f64)>, f64) {
+        let mut by_size: std::collections::BTreeMap<
+            usize,
+            std::collections::BTreeMap<u64, Vec<f64>>,
+        > = std::collections::BTreeMap::new();
+        for &(tokens, kv, ms) in samples {
+            if ms.is_finite() {
+                by_size
+                    .entry(tokens)
+                    .or_default()
+                    .entry(kv)
+                    .or_default()
+                    .push(ms);
+            }
+        }
+        let mut slopes = Vec::new();
+        for by_kv in by_size.values() {
+            if by_kv.len() < 2 {
+                continue;
+            }
+            let Some((&lo_kv, lo_vals)) = by_kv.first_key_value() else {
+                continue;
+            };
+            let Some((&hi_kv, hi_vals)) = by_kv.last_key_value() else {
+                continue;
+            };
+            if hi_kv <= lo_kv {
+                continue;
+            }
+            let mut lo_buf = lo_vals.clone();
+            let mut hi_buf = hi_vals.clone();
+            let slope =
+                (median_f64(&mut hi_buf) - median_f64(&mut lo_buf)) / (hi_kv - lo_kv) as f64;
+            slopes.push(slope);
+        }
+        let kv_ms = if slopes.is_empty() {
+            0.0
+        } else {
+            median_f64(&mut slopes).max(0.0)
+        };
+        let mut dense_curve = Vec::with_capacity(by_size.len());
+        for (size, by_kv) in by_size {
+            let mut dense_samples = Vec::new();
+            for (kv, mss) in by_kv {
+                for ms in mss {
+                    dense_samples.push((ms - kv_ms * kv as f64).max(0.0));
+                }
+            }
+            dense_curve.push((size, median_f64(&mut dense_samples)));
+        }
+        (dense_curve, kv_ms)
+    }
+
+    pub fn effective_cudagraph_limit(&self) -> usize {
+        if self.cudagraph_limit > 0 {
+            self.cudagraph_limit
+        } else {
+            self.graph_buckets.iter().copied().max().unwrap_or(0)
+        }
+    }
+
+    /// Map `tokens` to its graph-padded bucket size when `<= cudagraph_limit`, or `tokens`
+    /// unchanged in the eager/piecewise regime above `cudagraph_limit`.
+    pub fn bucket_tokens(&self, tokens: usize) -> usize {
+        if tokens == 0 {
+            return 0;
+        }
+        let limit = self.effective_cudagraph_limit();
+        if limit == 0 || tokens > limit {
+            return tokens;
+        }
+        self.graph_buckets
+            .iter()
+            .copied()
+            .filter(|&b| b >= tokens)
+            .min()
+            .unwrap_or(tokens)
+    }
+
+    /// Dense verify forward latency in milliseconds: step function inside captured graph
+    /// buckets (`<= cudagraph_limit`) and continuous piecewise-linear above `cudagraph_limit`.
+    pub fn verify_dense_ms(&self, tokens: usize) -> f64 {
+        let curve = monotone_curve(&self.verify_dense_curve);
+        if curve.is_empty() {
+            return 1.0;
+        }
+        let limit = self.effective_cudagraph_limit();
+        if limit > 0 && tokens <= limit {
+            let padded = self.bucket_tokens(tokens);
+            let idx = curve.partition_point(|&(x, _)| x < padded);
+            let y = curve[idx.min(curve.len() - 1)].1;
+            return y.max(1e-6);
+        }
+        // Above `cudagraph_limit`, never blend across the cudagraph-to-eager discontinuity.
+        if limit > 0 {
+            let above: Vec<(usize, f64)> =
+                curve.iter().copied().filter(|&(x, _)| x > limit).collect();
+            if !above.is_empty() {
+                return interpolate_piecewise(&above, tokens).max(1e-6);
+            }
+        }
+        interpolate_piecewise(&curve, tokens).max(1e-6)
+    }
+
+    /// Total verify latency (dense compute + KV-read bandwidth cost) in milliseconds.
+    pub fn verify_ms(&self, tokens: usize, decode_kv_tokens: u64) -> f64 {
+        (self.verify_dense_ms(tokens) + self.kv_ms_per_token.max(0.0) * decode_kv_tokens as f64)
+            .max(1e-6)
+    }
+
+    /// Draft latency in milliseconds for `num_seqs` sequences drafting `k` of `max_k` tokens.
+    pub fn draft_ms(&self, num_seqs: usize, k: usize, max_k: usize, decode_kv_tokens: u64) -> f64 {
+        if k == 0 || num_seqs == 0 {
+            return 0.0;
+        }
+        let curve = monotone_curve(&self.draft_curve);
+        let base_dense = if curve.is_empty() {
+            0.0
+        } else {
+            let limit = self.effective_cudagraph_limit();
+            if limit > 0 && num_seqs <= limit {
+                let padded = self.bucket_tokens(num_seqs);
+                let idx = curve.partition_point(|&(x, _)| x < padded);
+                curve[idx.min(curve.len() - 1)].1
+            } else {
+                interpolate_piecewise(&curve, num_seqs)
+            }
+        };
+        let scale = k as f64 / max_k.max(1) as f64;
+        let kv_cost = k as f64 * self.draft_kv_ms_per_token.max(0.0) * decode_kv_tokens as f64;
+        (base_dense * scale + kv_cost).max(0.0)
+    }
+
+    /// Expected emitted tokens across `num_seqs` decode sequences with draft width `k`:
+    /// `N * (1 + sum_{i=1..k} prod_{j=1..i} p_j)`.
+    pub fn expected_emitted_tokens(&self, num_seqs: usize, k: usize) -> f64 {
+        if num_seqs == 0 {
+            return 0.0;
+        }
+        let mut survival = 1.0f64;
+        let mut extra = 0.0f64;
+        for &p in self.acceptance_by_pos.iter().take(k) {
+            survival *= p.clamp(0.0, 1.0);
+            extra += survival;
+        }
+        num_seqs as f64 * (1.0 + extra)
+    }
+
+    /// Select optimal draft width `K in 0..=max_k` maximizing expected effective throughput.
+    pub fn select_draft_width(
+        &self,
+        num_seqs: usize,
+        decode_kv_tokens: u64,
+        max_k: usize,
+    ) -> usize {
+        if num_seqs == 0 || max_k == 0 {
+            return 0;
+        }
+        if self.max_decode_kv_tokens > 0 && decode_kv_tokens > self.max_decode_kv_tokens {
+            return 0;
+        }
+        let capped_max_k = max_k.min(self.acceptance_by_pos.len());
+        let mut best_k = 0usize;
+        let mut best_tps = f64::NEG_INFINITY;
+        for k in 0..=capped_max_k {
+            let expected = self.expected_emitted_tokens(num_seqs, k);
+            let verify_tokens = num_seqs.saturating_mul(1 + k);
+            let cost_ms = self.draft_ms(num_seqs, k, capped_max_k, decode_kv_tokens)
+                + self.verify_ms(verify_tokens, decode_kv_tokens);
+            let tps = expected / cost_ms.max(1e-6);
+            if tps > best_tps + 1e-12 {
+                best_tps = tps;
+                best_k = k;
+            }
+        }
+        best_k
+    }
+
+    /// Update live per-position conditional acceptance probability EMA after verifying
+    /// `num_drafts` proposed draft tokens with `accepted_drafts` accepted (excluding bonus).
+    pub fn observe_acceptance(&mut self, num_drafts: usize, accepted_drafts: usize) {
+        if num_drafts == 0 {
+            return;
+        }
+        let alpha = self.ema_alpha.clamp(1e-4, 1.0);
+        let max_pos = num_drafts.min(self.acceptance_by_pos.len());
+        let accepted = accepted_drafts.min(max_pos);
+        for pos in 0..accepted {
+            let cur = self.acceptance_by_pos[pos];
+            self.acceptance_by_pos[pos] = ((1.0 - alpha) * cur + alpha * 1.0).clamp(0.0, 1.0);
+        }
+        if accepted < max_pos {
+            let cur = self.acceptance_by_pos[accepted];
+            self.acceptance_by_pos[accepted] = ((1.0 - alpha) * cur).clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !self.ema_alpha.is_finite() || self.ema_alpha <= 0.0 || self.ema_alpha > 1.0 {
+            return Err("adaptive.ema_alpha must be finite and in (0.0, 1.0]".to_owned());
+        }
+        if !self.kv_ms_per_token.is_finite() || self.kv_ms_per_token < 0.0 {
+            return Err("adaptive.kv_ms_per_token must be finite and >= 0.0".to_owned());
+        }
+        if !self.draft_kv_ms_per_token.is_finite() || self.draft_kv_ms_per_token < 0.0 {
+            return Err("adaptive.draft_kv_ms_per_token must be finite and >= 0.0".to_owned());
+        }
+        if self
+            .acceptance_by_pos
+            .iter()
+            .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
+        {
+            return Err(
+                "adaptive.acceptance_by_pos values must be finite in [0.0, 1.0]".to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SpeculativeConfig {
     pub method: SpeculativeMethod,
@@ -88,6 +424,8 @@ pub struct SpeculativeConfig {
     /// Allow exact lossless stochastic speculative verification (`temperature > 0`) when no
     /// presence/frequency penalties or grammar constraints are active.
     pub allow_stochastic_verify: bool,
+    /// Opt-in graph-bucket step-function adaptive draft width policy.
+    pub adaptive: AdaptiveDraftPolicy,
 }
 
 impl Default for SpeculativeConfig {
@@ -101,6 +439,7 @@ impl Default for SpeculativeConfig {
             high_batch_threshold: 0,
             high_batch_num_tokens: 0,
             allow_stochastic_verify: false,
+            adaptive: AdaptiveDraftPolicy::default(),
         }
     }
 }
@@ -128,6 +467,30 @@ impl SpeculativeConfig {
         }
     }
 
+    /// Select effective draft width for a decode step with `active_batch_size` decode sequences
+    /// and `decode_kv_tokens` total KV context tokens. When `self.adaptive.enabled` is `false`,
+    /// behaves identically to [`Self::effective_num_tokens`].
+    pub fn effective_num_tokens_for_step(
+        &self,
+        active_batch_size: usize,
+        decode_kv_tokens: u64,
+    ) -> usize {
+        let static_k = self.effective_num_tokens(active_batch_size);
+        if static_k == 0 || !self.adaptive.enabled {
+            return static_k;
+        }
+        self.adaptive
+            .select_draft_width(active_batch_size, decode_kv_tokens, static_k)
+    }
+
+    /// Record one verified sequence's speculative outcome into the live adaptive acceptance EMA.
+    pub fn observe_acceptance(&mut self, num_drafts: usize, accepted_drafts: usize) {
+        if self.adaptive.enabled {
+            self.adaptive
+                .observe_acceptance(num_drafts, accepted_drafts);
+        }
+    }
+
     pub fn validate(&self) -> std::result::Result<(), String> {
         if !self.enabled() {
             if self.high_batch_threshold != 0 || self.high_batch_num_tokens != 0 {
@@ -135,6 +498,9 @@ impl SpeculativeConfig {
                     "--spec-high-batch-threshold and --spec-high-batch-tokens require --speculative-method"
                         .to_owned(),
                 );
+            }
+            if self.adaptive.enabled {
+                return Err("adaptive draft policy requires --speculative-method".to_owned());
             }
             return Ok(());
         }
@@ -153,6 +519,7 @@ impl SpeculativeConfig {
         if self.prompt_lookup_min == 0 || self.prompt_lookup_max < self.prompt_lookup_min {
             return Err("prompt lookup bounds must satisfy 1 <= min <= max".to_owned());
         }
+        self.adaptive.validate()?;
         Ok(())
     }
 }
@@ -1427,5 +1794,142 @@ mod tests {
             err.to_string().contains("completed unexpected step 12"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn adaptive_draft_policy_graph_bucket_free_slots_and_discontinuity() {
+        let policy = AdaptiveDraftPolicy {
+            enabled: true,
+            graph_buckets: vec![1, 4, 8, 16, 32],
+            cudagraph_limit: 32,
+            verify_dense_curve: vec![
+                (1, 1.0),
+                (4, 1.5),
+                (8, 2.5),
+                (16, 4.0),
+                (32, 7.0),
+                (48, 14.0),
+                (64, 18.0),
+            ],
+            draft_curve: vec![(1, 0.05), (4, 0.05), (8, 0.1)],
+            kv_ms_per_token: 0.0,
+            draft_kv_ms_per_token: 0.0,
+            max_decode_kv_tokens: 0,
+            acceptance_by_pos: [0.35, 0.35, 0.35, 0.1, 0.1, 0.1, 0.1],
+            ema_alpha: 0.2,
+        };
+        // Step function inside graph buckets: 2, 3, and 4 tokens all pad to bucket 4 (1.5 ms).
+        assert_eq!(policy.bucket_tokens(2), 4);
+        assert_eq!(policy.bucket_tokens(4), 4);
+        assert!((policy.verify_dense_ms(2) - 1.5).abs() < 1e-9);
+        assert!((policy.verify_dense_ms(3) - 1.5).abs() < 1e-9);
+        assert!((policy.verify_dense_ms(4) - 1.5).abs() < 1e-9);
+        // Above cudagraph_limit (32), no padding & continuous interpolation strictly above 32.
+        assert_eq!(policy.bucket_tokens(56), 56);
+        assert!((policy.verify_dense_ms(56) - 16.0).abs() < 1e-9);
+
+        // N = 2 sequences: K=0 -> 2 tokens (bucket 4, 1.5ms), K=1 -> 4 tokens (bucket 4, 1.5ms!).
+        // Zero marginal dense compute inside bucket 4 means K=1 easily beats K=0 despite modest p=0.35.
+        // K=2 -> 6 tokens jumps to bucket 8 (2.5ms, +67% verify latency) for only +0.1225 expected tokens,
+        // so optimal width stays at K=1!
+        let k = policy.select_draft_width(2, 0, 5);
+        assert_eq!(
+            k, 1,
+            "should exploit free slots inside graph bucket 4 without crossing into bucket 8"
+        );
+    }
+
+    #[test]
+    fn adaptive_draft_policy_high_kv_and_low_acceptance_bypass() {
+        // 1. Low-acceptance bypass: when p_1 is near zero, draft overhead exceeds expected gain -> K=0.
+        let low_acc = AdaptiveDraftPolicy {
+            enabled: true,
+            graph_buckets: vec![1, 4, 8, 16],
+            cudagraph_limit: 16,
+            verify_dense_curve: vec![(1, 1.0), (4, 1.2), (8, 2.0), (16, 4.0)],
+            draft_curve: vec![(1, 0.4), (4, 0.5)],
+            kv_ms_per_token: 0.0001,
+            draft_kv_ms_per_token: 0.0,
+            max_decode_kv_tokens: 0,
+            acceptance_by_pos: [0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02],
+            ema_alpha: 0.1,
+        };
+        assert_eq!(low_acc.select_draft_width(1, 1024, 5), 0);
+
+        // 2. High-KV bypass via draft KV cost (autoregressive drafter reading large KV per step).
+        let high_kv_cost = AdaptiveDraftPolicy {
+            enabled: true,
+            graph_buckets: vec![1, 4, 8, 16],
+            cudagraph_limit: 16,
+            verify_dense_curve: vec![(1, 1.0), (4, 1.0), (8, 1.0), (16, 1.0)],
+            draft_curve: vec![(1, 0.1)],
+            kv_ms_per_token: 0.00002,
+            draft_kv_ms_per_token: 0.00005,
+            max_decode_kv_tokens: 0,
+            acceptance_by_pos: [0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.1],
+            ema_alpha: 0.1,
+        };
+        // Short KV -> drafts aggressively.
+        assert!(high_kv_cost.select_draft_width(1, 512, 5) >= 2);
+        // Very large KV -> autoregressive draft KV cost dominates -> bypasses to K=0.
+        assert_eq!(high_kv_cost.select_draft_width(1, 500_000, 5), 0);
+
+        // 3. Hard high-KV bypass threshold.
+        let capped_kv = AdaptiveDraftPolicy {
+            enabled: true,
+            max_decode_kv_tokens: 32_768,
+            verify_dense_curve: vec![(1, 1.0), (8, 1.0)],
+            acceptance_by_pos: [0.9; 7],
+            ..AdaptiveDraftPolicy::default()
+        };
+        assert!(capped_kv.select_draft_width(1, 16_384, 5) > 0);
+        assert_eq!(capped_kv.select_draft_width(1, 32_769, 5), 0);
+    }
+
+    #[test]
+    fn adaptive_draft_policy_ema_fit_and_disabled_backward_compatibility() {
+        // Fit verify cost curve separating dense_ms and kv_ms_per_token.
+        let samples = vec![
+            (4, 1_000, 1.0 + 0.0002 * 1_000.0),
+            (4, 11_000, 1.0 + 0.0002 * 11_000.0),
+            (16, 1_000, 2.5 + 0.0002 * 1_000.0),
+            (16, 11_000, 2.5 + 0.0002 * 11_000.0),
+        ];
+        let (curve, kv_ms) = AdaptiveDraftPolicy::fit_verify_cost_model(&samples);
+        assert!((kv_ms - 0.0002).abs() < 1e-9);
+        assert_eq!(curve.len(), 2);
+        assert_eq!(curve[0].0, 4);
+        assert!((curve[0].1 - 1.0).abs() < 1e-9);
+        assert_eq!(curve[1].0, 16);
+        assert!((curve[1].1 - 2.5).abs() < 1e-9);
+
+        // Live EMA updates only positions reached conditionally.
+        let mut cfg = SpeculativeConfig {
+            method: SpeculativeMethod::Mtp,
+            num_speculative_tokens: 4,
+            high_batch_threshold: 8,
+            high_batch_num_tokens: 2,
+            adaptive: AdaptiveDraftPolicy {
+                enabled: false,
+                acceptance_by_pos: [0.5; 7],
+                ema_alpha: 0.5,
+                ..AdaptiveDraftPolicy::default()
+            },
+            ..SpeculativeConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+        // Disabled adaptive preserves exact static behavior regardless of decode_kv_tokens.
+        assert_eq!(cfg.effective_num_tokens_for_step(4, 999_999), 4);
+        assert_eq!(cfg.effective_num_tokens_for_step(8, 999_999), 2);
+        cfg.observe_acceptance(4, 0);
+        assert_eq!(cfg.adaptive.acceptance_by_pos[0], 0.5);
+
+        // Enabling adaptive updates EMA on reached positions only.
+        cfg.adaptive.enabled = true;
+        cfg.observe_acceptance(4, 2); // pos 0 -> 0.75, pos 1 -> 0.75, pos 2 -> 0.25, pos 3 untouched (0.5)
+        assert!((cfg.adaptive.acceptance_by_pos[0] - 0.75).abs() < 1e-9);
+        assert!((cfg.adaptive.acceptance_by_pos[1] - 0.75).abs() < 1e-9);
+        assert!((cfg.adaptive.acceptance_by_pos[2] - 0.25).abs() < 1e-9);
+        assert!((cfg.adaptive.acceptance_by_pos[3] - 0.5).abs() < 1e-9);
     }
 }

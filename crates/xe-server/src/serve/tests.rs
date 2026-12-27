@@ -5438,3 +5438,166 @@ fn workload_snapshot_allowlists_numeric_shapes() {
         })
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_generate_render_fingerprint_and_vllm036_prometheus_metrics() {
+    let handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript {
+        tokens: vec![1],
+        finish: LoopFinishReason::Length,
+        per_token_delay: Duration::from_millis(1),
+        ..Default::default()
+    });
+    let m = handle.metrics();
+    m.record_step_workload(xe_scheduler::StepWorkload {
+        ts_ms: 1_700_000_000_000,
+        prefill_requests: 1,
+        prefill_uncached_tokens: 128,
+        prefill_cached_tokens: 64,
+        prefill_restored_tokens: 16,
+        decode_requests: 3,
+        decode_kv_tokens: 900,
+        var_decode_kv_tokens: 250.0,
+        var_prefill_length: 0.0,
+        draft_tokens: 6,
+        verified_tokens: 9,
+        accepted_tokens: 4,
+        emitted_tokens: 7,
+        scheduled_rows: 137,
+        graph_rows: 256,
+        step_wall_us: 3_500,
+        is_mixed: true,
+    });
+    m.record_spec_position_outcomes(4, 2);
+    m.update_queued_workload(xe_scheduler::QueuedWorkload {
+        num_prefill_requests: 2,
+        sum_prefill_tokens: 512,
+        var_prefill_length: 64.0,
+        num_decode_requests: 1,
+        sum_decode_kv_tokens: 256,
+        var_decode_kv_tokens: 0.0,
+    });
+
+    let state = Arc::new(AppState {
+        phase: handle.state_arc(),
+        handle: Mutex::new(Some(handle.clone())),
+        shutdown_requested: Arc::new(AtomicBool::new(false)),
+        api_key: None,
+        enable_hot_reload: false,
+        allow_remote_metrics: true,
+        tokenizer: test_tokenizer(),
+        served_model_name: "xengine-test".to_owned(),
+        tokenizer_mode: "auto".to_owned(),
+        enable_prefix_caching: false,
+        speculative_enabled: true,
+        max_model_len: 4096,
+        page_block_tokens: 16,
+        max_pages_per_seq: 256,
+        num_kv_pages: AtomicUsize::new(4096),
+        created_at: 0,
+        started: Instant::now(),
+        request_counter: AtomicU64::new(0),
+        kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        retention: KvRetentionTable::new_shared(),
+        pd_role: Mutex::new(PdRoleState::default()),
+        identity: RuntimeIdentity::default_for_test(),
+    });
+    let expected_fp = state.render_fingerprint();
+    assert!(expected_fp.starts_with("rf1:"));
+    let addr = spawn_server(Arc::clone(&state)).await;
+
+    // 1. /health (header), /version (body + header), and /v1/models expose deterministic rf1 render_fingerprint.
+    let (st_h, hdrs_h, body_h) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/health", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_h, 200);
+    let vh: Value = serde_json::from_str(&body_h).expect("health json");
+    assert_eq!(vh["status"], "ok");
+    assert_eq!(
+        header_value(&hdrs_h, "x-xengine-render-fingerprint"),
+        Some(expected_fp.as_str())
+    );
+
+    let (st_v, hdrs_v, body_v) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/version", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_v, 200);
+    let vv: Value = serde_json::from_str(&body_v).expect("version json");
+    assert_eq!(vv["render_fingerprint"], expected_fp);
+    assert_eq!(
+        header_value(&hdrs_v, "x-xengine-render-fingerprint"),
+        Some(expected_fp.as_str())
+    );
+
+    let (st_m, _, body_m) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/v1/models", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_m, 200);
+    let vm: Value = serde_json::from_str(&body_m).expect("models json");
+    assert_eq!(vm["data"][0]["render_fingerprint"], expected_fp);
+
+    // 2. /health_generate completes 1-token probe with 200 OK when Ready.
+    let (st_hg, _, body_hg) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/health_generate", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_hg, 200, "health_generate failed: {body_hg}");
+    let vhg: Value = serde_json::from_str(&body_hg).expect("hg json");
+    assert_eq!(vhg["status"], "ok");
+    assert_eq!(vhg["generated_tokens"], 1);
+    assert_eq!(vhg["render_fingerprint"], expected_fp);
+
+    // 3. /metrics exports all vLLM-0.36 observability families cleanly.
+    let (st_prom, _, prom) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/metrics", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_prom, 200);
+    for needle in [
+        "xengine:step_mixed_count_total 1",
+        "xengine:step_decode_tokens_total 3",
+        "xengine:step_decode_kv_tokens_total 900",
+        "xengine:scheduled_decode_kv_tokens 900",
+        "xengine:queued_prefill_requests ",
+        "xengine:queued_prefill_tokens ",
+        "xengine:queued_decode_requests ",
+        "xengine:queued_decode_kv_tokens ",
+        "xengine:engine_idle ",
+        "xengine:engine_idle_seconds_total ",
+        "xengine:engine_busy_seconds_total ",
+        "xengine:engine_idle_transitions_total ",
+        "xengine:last_completed_step_timestamp_seconds ",
+        "xengine:spec_proposed_by_position_total{position=\"1\"} 1",
+        "xengine:spec_proposed_by_position_total{position=\"4\"} 1",
+        "xengine:spec_proposed_by_position_total{position=\"5\"} 0",
+        "xengine:spec_accepted_by_position_total{position=\"1\"} 1",
+        "xengine:spec_accepted_by_position_total{position=\"2\"} 1",
+        "xengine:spec_accepted_by_position_total{position=\"3\"} 0",
+        &format!("xengine:render_fingerprint_info{{fingerprint=\"{expected_fp}\"}} 1"),
+    ] {
+        assert!(
+            prom.contains(needle),
+            "expected Prometheus metric `{needle}` in:\n{prom}"
+        );
+    }
+
+    // 4. Draining / Faulted causes /health_generate to return 503 cleanly.
+    state.set_phase(EngineState::Draining);
+    let (st_drain, _, body_drain) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/health_generate", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_drain, 503, "draining health_generate: {body_drain}");
+
+    state.set_phase(EngineState::Faulted);
+    let (st_fault, _, body_fault) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/health_generate", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_fault, 503, "faulted health_generate: {body_fault}");
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
+}

@@ -190,6 +190,12 @@ impl AppState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn render_fingerprint(&self) -> String {
+        self.tokenizer
+            .render_fingerprint(&self.tokenizer_mode, Some(self.max_model_len))
+            .render_fingerprint
+    }
+
     fn template_format(&self) -> ChatTemplateFormat {
         match self.tokenizer_mode.as_str() {
             "deepseek_v41" => ChatTemplateFormat::DeepSeekV41,
@@ -253,6 +259,7 @@ fn router_with_ops(state: Arc<AppState>, include_ops: bool) -> Router {
     let base = Router::new()
         .route("/livez", get(livez))
         .route("/health", get(health))
+        .route("/health_generate", get(health_generate))
         .route("/ready", get(ready))
         .route("/version", get(version))
         .route("/v1/models", get(list_models))
@@ -278,6 +285,7 @@ fn admin_loopback_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/livez", get(livez))
         .route("/health", get(health))
+        .route("/health_generate", get(health_generate))
         .route("/ready", get(ready))
         .route("/version", get(version))
         .route("/metrics", get(metrics))
@@ -327,8 +335,17 @@ async fn livez() -> StatusCode {
     StatusCode::OK
 }
 
+fn with_render_fingerprint_header(mut response: Response, fingerprint: &str) -> Response {
+    if let Ok(val) = HeaderValue::from_str(fingerprint) {
+        response
+            .headers_mut()
+            .insert("x-xengine-render-fingerprint", val);
+    }
+    response
+}
+
 async fn health(State(state): State<Arc<AppState>>) -> Response {
-    match state.phase() {
+    let response = match state.phase() {
         EngineState::Ready => (StatusCode::OK, Json(json!({"status": "ok"}))).into_response(),
         // Draining MUST keep `/health == 200` once launched so Nebula continues scraping `/metrics`
         // until `pending_requests == 0` (`nebula/docs/dev/xengine.md` §3). If drained before engine
@@ -346,6 +363,163 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
             Json(json!({"status": "faulted"})),
         )
             .into_response(),
+    };
+    with_render_fingerprint_header(response, &state.render_fingerprint())
+}
+
+/// Active end-to-end generation health probe (`GET /health_generate`): submits a minimal
+/// 1-token greedy probe through the serving loop and returns 200 only once the engine
+/// completes it cleanly, or 503 when starting/draining/faulted/overloaded/timed out.
+async fn health_generate(State(state): State<Arc<AppState>>) -> Response {
+    let fp = state.render_fingerprint();
+    let phase = state.phase();
+    if phase != EngineState::Ready {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": unavailable_code(phase),
+                "render_fingerprint": fp,
+            })),
+        )
+            .into_response();
+    }
+    let Some(handle) = state.handle() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "engine_starting",
+                "render_fingerprint": fp,
+            })),
+        )
+            .into_response();
+    };
+    let probe_token = state
+        .tokenizer
+        .encode("hi")
+        .ok()
+        .and_then(|ids| ids.into_iter().next())
+        .map(|id| id as i32)
+        .unwrap_or(1);
+    let (tx, mut rx) = mpsc::unbounded_channel::<LoopEvent>();
+    let sink: xe_scheduler::EventSink = Arc::new(move |event: LoopEvent| {
+        let _ = tx.send(event);
+    });
+    let (_req_id, mut guard) = match submit_request_async(
+        &handle,
+        SubmitRequest {
+            prompt_tokens: vec![probe_token],
+            cache_key_tokens: None,
+            multimodal: None,
+            max_new_tokens: 1,
+            sampling: SamplingParams::default(),
+            constraint: None,
+            kv_pull_hint_tokens: 0,
+            sink,
+        },
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(SubmitError::Overloaded) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "status": "engine_overloaded",
+                    "render_fingerprint": fp,
+                })),
+            )
+                .into_response();
+        }
+        Err(SubmitError::InvalidDemand(msg)) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "status": "probe_invalid",
+                    "message": msg,
+                    "render_fingerprint": fp,
+                })),
+            )
+                .into_response();
+        }
+        Err(SubmitError::Unavailable(st)) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "status": unavailable_code(st),
+                    "render_fingerprint": fp,
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let probe_timeout = Duration::from_secs(10);
+    let wait_result = tokio::time::timeout(probe_timeout, async {
+        let mut generated_tokens = 0usize;
+        while let Some(event) = rx.recv().await {
+            match event {
+                LoopEvent::Token { .. } => {
+                    generated_tokens += 1;
+                }
+                LoopEvent::Finished { reason, .. } => {
+                    return Ok((generated_tokens, reason));
+                }
+                LoopEvent::Failed { message, .. } => {
+                    return Err(message);
+                }
+            }
+        }
+        Err("serve loop closed channel before probe completed".to_owned())
+    })
+    .await;
+
+    match wait_result {
+        Ok(Ok((generated_tokens, LoopFinishReason::Length | LoopFinishReason::StopToken))) => {
+            guard.disarm();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "ok",
+                    "generated_tokens": generated_tokens,
+                    "render_fingerprint": fp,
+                })),
+            )
+                .into_response()
+        }
+        Ok(Ok((_, reason))) => {
+            guard.disarm();
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "status": finish_reason_text(reason),
+                    "render_fingerprint": fp,
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(message)) => {
+            guard.disarm();
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "status": "engine_faulted",
+                    "message": message,
+                    "render_fingerprint": fp,
+                })),
+            )
+                .into_response()
+        }
+        Err(_) => {
+            // `CancelGuard` cancels the timed-out probe on drop so no slot leaks.
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "status": "probe_timeout",
+                    "render_fingerprint": fp,
+                })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -374,8 +548,14 @@ async fn version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Resp
     if let Some(response) = authorize_bearer(&headers, &state) {
         return response;
     }
-    let response = (StatusCode::OK, Json(state.identity.json_body())).into_response();
-    with_identity_headers(response, &state.identity)
+    let fp = state.render_fingerprint();
+    let mut body = state.identity.json_body();
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("render_fingerprint".to_owned(), Value::String(fp.clone()));
+    }
+    let response = (StatusCode::OK, Json(body)).into_response();
+    let response = with_identity_headers(response, &state.identity);
+    with_render_fingerprint_header(response, &fp)
 }
 
 async fn list_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -395,6 +575,7 @@ async fn list_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
                 "created": state.created_at,
                 "owned_by": "xengine",
                 "max_model_len": state.max_model_len,
+                "render_fingerprint": state.render_fingerprint(),
             }]
         })),
     )
@@ -959,10 +1140,12 @@ async fn admin_step_stats(State(state): State<Arc<AppState>>, req: Request<Body>
         Json(json!({
             "prefill_steps": metrics.step_prefill_count.load(Ordering::Relaxed),
             "decode_steps": metrics.step_decode_count.load(Ordering::Relaxed),
+            "mixed_steps": metrics.step_mixed_count.load(Ordering::Relaxed),
             "prefill_uncached_tokens_total": metrics.step_prefill_uncached_tokens.load(Ordering::Relaxed),
             "prefill_cached_tokens_total": metrics.step_prefill_cached_tokens.load(Ordering::Relaxed),
             "prefill_restored_tokens_total": metrics.step_prefill_restored_tokens.load(Ordering::Relaxed),
             "decode_tokens_total": metrics.step_decode_tokens.load(Ordering::Relaxed),
+            "decode_kv_tokens_total": metrics.step_decode_kv_tokens.load(Ordering::Relaxed),
             "step_duration_ms_total": metrics.step_duration_micros.load(Ordering::Relaxed) as f64 / 1000.0,
             "samples": samples,
         })),

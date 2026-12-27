@@ -833,6 +833,7 @@ impl ServeArgs {
             high_batch_threshold: parse_map_number(&values, "--spec-high-batch-threshold", 0usize)?,
             high_batch_num_tokens: parse_map_number(&values, "--spec-high-batch-tokens", 0usize)?,
             allow_stochastic_verify,
+            ..SpeculativeConfig::default()
         };
         speculative.validate()?;
         if speculative_method == SpeculativeMethod::Dspark && !is_dsv41 {

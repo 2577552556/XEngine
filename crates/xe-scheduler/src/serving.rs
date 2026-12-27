@@ -983,6 +983,15 @@ impl ServingEngine {
         Ok(self.coordinator.plan_slot_mut(step_id)?.header_mut()?.flags)
     }
 
+    fn plan_row_counts(&mut self, step_id: u64) -> Result<(u32, u32)> {
+        let mut plan = self.coordinator.plan_slot_mut(step_id)?;
+        let header = plan.header_mut()?;
+        Ok((
+            header.num_encoder_tokens,
+            header.encoder_graph_bucket.max(header.decoder_graph_bucket),
+        ))
+    }
+
     fn or_plan_flags(&mut self, step_id: u64, bits: u32) -> Result<()> {
         self.coordinator.plan_slot_mut(step_id)?.header_mut()?.flags |= bits;
         Ok(())
@@ -1831,8 +1840,11 @@ mod tests;
 #[path = "serve_loop.rs"]
 pub mod serve_loop;
 pub use serve_loop::{
-    EngineState, EventSink, LoopEvent, LoopFinishReason, MockScript, OnlineConfig, OnlineMetrics,
-    RequestShape, ServeLoopHandle, StepLogprob, StepRooflineSample, StepTopLogprob, SubmitError,
-    SubmitRequest, TPOT_BUCKET_BOUNDS_SECS, TTFT_BUCKET_BOUNDS_SECS, compute_step_logprob,
-    spawn as spawn_serve_loop, spawn_mock, spawn_with_state as spawn_serve_loop_with_state,
+    EngineActivitySnapshot, EngineActivityState, EngineState, EventSink, LoopEvent,
+    LoopFinishReason, MAX_SPEC_POSITION_DEPTH, MockScript, OnlineConfig, OnlineMetrics,
+    QueuedWorkload, QueuedWorkloadTally, RequestShape, ServeLoopHandle, StepLogprob,
+    StepRooflineSample, StepTopLogprob, StepWorkload, SubmitError, SubmitRequest,
+    TPOT_BUCKET_BOUNDS_SECS, TTFT_BUCKET_BOUNDS_SECS, compute_step_logprob,
+    population_variance_u128, spawn as spawn_serve_loop, spawn_mock,
+    spawn_with_state as spawn_serve_loop_with_state,
 };
