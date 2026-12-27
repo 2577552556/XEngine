@@ -6,6 +6,8 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TypeVar
 
+from xengine_worker.warmup_regime import CaptureDescriptor
+
 _GraphT = TypeVar("_GraphT")
 
 DEFAULT_LONG_DECODE_TIER_LEN: int = 32768
@@ -262,3 +264,102 @@ def decode_cluster_limit(
         yield
     finally:
         cache[key] = resident
+
+
+def plan_capture_descriptors(
+    *,
+    decode_graph_max_seq_len: int,
+    decode_buckets: Sequence[int],
+    long_decode_tiers: Sequence[tuple[int, Sequence[int]]] = (),
+    verify_buckets: Sequence[int] = (),
+    long_verify_tiers: Sequence[tuple[int, Sequence[int]]] = (),
+    prefill_tiers: Sequence[tuple[int, Sequence[int]]] = (),
+    spec_width: int = 0,
+    dtype: str = "bf16",
+    backend: str = "sm120",
+) -> list[CaptureDescriptor]:
+    """Build widest-first `CaptureDescriptor`s across decode, verify, and prefill tiers."""
+    descs: list[CaptureDescriptor] = []
+
+    def _desc_buckets(buckets: Sequence[int]) -> list[int]:
+        return sorted({int(b) for b in buckets if int(b) > 0}, reverse=True)
+
+    for b in _desc_buckets(decode_buckets):
+        descs.append(
+            CaptureDescriptor(
+                num_tokens=b,
+                num_reqs=b,
+                graph_mode="full",
+                phase="decode",
+                uniform_token_count=1,
+                max_query_len=1,
+                seq_len_tier=int(decode_graph_max_seq_len),
+                dtype=dtype,
+                backend=backend,
+            )
+        )
+    for tier_len, tier_buckets in long_decode_tiers:
+        for b in _desc_buckets(tier_buckets):
+            descs.append(
+                CaptureDescriptor(
+                    num_tokens=b,
+                    num_reqs=b,
+                    graph_mode="full",
+                    phase="decode",
+                    uniform_token_count=1,
+                    max_query_len=1,
+                    seq_len_tier=int(tier_len),
+                    dtype=dtype,
+                    backend=backend,
+                )
+            )
+
+    verify_q = max(1, int(spec_width) + 1)
+    for b in _desc_buckets(verify_buckets):
+        descs.append(
+            CaptureDescriptor(
+                num_tokens=b * verify_q,
+                num_reqs=b,
+                graph_mode="full",
+                phase="verify",
+                uniform_token_count=verify_q,
+                max_query_len=verify_q,
+                spec_width=int(spec_width),
+                seq_len_tier=int(decode_graph_max_seq_len),
+                dtype=dtype,
+                backend=backend,
+            )
+        )
+    for tier_len, tier_buckets in long_verify_tiers:
+        for b in _desc_buckets(tier_buckets):
+            descs.append(
+                CaptureDescriptor(
+                    num_tokens=b * verify_q,
+                    num_reqs=b,
+                    graph_mode="full",
+                    phase="verify",
+                    uniform_token_count=verify_q,
+                    max_query_len=verify_q,
+                    spec_width=int(spec_width),
+                    seq_len_tier=int(tier_len),
+                    dtype=dtype,
+                    backend=backend,
+                )
+            )
+
+    for tier_len, row_buckets in prefill_tiers:
+        for rows in _desc_buckets(row_buckets):
+            descs.append(
+                CaptureDescriptor(
+                    num_tokens=rows,
+                    num_reqs=1,
+                    graph_mode="piecewise",
+                    phase="prefill",
+                    uniform_token_count=None,
+                    max_query_len=rows,
+                    seq_len_tier=int(tier_len),
+                    dtype=dtype,
+                    backend=backend,
+                )
+            )
+    return descs

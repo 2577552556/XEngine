@@ -1,0 +1,407 @@
+# Copyright (c) 2026 xengine Contributors
+# SPDX-License-Identifier: MIT
+
+"""CPU unit tests for structured warmup regimes, kernel warmup registry, null-block
+write isolation, and WarmupCoverageManifest JSON export."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from xengine_worker.dsv41_capture import plan_capture_descriptors
+from xengine_worker.env_config import WorkerRuntimeConfig
+from xengine_worker.exec_audit import ExecutionPathAuditor
+from xengine_worker.graph_lifecycle import GraphLifecycleRegistry, select_warmup_descriptors
+from xengine_worker.warmup_regime import (
+    DEFAULT_KERNEL_WARMUP_REGISTRY,
+    WARMUP_MANIFEST_SCHEMA_VERSION,
+    CaptureDescriptor,
+    CompileRange,
+    KernelSpecializationSpec,
+    KernelWarmupRegistry,
+    NullBlockKvTarget,
+    WarmupCoverageManifest,
+    WarmupRegime,
+    preserve_serving_state,
+    register_kernel_warmup,
+    select_descs_to_warm,
+    warmup_regime_for,
+)
+
+
+def test_select_descs_to_warm_picks_widest_per_regime_preserving_order() -> None:
+    descs = [
+        # Regime A (decode full, uniform=1): ascending order -> widest is num_tokens=32
+        CaptureDescriptor(
+            num_tokens=4, num_reqs=4, graph_mode="full", phase="decode", uniform_token_count=1
+        ),
+        CaptureDescriptor(
+            num_tokens=32, num_reqs=32, graph_mode="full", phase="decode", uniform_token_count=1
+        ),
+        CaptureDescriptor(
+            num_tokens=8, num_reqs=8, graph_mode="full", phase="decode", uniform_token_count=1
+        ),
+        # Regime B (verify full, uniform=4, spec_width=3): widest is num_tokens=16
+        CaptureDescriptor(
+            num_tokens=16,
+            num_reqs=4,
+            graph_mode="full",
+            phase="verify",
+            uniform_token_count=4,
+            spec_width=3,
+        ),
+        CaptureDescriptor(
+            num_tokens=8,
+            num_reqs=2,
+            graph_mode="full",
+            phase="verify",
+            uniform_token_count=4,
+            spec_width=3,
+        ),
+        # Regime C (piecewise prefill): widest is num_tokens=2048
+        CaptureDescriptor(
+            num_tokens=128,
+            num_reqs=1,
+            graph_mode="piecewise",
+            phase="prefill",
+            max_query_len=128,
+        ),
+        CaptureDescriptor(
+            num_tokens=2048,
+            num_reqs=1,
+            graph_mode="piecewise",
+            phase="prefill",
+            max_query_len=2048,
+        ),
+    ]
+
+    selected = select_descs_to_warm(descs, max_num_reqs=64)
+    # Regime C has distinct max_query_len (128 vs 2048) so both are distinct regimes.
+    assert [(d.phase, d.num_tokens) for d in selected] == [
+        ("decode", 32),
+        ("verify", 16),
+        ("prefill", 128),
+        ("prefill", 2048),
+    ]
+
+    # When warmup_once_per_regime=False, every descriptor is warmed in capture order.
+    all_selected = select_descs_to_warm(descs, max_num_reqs=64, warmup_once_per_regime=False)
+    assert all_selected == descs
+
+
+def test_warmup_regime_unbounded_full_and_compile_ranges_and_dbo() -> None:
+    unbounded_small = CaptureDescriptor(
+        num_tokens=16, graph_mode="full", phase="mixed", uniform_token_count=None, max_query_len=None
+    )
+    unbounded_large = CaptureDescriptor(
+        num_tokens=64, graph_mode="full", phase="mixed", uniform_token_count=None, max_query_len=None
+    )
+    assert warmup_regime_for(unbounded_small, max_num_reqs=32) is None
+    assert warmup_regime_for(unbounded_large, max_num_reqs=32) is None
+    assert select_descs_to_warm([unbounded_small, unbounded_large], max_num_reqs=32) == [
+        unbounded_small,
+        unbounded_large,
+    ]
+
+    # Compile ranges split regimes across boundaries.
+    ranges = (CompileRange(1, 16), CompileRange(17, 128))
+    d4 = CaptureDescriptor(num_tokens=4, num_reqs=4, graph_mode="full", uniform_token_count=1)
+    d16 = CaptureDescriptor(num_tokens=16, num_reqs=16, graph_mode="full", uniform_token_count=1)
+    d32 = CaptureDescriptor(num_tokens=32, num_reqs=32, graph_mode="full", uniform_token_count=1)
+    d64 = CaptureDescriptor(num_tokens=64, num_reqs=64, graph_mode="full", uniform_token_count=1)
+    r16 = warmup_regime_for(d16, max_num_reqs=64, compile_ranges=ranges, compile_mode="compiled")
+    r32 = warmup_regime_for(d32, max_num_reqs=64, compile_ranges=ranges, compile_mode="compiled")
+    assert isinstance(r16, WarmupRegime) and isinstance(r32, WarmupRegime)
+    assert r16.compile_range == CompileRange(1, 16)
+    assert r32.compile_range == CompileRange(17, 128)
+    assert r16 != r32
+
+    selected = select_descs_to_warm(
+        [d64, d32, d16, d4],
+        max_num_reqs=64,
+        compile_ranges=ranges,
+        compile_mode="compiled",
+    )
+    assert selected == [d64, d16]
+
+    # DBO (num_ubatches > 1) and external compiler mode never dedup.
+    dbo = CaptureDescriptor(
+        num_tokens=32, num_reqs=32, graph_mode="full", uniform_token_count=1, num_ubatches=2
+    )
+    assert warmup_regime_for(dbo, max_num_reqs=64, compile_mode="compiled") is None
+    assert warmup_regime_for(d16, max_num_reqs=64, compile_mode="external") is None
+
+
+def test_warmup_regime_distinguishes_one_token_per_req_vs_multi_token_per_req() -> None:
+    # With max_num_reqs=4, num_tokens=4 gives effective_num_reqs=4 (one_token_per_req=True),
+    # whereas num_tokens=8 gives effective_num_reqs=4 (one_token_per_req=False).
+    d_one = CaptureDescriptor(num_tokens=4, graph_mode="piecewise", phase="mixed")
+    d_multi = CaptureDescriptor(num_tokens=8, graph_mode="piecewise", phase="mixed")
+    d_multi_big = CaptureDescriptor(num_tokens=16, graph_mode="piecewise", phase="mixed")
+
+    r_one = warmup_regime_for(d_one, max_num_reqs=4)
+    r_multi = warmup_regime_for(d_multi, max_num_reqs=4)
+    r_multi_big = warmup_regime_for(d_multi_big, max_num_reqs=4)
+    assert r_one is not None and r_one.one_token_per_req is True
+    assert r_multi is not None and r_multi.one_token_per_req is False
+    assert r_multi == r_multi_big
+    assert select_descs_to_warm([d_multi, d_one, d_multi_big], max_num_reqs=4) == [
+        d_one,
+        d_multi_big,
+    ]
+
+
+def test_dsv41_plan_capture_descriptors_dedups_per_tier_and_phase() -> None:
+    descs = plan_capture_descriptors(
+        decode_graph_max_seq_len=4096,
+        decode_buckets=(1, 2, 4, 8, 16, 32),
+        long_decode_tiers=((32768, (1, 4, 8)), (65536, (1, 4))),
+        verify_buckets=(1, 2, 4, 8),
+        long_verify_tiers=((32768, (1, 2, 4)),),
+        spec_width=3,
+    )
+    warmed = select_warmup_descriptors(descs, max_num_reqs=32)
+    assert len(descs) == 6 + 3 + 2 + 4 + 3
+    # One widest descriptor per (phase, seq_len_tier):
+    # decode@4096 (32), decode@32768 (8), decode@65536 (4), verify@4096 (32), verify@32768 (16)
+    assert [(d.phase, d.seq_len_tier, d.num_tokens) for d in warmed] == [
+        ("decode", 4096, 32),
+        ("decode", 32768, 8),
+        ("decode", 65536, 4),
+        ("verify", 4096, 32),
+        ("verify", 32768, 16),
+    ]
+
+
+def test_builtin_kernel_warmup_registry_covers_qwen4_gdn_qsa_and_moe_per_backend() -> None:
+    for backend in ("sm120", "sail", "ascend", "dcu"):
+        specs = DEFAULT_KERNEL_WARMUP_REGISTRY.collect_specs(
+            backend=backend, model_family="qwen4"
+        )
+        names = {s.kernel_name for s in specs}
+        assert "qwen4_gdn_decode" in names
+        assert "qwen4_gdn_grouped_prefill" in names
+        assert "qwen4_gdn_spec_verify" in names
+        assert "qwen4_qsa_indexer_decode" in names
+        assert "qwen4_qsa_gvr2_topk" in names
+        assert "qwen4_qsa_sparse_paged_attn" in names
+        assert "moe_fused_gemv_decode" in names
+        assert "moe_grouped_gemm_prefill" in names
+        assert all(s.backend == backend for s in specs)
+
+    # SM120 Qwen4 GDN includes both 16-aligned and unaligned grouped prefill + aux states.
+    sm120_gdn = [
+        s
+        for s in DEFAULT_KERNEL_WARMUP_REGISTRY.collect_specs(backend="sm120", model_family="qwen4")
+        if s.kernel_name == "qwen4_gdn_grouped_prefill"
+    ]
+    assert {s.alignment for s in sm120_gdn} == {1, 16}
+    assert all(s.has_aux_save_states for s in sm120_gdn)
+
+    # SM120 QSA warms both bf16 and nvfp4 KV dtypes.
+    sm120_qsa_dtypes = {
+        s.dtype
+        for s in DEFAULT_KERNEL_WARMUP_REGISTRY.collect_specs(backend="sm120", model_family="qwen4")
+        if s.kernel_name == "qwen4_qsa_sparse_paged_attn"
+    }
+    assert sm120_qsa_dtypes == {"bf16", "nvfp4"}
+
+
+def test_register_kernel_warmup_decorator_and_manifest_gap_discovery(tmp_path: Path) -> None:
+    reg = KernelWarmupRegistry()
+    invoked: list[tuple[str, int]] = []
+
+    spec_aligned = KernelSpecializationSpec(
+        backend="sm120",
+        kernel_name="custom_gdn_grouped",
+        dtype="bf16",
+        shape_bucket="rows>=128_aligned16",
+        alignment=16,
+        has_aux_save_states=True,
+        mixed_step=False,
+        spec_width=0,
+        graph_mode="eager",
+    )
+    spec_unaligned = KernelSpecializationSpec(
+        backend="sm120",
+        kernel_name="custom_gdn_grouped",
+        dtype="bf16",
+        shape_bucket="rows>=128_unaligned",
+        alignment=1,
+        has_aux_save_states=True,
+        mixed_step=False,
+        spec_width=0,
+        graph_mode="eager",
+    )
+    spec_runtime_surprise = KernelSpecializationSpec(
+        backend="sm120",
+        kernel_name="custom_gdn_grouped",
+        dtype="bf16",
+        shape_bucket="verify_q8",
+        alignment=1,
+        has_aux_save_states=True,
+        mixed_step=True,
+        spec_width=7,
+        graph_mode="full",
+    )
+
+    @register_kernel_warmup(
+        "custom_gdn_sm120",
+        backend="sm120",
+        model_family="qwen4",
+        specs=(spec_aligned, spec_unaligned),
+        registry=reg,
+    )
+    def _warm_custom_gdn(specs: tuple[KernelSpecializationSpec, ...], ctx: Any) -> int:
+        invoked.append((str(ctx), len(specs)))
+        return len(specs)
+
+    manifest = WarmupCoverageManifest(backend="sm120", model_family="qwen4")
+    summary = reg.run_warmups(
+        backend="sm120", model_family="qwen4", context="runner0", manifest=manifest
+    )
+    assert invoked == [("runner0", 2)]
+    assert summary.executed_entries == ("custom_gdn_sm120",)
+    assert len(summary.warmed_specs) == 2
+
+    # Record capture dedup plan and runtime dispatches (one pre-warmed, one gap).
+    all_descs = [
+        CaptureDescriptor(num_tokens=16, num_reqs=16, graph_mode="full", uniform_token_count=1),
+        CaptureDescriptor(num_tokens=4, num_reqs=4, graph_mode="full", uniform_token_count=1),
+    ]
+    warmed_descs = select_descs_to_warm(all_descs, max_num_reqs=32)
+    manifest.record_capture_plan(all_descs, warmed_descs)
+    manifest.record_observed(spec_aligned, count=12)
+    assert manifest.warmup_gaps() == []
+    assert manifest.zero_runtime_jit_ok is True
+    assert manifest.overwarmed_specs() == [spec_unaligned.canonical_key()]
+
+    # Now observe an unwarmed specialization + runtime JIT event.
+    manifest.record_observed(spec_runtime_surprise, count=3)
+    manifest.record_runtime_jit("custom_gdn_grouped", count=1)
+    assert manifest.warmup_gaps() == [spec_runtime_surprise.canonical_key()]
+    assert manifest.coverage_ratio == 0.5
+    assert manifest.zero_runtime_jit_ok is False
+
+    out_file = manifest.export_json(tmp_path / "warmup_manifest.json")
+    raw = json.loads(out_file.read_text(encoding="utf-8"))
+    assert raw["schema_version"] == WARMUP_MANIFEST_SCHEMA_VERSION
+    assert raw["capture_plan"]["total_descriptors"] == 2
+    assert raw["capture_plan"]["warmed_descriptors"] == 1
+    assert raw["capture_plan"]["deduped_descriptors"] == 1
+    assert raw["unwarmed_runtime_dispatches"] == [spec_runtime_surprise.canonical_key()]
+
+    reloaded = WarmupCoverageManifest.load_json(out_file)
+    assert reloaded.to_dict() == manifest.to_dict()
+
+    # ExecutionPathAuditor attaches warmup_coverage cleanly without breaking base schema.
+    auditor = ExecutionPathAuditor(out_path=str(tmp_path / "audit"))
+    assert "warmup_coverage" not in auditor.build_report()
+    auditor.attach_warmup_manifest(manifest)
+    report = auditor.build_report()
+    assert report["warmup_coverage"]["schema_version"] == WARMUP_MANIFEST_SCHEMA_VERSION
+    assert report["warmup_coverage"]["unwarmed_runtime_dispatches"] == [
+        spec_runtime_surprise.canonical_key()
+    ]
+
+
+def test_preserve_serving_state_isolates_kv_writes_and_restores_on_normal_and_error_exit() -> None:
+    page_table = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int32)
+    orig_pt = page_table.copy()
+    kv_buf = np.arange(8 * 16, dtype=np.uint8).reshape(8, 16)
+    kv_buf[0].fill(0)
+    orig_live_pages = kv_buf[1:].copy()
+
+    target = NullBlockKvTarget(
+        page_table=page_table,
+        kv_buffers=[kv_buf],
+        active_requests=["parked_req_0"],
+    )
+
+    with preserve_serving_state(target, null_block_id=0) as report:
+        assert target.redirect_writes_to_null_block is True
+        assert np.all(target.page_table == 0)
+        assert target.active_requests == []
+        # Simulate warmup writing garbage through redirected page table into block 0.
+        target.active_requests.append("_warmup_req_")
+        for slot_block in target.page_table.flat:
+            kv_buf[int(slot_block)].fill(0xAB)
+
+    assert report.requests_drained_before == 1
+    assert report.requests_drained_after == 1
+    assert report.redirect_enabled is True
+    assert report.redirect_restored is True
+    assert report.page_table_redirected is True
+    assert report.page_table_restored is True
+    assert report.null_blocks_zeroed == (0,)
+    assert target.redirect_writes_to_null_block is False
+    assert target.active_requests == []
+    assert np.array_equal(target.page_table, orig_pt)
+    assert np.all(kv_buf[0] == 0)
+    assert np.array_equal(kv_buf[1:], orig_live_pages)
+
+    # Exception during warmup must still restore page table, flags, and zero null block.
+    with pytest.raises(RuntimeError, match="synthetic warmup oom"):
+        with preserve_serving_state(target, null_block_id=0):
+            kv_buf[int(target.page_table[0, 0])].fill(0xCD)
+            raise RuntimeError("synthetic warmup oom")
+
+    assert target.redirect_writes_to_null_block is False
+    assert np.array_equal(target.page_table, orig_pt)
+    assert np.all(kv_buf[0] == 0)
+    assert np.array_equal(kv_buf[1:], orig_live_pages)
+
+
+def test_graph_lifecycle_recapture_runs_under_preserve_serving_state() -> None:
+    page_table = np.array([[2, 3]], dtype=np.int32)
+    kv_buf = np.full((4, 8), 7, dtype=np.uint8)
+    kv_buf[0].fill(0)
+    target = NullBlockKvTarget(page_table=page_table, kv_buffers=[kv_buf])
+
+    decode_graphs: dict[int, str] = {}
+    reg = GraphLifecycleRegistry()
+    reg.register_stage("decode", [decode_graphs])
+
+    observed_redirect: list[bool] = []
+
+    def _capture() -> None:
+        observed_redirect.append(target.redirect_writes_to_null_block)
+        assert np.all(target.page_table == 0)
+        kv_buf[int(target.page_table[0, 0])].fill(0xEE)
+        decode_graphs[1] = "g1"
+
+    stages = reg.recapture(
+        sync_fn=lambda: None,
+        empty_cache_fn=lambda: None,
+        capture_fn=_capture,
+        warmup_isolation_target=target,
+        null_block_id=0,
+    )
+    assert stages == ["decode"]
+    assert observed_redirect == [True]
+    assert target.redirect_writes_to_null_block is False
+    assert np.array_equal(target.page_table, np.array([[2, 3]], dtype=np.int32))
+    assert np.all(kv_buf[0] == 0)
+    assert np.all(kv_buf[1:] == 7)
+
+
+def test_env_config_warmup_and_kv_offload_knobs() -> None:
+    cfg = WorkerRuntimeConfig.from_env(
+        {
+            "XENGINE_WARMUP_ONCE_PER_REGIME": "0",
+            "XENGINE_WARMUP_MANIFEST_PATH": " /tmp/warmup.json ",
+            "XENGINE_KV_OFFLOAD_VERIFY_CHECKSUMS": "1",
+            "XENGINE_KV_OFFLOAD_ON_PREEMPTION": "true",
+            "XENGINE_KV_OFFLOAD_CONTAIN_ERRORS": "0",
+        }
+    )
+    assert cfg.warmup_once_per_regime is False
+    assert cfg.warmup_manifest_path == "/tmp/warmup.json"
+    assert cfg.kv_offload_verify_checksums is True
+    assert cfg.kv_offload_on_preemption is True
+    assert cfg.kv_offload_contain_errors is False
