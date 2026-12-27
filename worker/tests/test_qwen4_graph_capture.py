@@ -64,13 +64,12 @@ def test_qwen4_warmup_waits_for_delayed_producer_stream():
     from xengine_worker.models.qwen4_sm120 import Qwen4StepRunner
 
     dev = torch.device("cuda", torch.cuda.current_device())
-    # Large GEMM on the default stream delays subsequent input fills (~10+ ms).
-    delay_a = torch.randn((4096, 4096), device=dev, dtype=torch.bfloat16)
-    delay_b = torch.randn((4096, 4096), device=dev, dtype=torch.bfloat16)
 
     def _enqueue_delay() -> None:
-        for _ in range(8):
-            _ = torch.mm(delay_a, delay_b)
+        # A 1-thread sleep kernel occupies only 1 SM on the producer stream (~20 ms)
+        # while leaving all remaining SMs idle, so an unsynchronized capture_stream
+        # deterministically outruns subsequent staging fills instead of waiting for SMs.
+        torch.cuda._sleep(50_000_000)
 
     # --- 1. Decode & Verify warmup/capture via Qwen4StepRunner ---
     runner = Qwen4StepRunner.__new__(Qwen4StepRunner)
@@ -131,37 +130,61 @@ def test_qwen4_warmup_waits_for_delayed_producer_stream():
     runner._run_decode_bucket_forward = _mock_decode_fwd
     runner._run_prefill_varlen_forward = _mock_verify_fwd
 
-    # Run twice with delayed default stream to reproduce the cross-stream race.
+    # Run twice with per-stage delayed producer streams and distinct stale/expected sentinels
+    # so every warmup stage (Decode b=1, Decode b=2, Verify b=1) independently reproduces the race.
+    stage_barriers = [0]
+
+    def _dec_ver_barrier() -> None:
+        stage_barriers[0] += 1
+        if stage_barriers[0] == 2:
+            # Immediately before Decode bucket 2 staging.
+            runner.dec_req_slot_ids_gpu.fill_(9)
+            runner.dummy_slot = 43
+            torch.cuda.synchronize(dev)
+            _enqueue_delay()
+        elif stage_barriers[0] == 4:
+            # Immediately before Verify bucket 1 staging (qwen4_sm120.py verify warmup).
+            runner.req_slot_ids_gpu.fill_(11)
+            runner.dummy_slot = 53
+            torch.cuda.synchronize(dev)
+            _enqueue_delay()
+
     for _ in range(2):
         runner.decode_graphs.clear()
         runner.verify_graphs.clear()
-        runner.dec_req_slot_ids_gpu.fill_(7)
-        runner.req_slot_ids_gpu.fill_(7)
         dec_obs.zero_()
         dec_idx[0] = 0
         ver_obs.zero_()
         ver_idx[0] = 0
+        stage_barriers[0] = 0
+        runner._barrier = _dec_ver_barrier
+        runner.dec_req_slot_ids_gpu.fill_(7)
+        runner.req_slot_ids_gpu.fill_(11)
+        runner.dummy_slot = 42
         torch.cuda.synchronize(dev)
 
         _enqueue_delay()
         runner._warmup_and_capture_decode_graphs(skip_prefill_warmup=True)
 
+        assert stage_barriers[0] == 7
         assert dec_idx[0] == 6
-        # Warmup iterations (indices 0,1 for bucket 1; 3,4 for bucket 2) execute immediately
-        # and must see 42 rather than stale 7 despite the delayed producer stream.
-        assert dec_obs[[0, 1, 3, 4]].tolist() == [42, 42, 42, 42], dec_obs[:6].tolist()
+        # Warmup iterations execute immediately and must see each stage's fresh dummy_slot
+        # (42 for b=1, 43 for b=2, 53 for Verify b=1) rather than stale 7/9/11.
+        assert dec_obs[[0, 1]].tolist() == [42, 42], dec_obs[:6].tolist()
+        assert dec_obs[[3, 4]].tolist() == [43, 43], dec_obs[:6].tolist()
         assert ver_idx[0] == 3
-        assert ver_obs[[0, 1]].tolist() == [42, 42], ver_obs[:3].tolist()
+        assert ver_obs[[0, 1]].tolist() == [53, 53], ver_obs[:3].tolist()
 
         # Verify graph replay populates the captured slots (2, 5 for decode; 2 for verify).
         runner.dec_req_slot_ids_gpu.fill_(42)
-        runner.req_slot_ids_gpu.fill_(42)
         runner.decode_graphs[1].replay()
+        runner.dec_req_slot_ids_gpu.fill_(43)
         runner.decode_graphs[2].replay()
+        runner.req_slot_ids_gpu.fill_(53)
         runner.verify_graphs[1].replay()
         torch.cuda.synchronize(dev)
-        assert dec_obs[:6].tolist() == [42, 42, 42, 42, 42, 42]
-        assert ver_obs[:3].tolist() == [42, 42, 42]
+        assert dec_obs[:6].tolist() == [42, 42, 42, 43, 43, 43]
+        assert ver_obs[:3].tolist() == [53, 53, 53]
 
     # --- 2. MTP warmup/capture via Qwen4MtpDrafter ---
     mtp = Qwen4MtpDrafter.__new__(Qwen4MtpDrafter)
@@ -174,18 +197,37 @@ def test_qwen4_warmup_waits_for_delayed_producer_stream():
     mtp._pending_chunk_tail = {}
     mtp.tokens_gpu = torch.zeros(16, dtype=torch.int32, device=dev)
     mtp.positions_gpu = torch.zeros(16, dtype=torch.int32, device=dev)
-    mtp.slots_gpu = torch.full((16,), 7, dtype=torch.int32, device=dev)
+    mtp.slots_gpu = torch.full((16,), 13, dtype=torch.int32, device=dev)
     mtp.target_hidden_in_buf = torch.zeros((16, 4), dtype=torch.bfloat16, device=dev)
     mtp.qsl_gpu = torch.zeros(4, dtype=torch.int32, device=dev)
     mtp.seq_lens_gpu = torch.zeros(4, dtype=torch.int32, device=dev)
     mtp.step_positions_gpu = torch.zeros(2, dtype=torch.int32, device=dev)
-    mtp.step_seq_lens_gpu = torch.zeros(2, dtype=torch.int32, device=dev)
+    class _DelayedCopyProxy:
+        """Delays the final async D2D copy on current_stream after any H2D `.to(device)` sync."""
+
+        def __init__(self, tensor: torch.Tensor) -> None:
+            self.tensor = tensor
+            self.stale_val = -13
+
+        def copy_(self, src: torch.Tensor) -> torch.Tensor:
+            self.tensor.fill_(self.stale_val)
+            torch.cuda.synchronize(dev)
+            _enqueue_delay()
+            return self.tensor.copy_(src)
+
+    step_seq_lens_proxy = _DelayedCopyProxy(torch.zeros(2, dtype=torch.int32, device=dev))
+    mtp.step_seq_lens_gpu = step_seq_lens_proxy
     mtp.tail_hidden_buf = torch.zeros((1, 4), dtype=torch.bfloat16, device=dev)
     mtp.draft_out_tokens_gpu = torch.zeros((2, 1, 2), dtype=torch.int32, device=dev)
-    mtp.batch_slots_gpu = torch.full((4,), 7, dtype=torch.int32, device=dev)
+    mtp.batch_slots_gpu = torch.full((4,), 19, dtype=torch.int32, device=dev)
     mtp.batch_tail_hidden_buf = torch.zeros((4, 4), dtype=torch.bfloat16, device=dev)
     mtp.batch_draft_tokens_gpu = torch.zeros((2, 4, 2), dtype=torch.int32, device=dev)
     mtp.batch_step_positions_gpu = torch.zeros((2, 4), dtype=torch.int32, device=dev)
+    # Preload non-contiguous int32 fill/zero CUDA modules so first-time module loading
+    # does not implicitly synchronize the device during the batched-tail race window.
+    mtp.batch_draft_tokens_gpu[:, :2, :].zero_()
+    mtp.batch_step_positions_gpu[0, :2].fill_(1)
+    torch.cuda.synchronize(dev)
     runner.hyper_buf = torch.zeros((16, 4), dtype=torch.bfloat16, device=dev)
     mtp.reset_caches = lambda: None
     mtp._forward_gpu = lambda **_kwargs: (None, None)
@@ -198,30 +240,57 @@ def test_qwen4_warmup_waits_for_delayed_producer_stream():
         mtp_idx[0] += 1
         mtp_obs[i].copy_(t[0])
 
-    mtp._run_verify_draft_chain = lambda _m: _record_slot(mtp.slots_gpu)
-    mtp._run_autoregressive_tail = lambda _h: _record_slot(mtp.slots_gpu)
+    mtp._run_verify_draft_chain = lambda _m: _record_slot(step_seq_lens_proxy.tensor)
+    mtp._run_autoregressive_tail = lambda _h: _record_slot(step_seq_lens_proxy.tensor)
     mtp._run_batched_autoregressive_tail = lambda _b: _record_slot(mtp.batch_slots_gpu)
 
-    mtp.slots_gpu.fill_(7)
-    mtp.batch_slots_gpu.fill_(7)
-    torch.cuda.synchronize(dev)
-    _enqueue_delay()
+    # Inject distinct stale->expected sentinels immediately before each MTP capture stage.
+    mtp_barriers = [0]
+
+    def _mtp_barrier() -> None:
+        mtp_barriers[0] += 1
+        b_idx = mtp_barriers[0]
+        if b_idx == 3:
+            step_seq_lens_proxy.stale_val = -13
+        elif b_idx == 5:
+            step_seq_lens_proxy.stale_val = -14
+        elif b_idx == 7:
+            step_seq_lens_proxy.stale_val = -15
+        elif b_idx == 9:
+            step_seq_lens_proxy.stale_val = -17
+        elif b_idx == 11:
+            # Right before MTP batched tail (b=2) staging.
+            mtp.batch_slots_gpu.fill_(19)
+            runner.dummy_slot = 86
+            torch.cuda.synchronize(dev)
+            _enqueue_delay()
+
+    runner._barrier = _mtp_barrier
     mtp.capture_graphs(torch.cuda.graph_pool_handle(), runner._graph_capture_stream())
-    assert mtp_idx[0] > 0 and mtp_idx[0] % 3 == 0
-    warmup_indices = [i for i in range(mtp_idx[0]) if i % 3 != 2]
-    assert mtp_obs[warmup_indices].tolist() == [42] * len(warmup_indices), (
-        mtp_obs[: mtp_idx[0]].tolist()
-    )
+    assert mtp_barriers[0] == 13
+    assert mtp_idx[0] == 15
+    # Verify draft chain m=1,2,3 writes base_pos+1 = 1,2,3 (not stale -13/-14/-15);
+    # single tail writes 1+1 = 2 (not stale -17); batched tail writes dummy_slot = 86 (not stale 19).
+    assert mtp_obs[[0, 1]].tolist() == [1, 1], mtp_obs[:15].tolist()
+    assert mtp_obs[[3, 4]].tolist() == [2, 2], mtp_obs[:15].tolist()
+    assert mtp_obs[[6, 7]].tolist() == [3, 3], mtp_obs[:15].tolist()
+    assert mtp_obs[[9, 10]].tolist() == [2, 2], mtp_obs[:15].tolist()
+    assert mtp_obs[[12, 13]].tolist() == [86, 86], mtp_obs[:15].tolist()
     assert 2 in mtp.mtp_batch_tail_graphs
-    mtp.slots_gpu.fill_(42)
-    mtp.batch_slots_gpu.fill_(42)
-    for g in mtp.mtp_graphs.values():
-        g.replay()
+
+    step_seq_lens_proxy.tensor.fill_(1)
+    mtp.mtp_graphs[1].replay()
+    step_seq_lens_proxy.tensor.fill_(2)
+    mtp.mtp_graphs[2].replay()
+    step_seq_lens_proxy.tensor.fill_(3)
+    mtp.mtp_graphs[3].replay()
     assert mtp.mtp_tail_graph is not None
+    step_seq_lens_proxy.tensor.fill_(2)
     mtp.mtp_tail_graph.replay()
+    mtp.batch_slots_gpu.fill_(86)
     mtp.mtp_batch_tail_graphs[2].replay()
     torch.cuda.synchronize(dev)
-    assert mtp_obs[: mtp_idx[0]].tolist() == [42] * mtp_idx[0]
+    assert mtp_obs[:15].tolist() == [1, 1, 1, 2, 2, 2, 3, 3, 3, 2, 2, 2, 86, 86, 86]
 
 
 def test_qwen4_mtp_batch_tail_graphs_lifecycle_cleanup():

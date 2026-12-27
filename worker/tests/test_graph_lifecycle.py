@@ -321,13 +321,41 @@ def test_sm120_private_capture_stream_wait_and_mtp_cleanup_ast_ratchet() -> None
     def _is_wait_stream_stmt(stmt: ast.AST) -> bool:
         if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
             return False
-        func = stmt.value.func
-        return (
+        call = stmt.value
+        func = call.func
+        if not (
             isinstance(func, ast.Attribute)
             and func.attr == "wait_stream"
             and isinstance(func.value, ast.Name)
             and func.value.id == "capture_stream"
-        )
+        ):
+            return False
+        if len(call.args) != 1 or call.keywords:
+            return False
+        arg = call.args[0]
+        if not (
+            isinstance(arg, ast.Call)
+            and isinstance(arg.func, ast.Attribute)
+            and arg.func.attr == "current_stream"
+            and isinstance(arg.func.value, ast.Attribute)
+            and arg.func.value.attr == "cuda"
+            and isinstance(arg.func.value.value, ast.Name)
+            and arg.func.value.value.id == "torch"
+            and len(arg.args) == 1
+            and not arg.keywords
+        ):
+            return False
+        dev_arg = arg.args[0]
+        return isinstance(dev_arg, ast.Attribute) and dev_arg.attr == "device"
+
+    # Self-check: ensure self-wait or missing device argument cannot slip past the ratchet.
+    assert not _is_wait_stream_stmt(ast.parse("capture_stream.wait_stream(capture_stream)").body[0])
+    assert not _is_wait_stream_stmt(
+        ast.parse("capture_stream.wait_stream(torch.cuda.current_stream())").body[0]
+    )
+    assert _is_wait_stream_stmt(
+        ast.parse("capture_stream.wait_stream(torch.cuda.current_stream(self.device))").body[0]
+    )
 
     def _is_torch_cuda_call(node: ast.AST, attr: str) -> bool:
         return (
