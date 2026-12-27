@@ -902,6 +902,7 @@ class Qwen4StepRunner:
         ]
         self._mm_start_event: torch.cuda.Event = torch.cuda.Event(enable_timing=True)
         self._mm_end_event: torch.cuda.Event = torch.cuda.Event(enable_timing=True)
+        self._capture_stream_owner = None
         self.decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         verify_width = self.num_spec_tokens + 1
@@ -2500,7 +2501,7 @@ class Qwen4StepRunner:
             return
 
         graph_pool = torch.cuda.graph_pool_handle()
-        capture_stream = torch.cuda.Stream(device=self.device)
+        capture_stream = self._graph_capture_stream()
         for b in buckets:
             self.dec_token_ids_gpu[:b].zero_()
             self.dec_positions_gpu[:b].zero_()
@@ -3510,6 +3511,17 @@ class Qwen4StepRunner:
         )
         self.exec_auditor.set_captured_buckets(sorted(self.decode_graphs.keys()))
 
+    def _graph_capture_stream(self) -> torch.cuda.ExternalStream:
+        # A later capture on a recycled PyTorch stream can free cuBLAS workspace
+        # still referenced by a live graph. Keep the stream outside that pool.
+        if self._capture_stream_owner is None:
+            from cuda.core import Device
+
+            device = Device(self.device.index)
+            device.set_current()
+            self._capture_stream_owner = device.create_stream()
+        return torch.cuda.ExternalStream(int(self._capture_stream_owner.handle), device=self.device)
+
     def _build_graph_registry(self) -> GraphLifecycleRegistry:
         reg = GraphLifecycleRegistry(owner=self)
         reg.register_stage("decode", ["decode_graphs"])
@@ -3548,6 +3560,7 @@ class Qwen4StepRunner:
         if self.mtp_drafter is not None:
             self.mtp_drafter.close()
             self.mtp_drafter = None
+        self._capture_stream_owner = None
         self.argmax_channel.close(abort=abort)
         if self.communicator is not None:
             self.communicator.close(abort=abort)
