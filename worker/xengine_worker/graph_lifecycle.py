@@ -21,7 +21,10 @@ from typing import Any
 from xengine_worker.warmup_regime import (
     CaptureDescriptor,
     CompileRange,
+    KernelWarmupRegistry,
+    WarmupCoverageManifest,
     preserve_serving_state,
+    run_and_export_warmup_manifest,
     select_descs_to_warm,
 )
 
@@ -207,6 +210,11 @@ class GraphLifecycleRegistry:
         post_barrier_fn: Callable[[], None] | None = None,
         warmup_isolation_target: Any | None = None,
         null_block_id: int = 0,
+        warmup_registry: KernelWarmupRegistry | None = None,
+        warmup_backend: str | None = None,
+        warmup_model_family: str | None = None,
+        warmup_manifest_path: str = "",
+        auditor: Any | None = None,
     ) -> list[str]:
         """Execute canonical graph teardown, GC/allocator flush, and recapture in order.
 
@@ -217,6 +225,9 @@ class GraphLifecycleRegistry:
         ``warmup_isolation_target`` is provided, ``pre_capture_fn`` and ``capture_fn``
         run inside ``preserve_serving_state`` so warmup/capture KV writes stay isolated
         to ``null_block_id``.
+
+        After successful recapture, refreshes and re-attaches `WarmupCoverageManifest`
+        when `owner`, `auditor`, `warmup_registry`, or `warmup_manifest_path` is provided.
         """
         sync_fn()
         if barrier_fn is not None:
@@ -247,4 +258,38 @@ class GraphLifecycleRegistry:
                     exc_info=True,
                 )
             raise
+        owner = self._owner
+        owner_cfg = getattr(owner, "runtime_config", None) if owner is not None else None
+        effective_path = warmup_manifest_path or (
+            str(getattr(owner_cfg, "warmup_manifest_path", "") or "") if owner_cfg is not None else ""
+        )
+        target_auditor = (
+            auditor
+            if auditor is not None
+            else (getattr(owner, "exec_auditor", None) if owner is not None else None)
+        )
+        if (
+            owner is not None
+            or target_auditor is not None
+            or warmup_registry is not None
+            or bool(effective_path)
+        ):
+            rank = int(getattr(owner, "rank", 0) or 0) if owner is not None else 0
+            once_per_regime = (
+                bool(getattr(owner_cfg, "warmup_once_per_regime", True))
+                if owner_cfg is not None
+                else True
+            )
+            self._last_warmup_manifest: WarmupCoverageManifest | None = (
+                run_and_export_warmup_manifest(
+                    runner=owner,
+                    backend=warmup_backend,
+                    model_family=warmup_model_family,
+                    rank=rank,
+                    manifest_path=effective_path,
+                    auditor=target_auditor,
+                    registry=warmup_registry,
+                    warmup_once_per_regime=once_per_regime,
+                )
+            )
         return self.active_stages()

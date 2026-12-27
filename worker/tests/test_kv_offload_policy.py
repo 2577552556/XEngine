@@ -396,3 +396,285 @@ def test_deterministic_kv_and_recurrent_checksums_and_tp_invariant_fingerprint()
     c2 = compute_recurrent_state_checksum(ssm, conv, conv_shape=(2, 2), ssm_shape=(2, 2))
     assert c1 != c2
     assert verify_recurrent_state_checksum(conv, ssm, c1, conv_shape=(2, 2), ssm_shape=(2, 2))
+
+
+def _import_host_dram_kv_tier_for_cpu_test():
+    """Import real `HostDramKvTier` on CPU CI (uses real torch if installed, else a minimal NumPy stub)."""
+    import importlib
+    import sys
+    import types
+
+    if "torch" in sys.modules:
+        import torch as real_torch
+
+        mod = importlib.import_module("xengine_worker.kv_dram_tier")
+        return mod, real_torch, None
+
+    try:
+        import torch as real_torch
+
+        mod = importlib.import_module("xengine_worker.kv_dram_tier")
+        return mod, real_torch, None
+    except ModuleNotFoundError:
+        pass
+
+    torch_stub = types.ModuleType("torch")
+
+    class _StubTensor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = np.ascontiguousarray(arr)
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            return self._arr.shape
+
+        def is_contiguous(self) -> bool:
+            return True
+
+        def view(self, *args: object) -> _StubTensor:
+            if len(args) == 1 and args[0] is torch_stub.uint8:
+                return _StubTensor(self._arr.view(np.uint8))
+            return _StubTensor(self._arr.reshape(*args))
+
+        def is_pinned(self) -> bool:
+            return False
+
+        def data_ptr(self) -> int:
+            return int(self._arr.ctypes.data)
+
+        def numel(self) -> int:
+            return int(self._arr.size)
+
+        def numpy(self) -> np.ndarray:
+            return self._arr
+
+        def copy_(self, src: _StubTensor, non_blocking: bool = False) -> _StubTensor:
+            self._arr[...] = src._arr
+            return self
+
+        def fill_(self, val: int) -> _StubTensor:
+            self._arr.fill(val)
+            return self
+
+        def __getitem__(self, idx: object) -> object:
+            out = self._arr[idx]
+            return _StubTensor(out) if isinstance(out, np.ndarray) else out
+
+        def __setitem__(self, idx: object, val: object) -> None:
+            self._arr[idx] = val._arr if isinstance(val, _StubTensor) else val
+
+    class _StubDevice:
+        def __init__(self, typ: str) -> None:
+            self.type = typ
+
+    torch_stub.Tensor = _StubTensor
+    torch_stub.uint8 = np.uint8
+    torch_stub.int32 = np.int32
+    torch_stub.device = _StubDevice
+    torch_stub.empty = lambda shape, dtype=np.uint8, pin_memory=False, device=None: _StubTensor(
+        np.zeros(shape, dtype=dtype)
+    )
+    torch_stub.cuda = types.SimpleNamespace(is_available=lambda: False)
+    torch_stub.version = types.SimpleNamespace(hip=None)
+
+    sys.modules["torch"] = torch_stub
+    sys.modules.pop("xengine_worker.kv_dram_tier", None)
+    mod = importlib.import_module("xengine_worker.kv_dram_tier")
+
+    def _cleanup() -> None:
+        sys.modules.pop("xengine_worker.kv_dram_tier", None)
+        if sys.modules.get("torch") is torch_stub:
+            sys.modules.pop("torch", None)
+
+    return mod, torch_stub, _cleanup
+
+
+def test_host_dram_kv_tier_fail_stop_on_h2d_d2h_partial_and_checksum_errors_cpu() -> None:
+    """Issue #221 Finding #01 regression (CPU CI): strict fail-stop & atomic checksum abort."""
+    from xengine_worker.kv_offload_policy import (
+        DramKvChecksumError,
+        DramKvTransferError,
+        TransferBatchOutcome,
+    )
+
+    mod, torch_like, cleanup = _import_host_dram_kv_tier_for_cpu_test()
+    try:
+        kv_d2h = mod.KV_TRANSFER_DIR_D2H
+        kv_h2d = mod.KV_TRANSFER_DIR_H2D
+        tier_cls = mod.HostDramKvTier
+
+        def _make_buf(arr: np.ndarray):
+            if hasattr(torch_like, "from_numpy"):
+                return torch_like.from_numpy(arr.copy())
+            return torch_like.Tensor(arr.copy())
+
+        # 1. H2D failure propagates DramKvTransferError immediately; follow-up H2D also raises
+        #    without invoking the failed copy backend a second time.
+        buf = _make_buf(np.arange(4 * 32, dtype=np.uint8).reshape(4, 32))
+        tier = tier_cls(
+            [buf],
+            total_hbm_blocks=4,
+            num_dram_blocks=4,
+            device=torch_like.device("cpu"),
+        )
+        assert tier.contain_transfer_errors is False
+
+        calls = 0
+
+        def _fail_h2d(*_args: object, **_kwargs: object) -> None:
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("simulated H2D DMA error")
+
+        tier._dispatch_validated_copies = _fail_h2d
+
+        with pytest.raises(DramKvTransferError, match="simulated H2D DMA error") as exc_info:
+            tier.execute_transfers(
+                np.array([1], dtype=np.int32),
+                np.array([0], dtype=np.int32),
+                np.array([kv_h2d], dtype=np.int32),
+                1,
+            )
+        assert isinstance(exc_info.value, RuntimeError)
+        assert exc_info.value.slot_ids == (0,)
+        assert tier.degraded is True
+        assert 0 in tier.quarantined_slots
+        assert calls == 1
+
+        # Second H2D on another slot MUST ALSO fail-stop (never silently return None).
+        with pytest.raises(DramKvTransferError, match="degraded"):
+            tier.execute_transfers(
+                np.array([2], dtype=np.int32),
+                np.array([1], dtype=np.int32),
+                np.array([kv_h2d], dtype=np.int32),
+                1,
+            )
+        assert calls == 1
+        assert tier.health_status().skipped_ops_while_degraded == 1
+
+        # Explicit opt-in try_transfer returns TransferBatchOutcome without crashing.
+        outcome = tier.try_transfer(
+            np.array([2], dtype=np.int32),
+            np.array([1], dtype=np.int32),
+            np.array([kv_h2d], dtype=np.int32),
+            1,
+        )
+        assert isinstance(outcome, TransferBatchOutcome)
+        assert outcome.succeeded is False
+        assert outcome.degraded is True
+        assert outcome.skipped is True
+        assert calls == 1
+        tier.close()
+
+        # 2. D2H partial batch failure quarantines all touched DRAM slots and raises.
+        buf_d2h = _make_buf(np.arange(4 * 32, dtype=np.uint8).reshape(4, 32))
+        tier_d2h = tier_cls(
+            [buf_d2h],
+            total_hbm_blocks=4,
+            num_dram_blocks=4,
+            device=torch_like.device("cpu"),
+        )
+        partial_calls = 0
+
+        def _fail_second_op(ops: list[tuple[int, int, int]], *, non_blocking: bool) -> None:
+            nonlocal partial_calls
+            partial_calls += 1
+            raise OSError(f"DMA fault mid-batch on {len(ops)} ops (non_blocking={non_blocking})")
+
+        tier_d2h._dispatch_validated_copies = _fail_second_op
+        with pytest.raises(DramKvTransferError, match="DMA fault mid-batch"):
+            tier_d2h.execute_transfers(
+                np.array([0, 1], dtype=np.int32),
+                np.array([2, 3], dtype=np.int32),
+                np.array([kv_d2h, kv_d2h], dtype=np.int32),
+                2,
+            )
+        assert partial_calls == 1
+        assert tier_d2h.degraded is True
+        assert {2, 3}.issubset(tier_d2h.quarantined_slots)
+        events = tier_d2h.drain_error_events()
+        assert len(events) == 1
+        assert events[0].error_kind == "copy_engine_fatal"
+        assert events[0].direction == "d2h"
+        assert events[0].slot_ids == (2, 3)
+        tier_d2h.close()
+
+        # 3. Checksum mismatch in multi-page H2D batch MUST abort ENTIRE batch atomically
+        #    BEFORE writing ANY page (never silently filtering out corrupted pages!).
+        buf_ck = _make_buf(np.arange(4 * 32, dtype=np.uint8).reshape(4, 32))
+        tier_ck = tier_cls(
+            [buf_ck],
+            total_hbm_blocks=4,
+            num_dram_blocks=4,
+            device=torch_like.device("cpu"),
+            verify_checksums=True,
+        )
+        tier_ck.execute_transfers(
+            np.array([0, 1], dtype=np.int32),
+            np.array([0, 1], dtype=np.int32),
+            np.array([kv_d2h, kv_d2h], dtype=np.int32),
+            2,
+        )
+        # Corrupt slot 0, leave slot 1 valid; paint HBM targets 2 and 3 with sentinel 0xAA.
+        tier_ck.dram_arena.numpy()[0, 5] ^= 0xFF
+        buf_ck.numpy()[2].fill(0xAA)
+        buf_ck.numpy()[3].fill(0xAA)
+
+        with pytest.raises(DramKvChecksumError, match="checksum mismatch") as ck_exc:
+            tier_ck.execute_transfers(
+                np.array([2, 3], dtype=np.int32),
+                np.array([0, 1], dtype=np.int32),
+                np.array([kv_h2d, kv_h2d], dtype=np.int32),
+                2,
+            )
+        assert isinstance(ck_exc.value, DramKvTransferError)
+        assert ck_exc.value.slot_ids == (0,)
+        assert tier_ck.kv_checksum_mismatches == 1
+        assert tier_ck.reload_ops == 0
+        assert 0 in tier_ck.quarantined_slots
+        assert 1 not in tier_ck.quarantined_slots
+        # Atomic abort: NEITHER HBM[2] NOR sibling HBM[3] was written!
+        assert bool(np.all(buf_ck.numpy()[2] == 0xAA))
+        assert bool(np.all(buf_ck.numpy()[3] == 0xAA))
+
+        # Quarantined slot 0 remains permanently unreadable via execute_transfers AND try_transfer.
+        with pytest.raises(DramKvTransferError, match="quarantined"):
+            tier_ck.execute_transfers(
+                np.array([2], dtype=np.int32),
+                np.array([0], dtype=np.int32),
+                np.array([kv_h2d], dtype=np.int32),
+                1,
+            )
+        q_outcome = tier_ck.try_transfer(
+            np.array([2], dtype=np.int32),
+            np.array([0], dtype=np.int32),
+            np.array([kv_h2d], dtype=np.int32),
+            1,
+        )
+        assert q_outcome.succeeded is False
+        assert q_outcome.failed_slots == (0,)
+        assert q_outcome.error_event is not None
+        assert q_outcome.error_event.error_kind == "slot_quarantined"
+
+        # Uncorrupted slot 1 alone can still reload cleanly because checksum error is non-fatal to tier.
+        tier_ck.execute_transfers(
+            np.array([3], dtype=np.int32),
+            np.array([1], dtype=np.int32),
+            np.array([kv_h2d], dtype=np.int32),
+            1,
+        )
+        assert tier_ck.reload_ops == 1
+        assert np.array_equal(buf_ck.numpy()[3], buf_ck.numpy()[1])
+
+        # Invariant errors (out-of-bounds slot) still raise ValueError even through try_transfer.
+        with pytest.raises(ValueError, match="dram_slot_id"):
+            tier_ck.try_transfer(
+                np.array([0], dtype=np.int32),
+                np.array([99], dtype=np.int32),
+                np.array([kv_h2d], dtype=np.int32),
+                1,
+            )
+        tier_ck.close()
+    finally:
+        if cleanup is not None:
+            cleanup()

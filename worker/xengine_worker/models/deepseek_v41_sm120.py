@@ -855,6 +855,8 @@ class DeepSeekV41Sm120StepRunner:
                     device=self.device,
                     enable_driver_batch_memcpy=self.runtime_config.enable_driver_batch_memcpy,
                     codec=self.runtime_config.kv_dram_codec,
+                    contain_transfer_errors=False,
+                    verify_checksums=self.runtime_config.kv_offload_verify_checksums,
                 )
             if shared_l2_cfg.is_enabled:
                 # Shared L2 always skips SWA (MLA + Indexer only, -57% bytes, 1-page SWA replay).

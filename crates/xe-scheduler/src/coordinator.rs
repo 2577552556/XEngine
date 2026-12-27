@@ -25,12 +25,13 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use xe_shm::{EventFd, SharedMemoryArena, ShmError, ShmLayout};
 use xe_wire::{
     MAX_WORKERS, StepHeader, StepOpcode, WORKER_STATUS_ERROR, WORKER_STATUS_READY,
@@ -69,6 +70,44 @@ impl SpeculativeMethod {
     }
 }
 
+/// Schema identifier for Evolith-calibrated adaptive speculative draft width policy artifacts.
+pub const ADAPTIVE_DRAFT_POLICY_SCHEMA: &str = "evolith.adaptive_draft_policy.v1";
+
+/// Optional precomputed `(batch_size, kv_bucket) -> optimal_draft_width` lookup entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdaptiveDraftTableEntry {
+    pub batch_size: usize,
+    pub kv_bucket: u64,
+    pub optimal_draft_width: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdaptiveDraftPolicyFile {
+    schema: String,
+    model: String,
+    backend: String,
+    #[serde(default)]
+    hardware: String,
+    max_draft_tokens: usize,
+    #[serde(default)]
+    cudagraph_limit: usize,
+    graph_buckets: Vec<usize>,
+    kv_ms_per_token: f64,
+    #[serde(default)]
+    draft_kv_ms_per_token: f64,
+    #[serde(default)]
+    max_decode_kv_tokens: u64,
+    dense_ms_curve: Vec<[f64; 2]>,
+    #[serde(default)]
+    draft_ms_curve: Vec<[f64; 2]>,
+    #[serde(default)]
+    acceptance_by_pos: Option<[f64; 7]>,
+    #[serde(default)]
+    ema_alpha: Option<f64>,
+    #[serde(default)]
+    table: Vec<AdaptiveDraftTableEntry>,
+}
+
 /// Graph-bucket step-function adaptive speculative draft width policy (mirroring
 /// vLLM's `adaptive_verification.py`).
 ///
@@ -81,6 +120,8 @@ impl SpeculativeMethod {
 pub struct AdaptiveDraftPolicy {
     /// Opt-in flag (`false` preserves exact legacy static threshold behavior).
     pub enabled: bool,
+    /// Optional policy-declared maximum draft width (`0` = inherit `SpeculativeConfig::num_speculative_tokens`).
+    pub max_draft_tokens: usize,
     /// Sorted captured CUDA/NPU graph token bucket sizes.
     pub graph_buckets: Vec<usize>,
     /// Largest token count covered by captured graphs (`0` derives from `graph_buckets.last()`).
@@ -100,12 +141,15 @@ pub struct AdaptiveDraftPolicy {
     pub acceptance_by_pos: [f64; 7],
     /// Exponential moving average smoothing factor `alpha in (0.0, 1.0]`.
     pub ema_alpha: f64,
+    /// Optional precomputed `(batch_size, kv_bucket) -> optimal_draft_width` policy table.
+    pub table: Vec<AdaptiveDraftTableEntry>,
 }
 
 impl Default for AdaptiveDraftPolicy {
     fn default() -> Self {
         Self {
             enabled: false,
+            max_draft_tokens: 0,
             graph_buckets: xe_wire::DECODE_GRAPH_BUCKETS
                 .iter()
                 .map(|&b| b as usize)
@@ -118,6 +162,7 @@ impl Default for AdaptiveDraftPolicy {
             max_decode_kv_tokens: 0,
             acceptance_by_pos: [0.5; 7],
             ema_alpha: 0.1,
+            table: Vec::new(),
         }
     }
 }
@@ -330,6 +375,162 @@ impl AdaptiveDraftPolicy {
         num_seqs as f64 * (1.0 + extra)
     }
 
+    /// Load and validate an Evolith-format `evolith.adaptive_draft_policy.v1` JSON artifact.
+    ///
+    /// Validates schema version, model/backend compatibility (when `expected_model` or
+    /// `expected_backend` is provided and non-empty), finite positive curve costs, non-empty
+    /// graph buckets, and optional lookup table entries.
+    pub fn load_from_json_file(
+        path: &Path,
+        expected_model: Option<&str>,
+        expected_backend: Option<&str>,
+    ) -> std::result::Result<Self, String> {
+        let raw = fs::read_to_string(path).map_err(|err| {
+            format!(
+                "failed to read adaptive draft policy `{}`: {err}",
+                path.display()
+            )
+        })?;
+        let parsed: AdaptiveDraftPolicyFile = serde_json::from_str(&raw).map_err(|err| {
+            format!(
+                "malformed adaptive draft policy JSON `{}`: {err}",
+                path.display()
+            )
+        })?;
+        if parsed.schema != ADAPTIVE_DRAFT_POLICY_SCHEMA {
+            return Err(format!(
+                "unsupported adaptive draft policy schema `{}` (expected `{ADAPTIVE_DRAFT_POLICY_SCHEMA}`)",
+                parsed.schema
+            ));
+        }
+        let policy_model = parsed.model.trim();
+        if policy_model.is_empty() {
+            return Err("adaptive draft policy `model` must be non-empty".to_owned());
+        }
+        if let Some(exp_model) = expected_model.map(str::trim).filter(|s| !s.is_empty())
+            && !policy_model.eq_ignore_ascii_case(exp_model)
+        {
+            return Err(format!(
+                "adaptive draft policy model `{policy_model}` does not match expected model `{exp_model}`"
+            ));
+        }
+        let policy_backend = normalize_policy_backend(&parsed.backend);
+        if policy_backend.is_empty() {
+            return Err("adaptive draft policy `backend` must be non-empty".to_owned());
+        }
+        if let Some(exp_backend) = expected_backend.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm_exp = normalize_policy_backend(exp_backend);
+            if norm_exp != "auto" && policy_backend != norm_exp {
+                return Err(format!(
+                    "adaptive draft policy backend `{}` does not match expected backend `{exp_backend}`",
+                    parsed.backend
+                ));
+            }
+        }
+        let _ = parsed.hardware.trim();
+        if !(1..=7).contains(&parsed.max_draft_tokens) {
+            return Err(format!(
+                "adaptive draft policy `max_draft_tokens` must be in 1..=7 (got {})",
+                parsed.max_draft_tokens
+            ));
+        }
+        if parsed.graph_buckets.is_empty() || parsed.graph_buckets.contains(&0) {
+            return Err(
+                "adaptive draft policy `graph_buckets` must be non-empty positive integers"
+                    .to_owned(),
+            );
+        }
+        let mut graph_buckets = parsed.graph_buckets;
+        graph_buckets.sort_unstable();
+        graph_buckets.dedup();
+
+        if !parsed.kv_ms_per_token.is_finite() || parsed.kv_ms_per_token < 0.0 {
+            return Err(
+                "adaptive draft policy `kv_ms_per_token` must be finite and >= 0.0".to_owned(),
+            );
+        }
+        if !parsed.draft_kv_ms_per_token.is_finite() || parsed.draft_kv_ms_per_token < 0.0 {
+            return Err(
+                "adaptive draft policy `draft_kv_ms_per_token` must be finite and >= 0.0"
+                    .to_owned(),
+            );
+        }
+        if parsed.dense_ms_curve.is_empty() {
+            return Err("adaptive draft policy `dense_ms_curve` must be non-empty".to_owned());
+        }
+        let verify_dense_curve = parse_cost_curve(&parsed.dense_ms_curve, "dense_ms_curve", true)?;
+        let draft_curve = parse_cost_curve(&parsed.draft_ms_curve, "draft_ms_curve", false)?;
+
+        for entry in &parsed.table {
+            if entry.batch_size == 0 {
+                return Err("adaptive draft policy `table.batch_size` must be > 0".to_owned());
+            }
+            if entry.optimal_draft_width > parsed.max_draft_tokens {
+                return Err(format!(
+                    "adaptive draft policy `table.optimal_draft_width` ({}) exceeds max_draft_tokens ({})",
+                    entry.optimal_draft_width, parsed.max_draft_tokens
+                ));
+            }
+        }
+        let mut table = parsed.table;
+        table.sort_by_key(|e| (e.batch_size, e.kv_bucket));
+
+        let policy = Self {
+            enabled: true,
+            max_draft_tokens: parsed.max_draft_tokens,
+            graph_buckets,
+            cudagraph_limit: parsed.cudagraph_limit,
+            verify_dense_curve,
+            draft_curve,
+            kv_ms_per_token: parsed.kv_ms_per_token,
+            draft_kv_ms_per_token: parsed.draft_kv_ms_per_token,
+            max_decode_kv_tokens: parsed.max_decode_kv_tokens,
+            acceptance_by_pos: parsed.acceptance_by_pos.unwrap_or([0.5; 7]),
+            ema_alpha: parsed.ema_alpha.unwrap_or(0.1),
+            table,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Safe fallback loader for optional environment-driven policy paths (`XENGINE_SPEC_ADAPTIVE_POLICY`).
+    ///
+    /// Returns `(policy, None)` on success, or `(AdaptiveDraftPolicy::default(), Some(reason))`
+    /// (with `enabled = false`, preserving static draft width) if the file is missing, malformed,
+    /// or incompatible with the current model/backend.
+    pub fn load_from_json_file_or_fallback(
+        path: &Path,
+        expected_model: Option<&str>,
+        expected_backend: Option<&str>,
+    ) -> (Self, Option<String>) {
+        match Self::load_from_json_file(path, expected_model, expected_backend) {
+            Ok(policy) => (policy, None),
+            Err(reason) => (Self::default(), Some(reason)),
+        }
+    }
+
+    fn lookup_table_draft_width(&self, num_seqs: usize, decode_kv_tokens: u64) -> Option<usize> {
+        if self.table.is_empty() {
+            return None;
+        }
+        // Choose the smallest declared batch_size >= num_seqs (or the largest declared batch_size).
+        let target_batch = self
+            .table
+            .iter()
+            .map(|e| e.batch_size)
+            .filter(|&b| b >= num_seqs)
+            .min()
+            .or_else(|| self.table.iter().map(|e| e.batch_size).max())?;
+        let mut chosen: Option<AdaptiveDraftTableEntry> = None;
+        for &entry in self.table.iter().filter(|e| e.batch_size == target_batch) {
+            if entry.kv_bucket >= decode_kv_tokens {
+                return Some(entry.optimal_draft_width);
+            }
+            chosen = Some(entry);
+        }
+        chosen.map(|e| e.optimal_draft_width)
+    }
+
     /// Select optimal draft width `K in 0..=max_k` maximizing expected effective throughput.
     pub fn select_draft_width(
         &self,
@@ -343,7 +544,15 @@ impl AdaptiveDraftPolicy {
         if self.max_decode_kv_tokens > 0 && decode_kv_tokens > self.max_decode_kv_tokens {
             return 0;
         }
-        let capped_max_k = max_k.min(self.acceptance_by_pos.len());
+        let policy_cap = if self.max_draft_tokens > 0 {
+            max_k.min(self.max_draft_tokens)
+        } else {
+            max_k
+        };
+        let capped_max_k = policy_cap.min(self.acceptance_by_pos.len());
+        if let Some(table_k) = self.lookup_table_draft_width(num_seqs, decode_kv_tokens) {
+            return table_k.min(capped_max_k);
+        }
         let mut best_k = 0usize;
         let mut best_tps = f64::NEG_INFINITY;
         for k in 0..=capped_max_k {
@@ -383,6 +592,9 @@ impl AdaptiveDraftPolicy {
         if !self.enabled {
             return Ok(());
         }
+        if self.graph_buckets.is_empty() || self.graph_buckets.contains(&0) {
+            return Err("adaptive.graph_buckets must be non-empty positive integers".to_owned());
+        }
         if !self.ema_alpha.is_finite() || self.ema_alpha <= 0.0 || self.ema_alpha > 1.0 {
             return Err("adaptive.ema_alpha must be finite and in (0.0, 1.0]".to_owned());
         }
@@ -403,6 +615,50 @@ impl AdaptiveDraftPolicy {
         }
         Ok(())
     }
+}
+
+fn normalize_policy_backend(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cuda" | "sm120" => "sm120".to_owned(),
+        "ppu" | "sail" => "sail".to_owned(),
+        "npu" | "ascend" => "ascend".to_owned(),
+        "hip" | "rocm" | "dcu" => "dcu".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn parse_cost_curve(
+    raw: &[[f64; 2]],
+    field_name: &str,
+    require_strictly_positive: bool,
+) -> std::result::Result<Vec<(usize, f64)>, String> {
+    let mut curve = Vec::with_capacity(raw.len());
+    for pair in raw {
+        let tok_f = pair[0];
+        let ms = pair[1];
+        if !tok_f.is_finite() || tok_f < 1.0 || tok_f.fract() != 0.0 {
+            return Err(format!(
+                "adaptive draft policy `{field_name}` token count must be a positive integer (got {tok_f})"
+            ));
+        }
+        let valid_ms = if require_strictly_positive {
+            ms.is_finite() && ms > 0.0
+        } else {
+            ms.is_finite() && ms >= 0.0
+        };
+        if !valid_ms {
+            return Err(format!(
+                "adaptive draft policy `{field_name}` cost must be finite and {} (got {ms})",
+                if require_strictly_positive {
+                    "> 0.0"
+                } else {
+                    ">= 0.0"
+                }
+            ));
+        }
+        curve.push((tok_f as usize, ms));
+    }
+    Ok(curve)
 }
 
 #[derive(Debug, Clone)]
@@ -840,6 +1096,50 @@ impl WorkerCoordinator {
             config,
             rendezvous_file,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_in_memory_test(config: EngineConfig) -> Result<Self> {
+        let layout = ShmLayout::compute(config.geometry)?;
+        let mut arena = SharedMemoryArena::create(&config.shm_name, layout.total_bytes)?;
+        arena.initialize(&layout)?;
+        arena.unlink_now()?;
+        let world_size = config.geometry.world_size as usize;
+        let plan_events = (0..world_size)
+            .map(|_| EventFd::new())
+            .collect::<xe_shm::Result<Vec<_>>>()?;
+        let done_events = (0..world_size)
+            .map(|_| EventFd::new())
+            .collect::<xe_shm::Result<Vec<_>>>()?;
+        for rank in 0..world_size {
+            let st = arena.worker_state(rank)?;
+            st.status_code.store(WORKER_STATUS_READY, Ordering::Release);
+            st.error_code.store(0, Ordering::Release);
+            st.ready_step_id.store(0, Ordering::Release);
+            st.heartbeat_ns.store(1, Ordering::Release);
+        }
+        Ok(Self {
+            workers: WorkerProcesses::default(),
+            plan_events,
+            done_events,
+            pending_done_signals: vec![0; world_size],
+            last_published_step: 0,
+            arena,
+            layout,
+            rendezvous_file: PathBuf::new(),
+            config,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arena(&self) -> &SharedMemoryArena {
+        &self.arena
+    }
+
+    #[cfg(test)]
+    pub(crate) fn signal_rank_done(&self, rank: usize) -> Result<()> {
+        self.done_events[rank].write(1)?;
+        Ok(())
     }
 
     /// Wait for GPU initialization, execute all steps, and gracefully stop every worker.
@@ -1800,6 +2100,7 @@ mod tests {
     fn adaptive_draft_policy_graph_bucket_free_slots_and_discontinuity() {
         let policy = AdaptiveDraftPolicy {
             enabled: true,
+            max_draft_tokens: 0,
             graph_buckets: vec![1, 4, 8, 16, 32],
             cudagraph_limit: 32,
             verify_dense_curve: vec![
@@ -1817,6 +2118,7 @@ mod tests {
             max_decode_kv_tokens: 0,
             acceptance_by_pos: [0.35, 0.35, 0.35, 0.1, 0.1, 0.1, 0.1],
             ema_alpha: 0.2,
+            table: Vec::new(),
         };
         // Step function inside graph buckets: 2, 3, and 4 tokens all pad to bucket 4 (1.5 ms).
         assert_eq!(policy.bucket_tokens(2), 4);
@@ -1844,6 +2146,7 @@ mod tests {
         // 1. Low-acceptance bypass: when p_1 is near zero, draft overhead exceeds expected gain -> K=0.
         let low_acc = AdaptiveDraftPolicy {
             enabled: true,
+            max_draft_tokens: 0,
             graph_buckets: vec![1, 4, 8, 16],
             cudagraph_limit: 16,
             verify_dense_curve: vec![(1, 1.0), (4, 1.2), (8, 2.0), (16, 4.0)],
@@ -1853,12 +2156,14 @@ mod tests {
             max_decode_kv_tokens: 0,
             acceptance_by_pos: [0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02],
             ema_alpha: 0.1,
+            table: Vec::new(),
         };
         assert_eq!(low_acc.select_draft_width(1, 1024, 5), 0);
 
         // 2. High-KV bypass via draft KV cost (autoregressive drafter reading large KV per step).
         let high_kv_cost = AdaptiveDraftPolicy {
             enabled: true,
+            max_draft_tokens: 0,
             graph_buckets: vec![1, 4, 8, 16],
             cudagraph_limit: 16,
             verify_dense_curve: vec![(1, 1.0), (4, 1.0), (8, 1.0), (16, 1.0)],
@@ -1868,6 +2173,7 @@ mod tests {
             max_decode_kv_tokens: 0,
             acceptance_by_pos: [0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.1],
             ema_alpha: 0.1,
+            table: Vec::new(),
         };
         // Short KV -> drafts aggressively.
         assert!(high_kv_cost.select_draft_width(1, 512, 5) >= 2);

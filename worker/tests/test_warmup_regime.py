@@ -391,17 +391,100 @@ def test_graph_lifecycle_recapture_runs_under_preserve_serving_state() -> None:
 
 
 def test_env_config_warmup_and_kv_offload_knobs() -> None:
+    default_cfg = WorkerRuntimeConfig.from_env({})
+    assert default_cfg.kv_offload_contain_errors is False
+
     cfg = WorkerRuntimeConfig.from_env(
         {
             "XENGINE_WARMUP_ONCE_PER_REGIME": "0",
             "XENGINE_WARMUP_MANIFEST_PATH": " /tmp/warmup.json ",
             "XENGINE_KV_OFFLOAD_VERIFY_CHECKSUMS": "1",
             "XENGINE_KV_OFFLOAD_ON_PREEMPTION": "true",
-            "XENGINE_KV_OFFLOAD_CONTAIN_ERRORS": "0",
+            "XENGINE_KV_OFFLOAD_CONTAIN_ERRORS": "1",
         }
     )
     assert cfg.warmup_once_per_regime is False
     assert cfg.warmup_manifest_path == "/tmp/warmup.json"
     assert cfg.kv_offload_verify_checksums is True
     assert cfg.kv_offload_on_preemption is True
-    assert cfg.kv_offload_contain_errors is False
+    assert cfg.kv_offload_contain_errors is True
+
+
+def test_real_worker_startup_and_graph_recapture_export_warmup_manifest(tmp_path: Path) -> None:
+    """Issue #221 Finding #12: real RuntimeLoop startup + GraphLifecycleRegistry recapture populate & export manifest."""
+    from xengine_worker.runtime_loop import _finalize_runner_warmup_and_audit
+
+    manifest_file = tmp_path / "startup_warmup_manifest.json"
+    audit_prefix = tmp_path / "exec_audit"
+    cfg = WorkerRuntimeConfig.from_env(
+        {
+            "XENGINE_WARMUP_MANIFEST_PATH": str(manifest_file),
+            "XENGINE_WARMUP_ONCE_PER_REGIME": "1",
+        }
+    )
+
+    class _FakeRunner:
+        backend_name = "sm120"
+        model_type = "qwen4_moe"
+        rank = 0
+
+        def __init__(self) -> None:
+            self.runtime_config = cfg
+            self.exec_auditor = ExecutionPathAuditor(out_path=str(audit_prefix), rank=0, world_size=1)
+            self.decode_graphs: dict[int, str] = {1: "g1", 4: "g4", 16: "g16"}
+            self.verify_graphs: dict[tuple[int, int], str] = {(1, 3): "v1_3", (4, 3): "v4_3"}
+            self.warmed_specs_seen: list[str] = []
+
+        def warm_spec(self, spec: KernelSpecializationSpec) -> None:
+            self.warmed_specs_seen.append(spec.canonical_key())
+
+    runner = _FakeRunner()
+    manifest = _finalize_runner_warmup_and_audit(
+        runner=runner,
+        runtime_config=cfg,
+        model_type="qwen4_moe",
+        backend="sm120",
+        rank=0,
+    )
+
+    assert manifest_file.is_file()
+    raw = json.loads(manifest_file.read_text(encoding="utf-8"))
+    assert raw["schema_version"] == WARMUP_MANIFEST_SCHEMA_VERSION
+    assert raw["backend"] == "sm120"
+    assert raw["model_family"] == "qwen4"
+    assert len(raw["warmed_specs"]) > 0
+    assert len(runner.warmed_specs_seen) == len(raw["warmed_specs"])
+    assert raw["capture_plan"]["total_descriptors"] == 5
+    assert raw["capture_plan"]["warmed_descriptors"] < 5
+    assert runner.exec_auditor.stage == "serving"
+
+    report = runner.exec_auditor.build_report()
+    assert "warmup_coverage" in report
+    assert report["warmup_coverage"]["schema_version"] == WARMUP_MANIFEST_SCHEMA_VERSION
+    assert len(report["warmup_coverage"]["warmed_specs"]) == len(raw["warmed_specs"])
+    assert getattr(runner, "warmup_manifest", None) is manifest
+
+    # Now exercise GraphLifecycleRegistry.recapture() on the same runner with updated buckets.
+    recap_manifest_file = tmp_path / "recapture_warmup_manifest.json"
+    reg = GraphLifecycleRegistry(owner=runner)
+    reg.register_stage("decode", ["decode_graphs"])
+    reg.register_stage("verify", ["verify_graphs"])
+
+    def _recapture() -> None:
+        runner.decode_graphs[1] = "g1_v2"
+        runner.decode_graphs[8] = "g8_v2"
+        runner.decode_graphs[32] = "g32_v2"
+
+    stages = reg.recapture(
+        sync_fn=lambda: None,
+        empty_cache_fn=lambda: None,
+        capture_fn=_recapture,
+        warmup_manifest_path=str(recap_manifest_file),
+    )
+    assert stages == ["decode"]
+    assert recap_manifest_file.is_file()
+    recap_raw = json.loads(recap_manifest_file.read_text(encoding="utf-8"))
+    assert recap_raw["schema_version"] == WARMUP_MANIFEST_SCHEMA_VERSION
+    assert len(recap_raw["warmed_specs"]) > 0
+    assert recap_raw["capture_plan"]["total_descriptors"] == 3
+    assert runner.exec_auditor.build_report()["warmup_coverage"]["capture_plan"]["total_descriptors"] == 3

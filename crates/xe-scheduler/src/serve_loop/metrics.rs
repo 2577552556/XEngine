@@ -142,13 +142,17 @@ impl EngineActivityState {
     }
 }
 
-/// Point-in-time snapshot of lock-free engine idle/busy activity counters.
+/// Point-in-time snapshot of lock-free engine idle/busy/draining activity counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct EngineActivitySnapshot {
     pub state: u8,
     pub is_idle: bool,
     pub idle_seconds_total: f64,
+    /// Cumulative non-idle seconds (`Executing` + `Draining`); subtract `draining_seconds_total`
+    /// to obtain pure active execution time.
     pub busy_seconds_total: f64,
+    /// Cumulative seconds spent in `EngineActivityState::Draining` (subset of `busy_seconds_total`).
+    pub draining_seconds_total: f64,
     pub idle_transitions_total: u64,
     pub last_completed_step_timestamp_seconds: f64,
 }
@@ -160,6 +164,7 @@ struct EngineActivityTracker {
     entered_ns: AtomicU64,
     idle_ns_total: AtomicU64,
     busy_ns_total: AtomicU64,
+    draining_ns_total: AtomicU64,
     idle_transitions_total: AtomicU64,
     last_completed_step_timestamp_secs_bits: AtomicU64,
 }
@@ -172,6 +177,7 @@ impl Default for EngineActivityTracker {
             entered_ns: AtomicU64::new(0),
             idle_ns_total: AtomicU64::new(0),
             busy_ns_total: AtomicU64::new(0),
+            draining_ns_total: AtomicU64::new(0),
             idle_transitions_total: AtomicU64::new(0),
             last_completed_step_timestamp_secs_bits: AtomicU64::new(0.0f64.to_bits()),
         }
@@ -187,10 +193,18 @@ impl EngineActivityTracker {
         let now_ns = now.saturating_duration_since(self.origin).as_nanos() as u64;
         let entered = self.entered_ns.swap(now_ns, Ordering::AcqRel);
         let elapsed_ns = now_ns.saturating_sub(entered);
-        if prev == EngineActivityState::Idle {
-            self.idle_ns_total.fetch_add(elapsed_ns, Ordering::Relaxed);
-        } else {
-            self.busy_ns_total.fetch_add(elapsed_ns, Ordering::Relaxed);
+        match prev {
+            EngineActivityState::Idle => {
+                self.idle_ns_total.fetch_add(elapsed_ns, Ordering::Relaxed);
+            }
+            EngineActivityState::Executing => {
+                self.busy_ns_total.fetch_add(elapsed_ns, Ordering::Relaxed);
+            }
+            EngineActivityState::Draining => {
+                self.busy_ns_total.fetch_add(elapsed_ns, Ordering::Relaxed);
+                self.draining_ns_total
+                    .fetch_add(elapsed_ns, Ordering::Relaxed);
+            }
         }
         if (prev == EngineActivityState::Idle) != (next == EngineActivityState::Idle) {
             self.idle_transitions_total.fetch_add(1, Ordering::Relaxed);
@@ -213,12 +227,14 @@ impl EngineActivityTracker {
         let mut st = EngineActivityState::Idle;
         let mut idle_ns = 0u64;
         let mut busy_ns = 0u64;
+        let mut draining_ns = 0u64;
         let mut transitions = 0u64;
         for _ in 0..4 {
             let entered1 = self.entered_ns.load(Ordering::Acquire);
             st = EngineActivityState::from_u8(self.state.load(Ordering::Acquire));
             let base_idle = self.idle_ns_total.load(Ordering::Relaxed);
             let base_busy = self.busy_ns_total.load(Ordering::Relaxed);
+            let base_draining = self.draining_ns_total.load(Ordering::Relaxed);
             transitions = self.idle_transitions_total.load(Ordering::Relaxed);
             let entered2 = self.entered_ns.load(Ordering::Acquire);
             let live_ns = now_ns.saturating_sub(entered1);
@@ -231,6 +247,11 @@ impl EngineActivityTracker {
                 base_busy
             } else {
                 base_busy.saturating_add(live_ns)
+            };
+            draining_ns = if st == EngineActivityState::Draining {
+                base_draining.saturating_add(live_ns)
+            } else {
+                base_draining
             };
             if entered1 == entered2 {
                 break;
@@ -245,6 +266,7 @@ impl EngineActivityTracker {
             is_idle: st == EngineActivityState::Idle,
             idle_seconds_total: idle_ns as f64 / 1e9,
             busy_seconds_total: busy_ns as f64 / 1e9,
+            draining_seconds_total: draining_ns as f64 / 1e9,
             idle_transitions_total: transitions,
             last_completed_step_timestamp_seconds: last_ts,
         }

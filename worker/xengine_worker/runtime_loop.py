@@ -59,6 +59,10 @@ from xengine_worker.shm_bridge import (
     StepPlanView,
 )
 from xengine_worker.step_trace import StepTracer
+from xengine_worker.warmup_regime import (
+    WarmupCoverageManifest,
+    run_and_export_warmup_manifest,
+)
 
 OPCODE_NORMAL_STEP = 1
 OPCODE_RELOAD_FORWARD = 3
@@ -415,6 +419,38 @@ def _apply_sail_ar_cli_overrides(
     )
 
 
+def _finalize_runner_warmup_and_audit(
+    *,
+    runner: object,
+    runtime_config: WorkerRuntimeConfig,
+    model_type: str,
+    backend: str,
+    rank: int,
+    runtime_env: object | None = None,
+) -> WarmupCoverageManifest:
+    """Run registered kernel warmups, attach `WarmupCoverageManifest`, export JSON, and enter `serving` stage."""
+    auditor = getattr(runner, "exec_auditor", None)
+    if auditor is not None and runtime_env is not None:
+        auditor.set_environment(runtime_env)
+    if auditor is not None and hasattr(auditor, "set_stage"):
+        auditor.set_stage("warmup")
+    manifest = run_and_export_warmup_manifest(
+        runner=runner,
+        backend=backend,
+        model_family=model_type,
+        rank=rank,
+        manifest_path=runtime_config.warmup_manifest_path,
+        auditor=auditor,
+        warmup_once_per_regime=runtime_config.warmup_once_per_regime,
+    )
+    if auditor is not None and hasattr(auditor, "set_stage"):
+        # Runner construction (warmup, graph capture, static route
+        # registration) is complete; only records made from here on
+        # are attributable to real request steps.
+        auditor.set_stage("serving")
+    return manifest
+
+
 class RuntimeLoop:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -590,14 +626,21 @@ class RuntimeLoop:
                         self._kv_report = (args.num_kv_pages, self.runtime_config.swa_kv_pages)
                     else:
                         self._kv_report = (self.runner.calibrated_kv_pages, self.runner.calibrated_swa_pages)
-                auditor = getattr(self.runner, "exec_auditor", None)
-                if auditor is not None and self.runtime_env is not None:
-                    auditor.set_environment(self.runtime_env)
-                if auditor is not None and hasattr(auditor, "set_stage"):
-                    # Runner construction (warmup, graph capture, static route
-                    # registration) is complete; only records made from here on
-                    # are attributable to real request steps.
-                    auditor.set_stage("serving")
+                warmup_backend = (
+                    "dcu"
+                    if use_dcu
+                    else ("ascend" if use_ascend else ("sail" if is_sail else "sm120"))
+                )
+                self._warmup_manifest: WarmupCoverageManifest | None = (
+                    _finalize_runner_warmup_and_audit(
+                        runner=self.runner,
+                        runtime_config=self.runtime_config,
+                        model_type=self.model_type,
+                        backend=warmup_backend,
+                        rank=args.rank,
+                        runtime_env=self.runtime_env,
+                    )
+                )
             else:
                 self.runner = MicroStep(args, self.bridge)
             import torch

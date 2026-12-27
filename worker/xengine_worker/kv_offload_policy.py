@@ -39,6 +39,27 @@ INVARIANT_EXCEPTION_TYPES: tuple[type[BaseException], ...] = (
 )
 
 
+class DramKvTransferError(RuntimeError):
+    """Fail-stop exception raised when a Host DRAM KV transfer fails or hits a degraded/quarantined tier."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        direction: str = "mixed",
+        slot_ids: Sequence[int] = (),
+        event: OffloadErrorEvent | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.direction: str = direction
+        self.slot_ids: tuple[int, ...] = tuple(int(s) for s in slot_ids)
+        self.event: OffloadErrorEvent | None = event
+
+
+class DramKvChecksumError(DramKvTransferError):
+    """Fail-stop exception raised when Host DRAM KV page checksum/CRC verification fails."""
+
+
 class HitStatus(str, Enum):
     """Per-key status returned by discovery-only `lookup()`."""
 
@@ -255,6 +276,18 @@ class TransferOutcome:
     error_event: OffloadErrorEvent | None = None
 
 
+@dataclass(frozen=True)
+class TransferBatchOutcome:
+    """Structured outcome returned by explicit opt-in `HostDramKvTier.try_transfer()`."""
+
+    succeeded: bool
+    degraded: bool
+    skipped: bool
+    ops_executed: int = 0
+    failed_slots: tuple[int, ...] = ()
+    error_event: OffloadErrorEvent | None = None
+
+
 class CopyEngineErrorContainment:
     """Contains backend copy-engine exceptions while letting invariant violations assert.
 
@@ -466,7 +499,12 @@ class _PrimaryEntry:
 
 
 class DramKvOffloadIndex:
-    """Scheduler-side KV offload cache index enforcing discovery-only lookup + commit_hits split.
+    """PROTOTYPE / UNWIRED: Python reference index enforcing discovery-only lookup + commit_hits split.
+
+    Not wired into XEngine's production Rust Master <-> Worker SHM hot path: live Host DRAM
+    prefix indexing, eviction, and reload planning are owned by Rust `xe-kv::DramPrefixCache`
+    (`crates/xe-kv/src/dram_tier.rs`) and `xe-scheduler` (`crates/xe-scheduler/src/serving/kv_lifecycle.rs`),
+    which dispatch raw `(hbm_page_id, dram_slot_id, direction)` transfers over `StepOpcode::KvTransfer`.
 
     - `lookup(keys)` only probes availability and returns prefix hit count without mutating
       LRU recency, pin/ref counts, or triggering secondary-tier promotion.
@@ -732,7 +770,10 @@ def select_last_retained_decode_boundary(
     resumable: bool = False,
     is_finished: bool = True,
 ) -> int | None:
-    """Select the last aligned decode token boundary for Mamba/GDN recurrent state offload.
+    """PROTOTYPE / UNWIRED: Select the last aligned decode token boundary for Mamba/GDN recurrent state offload.
+
+    Not wired into XEngine's production scheduler (`xe-scheduler` drives preemption and APC
+    checkpoint promotion in Rust; SHM wire protocol does not yet carry recurrent-state offload opcodes).
 
     Mirrors vLLM #69873 (`collect_finished_decode_states`):
     - Excludes in-flight tokens (`confirmed = num_computed_tokens - num_in_flight_tokens`).
@@ -771,7 +812,11 @@ def select_preemption_boundary(
     has_in_flight_transfers: bool = False,
     is_same_step_reload: bool = False,
 ) -> int | None:
-    """Select committed token boundary for opt-in `on_preemption` offload (vLLM #74021).
+    """PROTOTYPE / UNWIRED: Select committed token boundary for opt-in `on_preemption` offload (vLLM #74021).
+
+    Not wired into XEngine's production scheduler: live sequence preemption is driven by Rust
+    `xe-scheduler` (`reclaim_kv_for_decode_step`), and recurrent-state offload on preemption
+    requires a future Rust Master <-> Worker SHM wire-protocol extension.
 
     Bounds to `committed_cap = max(num_prompt_tokens, num_tokens - 1)` so rejected
     speculative drafts or unconfirmed sampled slots are never stored.
@@ -824,7 +869,12 @@ class _RecurrentEntry:
 
 
 class BoundaryRecurrentOffloadStore:
-    """Bounded CPU store for Mamba/GDN `(conv_state, ssm_state)` keyed by `(block_hash, layer_group)`.
+    """PROTOTYPE / UNWIRED: Bounded CPU store for Mamba/GDN `(conv_state, ssm_state)` keyed by `(block_hash, layer_group)`.
+
+    Not wired into XEngine's production SHM transfer path: `deepseek_v41_sm120.py` and
+    `deepseek_v41_ascend.py` leave `recurrent_offload_slots=0`, and Rust `StepOpcode::KvTransfer`
+    only transfers attention KV pages. Wiring recurrent-state CPU offload requires a future
+    SHM wire-protocol extension.
 
     Enforces:
     - Explicit `on_boundary` (default enabled) and opt-in `on_preemption` triggers.

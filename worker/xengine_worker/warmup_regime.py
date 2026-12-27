@@ -1042,3 +1042,163 @@ def preserve_serving_state(
             report.page_table_restored = _restore_page_table(page_table, saved_page_table)
         if _zero_null_block(target, null_block_id):
             report.null_blocks_zeroed = (int(null_block_id),)
+
+
+def normalize_warmup_backend(raw_backend: str | None) -> str:
+    """Normalize runtime backend labels to canonical `KernelWarmupRegistry` backend names."""
+    norm = str(raw_backend or "").strip().lower()
+    if norm in ("", "auto", "cuda", "sm120"):
+        return "sm120"
+    if norm in ("sail", "ppu"):
+        return "sail"
+    if norm in ("ascend", "npu"):
+        return "ascend"
+    if norm in ("dcu", "hip", "rocm"):
+        return "dcu"
+    return norm
+
+
+def normalize_warmup_model_family(model_type: str | None) -> str:
+    """Normalize HF `model_type` strings to `KernelWarmupRegistry` model families."""
+    norm = str(model_type or "").strip().lower()
+    if norm.startswith(("qwen4", "qwen3_8", "qwen3_5")):
+        return "qwen4"
+    return norm
+
+
+def collect_runner_capture_descriptors(
+    runner: Any,
+    *,
+    backend: str,
+) -> list[CaptureDescriptor]:
+    """Extract sorted `CaptureDescriptor` entries from live runner graph dictionaries."""
+    if runner is None:
+        return []
+    descs: list[CaptureDescriptor] = []
+    decode_graphs = getattr(runner, "decode_graphs", None)
+    if isinstance(decode_graphs, Mapping):
+        for key in sorted(k for k in decode_graphs if isinstance(k, int) and k > 0):
+            descs.append(
+                CaptureDescriptor(
+                    num_tokens=int(key),
+                    num_reqs=int(key),
+                    graph_mode="full",
+                    phase="decode",
+                    uniform_token_count=1,
+                    backend=backend,
+                )
+            )
+    verify_graphs = getattr(runner, "verify_graphs", None)
+    if isinstance(verify_graphs, Mapping):
+        for key in verify_graphs:
+            if isinstance(key, int) and key > 0:
+                descs.append(
+                    CaptureDescriptor(
+                        num_tokens=int(key),
+                        num_reqs=int(key),
+                        graph_mode="full",
+                        phase="verify",
+                        spec_width=max(1, int(getattr(runner, "num_spec_tokens", 1) or 1)),
+                        backend=backend,
+                    )
+                )
+            elif (
+                isinstance(key, tuple)
+                and len(key) >= 2
+                and isinstance(key[0], int)
+                and isinstance(key[1], int)
+                and key[0] > 0
+                and key[1] > 0
+            ):
+                descs.append(
+                    CaptureDescriptor(
+                        num_tokens=int(key[0]) * (1 + int(key[1])),
+                        num_reqs=int(key[0]),
+                        graph_mode="full",
+                        phase="verify",
+                        uniform_token_count=1 + int(key[1]),
+                        spec_width=int(key[1]),
+                        backend=backend,
+                    )
+                )
+    prefill_graphs = getattr(runner, "prefill_graphs", None)
+    if isinstance(prefill_graphs, Mapping):
+        for key in sorted(k for k in prefill_graphs if isinstance(k, int) and k > 0):
+            descs.append(
+                CaptureDescriptor(
+                    num_tokens=int(key),
+                    num_reqs=1,
+                    graph_mode="piecewise",
+                    phase="prefill",
+                    backend=backend,
+                )
+            )
+    return descs
+
+
+def resolve_warmup_manifest_output_path(manifest_path: str | Path, *, rank: int = 0) -> Path | None:
+    """Resolve rank-safe warmup manifest path (rank 0 writes exact path; peers write `.rank<N>.json`)."""
+    raw = str(manifest_path or "").strip()
+    if not raw:
+        return None
+    if int(rank) == 0:
+        return Path(raw)
+    return Path(f"{raw}.rank{int(rank)}.json")
+
+
+def run_and_export_warmup_manifest(
+    *,
+    runner: Any = None,
+    backend: str | None = None,
+    model_family: str | None = None,
+    rank: int = 0,
+    manifest_path: str | Path = "",
+    auditor: Any = None,
+    registry: KernelWarmupRegistry | None = None,
+    warmup_once_per_regime: bool = True,
+) -> WarmupCoverageManifest:
+    """Execute registered kernel warmups, attach `WarmupCoverageManifest` to `exec_auditor`, and export JSON.
+
+    Called during real worker startup (`RuntimeLoop.__init__`) and after in-place graph
+    recapture (`GraphLifecycleRegistry.recapture`) so `XENGINE_WARMUP_MANIFEST_PATH` and
+    `ExecutionPathAuditor.build_report()["warmup_coverage"]` always reflect live warmup state.
+    """
+    inferred_backend = backend or getattr(runner, "backend_name", None)
+    norm_backend = normalize_warmup_backend(inferred_backend)
+    inferred_family = model_family or getattr(runner, "model_type", None) or ""
+    norm_family = normalize_warmup_model_family(inferred_family)
+    reg = DEFAULT_KERNEL_WARMUP_REGISTRY if registry is None else registry
+
+    manifest = WarmupCoverageManifest(backend=norm_backend, model_family=norm_family)
+    reg.run_warmups(
+        backend=norm_backend,
+        model_family=norm_family,
+        context=runner,
+        manifest=manifest,
+    )
+
+    all_descs = collect_runner_capture_descriptors(runner, backend=norm_backend)
+    if all_descs:
+        max_reqs = max((d.num_reqs or d.num_tokens for d in all_descs), default=1)
+        warmed_descs = select_descs_to_warm(
+            all_descs,
+            max_num_reqs=max_reqs,
+            warmup_once_per_regime=warmup_once_per_regime,
+        )
+        manifest.record_capture_plan(all_descs, warmed_descs)
+
+    target_auditor = auditor if auditor is not None else getattr(runner, "exec_auditor", None)
+    if target_auditor is not None and hasattr(target_auditor, "attach_warmup_manifest"):
+        target_auditor.attach_warmup_manifest(manifest)
+
+    if runner is not None:
+        try:
+            runner.warmup_manifest = manifest
+        except (AttributeError, TypeError):
+            pass
+
+    out_path = resolve_warmup_manifest_output_path(manifest_path, rank=rank)
+    if out_path is not None:
+        manifest.export_json(out_path)
+
+    return manifest

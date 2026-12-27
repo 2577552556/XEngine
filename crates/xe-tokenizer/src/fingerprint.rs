@@ -252,7 +252,7 @@ fn canonicalize_into(value: &Value, out: &mut String) -> Result<(), String> {
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(num) => {
             if let Some(i) = num.as_i64() {
-                if i.abs() > MAX_SAFE_INTEGER {
+                if i.unsigned_abs() > MAX_SAFE_INTEGER as u64 {
                     return Err(format!(
                         "integer outside +/-(2^53 - 1) in render manifest: {i}"
                     ));
@@ -472,5 +472,150 @@ mod tests {
         assert!(renderer_tag("1.7.7", "bad:name", "tokenizers/0.21").is_err());
         assert!(renderer_tag("1.7.7", "bad name", "tokenizers/0.21").is_err());
         assert!(renderer_tag("1.7.7", "qwen4", "tok/λ").is_err());
+    }
+
+    #[test]
+    fn rf1_matches_vllm_rfc8785_vectors_and_shared_cross_language_fixture() {
+        // 1. All RFC 8785 scalar vectors from vLLM's `tests/renderers/test_fingerprint.py`.
+        let scalar_vectors: &[(Value, &str)] = &[
+            (json!(1e-7), "1e-7"),
+            (json!(1.5e-7), "1.5e-7"),
+            (json!(0.000001), "0.000001"),
+            (json!(-0.0), "0"),
+            (json!(4.5), "4.5"),
+            (json!(100.0), "100"),
+            (json!(1e21), "1e+21"),
+            (json!(1e20), "100000000000000000000"),
+            (
+                json!("333333333.33333329".parse::<f64>().expect("rfc8785 float")),
+                "333333333.3333333",
+            ),
+            (json!((1i64 << 53) - 1), "9007199254740991"),
+            (json!(true), "true"),
+            (json!(null), "null"),
+        ];
+        for (val, expected) in scalar_vectors {
+            let actual =
+                String::from_utf8(canonical_json(val).expect("canonical scalar")).expect("utf8");
+            assert_eq!(actual, *expected, "scalar mismatch for {val:?}");
+        }
+        assert!(canonical_json(&json!(i64::MIN)).is_err());
+        assert!(canonical_json(&json!(-(1i64 << 53))).is_err());
+
+        // 2. RFC 8785 §3.2.3 UTF-16 key ordering vector from vLLM's test suite.
+        let utf16_obj = json!({
+            "€": 0,
+            "\r": 0,
+            "\u{FB33}": 0,
+            "1": 0,
+            "\u{1F600}": 0,
+            "\u{0080}": 0,
+            "ö": 0
+        });
+        let encoded =
+            String::from_utf8(canonical_json(&utf16_obj).expect("utf16 obj")).expect("utf8");
+        let expected_order = ["\r", "1", "\u{0080}", "ö", "€", "\u{1F600}", "\u{FB33}"];
+        let positions: Vec<usize> = expected_order
+            .iter()
+            .map(|k| {
+                let needle =
+                    String::from_utf8(canonical_json(&json!(k)).expect("key")).expect("utf8");
+                encoded.find(&needle).expect("key present")
+            })
+            .collect();
+        let mut sorted_positions = positions.clone();
+        sorted_positions.sort_unstable();
+        assert_eq!(positions, sorted_positions, "UTF-16 key order: {encoded}");
+
+        // 3. Non-ASCII preserved + control char escaping (`{"k":"é\n\u0001"}`).
+        let ctrl = String::from_utf8(canonical_json(&json!({"k": "é\n\u{0001}"})).expect("ctrl"))
+            .expect("utf8");
+        assert_eq!(ctrl, "{\"k\":\"é\\n\\u0001\"}");
+
+        // 4. Exact pinned vLLM cross-frontend contract fixture (`render_fingerprint_fixture/`).
+        let dir = TempDir::new("vllm_fixture");
+        std::fs::write(dir.0.join("tokenizer.json"), b"{\"version\": \"1.0\"}\n").expect("tok");
+        std::fs::write(
+            dir.0.join("tokenizer_config.json"),
+            b"{\"model_max_length\": 16}\n",
+        )
+        .expect("tok_cfg");
+        std::fs::write(dir.0.join("merges.txt"), b"").expect("merges");
+        std::fs::write(
+            dir.0.join("chat_template.jinja"),
+            b"{% for m in messages %}{{ m.content }}{% endfor %}\n",
+        )
+        .expect("tpl");
+        std::fs::write(
+            dir.0.join("config.json"),
+            b"{\"model_type\": \"fixture\"}\n",
+        )
+        .expect("cfg");
+        std::fs::create_dir_all(dir.0.join("additional_chat_templates")).expect("mkdir");
+        std::fs::write(
+            dir.0.join("additional_chat_templates/rag.jinja"),
+            b"rag {{ messages | length }}\n",
+        )
+        .expect("rag");
+
+        let files = collect_files(&dir.0, &dir.0, &dir.0);
+        assert_eq!(
+            files.get("tokenizer.json").and_then(|v| v.as_deref()),
+            Some("e0e77b70ca77d0be8f321590c0deb449d364cc3c4edaeaa6eef40636d56a298e")
+        );
+        assert_eq!(
+            files.get("merges.txt").and_then(|v| v.as_deref()),
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
+        assert_eq!(
+            files
+                .get("additional_chat_templates/rag.jinja")
+                .and_then(|v| v.as_deref()),
+            Some("b05ec776f11ab765ea912404ec7cb95c13a09abd8c70a21da41b9b6b32300f53")
+        );
+
+        let flags_val = json!({
+            "tokenizer_mode": "auto",
+            "config_format": "auto",
+            "trust_remote_code": false,
+            "chat_template": "{% for m in messages %}[{{ m.content }}]{% endfor %}\r\n",
+            "chat_template_fallback": null,
+            "chat_template_content_format": "string",
+            "default_chat_template_kwargs": {
+                "b": {
+                    "z": 1,
+                    "a": 1e-07
+                },
+                "a": true,
+                "é": "x"
+            },
+            "reasoning_parser": "qwen3",
+            "reasoning_effort_map": null,
+            "anthropic_disabled_thinking_effort": "none",
+            "exclude_tools_when_tool_choice_none": false,
+            "hf_overrides": null,
+            "mm_processor_kwargs": null,
+            "media_io_kwargs": null,
+            "language_model_only": false,
+            "interleave_mm_strings": false,
+            "video_pruning_rate": null,
+            "video_pruning_method": null,
+            "max_model_len": null,
+            "trust_request_chat_template": true
+        });
+        let flags: BTreeMap<String, Value> = flags_val
+            .as_object()
+            .expect("flags object")
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let manifest = build_manifest(&files, &flags);
+        let tag = renderer_tag("1.7.7", "qwen4", "tokenizers/0.21").expect("tag");
+        let fp = render_fingerprint(&manifest, &tag).expect("rf1");
+        assert_eq!(
+            fp,
+            format!("rf1:53bec25934b503f65751fe42cff3b00a20686c6be7384489de83d27b4ba87f4b:{tag}"),
+            "XEngine rf1 SHA-256 digest must match vLLM's pinned cross-language fixture"
+        );
     }
 }

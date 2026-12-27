@@ -30,8 +30,9 @@ pub mod multimodal;
 mod serving;
 
 pub use coordinator::{
-    AdaptiveDraftPolicy, CoordinatorMetrics, DEFAULT_HEARTBEAT_TIMEOUT, EngineConfig, EngineError,
-    KvCalibration, SpeculativeConfig, SpeculativeMethod, WorkerCoordinator, WorkerLaunchConfig,
+    ADAPTIVE_DRAFT_POLICY_SCHEMA, AdaptiveDraftPolicy, AdaptiveDraftTableEntry, CoordinatorMetrics,
+    DEFAULT_HEARTBEAT_TIMEOUT, EngineConfig, EngineError, KvCalibration, SpeculativeConfig,
+    SpeculativeMethod, WorkerCoordinator, WorkerLaunchConfig,
 };
 pub use multimodal::{
     MultimodalRequestPayload, StagedMmItemSpec, StagedMmManifestSpec, stage_multimodal_payload,

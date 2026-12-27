@@ -904,7 +904,22 @@ fn run_loop(
         eprintln!("xengine_serve engine faulted: {message}");
         engine.poisoned = true;
         state.store(EngineState::Faulted as u8, Ordering::Release);
-        fail_all(&mut online, &metrics, &message);
+        let geom = engine.coordinator.config().geometry;
+        let dummy_page = dummy_page_value(&engine);
+        let mut page_table = ShadowPageTableHandle::new(
+            &mut engine.shadow_page_table,
+            &mut engine.dirty_pt_slots,
+            geom.page_block_tokens as usize,
+            geom.max_pages_per_seq as usize,
+            dummy_page,
+        );
+        fail_all(
+            &mut page_table,
+            Some(&mut engine.ledger),
+            &mut online,
+            &metrics,
+            &message,
+        );
         update_gauges(&engine, &online, &metrics);
         online.metrics_waiting_zero(&metrics);
         // Skip graceful shutdown on fault: `Drop` signals SHM abort and reaps workers immediately.
@@ -944,7 +959,13 @@ fn emit(online: &OnlineState, event: LoopEvent) {
     }
 }
 
-fn fail_all(online: &mut OnlineState, metrics: &OnlineMetrics, message: &str) {
+fn fail_all(
+    page_table: &mut ShadowPageTableHandle<'_>,
+    mut ledger: Option<&mut xe_kv::XeLedger>,
+    online: &mut OnlineState,
+    metrics: &OnlineMetrics,
+    message: &str,
+) {
     for request_id in online.meta.keys().copied().collect::<Vec<_>>() {
         emit(
             online,
@@ -958,8 +979,33 @@ fn fail_all(online: &mut OnlineState, metrics: &OnlineMetrics, message: &str) {
     online.pre_staged = None;
     online.published_ahead = None;
     online.draining_finished.clear();
+    online.harvest_scratch.clear();
+    online.cancelled.clear();
+    online.completed_stops.clear();
     online.meta.clear();
-    online.active.clear();
+    while !online.active.is_empty() {
+        let idx = online.active.len() - 1;
+        let finished = online.active.swap_remove(idx);
+        let slot_id = finished.slot_lease.id() as usize;
+        if slot_id < online.slot_to_active.len() {
+            online.slot_to_active[slot_id] = usize::MAX;
+        }
+        page_table.clear_row(slot_id);
+        if let Some(l) = ledger.as_deref_mut() {
+            let req_id = finished.request_id as u64;
+            for lease in &finished.kv_leases {
+                for &pid in lease.ids() {
+                    let _ = l.cancel_private_page(pid, req_id);
+                }
+            }
+            if let Some(pl) = finished.prefix_lease.as_ref() {
+                for pid in pl.retained_block_ids() {
+                    let _ = l.cancel_private_page(pid, req_id);
+                }
+            }
+        }
+        drop(finished);
+    }
     online.waiting.clear();
     online.queued_tally.clear();
 }

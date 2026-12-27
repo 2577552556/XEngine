@@ -1926,10 +1926,18 @@ fn engine_activity_state_tracks_idle_busy_transitions_and_timestamps_lock_free()
     assert_eq!(s1.idle_transitions_total, 1);
     assert!(s1.idle_seconds_total >= 0.19);
     assert!(s1.busy_seconds_total >= 0.29);
+    assert!((s1.draining_seconds_total - 0.0).abs() < 1e-9);
 
-    // Executing -> Draining stays non-idle (no idle transition increment).
+    // Executing -> Draining stays non-idle (no idle transition increment),
+    // and accumulates live draining time distinctly from active execution.
     let t2 = t1 + Duration::from_millis(300);
     metrics.transition_activity_at(EngineActivityState::Draining, t2);
+    let s2_live = metrics.activity_snapshot_at(t2 + Duration::from_millis(60));
+    assert!(!s2_live.is_idle);
+    assert_eq!(s2_live.idle_transitions_total, 1);
+    assert!(s2_live.draining_seconds_total >= 0.055 && s2_live.draining_seconds_total < 0.12);
+    assert!(s2_live.busy_seconds_total >= 0.35);
+
     // Draining -> Idle after 100ms increments idle transitions to 2.
     let t3 = t2 + Duration::from_millis(100);
     metrics.transition_activity_at(EngineActivityState::Idle, t3);
@@ -1939,6 +1947,9 @@ fn engine_activity_state_tracks_idle_busy_transitions_and_timestamps_lock_free()
     assert!(s3.is_idle);
     assert_eq!(s3.idle_transitions_total, 2);
     assert!(s3.busy_seconds_total >= 0.39 && s3.busy_seconds_total < 0.55);
+    assert!(s3.draining_seconds_total >= 0.09 && s3.draining_seconds_total < 0.20);
+    let active_exec_secs = s3.busy_seconds_total - s3.draining_seconds_total;
+    assert!((0.29..0.40).contains(&active_exec_secs));
     assert!(s3.idle_seconds_total >= 0.29);
     assert!((s3.last_completed_step_timestamp_seconds - 1_735_000_000.5).abs() < 1e-6);
 }
@@ -2808,4 +2819,445 @@ fn fault_matrix_rapid_slot_reuse_isolation_across_64_cycles() {
     assert_eq!(pending.load(Ordering::Relaxed), 0);
     assert!(online.queued_tally.is_empty());
     assert_eq!(online.queued_tally.summary(), QueuedWorkload::default());
+}
+
+fn make_in_memory_engine_config(
+    label: &str,
+    speculative: SpeculativeConfig,
+    num_kv_pages: u32,
+    dram_kv_blocks: usize,
+) -> crate::EngineConfig {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    crate::EngineConfig {
+        shm_name: format!("xe_test_{label}_{}_{id}", std::process::id()),
+        geometry: xe_wire::ShmGeometry {
+            world_size: 1,
+            max_seqs: 4,
+            max_step_tokens: 64,
+            max_decoder_rows: 64,
+            max_pages_per_seq: 16,
+            page_block_tokens: 16,
+            spec_verify_width: if speculative.enabled() {
+                speculative.num_speculative_tokens as u32 + 1
+            } else {
+                4
+            },
+        },
+        max_prefill_chunk: 64,
+        steps: 1,
+        token_counts: vec![1],
+        launch: crate::WorkerLaunchConfig {
+            python_executable: std::path::PathBuf::from("python3"),
+            worker_root: std::path::PathBuf::from("."),
+            hidden_size: 64,
+            output_features: 64,
+            router_experts: 4,
+            router_top_k: 1,
+            allreduce_blocks: 1,
+            allreduce_threads: 32,
+            allreduce_blocks_explicit: false,
+            allreduce_threads_explicit: false,
+            model_dir: None,
+            num_kv_pages,
+            kv_calibration: None,
+            num_recurrent_checkpoints: 0,
+            dram_kv_blocks,
+            swa_kv_pages: 0,
+            max_model_len: Some(256),
+            disable_vision: true,
+            ep_placement_scope: "group".to_owned(),
+            ep_active_extra_replicas: 0,
+            shared_l2: xe_kv::SharedL2Config::default(),
+            attention_dp_width: 1,
+            cancel_flag: None,
+        },
+        speculative,
+        ready_timeout: Duration::from_secs(2),
+        step_timeout: Duration::from_secs(2),
+        heartbeat_timeout: Duration::from_secs(5),
+    }
+}
+
+#[test]
+fn worker_kv_transfer_error_prevents_apc_publish_drains_stale_outputs_and_releases_ledger_resources()
+ {
+    let cfg = make_in_memory_engine_config("kv_err", SpeculativeConfig::default(), 16, 4);
+    let mut engine = ServingEngine::new_for_in_memory_test(cfg).expect("in-memory engine");
+    engine.enable_prefix_caching(1, 0).expect("enable apc");
+    let dram_cfg = xe_kv::DramTierConfig::enabled(4, 0.25).expect("dram cfg");
+    engine
+        .enable_dram_kv_cache(dram_cfg)
+        .expect("enable dram cache");
+
+    // Seed Host DRAM index with one 16-token prefix block that will be requested for H2D reload.
+    let prompt: Vec<i32> = (100..133).collect();
+    {
+        let dram = engine.dram_cache.as_mut().expect("dram cache");
+        let op = dram
+            .admit_victim(prompt[..16].to_vec(), 0)
+            .expect("admit victim into dram");
+        assert!(!op.is_h2d);
+    }
+
+    // Also attach an active sequence holding private XeLedger pages + stale pre_staged/published_ahead state.
+    let max_seqs = 4usize;
+    let max_pages_per_seq = 16usize;
+    let page_block_tokens = 16usize;
+    let dummy_page = dummy_page_value(&engine);
+    let pending = Arc::new(AtomicU64::new(1));
+    let metrics = OnlineMetrics::default();
+    let recorded_events = Arc::new(Mutex::new(Vec::new()));
+    let sink_ref = Arc::clone(&recorded_events);
+    let mut online = OnlineState {
+        waiting: VecDeque::new(),
+        queued_tally: QueuedWorkloadTally::default(),
+        active: Vec::new(),
+        slot_to_active: vec![usize::MAX; max_seqs],
+        meta: HashMap::new(),
+        cancelled: HashSet::new(),
+        completed_stops: HashSet::new(),
+        draining_finished: HashMap::from([(99u64, LoopFinishReason::Length)]),
+        eos_tokens: vec![2],
+        next_request_id: 2,
+        max_waiting: 8,
+        pre_staged: Some(42),
+        published_ahead: Some((41, true)),
+        pp_1f1b_split: None,
+        consecutive_prefills: 0,
+        steps: 1,
+        prev_l2_restored_tokens: 0,
+        ep_update_pending: false,
+        pending: Arc::clone(&pending),
+        harvest_scratch: vec![HarvestedOutput {
+            req_slot: 0,
+            accepted_tokens: [777, 0, 0, 0, 0, 0, 0, 0],
+            accepted_len: 1,
+            accepted_logprobs_bits: [0; 8],
+            next_draft_tokens: [0; 8],
+            next_draft_len: 0,
+            runner_up_token: -1,
+            runner_up_logprob_bits: 0,
+        }],
+    };
+    online.meta.insert(
+        1,
+        OnlineSequenceMeta {
+            sink: Arc::new(move |ev| sink_ref.lock().expect("lock").push(ev)),
+            first_token_observed: false,
+            last_token_time: None,
+        },
+    );
+    let slot = engine.slot_pool.allocate().expect("slot");
+    let slot_id = slot.id() as usize;
+    let mut seq = ActiveSequence {
+        request_id: 1,
+        slot_lease: slot,
+        prefix_lease: None,
+        kv_leases: Vec::new(),
+        page_ids: Vec::new(),
+        prompt_tokens: vec![5; 16],
+        cache_key_tokens: None,
+        multimodal: None,
+        prefilled_tokens: 16,
+        computed_prompt_tokens: 16,
+        cached_prefix_tokens: 0,
+        initial_uncached_prompt_tokens: 16,
+        chunk_share_ceded_tokens: 0,
+        restore_checkpoint_id: -1,
+        pending_checkpoints: Vec::new(),
+        checkpoint_alloc_stopped: false,
+        current_seq_len: 17,
+        last_token: 5,
+        generated_tokens: Vec::new(),
+        generated_top2: Vec::new(),
+        ngram_index: None,
+        pending_draft_tokens: Vec::new(),
+        dspark_ctx_valid: true,
+        staged_verify: None,
+        sampling: SamplingParams::default(),
+        constraint: None,
+        target_output_len: 8,
+        reserved_pages: 2,
+        permit_time: Instant::now(),
+        submit_time: Instant::now(),
+        first_token_time: None,
+        last_token_time: None,
+    };
+    let mut evictions = 0u64;
+    seq.ensure_kv_pages_with_cache(
+        17,
+        page_block_tokens,
+        max_pages_per_seq,
+        &engine.kv_pool,
+        engine.prefix_tree.as_mut(),
+        &mut evictions,
+        Some(&mut engine.ledger),
+        &mut engine.shadow_page_table,
+        &mut engine.dirty_pt_slots,
+    )
+    .expect("active seq pages");
+    online.slot_to_active[slot_id] = 0;
+    online.active.push(seq);
+    assert_eq!(engine.ledger.counts().private, 2);
+
+    // Simulate worker failing StepOpcode::KvTransfer (e.g. DramKvTransferError / DramKvChecksumError):
+    // worker sets WORKER_STATUS_ERROR + error_code=1 for step 1 and signals done_fd.
+    {
+        let st = engine.coordinator.arena().worker_state(0).expect("r0");
+        st.ready_step_id.store(1, Ordering::Release);
+        st.status_code
+            .store(xe_wire::WORKER_STATUS_ERROR, Ordering::Release);
+        st.error_code.store(1, Ordering::Release);
+        engine.coordinator.signal_rank_done(0).expect("signal done");
+    }
+
+    let err = engine
+        .reload_dram_prefix_into_hbm(&prompt)
+        .expect_err("worker KV transfer error must fail-stop reload_dram_prefix_into_hbm");
+    assert!(
+        err.to_string().contains("reported worker error"),
+        "unexpected error: {err}"
+    );
+    // Failed H2D page MUST NOT be promoted into APC PrefixTree or Shared L2!
+    assert_eq!(
+        engine
+            .prefix_tree
+            .as_ref()
+            .expect("prefix tree")
+            .cached_kv_pages(),
+        0
+    );
+    assert_eq!(engine.ledger.counts().shared, 0);
+
+    // Now invoke serve-loop fault handler (`fail_all`): drains stale outputs, notifies requests,
+    // clears shadow page table + slot map, and releases all active XeLedger/slot/KV resources.
+    let mut page_table = ShadowPageTableHandle::new(
+        &mut engine.shadow_page_table,
+        &mut engine.dirty_pt_slots,
+        page_block_tokens,
+        max_pages_per_seq,
+        dummy_page,
+    );
+    fail_all(
+        &mut page_table,
+        Some(&mut engine.ledger),
+        &mut online,
+        &metrics,
+        &err.to_string(),
+    );
+
+    assert!(online.pre_staged.is_none());
+    assert!(online.published_ahead.is_none());
+    assert!(online.draining_finished.is_empty());
+    assert!(online.harvest_scratch.is_empty());
+    assert!(online.active.is_empty());
+    assert!(online.meta.is_empty());
+    assert_eq!(online.slot_to_active[slot_id], usize::MAX);
+    assert_eq!(pending.load(Ordering::Relaxed), 0);
+    assert_eq!(metrics.failed.load(Ordering::Relaxed), 1);
+    assert_eq!(engine.slot_pool.available(), max_seqs);
+    assert_eq!(engine.kv_pool.available(), 16);
+    assert!(engine.shadow_page_table.iter().all(|&p| p == dummy_page));
+    assert_eq!(engine.ledger.counts().private, 0);
+    assert_eq!(engine.ledger.counts().shared, 0);
+    engine
+        .ledger
+        .verify_full_conservation()
+        .expect("ledger conservation after worker fault");
+    assert!(matches!(
+        recorded_events.lock().expect("lock").as_slice(),
+        [LoopEvent::Failed { request_id: 1, .. }]
+    ));
+}
+
+#[test]
+fn adaptive_draft_policy_json_changes_scheduled_step_plan_draft_tokens_and_falls_back_safely() {
+    let policy_path = std::env::temp_dir().join(format!(
+        "xe_adaptive_policy_e2e_{}.json",
+        std::process::id()
+    ));
+    let policy_json = r#"{
+        "schema": "evolith.adaptive_draft_policy.v1",
+        "model": "qwen4-test",
+        "backend": "sm120",
+        "hardware": "RTX 5090",
+        "max_draft_tokens": 3,
+        "cudagraph_limit": 16,
+        "graph_buckets": [1, 4, 8, 16],
+        "kv_ms_per_token": 0.0,
+        "draft_kv_ms_per_token": 0.0,
+        "max_decode_kv_tokens": 100,
+        "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 4.5], [16, 9.0]],
+        "draft_ms_curve": [[1, 0.05], [4, 0.05], [8, 0.1]],
+        "acceptance_by_pos": [0.35, 0.35, 0.35, 0.1, 0.1, 0.1, 0.1],
+        "ema_alpha": 0.2
+    }"#;
+    std::fs::write(&policy_path, policy_json).expect("write policy");
+
+    let build_two_active_seqs =
+        |engine: &mut ServingEngine, seq_len: usize| -> Vec<ActiveSequence> {
+            let mut seqs = Vec::new();
+            for rid in 1..=2usize {
+                let slot = engine.slot_pool.allocate().expect("slot");
+                let mut seq = ActiveSequence {
+                    request_id: rid,
+                    slot_lease: slot,
+                    prefix_lease: None,
+                    kv_leases: Vec::new(),
+                    page_ids: Vec::new(),
+                    prompt_tokens: vec![10; seq_len],
+                    cache_key_tokens: None,
+                    multimodal: None,
+                    prefilled_tokens: seq_len,
+                    computed_prompt_tokens: seq_len,
+                    cached_prefix_tokens: 0,
+                    initial_uncached_prompt_tokens: seq_len,
+                    chunk_share_ceded_tokens: 0,
+                    restore_checkpoint_id: -1,
+                    pending_checkpoints: Vec::new(),
+                    checkpoint_alloc_stopped: false,
+                    current_seq_len: seq_len,
+                    last_token: 42,
+                    generated_tokens: Vec::new(),
+                    generated_top2: Vec::new(),
+                    ngram_index: None,
+                    pending_draft_tokens: vec![101, 102, 103],
+                    dspark_ctx_valid: true,
+                    staged_verify: None,
+                    sampling: SamplingParams::default(),
+                    constraint: None,
+                    target_output_len: 16,
+                    reserved_pages: 8,
+                    permit_time: Instant::now(),
+                    submit_time: Instant::now(),
+                    first_token_time: None,
+                    last_token_time: None,
+                };
+                let mut evictions = 0u64;
+                seq.ensure_kv_pages_with_cache(
+                    seq_len,
+                    16,
+                    16,
+                    &engine.kv_pool,
+                    None,
+                    &mut evictions,
+                    Some(&mut engine.ledger),
+                    &mut engine.shadow_page_table,
+                    &mut engine.dirty_pt_slots,
+                )
+                .expect("seed pages");
+                seqs.push(seq);
+            }
+            seqs
+        };
+
+    // 1. Static / incompatible policy fallback keeps full static draft width K=3 -> 2 * (1 + 3) = 8 rows.
+    let (incompat_policy, fallback_reason) =
+        crate::AdaptiveDraftPolicy::load_from_json_file_or_fallback(
+            &policy_path,
+            Some("wrong-model"),
+            Some("sm120"),
+        );
+    assert!(!incompat_policy.enabled);
+    assert!(
+        fallback_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("does not match expected model"))
+    );
+    let (missing_policy, missing_reason) =
+        crate::AdaptiveDraftPolicy::load_from_json_file_or_fallback(
+            std::path::Path::new("/nonexistent/evolith_policy.json"),
+            Some("qwen4-test"),
+            Some("sm120"),
+        );
+    assert!(!missing_policy.enabled);
+    assert!(missing_reason.is_some());
+
+    let static_spec = SpeculativeConfig {
+        method: SpeculativeMethod::Mtp,
+        num_speculative_tokens: 3,
+        adaptive: incompat_policy,
+        ..SpeculativeConfig::default()
+    };
+    let mut static_engine = ServingEngine::new_for_in_memory_test(make_in_memory_engine_config(
+        "adapt_static",
+        static_spec,
+        32,
+        0,
+    ))
+    .expect("static engine");
+    let mut static_active = build_two_active_seqs(&mut static_engine, 16);
+    static_engine
+        .stage_decode_step(1, &mut static_active, 16, 16, true)
+        .expect("stage static decode");
+    let mut static_slot = static_engine.coordinator.plan_slot_mut(1).expect("slot 1");
+    let static_header = static_slot.header_mut().expect("hdr");
+    assert_eq!(static_header.num_seqs, 2);
+    assert_eq!(
+        static_header.num_encoder_tokens, 8,
+        "static K=3 across 2 seqs must schedule 2*(1+3)=8 verify rows"
+    );
+
+    // 2. Valid Evolith JSON policy loaded: bucket-4 cliff reduces K=3 -> K=1 -> 2 * (1 + 1) = 4 rows!
+    let loaded_policy = crate::AdaptiveDraftPolicy::load_from_json_file(
+        &policy_path,
+        Some("qwen4-test"),
+        Some("sm120"),
+    )
+    .expect("load valid adaptive policy");
+    assert!(loaded_policy.enabled);
+    let adapt_spec = SpeculativeConfig {
+        method: SpeculativeMethod::Mtp,
+        num_speculative_tokens: 3,
+        adaptive: loaded_policy.clone(),
+        ..SpeculativeConfig::default()
+    };
+    let mut adapt_engine = ServingEngine::new_for_in_memory_test(make_in_memory_engine_config(
+        "adapt_cliff",
+        adapt_spec,
+        32,
+        0,
+    ))
+    .expect("adaptive engine");
+    let mut adapt_active = build_two_active_seqs(&mut adapt_engine, 16);
+    adapt_engine
+        .stage_decode_step(1, &mut adapt_active, 16, 16, true)
+        .expect("stage adaptive bucket-cliff decode");
+    let mut cliff_slot = adapt_engine.coordinator.plan_slot_mut(1).expect("slot 1");
+    let cliff_header = cliff_slot.header_mut().expect("hdr");
+    assert_eq!(cliff_header.num_seqs, 2);
+    assert_eq!(
+        cliff_header.num_encoder_tokens, 4,
+        "bucket-4 cliff must narrow draft width from 3 to 1 (2*(1+1)=4 rows)"
+    );
+
+    // 3. Under high KV (2 seqs * 64 tokens = 128 > max_decode_kv_tokens=100), adaptive bypasses to K=0 -> 2 rows!
+    let high_kv_spec = SpeculativeConfig {
+        method: SpeculativeMethod::Mtp,
+        num_speculative_tokens: 3,
+        adaptive: loaded_policy,
+        ..SpeculativeConfig::default()
+    };
+    let mut high_kv_engine = ServingEngine::new_for_in_memory_test(make_in_memory_engine_config(
+        "adapt_hikv",
+        high_kv_spec,
+        32,
+        0,
+    ))
+    .expect("high-kv adaptive engine");
+    let mut high_kv_active = build_two_active_seqs(&mut high_kv_engine, 64);
+    high_kv_engine
+        .stage_decode_step(1, &mut high_kv_active, 16, 16, true)
+        .expect("stage high-kv bypass decode");
+    let mut bypass_slot = high_kv_engine.coordinator.plan_slot_mut(1).expect("slot 1");
+    let bypass_header = bypass_slot.header_mut().expect("hdr");
+    assert_eq!(bypass_header.num_seqs, 2);
+    assert_eq!(
+        bypass_header.num_encoder_tokens, 2,
+        "high-KV adaptive bypass must narrow draft width to K=0 (2 pure-decode rows)"
+    );
+    assert_eq!(bypass_header.is_dspark_verify, 0);
+
+    let _ = std::fs::remove_file(&policy_path);
 }

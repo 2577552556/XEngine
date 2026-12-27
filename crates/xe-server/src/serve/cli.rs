@@ -63,6 +63,7 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --num-speculative-tokens K     Draft tokens per verify step, 1..=7\n\
   --spec-high-batch-threshold N  Active batch threshold for reduced speculative width (default: 0 = off)\n\
   --spec-high-batch-tokens K     Draft tokens per step when batch >= threshold (default: 0 = off)\n\
+  --spec-adaptive-policy PATH    Optional Evolith adaptive draft policy JSON (or XENGINE_SPEC_ADAPTIVE_POLICY)\n\
   --prompt-lookup-max N          Maximum ngram suffix window (default: 5)\n\
   --prompt-lookup-min N          Minimum ngram suffix window (default: 2)\n";
 
@@ -227,6 +228,7 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--max-spec-batch-size",
         "--spec-high-batch-threshold",
         "--spec-high-batch-tokens",
+        "--spec-adaptive-policy",
         "--prompt-lookup-max",
         "--prompt-lookup-min",
     ];
@@ -364,7 +366,8 @@ impl ServeArgs {
         );
         let (env_ascend_dp_attn, env_ascend_dp_size) =
             xe_scheduler::parse_ascend_dp_env_from_process()?;
-        Self::parse_with_ascend_dp_env(
+        let env_spec_adaptive_policy = std::env::var("XENGINE_SPEC_ADAPTIVE_POLICY").ok();
+        Self::parse_with_ascend_dp_env_and_adaptive_policy(
             argv,
             env_api_key.as_deref(),
             env_remote_metrics,
@@ -374,6 +377,7 @@ impl ServeArgs {
             env_ascend_dp_attn,
             env_ascend_dp_size,
             host_has_ascend_950_npu(),
+            env_spec_adaptive_policy.as_deref(),
         )
     }
 
@@ -425,6 +429,7 @@ impl ServeArgs {
         )
     }
 
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "CLI runtime environment bundle for deterministic test injection"
@@ -439,6 +444,36 @@ impl ServeArgs {
         env_ascend_dp_attn: bool,
         env_ascend_dp_size: usize,
         is_ascend_950_host: bool,
+    ) -> Result<Self, String> {
+        Self::parse_with_ascend_dp_env_and_adaptive_policy(
+            argv,
+            env_api_key,
+            env_remote_metrics,
+            env_swa_kv_pages,
+            env_disable_vision,
+            env_backend,
+            env_ascend_dp_attn,
+            env_ascend_dp_size,
+            is_ascend_950_host,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "CLI runtime environment bundle for deterministic test injection"
+    )]
+    pub(crate) fn parse_with_ascend_dp_env_and_adaptive_policy(
+        argv: &[String],
+        env_api_key: Option<&str>,
+        env_remote_metrics: Option<bool>,
+        env_swa_kv_pages: Option<&str>,
+        env_disable_vision: Option<bool>,
+        env_backend: Option<&str>,
+        env_ascend_dp_attn: bool,
+        env_ascend_dp_size: usize,
+        is_ascend_950_host: bool,
+        env_spec_adaptive_policy: Option<&str>,
     ) -> Result<Self, String> {
         let values = validate_known_flags(argv)?;
         let model_dir_raw = values
@@ -771,6 +806,11 @@ impl ServeArgs {
                     .to_owned(),
             );
         }
+        if speculative_method == SpeculativeMethod::None
+            && values.contains_key("--spec-adaptive-policy")
+        {
+            return Err("--spec-adaptive-policy requires --speculative-method".to_owned());
+        }
         if speculative_method != SpeculativeMethod::Ngram
             && (values.contains_key("--prompt-lookup-max")
                 || values.contains_key("--prompt-lookup-min"))
@@ -820,6 +860,39 @@ impl ServeArgs {
             && !is_ascend_backend
             && !is_dcu_backend
             && !matches!(normalized_backend.as_deref(), Some("sail" | "ppu"));
+        let effective_policy_backend = normalized_backend.as_deref().unwrap_or("sm120");
+        let adaptive_policy = if let Some(cli_policy_path) = values.get("--spec-adaptive-policy") {
+            let trimmed = cli_policy_path.trim();
+            if trimmed.is_empty() {
+                return Err("--spec-adaptive-policy must not be empty".to_owned());
+            }
+            xe_scheduler::AdaptiveDraftPolicy::load_from_json_file(
+                Path::new(trimmed),
+                Some(&served_model_name),
+                Some(effective_policy_backend),
+            )
+            .map_err(|err| format!("--spec-adaptive-policy `{trimmed}`: {err}"))?
+        } else if speculative_method != SpeculativeMethod::None
+            && let Some(env_policy_path) = env_spec_adaptive_policy
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let (policy, fallback_reason) =
+                xe_scheduler::AdaptiveDraftPolicy::load_from_json_file_or_fallback(
+                    Path::new(env_policy_path),
+                    Some(&served_model_name),
+                    Some(effective_policy_backend),
+                );
+            if let Some(reason) = fallback_reason {
+                eprintln!(
+                    "xengine serve: ignoring XENGINE_SPEC_ADAPTIVE_POLICY={env_policy_path:?} \
+                     and falling back to static speculative draft width: {reason}"
+                );
+            }
+            policy
+        } else {
+            xe_scheduler::AdaptiveDraftPolicy::default()
+        };
         let speculative = SpeculativeConfig {
             method: speculative_method,
             num_speculative_tokens,
@@ -833,7 +906,7 @@ impl ServeArgs {
             high_batch_threshold: parse_map_number(&values, "--spec-high-batch-threshold", 0usize)?,
             high_batch_num_tokens: parse_map_number(&values, "--spec-high-batch-tokens", 0usize)?,
             allow_stochastic_verify,
-            ..SpeculativeConfig::default()
+            adaptive: adaptive_policy,
         };
         speculative.validate()?;
         if speculative_method == SpeculativeMethod::Dspark && !is_dsv41 {

@@ -219,7 +219,7 @@ class WorkerRuntimeConfig:
     kv_dram_codec: str = "none"
     kv_offload_verify_checksums: bool = False
     kv_offload_on_preemption: bool = False
-    kv_offload_contain_errors: bool = True
+    kv_offload_contain_errors: bool = False
     warmup_once_per_regime: bool = True
     warmup_manifest_path: str = ""
     swa_kv_pages: int = 0
@@ -470,7 +470,7 @@ class WorkerRuntimeConfig:
             "XENGINE_KV_OFFLOAD_ON_PREEMPTION", default=False, environ=env
         )
         kv_offload_contain_errors = env_flag(
-            "XENGINE_KV_OFFLOAD_CONTAIN_ERRORS", default=True, environ=env
+            "XENGINE_KV_OFFLOAD_CONTAIN_ERRORS", default=False, environ=env
         )
         warmup_once_per_regime = env_flag(
             "XENGINE_WARMUP_ONCE_PER_REGIME", default=True, environ=env

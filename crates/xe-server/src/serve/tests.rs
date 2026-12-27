@@ -5567,6 +5567,7 @@ async fn health_generate_render_fingerprint_and_vllm036_prometheus_metrics() {
         "xengine:engine_idle ",
         "xengine:engine_idle_seconds_total ",
         "xengine:engine_busy_seconds_total ",
+        "xengine:engine_draining_seconds_total ",
         "xengine:engine_idle_transitions_total ",
         "xengine:last_completed_step_timestamp_seconds ",
         "xengine:spec_proposed_by_position_total{position=\"1\"} 1",
@@ -5600,4 +5601,153 @@ async fn health_generate_render_fingerprint_and_vllm036_prometheus_metrics() {
 
     handle.shutdown();
     let _ = handle.join(Duration::from_secs(2));
+}
+
+#[test]
+fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_env() {
+    let dir = std::env::temp_dir().join(format!("xe_cli_adapt_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join("config.json"), r#"{"model_type": "qwen4"}"#).expect("cfg");
+    let valid_path = dir.join("adaptive_policy.json");
+    std::fs::write(
+        &valid_path,
+        r#"{
+            "schema": "evolith.adaptive_draft_policy.v1",
+            "model": "qwen4-served",
+            "backend": "sm120",
+            "hardware": "RTX 5090",
+            "max_draft_tokens": 3,
+            "cudagraph_limit": 16,
+            "graph_buckets": [1, 4, 8, 16],
+            "kv_ms_per_token": 0.0001,
+            "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]],
+            "draft_ms_curve": [[1, 0.1], [4, 0.15]],
+            "table": [
+                {"batch_size": 1, "kv_bucket": 4096, "optimal_draft_width": 3},
+                {"batch_size": 1, "kv_bucket": 32768, "optimal_draft_width": 1}
+            ]
+        }"#,
+    )
+    .expect("write policy");
+
+    let base_argv = |extra: &[&str]| -> Vec<String> {
+        let mut argv = vec![
+            "--model-dir".to_owned(),
+            dir.to_string_lossy().into_owned(),
+            "--served-model-name".to_owned(),
+            "qwen4-served".to_owned(),
+            "--world-size".to_owned(),
+            "1".to_owned(),
+            "--max-seqs".to_owned(),
+            "4".to_owned(),
+            "--max-step-tokens".to_owned(),
+            "64".to_owned(),
+        ];
+        argv.extend(extra.iter().map(|s| (*s).to_owned()));
+        argv
+    };
+
+    // 1. Valid CLI `--spec-adaptive-policy` loads and enables adaptive policy + table lookup.
+    let ok_args = ServeArgs::parse_with_runtime_env(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &valid_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+    )
+    .expect("valid adaptive policy CLI");
+    assert!(ok_args.speculative.adaptive.enabled);
+    assert_eq!(
+        ok_args.speculative.effective_num_tokens_for_step(1, 2048),
+        3
+    );
+    assert_eq!(
+        ok_args.speculative.effective_num_tokens_for_step(1, 16_384),
+        1
+    );
+
+    // 2. Explicit CLI `--spec-adaptive-policy` rejects incompatible backend, missing file, or no spec method.
+    let bad_backend = ServeArgs::parse_with_runtime_env(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &valid_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("ascend"),
+    );
+    assert!(bad_backend.is_err());
+
+    let no_spec = ServeArgs::parse_with_runtime_env(
+        &base_argv(&["--spec-adaptive-policy", &valid_path.to_string_lossy()]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+    );
+    assert!(no_spec.is_err());
+
+    // 3. Optional env `XENGINE_SPEC_ADAPTIVE_POLICY` loads when compatible and falls back safely when incompatible.
+    let env_ok = ServeArgs::parse_with_ascend_dp_env_and_adaptive_policy(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        Some(&valid_path.to_string_lossy()),
+    )
+    .expect("valid env policy");
+    assert!(env_ok.speculative.adaptive.enabled);
+
+    let env_fallback = ServeArgs::parse_with_ascend_dp_env_and_adaptive_policy(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("ascend"),
+        true,
+        0,
+        false,
+        Some(&valid_path.to_string_lossy()),
+    )
+    .expect("incompatible env policy must fall back safely");
+    assert!(!env_fallback.speculative.adaptive.enabled);
+    assert_eq!(
+        env_fallback
+            .speculative
+            .effective_num_tokens_for_step(1, 16_384),
+        3
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

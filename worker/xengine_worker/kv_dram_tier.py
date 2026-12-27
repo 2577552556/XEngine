@@ -33,8 +33,11 @@ from xengine_worker.kv_offload_policy import (
     INVARIANT_EXCEPTION_TYPES,
     BoundaryRecurrentOffloadStore,
     CopyEngineErrorContainment,
+    DramKvChecksumError,
+    DramKvTransferError,
     OffloadErrorEvent,
     OffloadHealthStatus,
+    TransferBatchOutcome,
     compute_kv_page_checksum,
     verify_kv_page_checksum,
 )
@@ -74,7 +77,19 @@ class _LayerSliceSpec:
 
 
 class HostDramKvTier:
-    """NUMA-pinned Host DRAM KV arena backed by a dedicated hardware Copy Engine stream."""
+    """NUMA-pinned Host DRAM KV arena backed by a dedicated hardware Copy Engine stream.
+
+    Strict fail-stop is enforced on the production `execute_transfers()` API (`contain_transfer_errors=False`
+    by default): any D2H/H2D copy-engine failure, checksum mismatch, quarantined-slot access, or
+    degraded-tier call quarantines affected DRAM slot(s), records a structured `OffloadErrorEvent`,
+    and raises `DramKvTransferError` / `DramKvChecksumError` immediately so un-restored pages can
+    never be read by attention or published to APC/L2.
+
+    Full per-request retry/recompute across Rust Master <-> Worker SHM requires a future SHM
+    wire-protocol extension (per-op status feedback in `StepResultSlot`), so fail-stop is enforced
+    until that protocol exists. Callers that explicitly handle structured transfer failures may
+    opt into `try_transfer(...) -> TransferBatchOutcome`.
+    """
 
     def __init__(
         self,
@@ -87,7 +102,7 @@ class HostDramKvTier:
         enable_driver_batch_memcpy: bool = True,
         cuda_driver: CudaDriverGuard | None = None,
         codec: str = "none",
-        contain_transfer_errors: bool = True,
+        contain_transfer_errors: bool = False,
         verify_checksums: bool = False,
         checksum_algorithm: str = "blake2b",
         recurrent_offload_slots: int = 0,
@@ -374,25 +389,10 @@ class HostDramKvTier:
             ops.append((hbm_id, dram_id, direction))
         return ops
 
-    def _filter_unquarantined_ops(
-        self,
-        ops: list[tuple[int, int, int]],
-    ) -> list[tuple[int, int, int]]:
-        active: list[tuple[int, int, int]] = []
-        for hbm_id, dram_id, direction in ops:
-            if self.error_containment.is_slot_quarantined(dram_id):
-                dir_label = "d2h" if direction == KV_TRANSFER_DIR_D2H else "h2d"
-                self.error_containment.record_error(
-                    error_kind="slot_quarantined",
-                    direction=dir_label,
-                    slot_ids=(dram_id,),
-                    exc_or_message=f"Skipping {dir_label} transfer on quarantined DRAM slot {dram_id}",
-                    fatal=False,
-                    quarantine_slots=False,
-                )
-                continue
-            active.append((hbm_id, dram_id, direction))
-        return active
+    def _batch_direction_label(self, ops: Sequence[tuple[int, int, int]]) -> str:
+        has_d2h = any(op[2] == KV_TRANSFER_DIR_D2H for op in ops)
+        has_h2d = any(op[2] == KV_TRANSFER_DIR_H2D for op in ops)
+        return "mixed" if (has_d2h and has_h2d) else ("d2h" if has_d2h else "h2d")
 
     def execute_transfers(
         self,
@@ -401,49 +401,72 @@ class HostDramKvTier:
         directions: np.ndarray,
         count: int,
     ) -> None:
-        """Execute `count` D2H/H2D KV page transfers on the dedicated Copy Engine stream.
+        """Execute `count` D2H/H2D KV page transfers with strict atomic fail-stop semantics.
 
         Caller input/invariant violations (`ValueError`, `AssertionError`, etc.) always raise.
-        When `contain_transfer_errors=True`, backend copy-engine exceptions mark the tier
-        `degraded=True`, quarantine touched DRAM slots, record an `OffloadErrorEvent`, and
-        return cleanly instead of crashing the worker loop.
+        Any backend copy-engine failure, checksum mismatch, quarantined-slot access, or call on a
+        degraded tier quarantines affected DRAM slot(s), records a structured `OffloadErrorEvent`,
+        and raises `DramKvTransferError` / `DramKvChecksumError` immediately so un-restored pages
+        can never be read by attention or published to APC/L2.
         """
         if count <= 0 or not self._layers:
             return
         ops = self._validate_ops(hbm_page_ids, dram_slot_ids, directions, count)
+        touched_slots = tuple(dict.fromkeys(op[1] for op in ops))
+        dir_label = self._batch_direction_label(ops)
+
         if self.error_containment.degraded:
             self.error_containment.record_skipped_op(len(ops))
-            return
-        ops = self._filter_unquarantined_ops(ops)
-        if not ops:
-            return
+            event = self.error_containment.record_error(
+                error_kind="tier_degraded",
+                direction=dir_label,
+                slot_ids=touched_slots,
+                exc_or_message=(
+                    f"HostDramKvTier is degraded after a prior copy-engine fault; "
+                    f"refusing {dir_label} transfer on slots {touched_slots}"
+                ),
+                fatal=False,
+                quarantine_slots=False,
+            )
+            raise DramKvTransferError(
+                event.message,
+                direction=dir_label,
+                slot_ids=touched_slots,
+                event=event,
+            )
 
-        if len(ops) != count:
-            hbm_arr = np.array([op[0] for op in ops], dtype=np.int32)
-            dram_arr = np.array([op[1] for op in ops], dtype=np.int32)
-            dir_arr = np.array([op[2] for op in ops], dtype=np.int32)
-            eff_count = len(ops)
-        else:
-            hbm_arr = hbm_page_ids
-            dram_arr = dram_slot_ids
-            dir_arr = directions
-            eff_count = count
-
-        touched_slots = tuple(dict.fromkeys(op[1] for op in ops))
-        has_d2h = any(op[2] == KV_TRANSFER_DIR_D2H for op in ops)
-        has_h2d = any(op[2] == KV_TRANSFER_DIR_H2D for op in ops)
-        dir_label = "mixed" if (has_d2h and has_h2d) else ("d2h" if has_d2h else "h2d")
+        quarantined_in_batch = tuple(
+            dict.fromkeys(
+                op[1] for op in ops if self.error_containment.is_slot_quarantined(op[1])
+            )
+        )
+        if quarantined_in_batch:
+            event = self.error_containment.record_error(
+                error_kind="slot_quarantined",
+                direction=dir_label,
+                slot_ids=quarantined_in_batch,
+                exc_or_message=(
+                    f"Refusing {dir_label} transfer batch touching quarantined DRAM slot(s) "
+                    f"{quarantined_in_batch}"
+                ),
+                fatal=False,
+                quarantine_slots=False,
+            )
+            raise DramKvTransferError(
+                event.message,
+                direction=dir_label,
+                slot_ids=quarantined_in_batch,
+                event=event,
+            )
 
         try:
-            self._execute_validated_transfers(hbm_arr, dram_arr, dir_arr, eff_count, ops)
-        except INVARIANT_EXCEPTION_TYPES:
+            self._execute_validated_transfers(hbm_page_ids, dram_slot_ids, directions, count, ops)
+        except (*INVARIANT_EXCEPTION_TYPES, DramKvTransferError):
             raise
         except Exception as exc:
-            if not self.contain_transfer_errors:
-                raise
             for sid in touched_slots:
                 self._slot_checksums[sid] = None
-            self.error_containment.record_error(
+            event = self.error_containment.record_error(
                 error_kind="copy_engine_fatal",
                 direction=dir_label,
                 slot_ids=touched_slots,
@@ -451,12 +474,69 @@ class HostDramKvTier:
                 fatal=True,
                 quarantine_slots=True,
             )
-            _LOG.warning(
-                "HostDramKvTier contained fatal copy-engine error (%s) on slots %s: %s",
+            _LOG.error(
+                "HostDramKvTier fatal copy-engine error (%s) on slots %s: %s",
                 type(exc).__name__,
                 touched_slots,
                 exc,
             )
+            raise DramKvTransferError(
+                f"HostDramKvTier {dir_label} transfer failed on slots {touched_slots}: {exc}",
+                direction=dir_label,
+                slot_ids=touched_slots,
+                event=event,
+            ) from exc
+
+    def try_transfer(
+        self,
+        hbm_page_ids: np.ndarray,
+        dram_slot_ids: np.ndarray,
+        directions: np.ndarray,
+        count: int,
+    ) -> TransferBatchOutcome:
+        """Explicit opt-in non-raising transfer API returning `TransferBatchOutcome`.
+
+        Unlike `execute_transfers()`, this method returns a structured `TransferBatchOutcome`
+        on `DramKvTransferError` / `DramKvChecksumError` instead of raising, while still
+        enforcing atomic batch abort on checksum failures and propagating invariant violations
+        (`ValueError`, `AssertionError`, etc.).
+        """
+        if count <= 0 or not self._layers:
+            return TransferBatchOutcome(
+                succeeded=True,
+                degraded=self.error_containment.degraded,
+                skipped=False,
+                ops_executed=0,
+            )
+        ops = self._validate_ops(hbm_page_ids, dram_slot_ids, directions, count)
+        touched_slots = tuple(dict.fromkeys(op[1] for op in ops))
+        if self.error_containment.degraded:
+            self.error_containment.record_skipped_op(len(ops))
+            return TransferBatchOutcome(
+                succeeded=False,
+                degraded=True,
+                skipped=True,
+                ops_executed=0,
+                failed_slots=touched_slots,
+                error_event=None,
+            )
+        try:
+            self.execute_transfers(hbm_page_ids, dram_slot_ids, directions, count)
+        except DramKvTransferError as exc:
+            return TransferBatchOutcome(
+                succeeded=False,
+                degraded=self.error_containment.degraded,
+                skipped=False,
+                ops_executed=0,
+                failed_slots=exc.slot_ids or touched_slots,
+                error_event=exc.event,
+            )
+        return TransferBatchOutcome(
+            succeeded=True,
+            degraded=self.error_containment.degraded,
+            skipped=False,
+            ops_executed=len(ops),
+        )
 
     def _execute_validated_transfers(
         self,
@@ -467,20 +547,21 @@ class HostDramKvTier:
         ops: list[tuple[int, int, int]],
     ) -> None:
         if self.codec == "int8":
+            self._verify_h2d_checksums_atomic(ops)
             self._execute_int8_transfers(hbm_page_ids, dram_slot_ids, directions, count)
+            if self.verify_checksums and any(op[2] == KV_TRANSFER_DIR_D2H for op in ops):
+                if self._copy_stream is not None:
+                    self._copy_stream.synchronize()
+                elif self._npu_copy_stream is not None:
+                    self._npu_copy_stream.synchronize()
+                self._record_d2h_checksums(ops)
             return
         if self.codec != "none":
             self._execute_codec_transfers(hbm_page_ids, dram_slot_ids, directions, count)
             return
+        # Verify ALL H2D checksums atomically BEFORE scheduling any copy in the batch.
+        self._verify_h2d_checksums_atomic(ops)
         if self._copy_stream is not None and self._cuda_driver is not None:
-            filtered_ops = self._verify_h2d_checksums_before_transfer(ops)
-            if not filtered_ops:
-                return
-            if len(filtered_ops) != count:
-                hbm_page_ids = np.array([op[0] for op in filtered_ops], dtype=np.int32)
-                dram_slot_ids = np.array([op[1] for op in filtered_ops], dtype=np.int32)
-                directions = np.array([op[2] for op in filtered_ops], dtype=np.int32)
-                count = len(filtered_ops)
             compute_stream = torch.cuda.current_stream(self.device)
             self._dispatch_driver_batch(
                 hbm_page_ids,
@@ -490,47 +571,38 @@ class HostDramKvTier:
                 compute_stream_ptr=int(compute_stream.cuda_stream),
                 copy_stream_ptr=int(self._copy_stream.cuda_stream),
             )
-            if self.verify_checksums and any(op[2] == KV_TRANSFER_DIR_D2H for op in filtered_ops):
+            if self.verify_checksums and any(op[2] == KV_TRANSFER_DIR_D2H for op in ops):
                 self._copy_stream.synchronize()
-                self._record_d2h_checksums(filtered_ops)
+                self._record_d2h_checksums(ops)
             return
         if self._npu_copy_stream is not None:
-            filtered_ops = self._verify_h2d_checksums_before_transfer(ops)
-            if not filtered_ops:
-                return
             compute_stream = torch.npu.current_stream(self.device)
             self._npu_compute_ready_ev.record(compute_stream)
             self._npu_copy_stream.wait_event(self._npu_compute_ready_ev)
             with torch.npu.stream(self._npu_copy_stream):
-                self._dispatch_validated_copies(filtered_ops, non_blocking=True)
+                self._dispatch_validated_copies(ops, non_blocking=True)
             self._npu_copy_done_ev.record(self._npu_copy_stream)
             compute_stream.wait_event(self._npu_copy_done_ev)
-            if self.verify_checksums and any(op[2] == KV_TRANSFER_DIR_D2H for op in filtered_ops):
+            if self.verify_checksums and any(op[2] == KV_TRANSFER_DIR_D2H for op in ops):
                 self._npu_copy_stream.synchronize()
-                self._record_d2h_checksums(filtered_ops)
+                self._record_d2h_checksums(ops)
             self.batch_memcpy_calls += 1
-            self.batch_memcpy_segments += len(filtered_ops) * len(self._layers)
+            self.batch_memcpy_segments += len(ops) * len(self._layers)
             self.last_batch_mode = "npu_pinned_async"
             return
         if self._copy_stream is not None:
-            filtered_ops = self._verify_h2d_checksums_before_transfer(ops)
-            if not filtered_ops:
-                return
             compute_stream = torch.cuda.current_stream(self.device)
             self._copy_stream.wait_stream(compute_stream)
             with torch.cuda.stream(self._copy_stream):
-                self._dispatch_validated_copies(filtered_ops, non_blocking=True)
+                self._dispatch_validated_copies(ops, non_blocking=True)
             compute_stream.wait_stream(self._copy_stream)
-            if self.verify_checksums and any(op[2] == KV_TRANSFER_DIR_D2H for op in filtered_ops):
+            if self.verify_checksums and any(op[2] == KV_TRANSFER_DIR_D2H for op in ops):
                 self._copy_stream.synchronize()
-                self._record_d2h_checksums(filtered_ops)
+                self._record_d2h_checksums(ops)
         else:
-            filtered_ops = self._verify_h2d_checksums_before_transfer(ops)
-            if not filtered_ops:
-                return
-            self._dispatch_validated_copies(filtered_ops, non_blocking=False)
+            self._dispatch_validated_copies(ops, non_blocking=False)
             if self.verify_checksums:
-                self._record_d2h_checksums(filtered_ops)
+                self._record_d2h_checksums(ops)
 
     def _dispatch_driver_batch(
         self,
@@ -581,40 +653,58 @@ class HostDramKvTier:
         self.batch_memcpy_segments += len(dsts)
         self.last_batch_mode = mode
 
-    def _verify_h2d_checksums_before_transfer(
+    def _verify_h2d_checksums_atomic(
         self,
         ops: list[tuple[int, int, int]],
-    ) -> list[tuple[int, int, int]]:
+    ) -> None:
+        """Atomically verify every H2D page checksum before writing any page to HBM.
+
+        If any page in the batch fails verification, every failed DRAM slot is quarantined,
+        an `OffloadErrorEvent` is recorded, and `DramKvChecksumError` is raised before any
+        copy is scheduled so neither failed nor partial sibling pages are silently returned.
+        """
         if not self.verify_checksums:
-            return ops
-        verified: list[tuple[int, int, int]] = []
+            return
+        failed: list[tuple[int, int]] = []
+        verified_count = 0
         for hbm_id, dram_id, direction in ops:
-            if direction == KV_TRANSFER_DIR_H2D:
-                expected = self._slot_checksums[dram_id]
-                if expected is not None:
-                    dram_row = self.dram_arena[dram_id]
-                    if not verify_kv_page_checksum(
-                        dram_row.numpy(),
-                        expected,
-                        algorithm=self.checksum_algorithm,
-                    ):
-                        self._slot_checksums[dram_id] = None
-                        self.kv_checksum_mismatches += 1
-                        self.error_containment.record_error(
-                            error_kind="checksum_mismatch",
-                            direction="h2d",
-                            slot_ids=(dram_id,),
-                            exc_or_message=(
-                                f"KV page checksum mismatch on DRAM slot {dram_id} "
-                                f"before H2D reload into HBM block {hbm_id}"
-                            ),
-                            fatal=False,
-                            quarantine_slots=True,
-                        )
-                        continue
-                    self.kv_checksum_verified_blocks += 1
-            verified.append((hbm_id, dram_id, direction))
-        return verified
+            if direction != KV_TRANSFER_DIR_H2D:
+                continue
+            expected = self._slot_checksums[dram_id]
+            if expected is None:
+                continue
+            dram_row = self.dram_arena[dram_id]
+            if not verify_kv_page_checksum(
+                dram_row.numpy(),
+                expected,
+                algorithm=self.checksum_algorithm,
+            ):
+                self._slot_checksums[dram_id] = None
+                self.kv_checksum_mismatches += 1
+                failed.append((hbm_id, dram_id))
+            else:
+                verified_count += 1
+        if failed:
+            failed_slots = tuple(dict.fromkeys(dram_id for _hbm_id, dram_id in failed))
+            failed_hbm = tuple(hbm_id for hbm_id, _dram_id in failed)
+            event = self.error_containment.record_error(
+                error_kind="checksum_mismatch",
+                direction="h2d",
+                slot_ids=failed_slots,
+                exc_or_message=(
+                    f"KV page checksum mismatch on DRAM slot(s) {failed_slots} "
+                    f"before H2D reload into HBM block(s) {failed_hbm}; aborting restore batch"
+                ),
+                fatal=False,
+                quarantine_slots=True,
+            )
+            raise DramKvChecksumError(
+                event.message,
+                direction="h2d",
+                slot_ids=failed_slots,
+                event=event,
+            )
+        self.kv_checksum_verified_blocks += verified_count
 
     def _record_d2h_checksums(self, ops: list[tuple[int, int, int]]) -> None:
         for _hbm_id, dram_id, direction in ops:
@@ -903,8 +993,24 @@ class HostDramKvTier:
                 self._copy_stream.synchronize()
                 err_code = int(self._rans_gpu_err[0].item())
                 if err_code != 0:
-                    raise ValueError(
-                        f"GPU rANS KV decode failed CRC32/bounds verification (err_flag={err_code})"
+                    self._gpu_rans_slots[dram_id] = None
+                    self.kv_checksum_mismatches += 1
+                    event = self.error_containment.record_error(
+                        error_kind="checksum_mismatch",
+                        direction="h2d",
+                        slot_ids=(dram_id,),
+                        exc_or_message=(
+                            f"GPU rANS KV decode failed CRC32/bounds verification "
+                            f"on DRAM slot {dram_id} (err_flag={err_code})"
+                        ),
+                        fatal=False,
+                        quarantine_slots=True,
+                    )
+                    raise DramKvChecksumError(
+                        event.message,
+                        direction="h2d",
+                        slot_ids=(dram_id,),
+                        event=event,
                     )
                 self.crc32_verified_blocks += 1
                 self.reload_ops += 1
@@ -948,9 +1054,27 @@ class HostDramKvTier:
                 if self.bytes_per_block == 128 * 584
                 else (576 if self.bytes_per_block == 128 * 576 else 0)
             )
-            restored = decode_lossless_kv_packet(
-                pkt_opt, rows=128 if row_stride else 0, row_stride=row_stride
-            )
+            try:
+                restored = decode_lossless_kv_packet(
+                    pkt_opt, rows=128 if row_stride else 0, row_stride=row_stride
+                )
+            except ValueError as exc:
+                self._compressed_packets[dram_id] = None
+                self.kv_checksum_mismatches += 1
+                event = self.error_containment.record_error(
+                    error_kind="checksum_mismatch",
+                    direction="h2d",
+                    slot_ids=(dram_id,),
+                    exc_or_message=f"Lossless KV CRC32 verification failed on DRAM slot {dram_id}: {exc}",
+                    fatal=False,
+                    quarantine_slots=True,
+                )
+                raise DramKvChecksumError(
+                    event.message,
+                    direction="h2d",
+                    slot_ids=(dram_id,),
+                    event=event,
+                ) from exc
             if len(restored) != self.bytes_per_block:
                 raise ValueError("Restored KV block byte length mismatch")
             dram_row.copy_(torch.frombuffer(bytearray(restored), dtype=torch.uint8))
