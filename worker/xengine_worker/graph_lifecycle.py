@@ -12,12 +12,38 @@ teardown without adding any indirection to the per-step ``.replay()`` hot path.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 import gc
 import logging
 from typing import Any
 
+from xengine_worker.warmup_regime import (
+    CaptureDescriptor,
+    CompileRange,
+    preserve_serving_state,
+    select_descs_to_warm,
+)
+
 _LOG = logging.getLogger(__name__)
+
+
+def select_warmup_descriptors(
+    descs: Sequence[CaptureDescriptor],
+    *,
+    max_num_reqs: int,
+    compile_ranges: Sequence[CompileRange] = (),
+    compile_mode: str = "none",
+    warmup_once_per_regime: bool = True,
+) -> list[CaptureDescriptor]:
+    """Select the minimal widest-per-regime eager warmup descriptors in capture order."""
+    return select_descs_to_warm(
+        descs,
+        max_num_reqs=max_num_reqs,
+        compile_ranges=compile_ranges,
+        compile_mode=compile_mode,
+        warmup_once_per_regime=warmup_once_per_regime,
+    )
 
 
 def select_graph_bucket(active_rows: int, sorted_buckets: Sequence[int]) -> int | None:
@@ -179,13 +205,18 @@ class GraphLifecycleRegistry:
         barrier_fn: Callable[[], None] | None = None,
         pre_capture_fn: Callable[[], None] | None = None,
         post_barrier_fn: Callable[[], None] | None = None,
+        warmup_isolation_target: Any | None = None,
+        null_block_id: int = 0,
     ) -> list[str]:
         """Execute canonical graph teardown, GC/allocator flush, and recapture in order.
 
         Guarantees all-or-nothing cache hygiene: if ``pre_capture_fn``, ``capture_fn``,
         or ``post_barrier_fn`` raises after partially populating graph caches, every
         registered cache is cleared (isolating any per-hook errors) and allocator memory
-        is flushed before re-raising the original exception.
+        is flushed before re-raising the original exception. When
+        ``warmup_isolation_target`` is provided, ``pre_capture_fn`` and ``capture_fn``
+        run inside ``preserve_serving_state`` so warmup/capture KV writes stay isolated
+        to ``null_block_id``.
         """
         sync_fn()
         if barrier_fn is not None:
@@ -193,10 +224,16 @@ class GraphLifecycleRegistry:
         self.clear_all()
         gc.collect()
         empty_cache_fn()
+        isolation_cm = (
+            preserve_serving_state(warmup_isolation_target, null_block_id=null_block_id)
+            if warmup_isolation_target is not None
+            else nullcontext()
+        )
         try:
-            if pre_capture_fn is not None:
-                pre_capture_fn()
-            capture_fn()
+            with isolation_cm:
+                if pre_capture_fn is not None:
+                    pre_capture_fn()
+                capture_fn()
             if post_barrier_fn is not None:
                 post_barrier_fn()
         except BaseException:

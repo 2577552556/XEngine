@@ -1,0 +1,1044 @@
+# Copyright (c) 2026 xengine Contributors
+# SPDX-License-Identifier: MIT
+
+"""Structured graph-capture warmup regime selection, kernel-owned warmup registry,
+null-block write isolation, and Evolith-consumable warmup coverage manifest export.
+
+Pure Python with zero top-level PyTorch or hardware-backend imports so CPU CI,
+offline planning, and Evolith audits run deterministically without GPU stacks.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field, fields
+import json
+from pathlib import Path
+from typing import Any, NamedTuple, Protocol, runtime_checkable
+
+WARMUP_MANIFEST_SCHEMA_VERSION: str = "xengine.warmup_manifest.v1"
+
+_SIZE_FIELDS: frozenset[str] = frozenset({"num_tokens", "num_reqs"})
+_VALID_GRAPH_MODES: frozenset[str] = frozenset({"eager", "piecewise", "full"})
+_VALID_COMPILE_MODES: frozenset[str] = frozenset({"none", "compiled", "external"})
+
+
+class CompileRange(NamedTuple):
+    """Inclusive token-count compilation range `[start, end]`."""
+
+    start: int
+    end: int
+
+    def contains(self, num_tokens: int) -> bool:
+        return self.start <= num_tokens <= self.end
+
+
+def find_compile_range(
+    num_tokens: int,
+    compile_ranges: Sequence[CompileRange],
+) -> CompileRange | None:
+    """Return the first `CompileRange` containing `num_tokens`, or `None`."""
+    for cr in compile_ranges:
+        if cr.contains(num_tokens):
+            return cr
+    return None
+
+
+@dataclass(frozen=True)
+class CaptureDescriptor:
+    """Immutable descriptor of a single graph/eager capture shape.
+
+    Size fields (`num_tokens`, `num_reqs`) are stripped when forming a
+    `WarmupRegime` key so only the widest descriptor per shared regime runs an
+    eager warmup pass before capture.
+    """
+
+    num_tokens: int
+    num_reqs: int | None = None
+    graph_mode: str = "full"
+    phase: str = "decode"
+    uniform_token_count: int | None = None
+    max_query_len: int | None = None
+    num_ubatches: int = 1
+    spec_width: int = 0
+    mixed_step: bool = False
+    has_aux_save_states: bool = False
+    seq_len_tier: int = 0
+    dtype: str = "bf16"
+    backend: str = "common"
+    extra_attrs: tuple[tuple[str, Hashable], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.num_tokens <= 0:
+            raise ValueError(f"CaptureDescriptor.num_tokens must be > 0 (got {self.num_tokens})")
+        if self.num_reqs is not None and self.num_reqs <= 0:
+            raise ValueError(f"CaptureDescriptor.num_reqs must be > 0 (got {self.num_reqs})")
+        if self.graph_mode not in _VALID_GRAPH_MODES:
+            raise ValueError(
+                f"Unsupported graph_mode={self.graph_mode!r}; "
+                f"expected one of {sorted(_VALID_GRAPH_MODES)}"
+            )
+        if self.num_ubatches <= 0:
+            raise ValueError(
+                f"CaptureDescriptor.num_ubatches must be > 0 (got {self.num_ubatches})"
+            )
+        if self.spec_width < 0:
+            raise ValueError(
+                f"CaptureDescriptor.spec_width must be >= 0 (got {self.spec_width})"
+            )
+
+    def effective_num_reqs(self, max_num_reqs: int) -> int:
+        """Resolve the dummy request count used to distinguish 1-token-per-req steps."""
+        if max_num_reqs <= 0:
+            raise ValueError(f"max_num_reqs must be > 0 (got {max_num_reqs})")
+        if self.num_reqs is not None:
+            return min(self.num_reqs, max_num_reqs)
+        if self.uniform_token_count is not None and self.uniform_token_count > 0:
+            return min(max_num_reqs, max(1, self.num_tokens // self.uniform_token_count))
+        return min(self.num_tokens, max_num_reqs)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "num_tokens": self.num_tokens,
+            "num_reqs": self.num_reqs,
+            "graph_mode": self.graph_mode,
+            "phase": self.phase,
+            "uniform_token_count": self.uniform_token_count,
+            "max_query_len": self.max_query_len,
+            "num_ubatches": self.num_ubatches,
+            "spec_width": self.spec_width,
+            "mixed_step": self.mixed_step,
+            "has_aux_save_states": self.has_aux_save_states,
+            "seq_len_tier": self.seq_len_tier,
+            "dtype": self.dtype,
+            "backend": self.backend,
+            "extra_attrs": [[k, v] for k, v in self.extra_attrs],
+        }
+
+
+class WarmupRegime(NamedTuple):
+    """Capture regime shared across batch sizes.
+
+    Warmup deduplication assumes non-compiled kernels specialize only on the
+    attributes held in this key.
+    """
+
+    desc_type: type[CaptureDescriptor]
+    attrs: tuple[tuple[str, Hashable], ...]
+    one_token_per_req: bool
+    compile_range: CompileRange | None
+
+
+def warmup_regime_for(
+    desc: CaptureDescriptor,
+    *,
+    max_num_reqs: int,
+    compile_ranges: Sequence[CompileRange] = (),
+    compile_mode: str = "none",
+) -> WarmupRegime | None:
+    """Return a shared `WarmupRegime` key for `desc`, or `None` to warm individually."""
+    if compile_mode not in _VALID_COMPILE_MODES:
+        raise ValueError(
+            f"Unsupported compile_mode={compile_mode!r}; "
+            f"expected one of {sorted(_VALID_COMPILE_MODES)}"
+        )
+    if (
+        desc.graph_mode == "full"
+        and desc.uniform_token_count is None
+        and desc.max_query_len is None
+    ):
+        # Unbounded mixed FULL graphs bind num_tokens as max_query_len and must
+        # warm individually rather than deduplicating across batch sizes.
+        return None
+    compile_range: CompileRange | None = None
+    if compile_mode == "compiled":
+        if desc.num_ubatches > 1:
+            return None
+        compile_range = find_compile_range(desc.num_tokens, compile_ranges)
+    elif compile_mode != "none":
+        return None
+
+    return WarmupRegime(
+        desc_type=type(desc),
+        attrs=tuple(
+            (f.name, getattr(desc, f.name))
+            for f in fields(desc)
+            if f.name not in _SIZE_FIELDS
+        ),
+        one_token_per_req=(desc.num_tokens == desc.effective_num_reqs(max_num_reqs)),
+        compile_range=compile_range,
+    )
+
+
+def select_descs_to_warm(
+    descs: Sequence[CaptureDescriptor],
+    *,
+    max_num_reqs: int,
+    compile_ranges: Sequence[CompileRange] = (),
+    compile_mode: str = "none",
+    warmup_once_per_regime: bool = True,
+) -> list[CaptureDescriptor]:
+    """Select the descriptors that require eager warmup, preserving capture order.
+
+    For every shared `WarmupRegime`, only the widest descriptor (largest
+    `(num_tokens, effective_num_reqs)`, breaking ties by earliest capture
+    position) is selected. Descriptors with `warmup_regime_for(...) is None` are
+    always retained.
+    """
+    if not descs:
+        return []
+    if not warmup_once_per_regime:
+        return list(descs)
+
+    widest_index_by_regime: dict[WarmupRegime, tuple[int, tuple[int, int]]] = {}
+    individual_indices: set[int] = set()
+
+    for idx, desc in enumerate(descs):
+        regime = warmup_regime_for(
+            desc,
+            max_num_reqs=max_num_reqs,
+            compile_ranges=compile_ranges,
+            compile_mode=compile_mode,
+        )
+        if regime is None:
+            individual_indices.add(idx)
+            continue
+        width = (desc.num_tokens, desc.effective_num_reqs(max_num_reqs))
+        prev = widest_index_by_regime.get(regime)
+        if prev is None or width > prev[1]:
+            widest_index_by_regime[regime] = (idx, width)
+
+    selected_indices = individual_indices | {idx for idx, _ in widest_index_by_regime.values()}
+    return [descs[i] for i in sorted(selected_indices)]
+
+
+@dataclass(frozen=True)
+class KernelSpecializationSpec:
+    """Declarative specialization key owned by a kernel module for warmup & auditing."""
+
+    backend: str
+    kernel_name: str
+    dtype: str
+    shape_bucket: str
+    alignment: int = 1
+    has_aux_save_states: bool = False
+    mixed_step: bool = False
+    spec_width: int = 0
+    graph_mode: str = "eager"
+
+    def __post_init__(self) -> None:
+        if not self.backend.strip():
+            raise ValueError("KernelSpecializationSpec.backend must be non-empty")
+        if not self.kernel_name.strip():
+            raise ValueError("KernelSpecializationSpec.kernel_name must be non-empty")
+        if not self.dtype.strip():
+            raise ValueError("KernelSpecializationSpec.dtype must be non-empty")
+        if not self.shape_bucket.strip():
+            raise ValueError("KernelSpecializationSpec.shape_bucket must be non-empty")
+        if self.alignment <= 0:
+            raise ValueError(
+                f"KernelSpecializationSpec.alignment must be > 0 (got {self.alignment})"
+            )
+        if self.spec_width < 0:
+            raise ValueError(
+                f"KernelSpecializationSpec.spec_width must be >= 0 (got {self.spec_width})"
+            )
+        if self.graph_mode not in _VALID_GRAPH_MODES:
+            raise ValueError(
+                f"Unsupported graph_mode={self.graph_mode!r}; "
+                f"expected one of {sorted(_VALID_GRAPH_MODES)}"
+            )
+
+    def canonical_key(self) -> str:
+        """Return a stable canonical specialization identifier for manifest diffing."""
+        return (
+            f"{self.backend}::{self.kernel_name}::{self.dtype}::{self.shape_bucket}"
+            f"::align={self.alignment}"
+            f"::aux={int(self.has_aux_save_states)}"
+            f"::mixed={int(self.mixed_step)}"
+            f"::spec={self.spec_width}"
+            f"::graph={self.graph_mode}"
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.canonical_key(),
+            "backend": self.backend,
+            "kernel_name": self.kernel_name,
+            "dtype": self.dtype,
+            "shape_bucket": self.shape_bucket,
+            "alignment": self.alignment,
+            "has_aux_save_states": self.has_aux_save_states,
+            "mixed_step": self.mixed_step,
+            "spec_width": self.spec_width,
+            "graph_mode": self.graph_mode,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> KernelSpecializationSpec:
+        return cls(
+            backend=str(data["backend"]),
+            kernel_name=str(data["kernel_name"]),
+            dtype=str(data["dtype"]),
+            shape_bucket=str(data["shape_bucket"]),
+            alignment=int(data.get("alignment", 1)),
+            has_aux_save_states=bool(data.get("has_aux_save_states", False)),
+            mixed_step=bool(data.get("mixed_step", False)),
+            spec_width=int(data.get("spec_width", 0)),
+            graph_mode=str(data.get("graph_mode", "eager")),
+        )
+
+
+KernelSpecsProvider = Callable[[Any], Sequence[KernelSpecializationSpec]]
+KernelWarmupCallback = Callable[[Sequence[KernelSpecializationSpec], Any], Any]
+
+
+@dataclass(frozen=True)
+class KernelWarmupEntry:
+    """Registered kernel-owned warmup contract."""
+
+    name: str
+    backend: str
+    model_family: str
+    specs_provider: KernelSpecsProvider
+    warmup_fn: KernelWarmupCallback
+
+
+@dataclass(frozen=True)
+class WarmupRunSummary:
+    """Structured summary of executing registered kernel warmups."""
+
+    executed_entries: tuple[str, ...]
+    warmed_specs: tuple[KernelSpecializationSpec, ...]
+    results: dict[str, Any]
+
+
+class WarmupCoverageManifest:
+    """Tracks pre-warmed vs runtime-observed kernel specializations for Evolith.
+
+    Enables automatic discovery of warmup gaps (runtime specializations that were
+    never pre-warmed) and zero-runtime-JIT verification.
+    """
+
+    def __init__(
+        self,
+        *,
+        backend: str = "common",
+        model_family: str = "",
+    ) -> None:
+        self.backend: str = backend
+        self.model_family: str = model_family
+        self._warmed_specs: dict[str, KernelSpecializationSpec] = {}
+        self._warmed_counts: dict[str, int] = {}
+        self._observed_specs: dict[str, KernelSpecializationSpec] = {}
+        self._observed_counts: dict[str, int] = {}
+        self._runtime_jit_compilations: dict[str, int] = {}
+        self._total_capture_descs: int = 0
+        self._warmed_capture_descs: list[CaptureDescriptor] = []
+
+    def record_warmed(self, spec: KernelSpecializationSpec, *, count: int = 1) -> str:
+        key = spec.canonical_key()
+        self._warmed_specs[key] = spec
+        self._warmed_counts[key] = self._warmed_counts.get(key, 0) + int(count)
+        return key
+
+    def record_observed(self, spec: KernelSpecializationSpec, *, count: int = 1) -> str:
+        key = spec.canonical_key()
+        self._observed_specs[key] = spec
+        self._observed_counts[key] = self._observed_counts.get(key, 0) + int(count)
+        return key
+
+    def record_capture_plan(
+        self,
+        all_descs: Sequence[CaptureDescriptor],
+        warmed_descs: Sequence[CaptureDescriptor],
+    ) -> None:
+        self._total_capture_descs = len(all_descs)
+        self._warmed_capture_descs = list(warmed_descs)
+
+    def record_runtime_jit(self, kernel_name: str, *, count: int = 1) -> None:
+        name = str(kernel_name).strip()
+        if not name:
+            raise ValueError("kernel_name must be non-empty")
+        self._runtime_jit_compilations[name] = (
+            self._runtime_jit_compilations.get(name, 0) + int(count)
+        )
+
+    def warmup_gaps(self) -> list[str]:
+        """Return sorted runtime-observed specialization keys that were NOT pre-warmed."""
+        return sorted(set(self._observed_specs) - set(self._warmed_specs))
+
+    def overwarmed_specs(self) -> list[str]:
+        """Return sorted pre-warmed specialization keys never observed at runtime."""
+        return sorted(set(self._warmed_specs) - set(self._observed_specs))
+
+    @property
+    def total_runtime_jit_compilations(self) -> int:
+        return sum(self._runtime_jit_compilations.values())
+
+    @property
+    def coverage_ratio(self) -> float:
+        if not self._observed_specs:
+            return 1.0
+        covered = len(set(self._observed_specs) & set(self._warmed_specs))
+        return round(covered / float(len(self._observed_specs)), 6)
+
+    @property
+    def zero_runtime_jit_ok(self) -> bool:
+        return not self.warmup_gaps() and self.total_runtime_jit_compilations == 0
+
+    def to_dict(self) -> dict[str, Any]:
+        gaps = self.warmup_gaps()
+        unused = self.overwarmed_specs()
+        deduped = max(0, self._total_capture_descs - len(self._warmed_capture_descs))
+        return {
+            "schema_version": WARMUP_MANIFEST_SCHEMA_VERSION,
+            "backend": self.backend,
+            "model_family": self.model_family,
+            "warmed_specs": [
+                {
+                    **self._warmed_specs[k].to_dict(),
+                    "warmup_calls": self._warmed_counts[k],
+                }
+                for k in sorted(self._warmed_specs)
+            ],
+            "observed_dispatches": [
+                {
+                    **self._observed_specs[k].to_dict(),
+                    "observed_calls": self._observed_counts[k],
+                    "prewarmed": k in self._warmed_specs,
+                }
+                for k in sorted(self._observed_specs)
+            ],
+            "unwarmed_runtime_dispatches": gaps,
+            "unused_warmed_specs": unused,
+            "coverage_ratio": self.coverage_ratio,
+            "runtime_jit_compilations": dict(sorted(self._runtime_jit_compilations.items())),
+            "total_runtime_jit_compilations": self.total_runtime_jit_compilations,
+            "zero_runtime_jit_ok": self.zero_runtime_jit_ok,
+            "capture_plan": {
+                "total_descriptors": self._total_capture_descs,
+                "warmed_descriptors": len(self._warmed_capture_descs),
+                "deduped_descriptors": deduped,
+                "warmed": [d.to_dict() for d in self._warmed_capture_descs],
+            },
+        }
+
+    def to_json(self, *, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, sort_keys=False) + "\n"
+
+    def export_json(self, path: str | Path) -> Path:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(self.to_json(), encoding="utf-8")
+        return target
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> WarmupCoverageManifest:
+        schema = str(data.get("schema_version", ""))
+        if schema != WARMUP_MANIFEST_SCHEMA_VERSION:
+            raise ValueError(
+                f"Unsupported warmup manifest schema_version={schema!r}; "
+                f"expected {WARMUP_MANIFEST_SCHEMA_VERSION!r}"
+            )
+        manifest = cls(
+            backend=str(data.get("backend", "common")),
+            model_family=str(data.get("model_family", "")),
+        )
+        for item in data.get("warmed_specs") or ():
+            spec = KernelSpecializationSpec.from_dict(item)
+            manifest.record_warmed(spec, count=int(item.get("warmup_calls", 1)))
+        for item in data.get("observed_dispatches") or ():
+            spec = KernelSpecializationSpec.from_dict(item)
+            manifest.record_observed(spec, count=int(item.get("observed_calls", 1)))
+        for kname, cnt in (data.get("runtime_jit_compilations") or {}).items():
+            manifest.record_runtime_jit(str(kname), count=int(cnt))
+        cap = data.get("capture_plan") or {}
+        warmed_raw = cap.get("warmed") or ()
+        warmed_descs = [
+            CaptureDescriptor(
+                num_tokens=int(d["num_tokens"]),
+                num_reqs=int(d["num_reqs"]) if d.get("num_reqs") is not None else None,
+                graph_mode=str(d.get("graph_mode", "full")),
+                phase=str(d.get("phase", "decode")),
+                uniform_token_count=(
+                    int(d["uniform_token_count"])
+                    if d.get("uniform_token_count") is not None
+                    else None
+                ),
+                max_query_len=(
+                    int(d["max_query_len"]) if d.get("max_query_len") is not None else None
+                ),
+                num_ubatches=int(d.get("num_ubatches", 1)),
+                spec_width=int(d.get("spec_width", 0)),
+                mixed_step=bool(d.get("mixed_step", False)),
+                has_aux_save_states=bool(d.get("has_aux_save_states", False)),
+                seq_len_tier=int(d.get("seq_len_tier", 0)),
+                dtype=str(d.get("dtype", "bf16")),
+                backend=str(d.get("backend", "common")),
+                extra_attrs=tuple((str(k), v) for k, v in (d.get("extra_attrs") or ())),
+            )
+            for d in warmed_raw
+        ]
+        manifest._total_capture_descs = int(cap.get("total_descriptors", len(warmed_descs)))
+        manifest._warmed_capture_descs = warmed_descs
+        return manifest
+
+    @classmethod
+    def load_json(cls, path: str | Path) -> WarmupCoverageManifest:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls.from_dict(raw)
+
+
+class KernelWarmupRegistry:
+    """Registry mapping kernel modules to their reachable specialization specs and warmups."""
+
+    def __init__(self) -> None:
+        self._entries: dict[str, KernelWarmupEntry] = {}
+
+    def register(
+        self,
+        name: str,
+        *,
+        backend: str,
+        model_family: str,
+        specs: Sequence[KernelSpecializationSpec] | KernelSpecsProvider,
+        warmup_fn: KernelWarmupCallback | None = None,
+        overwrite: bool = False,
+    ) -> KernelWarmupEntry:
+        norm_name = name.strip()
+        if not norm_name:
+            raise ValueError("KernelWarmupEntry.name must be non-empty")
+        if norm_name in self._entries and not overwrite:
+            raise ValueError(f"Kernel warmup entry {norm_name!r} is already registered")
+        if callable(specs):
+            provider: KernelSpecsProvider = specs
+        else:
+            provider = _static_specs_provider(tuple(specs))
+        callback: KernelWarmupCallback = (
+            warmup_fn if warmup_fn is not None else _noop_warmup_callback
+        )
+        entry = KernelWarmupEntry(
+            name=norm_name,
+            backend=backend.strip().lower(),
+            model_family=model_family.strip().lower(),
+            specs_provider=provider,
+            warmup_fn=callback,
+        )
+        self._entries[norm_name] = entry
+        return entry
+
+    def entries(
+        self,
+        *,
+        backend: str | None = None,
+        model_family: str | None = None,
+    ) -> list[KernelWarmupEntry]:
+        be = backend.strip().lower() if backend is not None else None
+        mf = model_family.strip().lower() if model_family is not None else None
+        out: list[KernelWarmupEntry] = []
+        for entry in self._entries.values():
+            if be is not None and entry.backend not in (be, "common"):
+                continue
+            if mf is not None and entry.model_family not in (mf, "all"):
+                continue
+            out.append(entry)
+        return out
+
+    def collect_specs(
+        self,
+        *,
+        backend: str | None = None,
+        model_family: str | None = None,
+        context: Any = None,
+    ) -> list[KernelSpecializationSpec]:
+        collected: list[KernelSpecializationSpec] = []
+        seen: set[str] = set()
+        for entry in self.entries(backend=backend, model_family=model_family):
+            for spec in entry.specs_provider(context):
+                key = spec.canonical_key()
+                if key not in seen:
+                    seen.add(key)
+                    collected.append(spec)
+        return collected
+
+    def run_warmups(
+        self,
+        *,
+        backend: str | None = None,
+        model_family: str | None = None,
+        context: Any = None,
+        manifest: WarmupCoverageManifest | None = None,
+    ) -> WarmupRunSummary:
+        executed: list[str] = []
+        warmed: list[KernelSpecializationSpec] = []
+        results: dict[str, Any] = {}
+        for entry in self.entries(backend=backend, model_family=model_family):
+            specs = tuple(entry.specs_provider(context))
+            res = entry.warmup_fn(specs, context)
+            executed.append(entry.name)
+            results[entry.name] = res
+            for spec in specs:
+                warmed.append(spec)
+                if manifest is not None:
+                    manifest.record_warmed(spec)
+        return WarmupRunSummary(
+            executed_entries=tuple(executed),
+            warmed_specs=tuple(warmed),
+            results=results,
+        )
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __contains__(self, name: object) -> bool:
+        return isinstance(name, str) and name in self._entries
+
+
+def _noop_warmup_callback(
+    specs: Sequence[KernelSpecializationSpec],
+    context: Any,
+) -> int:
+    executor = getattr(context, "warm_spec", None)
+    if callable(executor):
+        for spec in specs:
+            executor(spec)
+    return len(specs)
+
+
+def _static_specs_provider(
+    specs: tuple[KernelSpecializationSpec, ...],
+) -> KernelSpecsProvider:
+    def _provider(_ctx: Any) -> Sequence[KernelSpecializationSpec]:
+        return specs
+
+    return _provider
+
+
+DEFAULT_KERNEL_WARMUP_REGISTRY: KernelWarmupRegistry = KernelWarmupRegistry()
+
+
+def register_kernel_warmup(
+    name: str,
+    *,
+    backend: str,
+    model_family: str,
+    specs: Sequence[KernelSpecializationSpec] | KernelSpecsProvider,
+    registry: KernelWarmupRegistry | None = None,
+    overwrite: bool = False,
+) -> Callable[[KernelWarmupCallback], KernelWarmupCallback]:
+    """Decorator registering a kernel-owned warmup callback and its specialization specs."""
+    target_registry = DEFAULT_KERNEL_WARMUP_REGISTRY if registry is None else registry
+
+    def _decorator(fn: KernelWarmupCallback) -> KernelWarmupCallback:
+        target_registry.register(
+            name,
+            backend=backend,
+            model_family=model_family,
+            specs=specs,
+            warmup_fn=fn,
+            overwrite=overwrite,
+        )
+        return fn
+
+    return _decorator
+
+
+def _qwen4_gdn_specs(backend: str, *, state_dtype: str = "bf16") -> tuple[KernelSpecializationSpec, ...]:
+    return (
+        KernelSpecializationSpec(
+            backend=backend,
+            kernel_name="qwen4_gdn_decode",
+            dtype=state_dtype,
+            shape_bucket="decode_q1",
+            alignment=1,
+            has_aux_save_states=False,
+            mixed_step=False,
+            spec_width=0,
+            graph_mode="full",
+        ),
+        KernelSpecializationSpec(
+            backend=backend,
+            kernel_name="qwen4_gdn_grouped_prefill",
+            dtype=state_dtype,
+            shape_bucket="rows>=128_aligned16",
+            alignment=16,
+            has_aux_save_states=True,
+            mixed_step=False,
+            spec_width=0,
+            graph_mode="eager",
+        ),
+        KernelSpecializationSpec(
+            backend=backend,
+            kernel_name="qwen4_gdn_grouped_prefill",
+            dtype=state_dtype,
+            shape_bucket="rows>=128_unaligned",
+            alignment=1,
+            has_aux_save_states=True,
+            mixed_step=False,
+            spec_width=0,
+            graph_mode="eager",
+        ),
+        KernelSpecializationSpec(
+            backend=backend,
+            kernel_name="qwen4_gdn_spec_verify",
+            dtype=state_dtype,
+            shape_bucket="verify_q4",
+            alignment=1,
+            has_aux_save_states=True,
+            mixed_step=False,
+            spec_width=3,
+            graph_mode="full",
+        ),
+        KernelSpecializationSpec(
+            backend=backend,
+            kernel_name="qwen4_gdn_mixed_prefill_decode",
+            dtype=state_dtype,
+            shape_bucket="mixed_prefill_decode",
+            alignment=16,
+            has_aux_save_states=True,
+            mixed_step=True,
+            spec_width=3,
+            graph_mode="piecewise",
+        ),
+    )
+
+
+def _qwen4_qsa_specs(
+    backend: str,
+    *,
+    kv_dtypes: Sequence[str] = ("bf16", "nvfp4"),
+) -> tuple[KernelSpecializationSpec, ...]:
+    specs: list[KernelSpecializationSpec] = [
+        KernelSpecializationSpec(
+            backend=backend,
+            kernel_name="qwen4_qsa_indexer_decode",
+            dtype="bf16",
+            shape_bucket="decode_mqa_paged",
+            alignment=16,
+            has_aux_save_states=False,
+            mixed_step=False,
+            spec_width=0,
+            graph_mode="full",
+        ),
+        KernelSpecializationSpec(
+            backend=backend,
+            kernel_name="qwen4_qsa_gvr2_topk",
+            dtype="fp32",
+            shape_bucket="decode_topk_width",
+            alignment=16,
+            has_aux_save_states=False,
+            mixed_step=False,
+            spec_width=0,
+            graph_mode="full",
+        ),
+        KernelSpecializationSpec(
+            backend=backend,
+            kernel_name="qwen4_qsa_gvr2_topk",
+            dtype="fp32",
+            shape_bucket="prefill_topk_width",
+            alignment=16,
+            has_aux_save_states=False,
+            mixed_step=False,
+            spec_width=0,
+            graph_mode="eager",
+        ),
+    ]
+    for kv_dtype in kv_dtypes:
+        specs.append(
+            KernelSpecializationSpec(
+                backend=backend,
+                kernel_name="qwen4_qsa_sparse_paged_attn",
+                dtype=kv_dtype,
+                shape_bucket="sparse_splitk_merge",
+                alignment=16,
+                has_aux_save_states=False,
+                mixed_step=False,
+                spec_width=0,
+                graph_mode="full",
+            )
+        )
+        specs.append(
+            KernelSpecializationSpec(
+                backend=backend,
+                kernel_name="qwen4_qsa_hisparse_decode",
+                dtype=kv_dtype,
+                shape_bucket="hisparse_hot_cache",
+                alignment=16,
+                has_aux_save_states=False,
+                mixed_step=False,
+                spec_width=0,
+                graph_mode="full",
+            )
+        )
+    return tuple(specs)
+
+
+def _moe_specs(backend: str, *, weight_dtype: str) -> tuple[KernelSpecializationSpec, ...]:
+    return (
+        KernelSpecializationSpec(
+            backend=backend,
+            kernel_name="moe_fused_gemv_decode",
+            dtype=weight_dtype,
+            shape_bucket="rows<=16",
+            alignment=1,
+            has_aux_save_states=False,
+            mixed_step=False,
+            spec_width=0,
+            graph_mode="full",
+        ),
+        KernelSpecializationSpec(
+            backend=backend,
+            kernel_name="moe_grouped_gemm_prefill",
+            dtype=weight_dtype,
+            shape_bucket="rows>=128_aligned16",
+            alignment=16,
+            has_aux_save_states=False,
+            mixed_step=False,
+            spec_width=0,
+            graph_mode="piecewise",
+        ),
+        KernelSpecializationSpec(
+            backend=backend,
+            kernel_name="moe_grouped_gemm_mixed",
+            dtype=weight_dtype,
+            shape_bucket="mixed_prefill_decode",
+            alignment=16,
+            has_aux_save_states=False,
+            mixed_step=True,
+            spec_width=3,
+            graph_mode="piecewise",
+        ),
+    )
+
+
+def _register_builtin_kernel_warmups(registry: KernelWarmupRegistry) -> None:
+    """Register backend-isolated concrete Qwen4/GDN/QSA/MoE warmup descriptors."""
+    for backend, gdn_dtype, qsa_dtypes, moe_dtype in (
+        ("sm120", "bf16", ("bf16", "nvfp4"), "mxfp4"),
+        ("sail", "bf16", ("bf16",), "mxfp4"),
+        ("ascend", "bf16", ("bf16",), "w8a8"),
+        ("dcu", "bf16", ("bf16",), "fp8_e4m3"),
+    ):
+        gdn_specs = _qwen4_gdn_specs(backend, state_dtype=gdn_dtype)
+        qsa_specs = _qwen4_qsa_specs(backend, kv_dtypes=qsa_dtypes)
+        moe_specs = _moe_specs(backend, weight_dtype=moe_dtype)
+
+        registry.register(
+            f"qwen4_gdn_{backend}",
+            backend=backend,
+            model_family="qwen4",
+            specs=_static_specs_provider(gdn_specs),
+            warmup_fn=_noop_warmup_callback,
+        )
+        registry.register(
+            f"qwen4_qsa_{backend}",
+            backend=backend,
+            model_family="qwen4",
+            specs=_static_specs_provider(qsa_specs),
+            warmup_fn=_noop_warmup_callback,
+        )
+        registry.register(
+            f"moe_{backend}",
+            backend=backend,
+            model_family="all",
+            specs=_static_specs_provider(moe_specs),
+            warmup_fn=_noop_warmup_callback,
+        )
+
+
+_register_builtin_kernel_warmups(DEFAULT_KERNEL_WARMUP_REGISTRY)
+
+
+@runtime_checkable
+class BlockZeroerProtocol(Protocol):
+    """Protocol for zeroing KV cache pages by physical block ID."""
+
+    def zero_block_ids(self, block_ids: Sequence[int]) -> None: ...
+
+
+@dataclass
+class NullBlockIsolationReport:
+    """Observable outcome of a `preserve_serving_state` null-block isolation block."""
+
+    null_block_id: int = 0
+    requests_drained_before: int = 0
+    requests_drained_after: int = 0
+    redirect_enabled: bool = False
+    redirect_restored: bool = False
+    page_table_redirected: bool = False
+    page_table_restored: bool = False
+    null_blocks_zeroed: tuple[int, ...] = ()
+
+
+@dataclass
+class NullBlockKvTarget:
+    """Pure-Python / NumPy KV serving-state adapter for `preserve_serving_state`.
+
+    Wraps a mutable page table and KV cache buffer (2D+ sequence/ndarray where
+    axis 0 indexes physical blocks) so warmup writes redirect to `null_block_id`
+    and never pollute live KV pages `1..N`.
+    """
+
+    page_table: Any
+    kv_buffers: list[Any] = field(default_factory=list)
+    active_requests: list[str] = field(default_factory=list)
+    redirect_writes_to_null_block: bool = False
+    zeroed_history: list[int] = field(default_factory=list)
+
+    def remove_all_requests(self) -> int:
+        count = len(self.active_requests)
+        self.active_requests.clear()
+        return count
+
+    def zero_block_ids(self, block_ids: Sequence[int]) -> None:
+        for bid in block_ids:
+            idx = int(bid)
+            self.zeroed_history.append(idx)
+            for buf in self.kv_buffers:
+                _zero_block_slice(buf, idx)
+
+
+def _zero_block_slice(buf: Any, block_id: int) -> None:
+    slot = buf[block_id]
+    if hasattr(slot, "zero_"):
+        slot.zero_()
+    elif hasattr(slot, "fill"):
+        slot.fill(0)
+    elif isinstance(slot, bytearray):
+        slot[:] = bytes(len(slot))
+    elif isinstance(slot, list):
+        for i in range(len(slot)):
+            slot[i] = 0
+    else:
+        buf[block_id] = 0
+
+
+def _drain_requests(target: Any) -> int:
+    remove_all = getattr(target, "remove_all_requests", None)
+    if callable(remove_all):
+        res = remove_all()
+        return int(res) if isinstance(res, int) else 0
+    req_states = getattr(target, "req_states", None)
+    remove_one = getattr(target, "_remove_request", None)
+    if req_states is not None and callable(remove_one):
+        req_map = getattr(req_states, "req_id_to_index", None)
+        if isinstance(req_map, Mapping):
+            req_ids = list(req_map)
+            for req_id in req_ids:
+                remove_one(req_id)
+            return len(req_ids)
+    return 0
+
+
+def _snapshot_and_redirect_page_table(page_table: Any, null_block_id: int) -> Any:
+    if hasattr(page_table, "clone") and hasattr(page_table, "fill_"):
+        snapshot = page_table.clone()
+        page_table.fill_(null_block_id)
+        return ("tensor", snapshot)
+    if hasattr(page_table, "copy") and hasattr(page_table, "fill"):
+        snapshot = page_table.copy()
+        page_table.fill(null_block_id)
+        return ("ndarray", snapshot)
+    if isinstance(page_table, list):
+        snapshot = list(page_table)
+        for i in range(len(page_table)):
+            if isinstance(page_table[i], list):
+                snapshot[i] = list(page_table[i])
+                page_table[i][:] = [null_block_id] * len(page_table[i])
+            else:
+                page_table[i] = null_block_id
+        return ("list", snapshot)
+    return None
+
+
+def _restore_page_table(page_table: Any, saved: Any) -> bool:
+    if saved is None:
+        return False
+    kind, snapshot = saved
+    if kind == "tensor":
+        page_table.copy_(snapshot)
+        return True
+    if kind == "ndarray":
+        page_table[...] = snapshot
+        return True
+    if kind == "list":
+        for i in range(len(snapshot)):
+            if isinstance(snapshot[i], list):
+                page_table[i][:] = snapshot[i]
+            else:
+                page_table[i] = snapshot[i]
+        return True
+    return False
+
+
+def _zero_null_block(target: Any, null_block_id: int) -> bool:
+    zeroer = getattr(target, "kv_block_zeroer", None)
+    if zeroer is not None and callable(getattr(zeroer, "zero_block_ids", None)):
+        zeroer.zero_block_ids([null_block_id])
+        return True
+    direct_zeroer = getattr(target, "zero_block_ids", None)
+    if callable(direct_zeroer):
+        direct_zeroer([null_block_id])
+        return True
+    kv_buffers = getattr(target, "kv_buffers", None)
+    if kv_buffers:
+        for buf in kv_buffers:
+            _zero_block_slice(buf, null_block_id)
+        return True
+    return False
+
+
+@contextmanager
+def preserve_serving_state(
+    target: Any,
+    *,
+    null_block_id: int = 0,
+) -> Iterator[NullBlockIsolationReport]:
+    """Isolate warmup KV writes to `null_block_id` (default `0`) and restore on exit.
+
+    Mirrors vLLM's `preserve_serving_state`:
+    1. Drains warmup/parked request slots before entering warmup.
+    2. Redirects KV writes to `null_block_id` (via `block_tables.redirect_writes_to_null_block`,
+       `target.redirect_writes_to_null_block`, and/or snapshotting+filling `page_table`).
+    3. On exit (including on exception), drains warmup requests, restores write-redirection
+       flags and any saved page table, and zeroes `null_block_id` so live KV pages `1..N`
+       are never polluted.
+    """
+    if null_block_id < 0:
+        raise ValueError(f"null_block_id must be >= 0 (got {null_block_id})")
+
+    report = NullBlockIsolationReport(null_block_id=int(null_block_id))
+    report.requests_drained_before = _drain_requests(target)
+
+    redirect_owner: Any = None
+    prev_redirect: bool | None = None
+    block_tables = getattr(target, "block_tables", None)
+    if block_tables is not None and hasattr(block_tables, "redirect_writes_to_null_block"):
+        redirect_owner = block_tables
+    elif hasattr(target, "redirect_writes_to_null_block"):
+        redirect_owner = target
+
+    if redirect_owner is not None:
+        prev_redirect = bool(redirect_owner.redirect_writes_to_null_block)
+        redirect_owner.redirect_writes_to_null_block = True
+        report.redirect_enabled = True
+
+    page_table = getattr(target, "page_table", None)
+    saved_page_table = None
+    if page_table is not None:
+        saved_page_table = _snapshot_and_redirect_page_table(page_table, null_block_id)
+        report.page_table_redirected = saved_page_table is not None
+
+    try:
+        yield report
+    finally:
+        report.requests_drained_after = _drain_requests(target)
+        if redirect_owner is not None and prev_redirect is not None:
+            redirect_owner.redirect_writes_to_null_block = prev_redirect
+            report.redirect_restored = True
+        if page_table is not None and saved_page_table is not None:
+            report.page_table_restored = _restore_page_table(page_table, saved_page_table)
+        if _zero_null_block(target, null_block_id):
+            report.null_blocks_zeroed = (int(null_block_id),)

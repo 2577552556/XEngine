@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from xengine_worker.policy_artifact import PolicyLoadResult, RuntimeEnvironmentFingerprint
+from xengine_worker.warmup_regime import WarmupCoverageManifest
 
 EXEC_AUDIT_SCHEMA_VERSION = "xengine.exec_audit.v2"
 EXEC_AUDIT_MERGED_SCHEMA_VERSION = "xengine.exec_audit.merged.v2"
@@ -144,10 +145,15 @@ class ExecutionPathAuditor:
         self._policy_resolutions: dict[
             tuple[str, str, str, str, bool, str, str, str], _PolicyResolutionRecord
         ] = {}
+        self._warmup_manifest: WarmupCoverageManifest | None = None
 
     @property
     def stage(self) -> str:
         return self._stage
+
+    def attach_warmup_manifest(self, manifest: WarmupCoverageManifest | None) -> None:
+        """Attach a `WarmupCoverageManifest` to export alongside execution audit reports."""
+        self._warmup_manifest = manifest
 
     def set_stage(self, stage: str) -> None:
         """Set the lifecycle stage attributed to subsequent records (pure CPU, no sync)."""
@@ -420,7 +426,7 @@ class ExecutionPathAuditor:
             round(self._graph_hits / total_steps, 6) if total_steps > 0 else 1.0
         )
 
-        return {
+        report: dict[str, Any] = {
             "schema_version": EXEC_AUDIT_SCHEMA_VERSION,
             "rank": self.rank,
             "world_size": self.world_size,
@@ -466,6 +472,9 @@ class ExecutionPathAuditor:
                 )
             ],
         }
+        if self._warmup_manifest is not None:
+            report["warmup_coverage"] = self._warmup_manifest.to_dict()
+        return report
 
     def flush_json(self, path_override: str | Path | None = None) -> Path | None:
         """Write rank-scoped JSON execution audit report to disk."""

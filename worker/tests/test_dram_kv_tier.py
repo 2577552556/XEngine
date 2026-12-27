@@ -329,3 +329,87 @@ def test_host_dram_kv_tier_rans_gpu_batched_multilayer_roundtrip_sm120() -> None
         assert torch.equal(raw_small[3], exp_raw)
     finally:
         tier.close()
+
+
+def test_host_dram_kv_tier_checksum_verification_catches_corruption_and_quarantines() -> None:
+    buf = torch.randint(0, 256, (4, 64), dtype=torch.uint8)
+    expected_b0 = buf[0].clone()
+    tier = HostDramKvTier(
+        [buf],
+        total_hbm_blocks=4,
+        num_dram_blocks=2,
+        device=torch.device("cpu"),
+        verify_checksums=True,
+        recurrent_offload_slots=4,
+        enable_preemption_store=True,
+    )
+    tier.execute_transfers(
+        np.array([0], dtype=np.int32),
+        np.array([0], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_D2H], dtype=np.int32),
+        1,
+    )
+    buf[1].zero_()
+    tier.execute_transfers(
+        np.array([1], dtype=np.int32),
+        np.array([0], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_H2D], dtype=np.int32),
+        1,
+    )
+    assert tier.kv_checksum_verified_blocks == 1
+    assert torch.equal(buf[1], expected_b0)
+
+    # Corrupt host DRAM slot 0 in-place: reload into block 2 must refuse corrupted write & quarantine slot 0.
+    tier.dram_arena[0, 10] ^= 0xFF
+    buf[2].fill_(0x5A)
+    tier.execute_transfers(
+        np.array([2], dtype=np.int32),
+        np.array([0], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_H2D], dtype=np.int32),
+        1,
+    )
+    assert tier.kv_checksum_mismatches == 1
+    assert 0 in tier.quarantined_slots
+    assert torch.all(buf[2] == 0x5A)
+    events = tier.drain_error_events()
+    assert len(events) == 1 and events[0].error_kind == "checksum_mismatch"
+    assert tier.recurrent_store is not None
+    assert tier.recurrent_store.enable_preemption_trigger is True
+    tier.close()
+
+
+def test_host_dram_kv_tier_contains_copy_engine_fatal_error_without_crashing_worker() -> None:
+    buf = torch.zeros((4, 32), dtype=torch.uint8)
+    tier = HostDramKvTier(
+        [buf],
+        total_hbm_blocks=4,
+        num_dram_blocks=2,
+        device=torch.device("cpu"),
+        contain_transfer_errors=True,
+    )
+
+    def _boom(*_args, **_kwargs) -> None:
+        raise RuntimeError("simulated copy engine hardware fault")
+
+    tier._dispatch_validated_copies = _boom
+    tier.execute_transfers(
+        np.array([0], dtype=np.int32),
+        np.array([1], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_D2H], dtype=np.int32),
+        1,
+    )
+    assert tier.degraded is True
+    assert 1 in tier.quarantined_slots
+    status = tier.health_status()
+    assert status.fatal_errors == 1
+    assert status.degraded is True
+
+    # Follow-up transfer skips cleanly while degraded.
+    tier.execute_transfers(
+        np.array([0], dtype=np.int32),
+        np.array([0], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_D2H], dtype=np.int32),
+        1,
+    )
+    assert tier.health_status().skipped_ops_while_degraded == 1
+    tier.close()
