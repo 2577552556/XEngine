@@ -100,8 +100,8 @@ struct AdaptiveDraftPolicyFile {
     dense_ms_curve: Vec<[f64; 2]>,
     #[serde(default)]
     draft_ms_curve: Vec<[f64; 2]>,
-    #[serde(default)]
-    acceptance_by_pos: Option<[f64; 7]>,
+    #[serde(default, alias = "acceptance_by_position")]
+    acceptance_by_pos: Option<Vec<f64>>,
     #[serde(default)]
     ema_alpha: Option<f64>,
     #[serde(default)]
@@ -475,6 +475,19 @@ impl AdaptiveDraftPolicy {
         let mut table = parsed.table;
         table.sort_by_key(|e| (e.batch_size, e.kv_bucket));
 
+        let mut acceptance_by_pos = [0.5; 7];
+        if let Some(probs) = parsed.acceptance_by_pos {
+            if probs.is_empty() || probs.len() > 7 {
+                return Err(format!(
+                    "adaptive draft policy `acceptance_by_position` must have 1..=7 entries (got {})",
+                    probs.len()
+                ));
+            }
+            for (dst, &val) in acceptance_by_pos.iter_mut().zip(&probs) {
+                *dst = val;
+            }
+        }
+
         let policy = Self {
             enabled: true,
             max_draft_tokens: parsed.max_draft_tokens,
@@ -485,7 +498,7 @@ impl AdaptiveDraftPolicy {
             kv_ms_per_token: parsed.kv_ms_per_token,
             draft_kv_ms_per_token: parsed.draft_kv_ms_per_token,
             max_decode_kv_tokens: parsed.max_decode_kv_tokens,
-            acceptance_by_pos: parsed.acceptance_by_pos.unwrap_or([0.5; 7]),
+            acceptance_by_pos,
             ema_alpha: parsed.ema_alpha.unwrap_or(0.1),
             table,
         };
