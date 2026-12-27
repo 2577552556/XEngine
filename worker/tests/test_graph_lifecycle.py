@@ -274,3 +274,66 @@ def test_clear_named_graph_dicts_handles_missing_and_non_containers() -> None:
     assert cleared == 2
     assert d.mtp_full_graphs == {}
     assert d.mtp_tail_graphs == []
+
+
+def test_qwen4_capture_stream_wait_and_mtp_batch_tail_cleanup_ast_ratchet() -> None:
+    """CPU-side AST/source ratchet for P1-01 (wait_stream before capture_stream warmup)
+    and P1-02 (mtp_batch_tail_graphs cleared in Qwen4MtpDrafter and Qwen4StepRunner)."""
+    import ast
+    from pathlib import Path
+
+    models_dir = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
+    for filename in ("qwen4_sm120.py", "qwen4_mtp.py"):
+        src = (models_dir / filename).read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=filename)
+
+        def _is_capture_stream_with(node: ast.AST) -> bool:
+            if not isinstance(node, ast.With):
+                return False
+            for item in node.items:
+                call = item.context_expr
+                if (
+                    isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "stream"
+                    and len(call.args) == 1
+                    and isinstance(call.args[0], ast.Name)
+                    and call.args[0].id == "capture_stream"
+                ):
+                    return True
+            return False
+
+        def _is_wait_stream_stmt(stmt: ast.AST) -> bool:
+            if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+                return False
+            func = stmt.value.func
+            return (
+                isinstance(func, ast.Attribute)
+                and func.attr == "wait_stream"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "capture_stream"
+            )
+
+        checked = 0
+        for node in ast.walk(tree):
+            for body_attr in ("body", "orelse"):
+                stmts = getattr(node, body_attr, None)
+                if not isinstance(stmts, list):
+                    continue
+                for idx, stmt in enumerate(stmts):
+                    if _is_capture_stream_with(stmt):
+                        checked += 1
+                        assert idx > 0 and _is_wait_stream_stmt(stmts[idx - 1]), (
+                            f"[P1-01] {filename}:{stmt.lineno} enters `with torch.cuda.stream(capture_stream):` "
+                            "without an immediately preceding `capture_stream.wait_stream(...)` | "
+                            "why: input buffer fills on current_stream race with warmup on capture_stream | "
+                            "Fix: call `capture_stream.wait_stream(torch.cuda.current_stream(self.device))` first."
+                        )
+        assert checked > 0, f"expected at least one capture_stream block in {filename}"
+
+    mtp_src = (models_dir / "qwen4_mtp.py").read_text(encoding="utf-8")
+    assert "self.mtp_batch_tail_graphs.clear()" in mtp_src, (
+        "[P1-02] qwen4_mtp.py must clear `self.mtp_batch_tail_graphs` during teardown | "
+        "why: stale batched MTP tail graphs survive clear_all/recapture failure/close | "
+        "Fix: clear `self.mtp_batch_tail_graphs` inside `clear_graphs()` and `close()`."
+    )

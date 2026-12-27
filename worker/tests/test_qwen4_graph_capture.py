@@ -47,3 +47,246 @@ def test_qwen4_capture_survives_stream_pool_reuse():
     graph.replay()
     torch.cuda.synchronize()
     assert torch.all(out == 2048)
+
+
+def test_qwen4_warmup_waits_for_delayed_producer_stream():
+    """P1-01 regression: decode, verify, and MTP graph warmups must wait for
+    input initialization on the current stream before executing on capture_stream."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.version.cuda is None:
+        pytest.skip("requires NVIDIA CUDA")
+    from types import SimpleNamespace
+    from xengine_worker.models.qwen4_mtp import Qwen4MtpDrafter
+    from xengine_worker.models.qwen4_sm120 import Qwen4StepRunner
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    # Large GEMM on the default stream delays subsequent input fills (~10+ ms).
+    delay_a = torch.randn((4096, 4096), device=dev, dtype=torch.bfloat16)
+    delay_b = torch.randn((4096, 4096), device=dev, dtype=torch.bfloat16)
+
+    def _enqueue_delay() -> None:
+        for _ in range(8):
+            _ = torch.mm(delay_a, delay_b)
+
+    # --- 1. Decode & Verify warmup/capture via Qwen4StepRunner ---
+    runner = Qwen4StepRunner.__new__(Qwen4StepRunner)
+    runner.device = dev
+    runner._capture_stream_owner = None
+    runner.decode_graphs = {}
+    runner.verify_graphs = {}
+    runner.page_table_gpu = torch.zeros((4, 2), dtype=torch.int32, device=dev)
+    runner.dummy_page = 0
+    runner.max_pages_per_seq = 4
+    runner.spec_method = "mtp"
+    runner.nccl_group = None
+    runner.expert_offload_layers = 0
+    runner.max_graph_bucket = 2
+    runner.max_step_tokens = 16
+    runner.dummy_slot = 42
+    runner.num_spec_tokens = 2
+    runner.verify_buckets = [1]
+    runner.mtp_drafter = None
+    runner.restore_slot_ids_gpu = None
+    runner.save_slot_ids_gpu = None
+    runner.runtime_config = SimpleNamespace(
+        disable_cuda_graphs=False,
+        disable_verify_graphs=False,
+        disable_draft_graphs=False,
+    )
+    runner._barrier = lambda: None
+    runner._reset_runtime_states = lambda: None
+
+    runner.dec_token_ids_gpu = torch.zeros(4, dtype=torch.int32, device=dev)
+    runner.dec_positions_gpu = torch.zeros(4, dtype=torch.int32, device=dev)
+    runner.dec_rope_positions_gpu = torch.zeros(4, dtype=torch.int32, device=dev)
+    runner.dec_req_slot_ids_gpu = torch.full((4,), 7, dtype=torch.int32, device=dev)
+    runner.dec_seq_lens_gpu = torch.zeros(4, dtype=torch.int32, device=dev)
+
+    runner.token_ids_gpu = torch.zeros(8, dtype=torch.int32, device=dev)
+    runner.positions_gpu = torch.zeros(8, dtype=torch.int32, device=dev)
+    runner.rope_positions_gpu = torch.zeros(8, dtype=torch.int32, device=dev)
+    runner.req_slot_ids_gpu = torch.full((8,), 7, dtype=torch.int32, device=dev)
+    runner.seq_lens_gpu = torch.zeros(4, dtype=torch.int32, device=dev)
+    runner.verify_qsl_gpu = torch.tensor([0, 3], dtype=torch.int32, device=dev)
+
+    dec_obs = torch.zeros(16, dtype=torch.int32, device=dev)
+    dec_idx = [0]
+    ver_obs = torch.zeros(16, dtype=torch.int32, device=dev)
+    ver_idx = [0]
+
+    def _mock_decode_fwd(b: int) -> None:
+        i = dec_idx[0]
+        dec_idx[0] += 1
+        dec_obs[i].copy_(runner.dec_req_slot_ids_gpu[0])
+
+    def _mock_verify_fwd(**_kwargs) -> None:
+        i = ver_idx[0]
+        ver_idx[0] += 1
+        ver_obs[i].copy_(runner.req_slot_ids_gpu[0])
+
+    runner._run_decode_bucket_forward = _mock_decode_fwd
+    runner._run_prefill_varlen_forward = _mock_verify_fwd
+
+    # Run twice with delayed default stream to reproduce the cross-stream race.
+    for _ in range(2):
+        runner.decode_graphs.clear()
+        runner.verify_graphs.clear()
+        runner.dec_req_slot_ids_gpu.fill_(7)
+        runner.req_slot_ids_gpu.fill_(7)
+        dec_obs.zero_()
+        dec_idx[0] = 0
+        ver_obs.zero_()
+        ver_idx[0] = 0
+        torch.cuda.synchronize(dev)
+
+        _enqueue_delay()
+        runner._warmup_and_capture_decode_graphs(skip_prefill_warmup=True)
+
+        assert dec_idx[0] == 6
+        # Warmup iterations (indices 0,1 for bucket 1; 3,4 for bucket 2) execute immediately
+        # and must see 42 rather than stale 7 despite the delayed producer stream.
+        assert dec_obs[[0, 1, 3, 4]].tolist() == [42, 42, 42, 42], dec_obs[:6].tolist()
+        assert ver_idx[0] == 3
+        assert ver_obs[[0, 1]].tolist() == [42, 42], ver_obs[:3].tolist()
+
+        # Verify graph replay populates the captured slots (2, 5 for decode; 2 for verify).
+        runner.dec_req_slot_ids_gpu.fill_(42)
+        runner.req_slot_ids_gpu.fill_(42)
+        runner.decode_graphs[1].replay()
+        runner.decode_graphs[2].replay()
+        runner.verify_graphs[1].replay()
+        torch.cuda.synchronize(dev)
+        assert dec_obs[:6].tolist() == [42, 42, 42, 42, 42, 42]
+        assert ver_obs[:3].tolist() == [42, 42, 42]
+
+    # --- 2. MTP warmup/capture via Qwen4MtpDrafter ---
+    mtp = Qwen4MtpDrafter.__new__(Qwen4MtpDrafter)
+    mtp.runner = runner
+    mtp.device = dev
+    mtp.num_draft_tokens = 2
+    mtp.mtp_graphs = {}
+    mtp.mtp_tail_graph = None
+    mtp.mtp_batch_tail_graphs = {}
+    mtp._pending_chunk_tail = {}
+    mtp.tokens_gpu = torch.zeros(16, dtype=torch.int32, device=dev)
+    mtp.positions_gpu = torch.zeros(16, dtype=torch.int32, device=dev)
+    mtp.slots_gpu = torch.full((16,), 7, dtype=torch.int32, device=dev)
+    mtp.target_hidden_in_buf = torch.zeros((16, 4), dtype=torch.bfloat16, device=dev)
+    mtp.qsl_gpu = torch.zeros(4, dtype=torch.int32, device=dev)
+    mtp.seq_lens_gpu = torch.zeros(4, dtype=torch.int32, device=dev)
+    mtp.step_positions_gpu = torch.zeros(2, dtype=torch.int32, device=dev)
+    mtp.step_seq_lens_gpu = torch.zeros(2, dtype=torch.int32, device=dev)
+    mtp.tail_hidden_buf = torch.zeros((1, 4), dtype=torch.bfloat16, device=dev)
+    mtp.draft_out_tokens_gpu = torch.zeros((2, 1, 2), dtype=torch.int32, device=dev)
+    mtp.batch_slots_gpu = torch.full((4,), 7, dtype=torch.int32, device=dev)
+    mtp.batch_tail_hidden_buf = torch.zeros((4, 4), dtype=torch.bfloat16, device=dev)
+    mtp.batch_draft_tokens_gpu = torch.zeros((2, 4, 2), dtype=torch.int32, device=dev)
+    mtp.batch_step_positions_gpu = torch.zeros((2, 4), dtype=torch.int32, device=dev)
+    runner.hyper_buf = torch.zeros((16, 4), dtype=torch.bfloat16, device=dev)
+    mtp.reset_caches = lambda: None
+    mtp._forward_gpu = lambda **_kwargs: (None, None)
+
+    mtp_obs = torch.zeros(32, dtype=torch.int32, device=dev)
+    mtp_idx = [0]
+
+    def _record_slot(t: torch.Tensor) -> None:
+        i = mtp_idx[0]
+        mtp_idx[0] += 1
+        mtp_obs[i].copy_(t[0])
+
+    mtp._run_verify_draft_chain = lambda _m: _record_slot(mtp.slots_gpu)
+    mtp._run_autoregressive_tail = lambda _h: _record_slot(mtp.slots_gpu)
+    mtp._run_batched_autoregressive_tail = lambda _b: _record_slot(mtp.batch_slots_gpu)
+
+    mtp.slots_gpu.fill_(7)
+    mtp.batch_slots_gpu.fill_(7)
+    torch.cuda.synchronize(dev)
+    _enqueue_delay()
+    mtp.capture_graphs(torch.cuda.graph_pool_handle(), runner._graph_capture_stream())
+    assert mtp_idx[0] > 0 and mtp_idx[0] % 3 == 0
+    warmup_indices = [i for i in range(mtp_idx[0]) if i % 3 != 2]
+    assert mtp_obs[warmup_indices].tolist() == [42] * len(warmup_indices), (
+        mtp_obs[: mtp_idx[0]].tolist()
+    )
+    assert 2 in mtp.mtp_batch_tail_graphs
+    mtp.slots_gpu.fill_(42)
+    mtp.batch_slots_gpu.fill_(42)
+    for g in mtp.mtp_graphs.values():
+        g.replay()
+    assert mtp.mtp_tail_graph is not None
+    mtp.mtp_tail_graph.replay()
+    mtp.mtp_batch_tail_graphs[2].replay()
+    torch.cuda.synchronize(dev)
+    assert mtp_obs[: mtp_idx[0]].tolist() == [42] * mtp_idx[0]
+
+
+def test_qwen4_mtp_batch_tail_graphs_lifecycle_cleanup():
+    """P1-02 regression: clear_all, failed recapture, and close must clear
+    mtp_batch_tail_graphs alongside mtp_graphs and mtp_tail_graph."""
+    pytest.importorskip("torch")
+    from types import SimpleNamespace
+    from xengine_worker.models.qwen4_mtp import Qwen4MtpDrafter
+    from xengine_worker.models.qwen4_sm120 import Qwen4StepRunner
+
+    runner = Qwen4StepRunner.__new__(Qwen4StepRunner)
+    runner.decode_graphs = {1: object()}
+    runner.verify_graphs = {1: object()}
+    runner._capture_stream_owner = object()
+    runner.exec_auditor = SimpleNamespace(enabled=False)
+    runner.argmax_channel = SimpleNamespace(close=lambda abort=False: None)
+    runner.communicator = None
+    runner.nccl_group = None
+    runner.rank = 0
+    runner.runtime_config = None
+    runner._barrier = lambda: None
+
+    mtp = Qwen4MtpDrafter.__new__(Qwen4MtpDrafter)
+    mtp.mtp_graphs = {}
+    mtp.mtp_tail_graph = None
+    mtp.mtp_batch_tail_graphs = {2: object()}
+    mtp._pending_chunk_tail = {0: (1, None)}
+    runner.mtp_drafter = mtp
+
+    reg = runner._build_graph_registry()
+    # 1. Registry must recognize mtp stage as active when only mtp_batch_tail_graphs is populated.
+    assert "mtp" in reg.active_stages()
+
+    # 2. clear_all must wipe mtp_batch_tail_graphs.
+    reg.clear_all()
+    assert mtp.mtp_graphs == {}
+    assert mtp.mtp_tail_graph is None
+    assert mtp.mtp_batch_tail_graphs == {}
+    assert reg.active_stages() == []
+
+    # 3. Failed recapture must roll back partially populated mtp_batch_tail_graphs.
+    def _failing_capture() -> None:
+        runner.decode_graphs[1] = object()
+        mtp.mtp_graphs[1] = object()
+        mtp.mtp_tail_graph = object()
+        mtp.mtp_batch_tail_graphs[2] = object()
+        mtp.mtp_batch_tail_graphs[4] = object()
+        raise RuntimeError("injected recapture failure")
+
+    with pytest.raises(RuntimeError, match="injected recapture failure"):
+        reg.recapture(
+            sync_fn=lambda: None,
+            empty_cache_fn=lambda: None,
+            capture_fn=_failing_capture,
+        )
+    assert runner.decode_graphs == {}
+    assert mtp.mtp_graphs == {}
+    assert mtp.mtp_tail_graph is None
+    assert mtp.mtp_batch_tail_graphs == {}
+    assert reg.active_stages() == []
+
+    # 4. close() must clear mtp_batch_tail_graphs as well.
+    mtp.mtp_graphs[1] = object()
+    mtp.mtp_tail_graph = object()
+    mtp.mtp_batch_tail_graphs[2] = object()
+    mtp.mtp_batch_tail_graphs[4] = object()
+    runner.close()
+    assert mtp.mtp_graphs == {}
+    assert mtp.mtp_tail_graph is None
+    assert mtp.mtp_batch_tail_graphs == {}
+    assert runner.mtp_drafter is None
+    assert runner._capture_stream_owner is None

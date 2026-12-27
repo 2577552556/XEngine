@@ -2508,6 +2508,7 @@ class Qwen4StepRunner:
             self.dec_rope_positions_gpu[:b].zero_()
             self.dec_req_slot_ids_gpu[:b].fill_(self.dummy_slot)
             self.dec_seq_lens_gpu[:b].zero_()
+            capture_stream.wait_stream(torch.cuda.current_stream(self.device))
             with torch.cuda.stream(capture_stream):
                 for _ in range(2):
                     self._run_decode_bucket_forward(b)
@@ -2537,6 +2538,7 @@ class Qwen4StepRunner:
                 if self.save_slot_ids_gpu is not None:
                     self.save_slot_ids_gpu[:rows].fill_(-1)
                 qsl_b = self.verify_qsl_gpu[: b + 1]
+                capture_stream.wait_stream(torch.cuda.current_stream(self.device))
                 with torch.cuda.stream(capture_stream):
                     for _ in range(2):
                         self._run_prefill_varlen_forward(
@@ -3529,14 +3531,30 @@ class Qwen4StepRunner:
 
         def _clear_mtp() -> None:
             if self.mtp_drafter is not None:
-                self.mtp_drafter.mtp_graphs.clear()
-                if hasattr(self.mtp_drafter, "mtp_tail_graph"):
-                    self.mtp_drafter.mtp_tail_graph = None
+                if hasattr(self.mtp_drafter, "clear_graphs"):
+                    self.mtp_drafter.clear_graphs()
+                else:
+                    self.mtp_drafter.mtp_graphs.clear()
+                    if hasattr(self.mtp_drafter, "mtp_tail_graph"):
+                        self.mtp_drafter.mtp_tail_graph = None
+                    if hasattr(self.mtp_drafter, "mtp_batch_tail_graphs"):
+                        self.mtp_drafter.mtp_batch_tail_graphs.clear()
+
+        def _mtp_active() -> bool:
+            if self.mtp_drafter is None:
+                return False
+            if hasattr(self.mtp_drafter, "has_captured_graphs"):
+                return bool(self.mtp_drafter.has_captured_graphs())
+            return bool(
+                getattr(self.mtp_drafter, "mtp_graphs", None)
+                or getattr(self.mtp_drafter, "mtp_tail_graph", None) is not None
+                or getattr(self.mtp_drafter, "mtp_batch_tail_graphs", None)
+            )
 
         reg.register_stage(
             "mtp",
             on_clear=_clear_mtp,
-            is_active=lambda: bool(self.mtp_drafter is not None and self.mtp_drafter.mtp_graphs),
+            is_active=_mtp_active,
         )
         return reg
 
