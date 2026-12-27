@@ -6399,7 +6399,7 @@ class Qwen4AscendStepRunner:
         return None
 
     def _build_graph_registry(self) -> GraphLifecycleRegistry:
-        reg = GraphLifecycleRegistry()
+        reg = GraphLifecycleRegistry(owner=self)
 
         def _reset_lcp_apc_meta() -> None:
             self._lcp_apc_staged = (-1, -1)

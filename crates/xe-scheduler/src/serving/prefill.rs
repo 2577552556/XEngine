@@ -590,7 +590,16 @@ impl ServingEngine {
             .launch
             .max_model_len
             .unwrap_or(max_pages_per_seq * page_block_tokens);
-        let eff_spec_tokens = self.speculative.effective_num_tokens(decode_active_count);
+        let decode_kv_tokens: u64 = active
+            .iter()
+            .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
+            .map(|seq| seq.current_seq_len as u64)
+            .sum();
+        let eff_spec_tokens = self.speculative.effective_num_tokens_for_step(
+            decode_active_count,
+            decode_kv_tokens,
+            true,
+        );
         let mut seq_draft_counts: Vec<usize> = Vec::with_capacity(decode_active_count);
         for seq in active
             .iter_mut()

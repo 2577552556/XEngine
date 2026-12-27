@@ -59,6 +59,13 @@ from xengine_worker.shm_bridge import (
     StepPlanView,
 )
 from xengine_worker.step_trace import StepTracer
+from xengine_worker.warmup_regime import (
+    KernelSpecializationSpec,
+    WarmupCoverageManifest,
+    record_step_warmup_observation,
+    resolve_warmup_manifest_output_path,
+    run_and_export_warmup_manifest,
+)
 
 OPCODE_NORMAL_STEP = 1
 OPCODE_RELOAD_FORWARD = 3
@@ -415,6 +422,38 @@ def _apply_sail_ar_cli_overrides(
     )
 
 
+def _finalize_runner_warmup_and_audit(
+    *,
+    runner: object,
+    runtime_config: WorkerRuntimeConfig,
+    model_type: str,
+    backend: str,
+    rank: int,
+    runtime_env: object | None = None,
+) -> WarmupCoverageManifest:
+    """Run registered kernel warmups, attach `WarmupCoverageManifest`, export JSON, and enter `serving` stage."""
+    auditor = getattr(runner, "exec_auditor", None)
+    if auditor is not None and runtime_env is not None:
+        auditor.set_environment(runtime_env)
+    if auditor is not None and hasattr(auditor, "set_stage"):
+        auditor.set_stage("warmup")
+    manifest = run_and_export_warmup_manifest(
+        runner=runner,
+        backend=backend,
+        model_family=model_type,
+        rank=rank,
+        manifest_path=runtime_config.warmup_manifest_path,
+        auditor=auditor,
+        warmup_once_per_regime=runtime_config.warmup_once_per_regime,
+    )
+    if auditor is not None and hasattr(auditor, "set_stage"):
+        # Runner construction (warmup, graph capture, static route
+        # registration) is complete; only records made from here on
+        # are attributable to real request steps.
+        auditor.set_stage("serving")
+    return manifest
+
+
 class RuntimeLoop:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -590,16 +629,24 @@ class RuntimeLoop:
                         self._kv_report = (args.num_kv_pages, self.runtime_config.swa_kv_pages)
                     else:
                         self._kv_report = (self.runner.calibrated_kv_pages, self.runner.calibrated_swa_pages)
-                auditor = getattr(self.runner, "exec_auditor", None)
-                if auditor is not None and self.runtime_env is not None:
-                    auditor.set_environment(self.runtime_env)
-                if auditor is not None and hasattr(auditor, "set_stage"):
-                    # Runner construction (warmup, graph capture, static route
-                    # registration) is complete; only records made from here on
-                    # are attributable to real request steps.
-                    auditor.set_stage("serving")
+                warmup_backend = (
+                    "dcu"
+                    if use_dcu
+                    else ("ascend" if use_ascend else ("sail" if is_sail else "sm120"))
+                )
+                self._warmup_manifest: WarmupCoverageManifest | None = (
+                    _finalize_runner_warmup_and_audit(
+                        runner=self.runner,
+                        runtime_config=self.runtime_config,
+                        model_type=self.model_type,
+                        backend=warmup_backend,
+                        rank=args.rank,
+                        runtime_env=self.runtime_env,
+                    )
+                )
             else:
                 self.runner = MicroStep(args, self.bridge)
+                self._warmup_manifest = None
             import torch
 
             if getattr(self.runner.device, "type", None) == "npu":
@@ -702,6 +749,50 @@ class RuntimeLoop:
         outputs, gpu_exec_us = self.runner.finish(launched)
         self._complete_step(step_id, outputs, gpu_exec_us, watched_count)
 
+    @staticmethod
+    def _collect_triton_recomp_deltas(
+        spies: list[tuple[str, object]],
+        cache_baselines: list[tuple[str, object, int]],
+        prev_counts: dict[str, int],
+    ) -> dict[str, int] | None:
+        deltas: dict[str, int] | None = None
+        for name, spy in spies:
+            cur = int(spy.call_count)
+            prev = prev_counts.get(name, 0)
+            if cur > prev:
+                if deltas is None:
+                    deltas = {}
+                deltas[name] = cur - prev
+                prev_counts[name] = cur
+        for name, krn, base_len in cache_baselines:
+            cur = max(0, sum(len(dc[0]) for dc in krn.device_caches.values()) - base_len)
+            prev = prev_counts.get(name, 0)
+            if cur > prev:
+                if deltas is None:
+                    deltas = {}
+                deltas[name] = cur - prev
+                prev_counts[name] = cur
+        return deltas
+
+    def _observe_step_warmup(
+        self,
+        header: StepHeader,
+        spies: list[tuple[str, object]],
+        cache_baselines: list[tuple[str, object, int]],
+        step_cache: dict[tuple[object, ...], tuple[str, KernelSpecializationSpec]],
+        prev_recomps: dict[str, int],
+    ) -> None:
+        manifest = getattr(self, "_warmup_manifest", None)
+        if manifest is None:
+            return
+        deltas = self._collect_triton_recomp_deltas(spies, cache_baselines, prev_recomps)
+        record_step_warmup_observation(
+            manifest,
+            header=header,
+            triton_recomp_deltas=deltas,
+            cache=step_cache,
+        )
+
     def run(self) -> int:
         self._write_state(status=WORKER_STATUS_READY, error_code=0)
         os.eventfd_write(self.args.done_fd, 1)
@@ -756,6 +847,10 @@ class RuntimeLoop:
                 )
                 pp_size = int(getattr(self.runner, "pp_size", 1))
                 is_first_pp = bool(getattr(self.runner, "is_first_pp", True))
+                step_warmup_cache: dict[
+                    tuple[object, ...], tuple[str, KernelSpecializationSpec]
+                ] = {}
+                prev_triton_recomps: dict[str, int] = {}
                 # A step launched under STEP_FLAG_NEXT_PREPUBLISHED and not yet completed.
                 pending: tuple[int, object] | None = None
                 while True:
@@ -791,6 +886,23 @@ class RuntimeLoop:
                             )
                             for _, krn, base_len in cache_baselines
                         )
+                        manifest = getattr(self, "_warmup_manifest", None)
+                        if manifest is not None:
+                            final_deltas = self._collect_triton_recomp_deltas(
+                                spies, cache_baselines, prev_triton_recomps
+                            )
+                            if final_deltas:
+                                record_step_warmup_observation(
+                                    manifest,
+                                    triton_recomp_deltas=final_deltas,
+                                    cache=step_warmup_cache,
+                                )
+                            out_path = resolve_warmup_manifest_output_path(
+                                self.runtime_config.warmup_manifest_path,
+                                rank=self.args.rank,
+                            )
+                            if out_path is not None:
+                                manifest.export_json(out_path)
                         if self._is_result_rank:
                             self.bridge.result(header.step_id).write(
                                 step_id=header.step_id,
@@ -895,6 +1007,13 @@ class RuntimeLoop:
                         outputs, gpu_exec_us = self.runner.execute(plan, header)
                         if not is_decode:
                             self._prefill_runahead.after_launch()
+                        self._observe_step_warmup(
+                            header,
+                            spies,
+                            cache_baselines,
+                            step_warmup_cache,
+                            prev_triton_recomps,
+                        )
                         self._complete_step(header.step_id, outputs, gpu_exec_us, watched_count)
                         continue
                     pp_1f1b_step = (
@@ -934,6 +1053,13 @@ class RuntimeLoop:
                     launched = self.runner.launch(plan, header)
                     if need_runahead_guard:
                         self._prefill_runahead.after_launch()
+                    self._observe_step_warmup(
+                        header,
+                        spies,
+                        cache_baselines,
+                        step_warmup_cache,
+                        prev_triton_recomps,
+                    )
                     if pending is not None:
                         # The GPU already has this step queued behind the pending one.
                         self._finish_pending(pending, watched_count)
@@ -1039,6 +1165,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--allreduce-threads-explicit", action="store_true")
     parser.add_argument("--model-dir", default="")
     parser.add_argument("--num-kv-pages", default=32768, type=int)
+    parser.add_argument("--adaptive-wheel", nargs=2, metavar=("PATH", "SHA256"))
     return parser.parse_args()
 
 
@@ -1046,6 +1173,10 @@ def main() -> int:
     _set_parent_death_signal()
     _install_signal_handlers()
     args = _parse_args()
+    if args.adaptive_wheel:
+        from xengine_worker.wheel_identity import verify_worker_wheel
+
+        verify_worker_wheel(*args.adaptive_wheel)
     base_triton_cache = os.environ.get("TRITON_CACHE_DIR", "").strip()
     if not base_triton_cache:
         base_triton_cache = os.path.join(os.path.expanduser("~"), ".triton", "cache")

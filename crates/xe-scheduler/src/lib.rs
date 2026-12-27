@@ -30,8 +30,10 @@ pub mod multimodal;
 mod serving;
 
 pub use coordinator::{
-    CoordinatorMetrics, DEFAULT_HEARTBEAT_TIMEOUT, EngineConfig, EngineError, KvCalibration,
-    SpeculativeConfig, SpeculativeMethod, WorkerCoordinator, WorkerLaunchConfig,
+    ADAPTIVE_DRAFT_POLICY_SCHEMA, AdaptiveDraftPolicy, AdaptiveDraftPolicyExpectations,
+    AdaptiveDraftTableEntry, CoordinatorMetrics, DEFAULT_HEARTBEAT_TIMEOUT, EngineConfig,
+    EngineError, KvBucketUnit, KvCalibration, POLICY_APPROVAL_REGISTRY_SCHEMA, SpeculativeConfig,
+    SpeculativeMethod, WorkerCoordinator, WorkerLaunchConfig, compute_adaptive_draft_policy_sha256,
 };
 pub use multimodal::{
     MultimodalRequestPayload, StagedMmItemSpec, StagedMmManifestSpec, stage_multimodal_payload,
@@ -40,15 +42,16 @@ pub use serving::{
     AggregateMetric, BENCHMARK_RANDOM_SEED, BenchmarkProvenance, BenchmarkTierResult,
     BenchmarkTierSpec, DEFAULT_BACKLOG_HIGH_TOKENS, DEFAULT_BACKLOG_LOW_TOKENS,
     DEFAULT_PREFILL_CHUNK_SHARE, DEFAULT_PREFILL_CHUNK_SHARE_ALLOWANCE,
-    DEFAULT_PREFILL_COALESCE_WAIT_MS, DEFAULT_PREFILL_STARVATION_CAP_MS, EngineState, EventSink,
-    GenerationScheduleStats, GreedyTop2Batch, LoopEvent, LoopFinishReason, MockScript,
-    OnlineConfig, OnlineMetrics, PrefillSchedulingPolicy, RequestShape, SamplingParams,
+    DEFAULT_PREFILL_COALESCE_WAIT_MS, DEFAULT_PREFILL_STARVATION_CAP_MS, EngineActivitySnapshot,
+    EngineActivityState, EngineState, EventSink, GenerationScheduleStats, GreedyTop2Batch,
+    LoopEvent, LoopFinishReason, MAX_SPEC_POSITION_DEPTH, MockScript, OnlineConfig, OnlineMetrics,
+    PrefillSchedulingPolicy, QueuedWorkload, QueuedWorkloadTally, RequestShape, SamplingParams,
     ServeLoopHandle, ServingBenchmarkReport, ServingEngine, SlotLease, SlotPool, StepLogprob,
-    StepRooflineSample, StepTop2Logits, StepTopLogprob, SubmitError, SubmitRequest,
+    StepRooflineSample, StepTop2Logits, StepTopLogprob, StepWorkload, SubmitError, SubmitRequest,
     TPOT_BUCKET_BOUNDS_SECS, TTFT_BUCKET_BOUNDS_SECS, TierAggregateStats, TokenConstraint,
     build_deterministic_random_prompts, build_deterministic_random_prompts_seeded,
-    compute_step_logprob, request_kv_page_demand, spawn_mock, spawn_serve_loop,
-    spawn_serve_loop_with_state, splitmix64,
+    compute_step_logprob, population_variance_u128, request_kv_page_demand, spawn_mock,
+    spawn_serve_loop, spawn_serve_loop_with_state, splitmix64,
 };
 pub use xe_kv::{
     DEFAULT_BRANCH_TTL_MS, DEFAULT_LOADING_AREA_RATIO, DEFAULT_SHARED_L2_LOCAL_BUFFER_MB,

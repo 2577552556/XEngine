@@ -5438,3 +5438,1130 @@ fn workload_snapshot_allowlists_numeric_shapes() {
         })
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_generate_render_fingerprint_and_vllm036_prometheus_metrics() {
+    let handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript {
+        tokens: vec![1],
+        finish: LoopFinishReason::Length,
+        per_token_delay: Duration::from_millis(1),
+        ..Default::default()
+    });
+    let m = handle.metrics();
+    m.record_step_workload(xe_scheduler::StepWorkload {
+        ts_ms: 1_700_000_000_000,
+        prefill_requests: 1,
+        prefill_uncached_tokens: 128,
+        prefill_cached_tokens: 64,
+        prefill_restored_tokens: 16,
+        decode_requests: 3,
+        decode_kv_tokens: 900,
+        var_decode_kv_tokens: 250.0,
+        var_prefill_length: 0.0,
+        draft_tokens: 6,
+        verified_tokens: 9,
+        accepted_tokens: 4,
+        emitted_tokens: 7,
+        scheduled_rows: 137,
+        graph_rows: 256,
+        step_wall_us: 3_500,
+        is_mixed: true,
+    });
+    m.record_spec_position_outcomes(4, 2);
+    m.update_queued_workload(xe_scheduler::QueuedWorkload {
+        num_prefill_requests: 2,
+        sum_prefill_tokens: 512,
+        var_prefill_length: 64.0,
+        num_decode_requests: 1,
+        sum_decode_kv_tokens: 256,
+        var_decode_kv_tokens: 0.0,
+    });
+
+    let state = Arc::new(AppState {
+        phase: handle.state_arc(),
+        handle: Mutex::new(Some(handle.clone())),
+        shutdown_requested: Arc::new(AtomicBool::new(false)),
+        api_key: None,
+        enable_hot_reload: false,
+        allow_remote_metrics: true,
+        tokenizer: test_tokenizer(),
+        served_model_name: "xengine-test".to_owned(),
+        tokenizer_mode: "auto".to_owned(),
+        enable_prefix_caching: false,
+        speculative_enabled: true,
+        max_model_len: 4096,
+        page_block_tokens: 16,
+        max_pages_per_seq: 256,
+        num_kv_pages: AtomicUsize::new(4096),
+        created_at: 0,
+        started: Instant::now(),
+        request_counter: AtomicU64::new(0),
+        kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        retention: KvRetentionTable::new_shared(),
+        pd_role: Mutex::new(PdRoleState::default()),
+        identity: RuntimeIdentity::default_for_test(),
+    });
+    let expected_fp = state.render_fingerprint();
+    assert!(expected_fp.starts_with("rf1:"));
+    let addr = spawn_server(Arc::clone(&state)).await;
+
+    // 1. /health (header), /version (body + header), and /v1/models expose deterministic rf1 render_fingerprint.
+    let (st_h, hdrs_h, body_h) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/health", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_h, 200);
+    let vh: Value = serde_json::from_str(&body_h).expect("health json");
+    assert_eq!(vh["status"], "ok");
+    assert_eq!(
+        header_value(&hdrs_h, "x-xengine-render-fingerprint"),
+        Some(expected_fp.as_str())
+    );
+
+    let (st_v, hdrs_v, body_v) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/version", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_v, 200);
+    let vv: Value = serde_json::from_str(&body_v).expect("version json");
+    assert_eq!(vv["render_fingerprint"], expected_fp);
+    assert_eq!(
+        header_value(&hdrs_v, "x-xengine-render-fingerprint"),
+        Some(expected_fp.as_str())
+    );
+
+    let (st_m, _, body_m) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/v1/models", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_m, 200);
+    let vm: Value = serde_json::from_str(&body_m).expect("models json");
+    assert_eq!(vm["data"][0]["render_fingerprint"], expected_fp);
+
+    // 2. /health_generate completes 1-token probe with 200 OK when Ready.
+    let (st_hg, _, body_hg) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/health_generate", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_hg, 200, "health_generate failed: {body_hg}");
+    let vhg: Value = serde_json::from_str(&body_hg).expect("hg json");
+    assert_eq!(vhg["status"], "ok");
+    assert_eq!(vhg["generated_tokens"], 1);
+    assert_eq!(vhg["render_fingerprint"], expected_fp);
+
+    // 3. /metrics exports all vLLM-0.36 observability families cleanly.
+    let (st_prom, _, prom) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/metrics", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_prom, 200);
+    for needle in [
+        "xengine:step_mixed_count_total 1",
+        "xengine:step_decode_tokens_total 3",
+        "xengine:step_decode_kv_tokens_total 900",
+        "xengine:scheduled_decode_kv_tokens 900",
+        "xengine:queued_prefill_requests ",
+        "xengine:queued_prefill_tokens ",
+        "xengine:queued_decode_requests ",
+        "xengine:queued_decode_kv_tokens ",
+        "xengine:engine_idle ",
+        "xengine:engine_idle_seconds_total ",
+        "xengine:engine_busy_seconds_total ",
+        "xengine:engine_draining_seconds_total ",
+        "xengine:engine_idle_transitions_total ",
+        "xengine:last_completed_step_timestamp_seconds ",
+        "xengine:spec_proposed_by_position_total{position=\"1\"} 1",
+        "xengine:spec_proposed_by_position_total{position=\"4\"} 1",
+        "xengine:spec_proposed_by_position_total{position=\"5\"} 0",
+        "xengine:spec_accepted_by_position_total{position=\"1\"} 1",
+        "xengine:spec_accepted_by_position_total{position=\"2\"} 1",
+        "xengine:spec_accepted_by_position_total{position=\"3\"} 0",
+        &format!("xengine:render_fingerprint_info{{fingerprint=\"{expected_fp}\"}} 1"),
+    ] {
+        assert!(
+            prom.contains(needle),
+            "expected Prometheus metric `{needle}` in:\n{prom}"
+        );
+    }
+
+    // 4. Draining / Faulted causes /health_generate to return 503 cleanly.
+    state.set_phase(EngineState::Draining);
+    let (st_drain, _, body_drain) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/health_generate", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_drain, 503, "draining health_generate: {body_drain}");
+
+    state.set_phase(EngineState::Faulted);
+    let (st_fault, _, body_fault) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/health_generate", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_fault, 503, "faulted health_generate: {body_fault}");
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
+}
+
+#[test]
+fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_env() {
+    let dir = std::env::temp_dir().join(format!("xe_cli_adapt_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join("config.json"), r#"{"model_type": "qwen4"}"#).expect("cfg");
+    let vendor = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/third_party");
+    let pin = std::fs::read_to_string(vendor.join("evokernels.sha256")).expect("read pin");
+    let mut fields = pin.split_whitespace();
+    let pinned_sha = fields.next().expect("wheel digest");
+    let pinned_wheel = vendor.join(fields.next().expect("wheel filename"));
+    let pinned_rev = "f60e986c5f1599282e64003a681ec5f026f23a1a";
+    let write_policy = |name: &str, body: &str| -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, body).expect("write policy");
+        p
+    };
+    let valid_json = format!(
+        r#"{{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": false,
+                "approval_id": "apr-cli-001",
+                "model": "qwen4-served",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 1,
+                "engine_revision": "{pinned_rev}",
+                "wheel_sha256": "{pinned_sha}",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 16,
+                "graph_buckets": [1, 4, 8, 16],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]],
+                "draft_ms_curve": [[1, 0.1], [4, 0.15]],
+                "table": [
+                    {{"batch_size": 1, "kv_bucket": 4096, "optimal_draft_width": 3}},
+                    {{"batch_size": 1, "kv_bucket": 32768, "optimal_draft_width": 1}}
+                ]
+            }}"#
+    );
+    let valid_path = write_policy("adaptive_policy.json", &valid_json);
+    let valid_digest =
+        xe_scheduler::compute_adaptive_draft_policy_sha256(&valid_json).expect("cli valid digest");
+    let forged_path = write_policy(
+        "forged_approval_policy.json",
+        &valid_json.replace("apr-cli-001", "not-an-issued-approval"),
+    );
+    let revoked_path = write_policy(
+        "revoked_approval_policy.json",
+        &valid_json.replace("apr-cli-001", "apr-cli-revoked"),
+    );
+    let tampered_path = write_policy(
+        "tampered_table_policy.json",
+        &valid_json.replace("\"optimal_draft_width\": 1", "\"optimal_draft_width\": 3"),
+    );
+    let registry_path = write_policy(
+        "approval_registry.json",
+        &format!(
+            r#"{{
+                "schema": "{}",
+                "records": [
+                    {{
+                        "approval_id": "apr-cli-001",
+                        "status": "approved",
+                        "policy_sha256": "{valid_digest}",
+                        "model": "qwen4-served",
+                        "backend": "sm120",
+                        "hardware": "RTX 5090",
+                        "tp_size": 1,
+                        "engine_revision": "{pinned_rev}",
+                        "wheel_sha256": "{pinned_sha}",
+                        "approved_by": "evolith-judge",
+                        "issued_at": "2026-12-27T08:00:00Z"
+                    }},
+                    {{
+                        "approval_id": "apr-cli-revoked",
+                        "status": "revoked",
+                        "policy_sha256": "{valid_digest}",
+                        "model": "qwen4-served",
+                        "backend": "sm120",
+                        "hardware": "RTX 5090",
+                        "tp_size": 1,
+                        "engine_revision": "{pinned_rev}",
+                        "wheel_sha256": "{pinned_sha}",
+                        "approved_by": "evolith-judge",
+                        "issued_at": "2026-12-27T08:00:00Z"
+                    }}
+                ]
+            }}"#,
+            xe_scheduler::POLICY_APPROVAL_REGISTRY_SCHEMA
+        ),
+    );
+    let disabled_path = write_policy(
+        "disabled_policy.json",
+        &format!(
+            r#"{{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": false,
+                "advisory_only": false,
+                "approval_id": "apr-cli-001",
+                "model": "qwen4-served",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 1,
+                "engine_revision": "{pinned_rev}",
+                "wheel_sha256": "{pinned_sha}",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 16,
+                "graph_buckets": [1, 4, 8, 16],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]]
+            }}"#
+        ),
+    );
+    let advisory_path = write_policy(
+        "advisory_policy.json",
+        &format!(
+            r#"{{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": true,
+                "model": "qwen4-served",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 1,
+                "engine_revision": "{pinned_rev}",
+                "wheel_sha256": "{pinned_sha}",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 16,
+                "graph_buckets": [1, 4, 8, 16],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]]
+            }}"#
+        ),
+    );
+    let wrong_hw_path = write_policy(
+        "wrong_hw_policy.json",
+        &format!(
+            r#"{{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": false,
+                "approval_id": "apr-cli-001",
+                "model": "qwen4-served",
+                "backend": "sm120",
+                "hardware": "unrelated-device",
+                "tp_size": 1,
+                "engine_revision": "{pinned_rev}",
+                "wheel_sha256": "{pinned_sha}",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 16,
+                "graph_buckets": [1, 4, 8, 16],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]]
+            }}"#
+        ),
+    );
+    let wrong_tp_path = write_policy(
+        "wrong_tp_policy.json",
+        &format!(
+            r#"{{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": false,
+                "approval_id": "apr-cli-001",
+                "model": "qwen4-served",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 8,
+                "engine_revision": "{pinned_rev}",
+                "wheel_sha256": "{pinned_sha}",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 16,
+                "graph_buckets": [1, 4, 8, 16],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]]
+            }}"#
+        ),
+    );
+    let wrong_rev_path = write_policy(
+        "wrong_rev_policy.json",
+        &format!(
+            r#"{{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": false,
+                "approval_id": "apr-cli-001",
+                "model": "qwen4-served",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 1,
+                "engine_revision": "deadbeef",
+                "wheel_sha256": "{pinned_sha}",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 16,
+                "graph_buckets": [1, 4, 8, 16],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]]
+            }}"#
+        ),
+    );
+    let wrong_sha_path = write_policy(
+        "wrong_sha_policy.json",
+        &format!(
+            r#"{{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": false,
+                "approval_id": "apr-cli-001",
+                "model": "qwen4-served",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 1,
+                "engine_revision": "{pinned_rev}",
+                "wheel_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 16,
+                "graph_buckets": [1, 4, 8, 16],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]]
+            }}"#
+        ),
+    );
+    let missing_approval_path = write_policy(
+        "missing_approval_policy.json",
+        &format!(
+            r#"{{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": false,
+                "model": "qwen4-served",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 1,
+                "engine_revision": "{pinned_rev}",
+                "wheel_sha256": "{pinned_sha}",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 16,
+                "graph_buckets": [1, 4, 8, 16],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]]
+            }}"#
+        ),
+    );
+
+    let base_argv = |extra: &[&str]| -> Vec<String> {
+        let mut argv = vec![
+            "--model-dir".to_owned(),
+            dir.to_string_lossy().into_owned(),
+            "--served-model-name".to_owned(),
+            "qwen4-served".to_owned(),
+            "--world-size".to_owned(),
+            "1".to_owned(),
+            "--max-seqs".to_owned(),
+            "4".to_owned(),
+            "--max-step-tokens".to_owned(),
+            "64".to_owned(),
+        ];
+        argv.extend(extra.iter().map(|s| (*s).to_owned()));
+        argv
+    };
+    let runtime_ctx = |env_policy: Option<&Path>| super::cli::AdaptivePolicyRuntimeContext {
+        env_policy_path: env_policy.map(|p| p.to_string_lossy().into_owned()),
+        env_approval_registry_path: Some(registry_path.to_string_lossy().into_owned()),
+        env_hardware: Some("RTX 5090".to_owned()),
+        engine_revision: Some(pinned_rev.to_owned()),
+        wheel_sha256: Some(pinned_sha.to_owned()),
+        actual_wheel_path: Some(pinned_wheel.to_string_lossy().into_owned()),
+        actual_wheel_sha256: Some(pinned_sha.to_owned()),
+        auto_probe_wheel_sha256: false,
+    };
+
+    // 1. Valid governed CLI `--spec-adaptive-policy` + `--spec-adaptive-approval-registry` loads and enables adaptive policy.
+    let mut cli_reg_ctx = runtime_ctx(None);
+    cli_reg_ctx.env_approval_registry_path = None;
+    let ok_args = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &valid_path.to_string_lossy(),
+            "--spec-adaptive-approval-registry",
+            &registry_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &cli_reg_ctx,
+    )
+    .expect("valid adaptive policy CLI");
+    assert!(ok_args.speculative.adaptive.enabled);
+    assert_eq!(
+        ok_args
+            .speculative
+            .effective_num_tokens_for_step(1, 2048, false),
+        3
+    );
+    assert_eq!(
+        ok_args
+            .speculative
+            .effective_num_tokens_for_step(1, 16_384, false),
+        1
+    );
+
+    // 2. enabled=false stays disabled via BOTH CLI and env.
+    let disabled_cli = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &disabled_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &runtime_ctx(None),
+    )
+    .expect("disabled policy CLI must stay disabled");
+    assert!(!disabled_cli.speculative.adaptive.enabled);
+
+    let disabled_env = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &runtime_ctx(Some(&disabled_path)),
+    )
+    .expect("disabled policy env must stay disabled");
+    assert!(!disabled_env.speculative.adaptive.enabled);
+
+    // 3. advisory_only=true is rejected on live CLI and falls back safely to static on env.
+    let adv_cli_err = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &advisory_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &runtime_ctx(None),
+    )
+    .expect_err("advisory_only=true must be rejected on live CLI");
+    assert!(adv_cli_err.contains("advisory_only"), "err={adv_cli_err}");
+
+    let adv_env = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &runtime_ctx(Some(&advisory_path)),
+    )
+    .expect("advisory_only=true env must fall back safely");
+    assert!(!adv_env.speculative.adaptive.enabled);
+
+    // 4. Wrong hardware, wrong tp_size, wrong engine_revision, wrong wheel_sha256, missing approval_id,
+    //    incompatible backend, and missing --speculative-method are ALL rejected on CLI.
+    for (label, bad_path, expected_needle) in [
+        ("hardware", &wrong_hw_path, "hardware"),
+        ("tp_size", &wrong_tp_path, "tp_size"),
+        ("engine_revision", &wrong_rev_path, "engine_revision"),
+        ("wheel_sha256", &wrong_sha_path, "wheel_sha256"),
+        ("approval_id", &missing_approval_path, "approval_id"),
+        (
+            "forged_approval_id",
+            &forged_path,
+            "not found in approval registry",
+        ),
+        ("revoked_approval", &revoked_path, "revoked"),
+        ("tampered_table", &tampered_path, "policy_sha256"),
+    ] {
+        let err = match ServeArgs::parse_with_adaptive_runtime_context(
+            &base_argv(&[
+                "--speculative-method",
+                "mtp",
+                "--num-speculative-tokens",
+                "3",
+                "--spec-adaptive-policy",
+                &bad_path.to_string_lossy(),
+            ]),
+            None,
+            None,
+            None,
+            None,
+            Some("sm120"),
+            true,
+            0,
+            false,
+            &runtime_ctx(None),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("{label} mismatch must be rejected on CLI"),
+        };
+        assert!(
+            err.contains(expected_needle),
+            "{label}: expected `{expected_needle}` in `{err}`"
+        );
+
+        let env_fb = ServeArgs::parse_with_adaptive_runtime_context(
+            &base_argv(&[
+                "--speculative-method",
+                "mtp",
+                "--num-speculative-tokens",
+                "3",
+            ]),
+            None,
+            None,
+            None,
+            None,
+            Some("sm120"),
+            true,
+            0,
+            false,
+            &runtime_ctx(Some(bad_path)),
+        )
+        .unwrap_or_else(|e| panic!("{label} mismatch on env must fall back safely: {e}"));
+        assert!(!env_fb.speculative.adaptive.enabled);
+    }
+
+    // 4b. R26 fail-closed CLI gates: missing approval registry, missing runtime hardware,
+    //     and declared wheel pin vs actual loaded wheel mismatch.
+    let no_reg_err = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &valid_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &cli_reg_ctx,
+    )
+    .expect_err("missing approval registry must fail closed on CLI");
+    assert!(
+        no_reg_err.contains("approval_registry_path"),
+        "err={no_reg_err}"
+    );
+
+    let mut no_hw_ctx = runtime_ctx(None);
+    no_hw_ctx.env_hardware = None;
+    let no_hw_err = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &valid_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &no_hw_ctx,
+    )
+    .expect_err("missing runtime hardware identity must fail closed on CLI");
+    assert!(no_hw_err.contains("hardware"), "err={no_hw_err}");
+
+    let mut actual_wheel_mismatch_ctx = runtime_ctx(None);
+    actual_wheel_mismatch_ctx.actual_wheel_sha256 =
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned());
+    let wheel_pin_err = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &valid_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &actual_wheel_mismatch_ctx,
+    )
+    .expect_err("declared wheel pin vs actual loaded wheel mismatch must fail closed on CLI");
+    assert!(
+        wheel_pin_err.contains("disagrees with `XENGINE_ACTUAL_WHEEL_SHA256`"),
+        "err={wheel_pin_err}"
+    );
+
+    // 4c. R32 repro: declared pin alone (`actual_wheel_sha256 = None`, even with
+    //     `auto_probe_wheel_sha256 = true` and a valid `third_party/evokernels.sha256` file!)
+    //     MUST be rejected on CLI and fall back safely to static draft width on env.
+    let fake_worker_root = dir.join("fake_worker");
+    std::fs::create_dir_all(fake_worker_root.join("third_party")).expect("mkdir third_party");
+    std::fs::write(fake_worker_root.join("third_party/evokernels.sha256"), &pin)
+        .expect("write evokernels.sha256");
+
+    let mut pin_only_cli_ctx = runtime_ctx(None);
+    pin_only_cli_ctx.wheel_sha256 = None;
+    pin_only_cli_ctx.actual_wheel_path = None;
+    pin_only_cli_ctx.actual_wheel_sha256 = None;
+    pin_only_cli_ctx.auto_probe_wheel_sha256 = true;
+    let pin_only_cli_err = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--worker-root",
+            &fake_worker_root.to_string_lossy(),
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &valid_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &pin_only_cli_ctx,
+    )
+    .expect_err("R32: declared pin alone without actual loaded wheel must fail closed on CLI");
+    assert!(
+        pin_only_cli_err.contains(
+            "active adaptive draft policy requires verified actual loaded wheel SHA-256 (`actual_wheel_sha256`); declared pin alone is insufficient"
+        ),
+        "err={pin_only_cli_err}"
+    );
+
+    let mut pin_only_env_ctx = runtime_ctx(Some(&valid_path));
+    pin_only_env_ctx.wheel_sha256 = None;
+    pin_only_env_ctx.actual_wheel_path = None;
+    // A claimed digest without an artifact must also fall back to static mode.
+    pin_only_env_ctx.actual_wheel_sha256 = Some(pinned_sha.to_owned());
+    pin_only_env_ctx.auto_probe_wheel_sha256 = true;
+    let pin_only_env = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--worker-root",
+            &fake_worker_root.to_string_lossy(),
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &pin_only_env_ctx,
+    )
+    .expect("R32: declared pin alone on env must fall back safely to static draft width");
+    assert!(!pin_only_env.speculative.adaptive.enabled);
+
+    // 4d. R32: invalid non-64-hex XENGINE_ACTUAL_WHEEL_SHA256 MUST fail explicitly.
+    let mut bad_hex_ctx = runtime_ctx(None);
+    bad_hex_ctx.actual_wheel_sha256 = Some("not-a-64-hex-sha".to_owned());
+    let bad_hex_err = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &valid_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &bad_hex_ctx,
+    )
+    .expect_err("R32: invalid non-64-hex XENGINE_ACTUAL_WHEEL_SHA256 must be rejected");
+    assert!(
+        bad_hex_err.contains("XENGINE_ACTUAL_WHEEL_SHA256"),
+        "err={bad_hex_err}"
+    );
+
+    // 4e. R32: real wheel file hashing via `--spec-adaptive-actual-wheel` and `XENGINE_ACTUAL_WHEEL_PATH`:
+    //     - empty/missing file rejected
+    //     - mismatched wheel file bytes vs declared pin rejected
+    //     - disagreement between wheel file SHA-256 and XENGINE_ACTUAL_WHEEL_SHA256 rejected
+    //     - genuine wheel file whose real SHA-256 matches pin, policy, and approval record ACCEPTED!
+    let empty_wheel_path = dir.join("empty.whl");
+    std::fs::write(&empty_wheel_path, b"").expect("write empty whl");
+    let mut wheel_file_ctx = runtime_ctx(None);
+    wheel_file_ctx.actual_wheel_sha256 = None;
+    let empty_wheel_err = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &valid_path.to_string_lossy(),
+            "--spec-adaptive-actual-wheel",
+            &empty_wheel_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &wheel_file_ctx,
+    )
+    .expect_err("empty wheel file must be rejected");
+    assert!(empty_wheel_err.contains("empty"), "err={empty_wheel_err}");
+
+    let mismatched_wheel_path = dir.join("evokernels-tampered.whl");
+    std::fs::write(&mismatched_wheel_path, b"PK\x03\x04tampered-wheel-payload")
+        .expect("write mismatched wheel");
+    let mismatched_wheel_err = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &valid_path.to_string_lossy(),
+            "--spec-adaptive-actual-wheel",
+            &mismatched_wheel_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &wheel_file_ctx,
+    )
+    .expect_err("mismatched wheel file bytes vs declared pin must be rejected");
+    assert!(
+        mismatched_wheel_err.contains("does not match actual loaded wheel"),
+        "err={mismatched_wheel_err}"
+    );
+
+    // Genuine wheel file hashed on disk matching declared pin, policy, and approval record.
+    let genuine_wheel_path = dir.join("evokernels-genuine.whl");
+    std::fs::write(
+        &genuine_wheel_path,
+        b"PK\x03\x04genuine-evokernels-wheel-bytes-v0.2.10",
+    )
+    .expect("write genuine wheel");
+    let genuine_wheel_sha =
+        super::cli::compute_wheel_file_sha256(&genuine_wheel_path).expect("hash genuine wheel");
+    let genuine_wheel_policy_json = format!(
+        r#"{{
+            "schema": "evolith.adaptive_draft_policy.v1",
+            "enabled": true,
+            "advisory_only": false,
+            "approval_id": "apr-cli-real-whl",
+            "model": "qwen4-served",
+            "backend": "sm120",
+            "hardware": "RTX 5090",
+            "tp_size": 1,
+            "engine_revision": "{pinned_rev}",
+            "wheel_sha256": "{genuine_wheel_sha}",
+            "kv_bucket_unit": "per_request_mean_tokens",
+            "max_draft_tokens": 3,
+            "cudagraph_limit": 16,
+            "graph_buckets": [1, 4, 8, 16],
+            "kv_ms_per_token": 0.0001,
+            "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]]
+        }}"#
+    );
+    let genuine_wheel_policy_path =
+        write_policy("genuine_wheel_policy.json", &genuine_wheel_policy_json);
+    let genuine_wheel_policy_digest =
+        xe_scheduler::compute_adaptive_draft_policy_sha256(&genuine_wheel_policy_json)
+            .expect("genuine wheel policy digest");
+    let genuine_wheel_registry_path = dir.join("genuine_wheel_registry.json");
+    std::fs::write(
+        &genuine_wheel_registry_path,
+        format!(
+            r#"{{
+                "schema": "{}",
+                "records": [{{
+                    "approval_id": "apr-cli-real-whl",
+                    "status": "approved",
+                    "policy_sha256": "{genuine_wheel_policy_digest}",
+                    "model": "qwen4-served",
+                    "backend": "sm120",
+                    "hardware": "RTX 5090",
+                    "tp_size": 1,
+                    "engine_revision": "{pinned_rev}",
+                    "wheel_sha256": "{genuine_wheel_sha}",
+                    "approved_by": "evolith-judge",
+                    "issued_at": "2026-12-27T08:00:00Z"
+                }}]
+            }}"#,
+            xe_scheduler::POLICY_APPROVAL_REGISTRY_SCHEMA
+        ),
+    )
+    .expect("write genuine wheel registry");
+
+    // Both XENGINE_ACTUAL_WHEEL_PATH and XENGINE_ACTUAL_WHEEL_SHA256 set and disagreeing -> explicit error!
+    let disagree_ctx = super::cli::AdaptivePolicyRuntimeContext {
+        env_policy_path: None,
+        env_approval_registry_path: Some(
+            genuine_wheel_registry_path.to_string_lossy().into_owned(),
+        ),
+        env_hardware: Some("RTX 5090".to_owned()),
+        engine_revision: Some(pinned_rev.to_owned()),
+        wheel_sha256: Some(genuine_wheel_sha.clone()),
+        actual_wheel_path: Some(genuine_wheel_path.to_string_lossy().into_owned()),
+        actual_wheel_sha256: Some(pinned_sha.to_owned()),
+        auto_probe_wheel_sha256: false,
+    };
+    let disagree_err = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &genuine_wheel_policy_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &disagree_ctx,
+    )
+    .expect_err(
+        "disagreement between XENGINE_ACTUAL_WHEEL_PATH and XENGINE_ACTUAL_WHEEL_SHA256 must fail",
+    );
+    assert!(
+        disagree_err.contains("disagrees with `XENGINE_ACTUAL_WHEEL_SHA256`"),
+        "err={disagree_err}"
+    );
+
+    // Accepted via `--spec-adaptive-actual-wheel <PATH>`!
+    let real_whl_cli_ctx = super::cli::AdaptivePolicyRuntimeContext {
+        env_policy_path: None,
+        env_approval_registry_path: Some(
+            genuine_wheel_registry_path.to_string_lossy().into_owned(),
+        ),
+        env_hardware: Some("RTX 5090".to_owned()),
+        engine_revision: Some(pinned_rev.to_owned()),
+        wheel_sha256: Some(genuine_wheel_sha.clone()),
+        actual_wheel_path: None,
+        actual_wheel_sha256: None,
+        auto_probe_wheel_sha256: false,
+    };
+    let real_whl_cli_ok = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &genuine_wheel_policy_path.to_string_lossy(),
+            "--spec-adaptive-actual-wheel",
+            &genuine_wheel_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &real_whl_cli_ctx,
+    )
+    .expect("genuine wheel file hashed via --spec-adaptive-actual-wheel must activate");
+    assert!(real_whl_cli_ok.speculative.adaptive.enabled);
+
+    // Accepted via `XENGINE_ACTUAL_WHEEL_PATH` env!
+    let real_whl_env_ctx = super::cli::AdaptivePolicyRuntimeContext {
+        env_policy_path: Some(genuine_wheel_policy_path.to_string_lossy().into_owned()),
+        env_approval_registry_path: Some(
+            genuine_wheel_registry_path.to_string_lossy().into_owned(),
+        ),
+        env_hardware: Some("RTX 5090".to_owned()),
+        engine_revision: Some(pinned_rev.to_owned()),
+        wheel_sha256: Some(genuine_wheel_sha),
+        actual_wheel_path: Some(genuine_wheel_path.to_string_lossy().into_owned()),
+        actual_wheel_sha256: None,
+        auto_probe_wheel_sha256: false,
+    };
+    let real_whl_env_ok = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &real_whl_env_ctx,
+    )
+    .expect("genuine wheel file hashed via XENGINE_ACTUAL_WHEEL_PATH must activate");
+    assert!(real_whl_env_ok.speculative.adaptive.enabled);
+
+    let bad_backend = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &valid_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("ascend"),
+        true,
+        0,
+        false,
+        &runtime_ctx(None),
+    );
+    assert!(bad_backend.is_err());
+
+    let no_spec = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&["--spec-adaptive-policy", &valid_path.to_string_lossy()]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &runtime_ctx(None),
+    );
+    assert!(no_spec.is_err());
+
+    // 5. Optional env `XENGINE_SPEC_ADAPTIVE_POLICY` loads when governed & compatible, falls back on mismatch.
+    let env_ok = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &runtime_ctx(Some(&valid_path)),
+    )
+    .expect("valid env policy");
+    assert!(env_ok.speculative.adaptive.enabled);
+
+    let env_fallback = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("ascend"),
+        true,
+        0,
+        false,
+        &runtime_ctx(Some(&valid_path)),
+    )
+    .expect("incompatible env policy must fall back safely");
+    assert!(!env_fallback.speculative.adaptive.enabled);
+    assert_eq!(
+        env_fallback
+            .speculative
+            .effective_num_tokens_for_step(1, 16_384, false),
+        3
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

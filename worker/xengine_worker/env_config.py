@@ -217,6 +217,11 @@ class WorkerRuntimeConfig:
     dram_kv_blocks: int = 0
     dram_skip_swa: bool = True
     kv_dram_codec: str = "none"
+    kv_offload_verify_checksums: bool = False
+    kv_offload_on_preemption: bool = False
+    kv_offload_contain_errors: bool = False
+    warmup_once_per_regime: bool = True
+    warmup_manifest_path: str = ""
     swa_kv_pages: int = 0
     kv_budget_fraction: float = 0.0
     auto_swa_pages: bool = False
@@ -458,6 +463,19 @@ class WorkerRuntimeConfig:
                 f"Unsupported XENGINE_KV_DRAM_CODEC={kv_dram_codec!r}; "
                 f"expected one of {sorted(VALID_KV_DRAM_CODECS)}"
             )
+        kv_offload_verify_checksums = env_flag(
+            "XENGINE_KV_OFFLOAD_VERIFY_CHECKSUMS", default=False, environ=env
+        )
+        kv_offload_on_preemption = env_flag(
+            "XENGINE_KV_OFFLOAD_ON_PREEMPTION", default=False, environ=env
+        )
+        kv_offload_contain_errors = env_flag(
+            "XENGINE_KV_OFFLOAD_CONTAIN_ERRORS", default=False, environ=env
+        )
+        warmup_once_per_regime = env_flag(
+            "XENGINE_WARMUP_ONCE_PER_REGIME", default=True, environ=env
+        )
+        warmup_manifest_path = env.get("XENGINE_WARMUP_MANIFEST_PATH", "").strip()
         swa_kv_pages = env_int("XENGINE_SWA_KV_PAGES", 0, environ=env)
         if swa_kv_pages < 0:
             raise ValueError(f"XENGINE_SWA_KV_PAGES must be >= 0 (got {swa_kv_pages})")
@@ -600,6 +618,11 @@ class WorkerRuntimeConfig:
             dram_kv_blocks=dram_kv_blocks,
             dram_skip_swa=dram_skip_swa,
             kv_dram_codec=kv_dram_codec,
+            kv_offload_verify_checksums=kv_offload_verify_checksums,
+            kv_offload_on_preemption=kv_offload_on_preemption,
+            kv_offload_contain_errors=kv_offload_contain_errors,
+            warmup_once_per_regime=warmup_once_per_regime,
+            warmup_manifest_path=warmup_manifest_path,
             swa_kv_pages=swa_kv_pages,
             kv_budget_fraction=env_float("XENGINE_INTERNAL_KV_BUDGET", 0.0, environ=env),
             auto_swa_pages=env_flag("XENGINE_INTERNAL_AUTO_SWA", default=False, environ=env),

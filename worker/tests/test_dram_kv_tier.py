@@ -14,7 +14,10 @@ from evokernels.sm120.sm_h2d import SmH2dCopier
 from xengine_worker.kv_dram_tier import (
     KV_TRANSFER_DIR_D2H,
     KV_TRANSFER_DIR_H2D,
+    DramKvChecksumError,
+    DramKvTransferError,
     HostDramKvTier,
+    TransferBatchOutcome,
 )
 from xengine_worker.numa_pin import bind_memory_to_numa_node
 
@@ -329,3 +332,124 @@ def test_host_dram_kv_tier_rans_gpu_batched_multilayer_roundtrip_sm120() -> None
         assert torch.equal(raw_small[3], exp_raw)
     finally:
         tier.close()
+
+
+def test_host_dram_kv_tier_checksum_verification_aborts_batch_atomically_and_quarantines() -> None:
+    buf = torch.randint(0, 256, (4, 64), dtype=torch.uint8)
+    expected_b0 = buf[0].clone()
+    expected_b1 = buf[1].clone()
+    tier = HostDramKvTier(
+        [buf],
+        total_hbm_blocks=4,
+        num_dram_blocks=2,
+        device=torch.device("cpu"),
+        verify_checksums=True,
+        recurrent_offload_slots=4,
+        enable_preemption_store=True,
+    )
+    assert tier.contain_transfer_errors is False
+    tier.execute_transfers(
+        np.array([0, 1], dtype=np.int32),
+        np.array([0, 1], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_D2H, KV_TRANSFER_DIR_D2H], dtype=np.int32),
+        2,
+    )
+    buf[2].zero_()
+    tier.execute_transfers(
+        np.array([2], dtype=np.int32),
+        np.array([0], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_H2D], dtype=np.int32),
+        1,
+    )
+    assert tier.kv_checksum_verified_blocks == 1
+    assert torch.equal(buf[2], expected_b0)
+
+    # Corrupt host DRAM slot 0 in-place: multi-page H2D restore [slot 0 (corrupt), slot 1 (valid)]
+    # must abort the ENTIRE batch BEFORE writing ANY page, quarantine slot 0, and raise DramKvChecksumError.
+    tier.dram_arena[0, 10] ^= 0xFF
+    buf[2].fill_(0x5A)
+    buf[3].fill_(0x5A)
+    with pytest.raises(DramKvChecksumError, match="checksum mismatch") as exc_info:
+        tier.execute_transfers(
+            np.array([2, 3], dtype=np.int32),
+            np.array([0, 1], dtype=np.int32),
+            np.array([KV_TRANSFER_DIR_H2D, KV_TRANSFER_DIR_H2D], dtype=np.int32),
+            2,
+        )
+    assert exc_info.value.slot_ids == (0,)
+    assert tier.kv_checksum_mismatches == 1
+    assert 0 in tier.quarantined_slots
+    assert torch.all(buf[2] == 0x5A)
+    assert torch.all(buf[3] == 0x5A)
+    events = tier.drain_error_events()
+    assert len(events) == 1 and events[0].error_kind == "checksum_mismatch"
+
+    # Uncorrupted slot 1 still restores cleanly on its own.
+    tier.execute_transfers(
+        np.array([3], dtype=np.int32),
+        np.array([1], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_H2D], dtype=np.int32),
+        1,
+    )
+    assert torch.equal(buf[3], expected_b1)
+    assert tier.recurrent_store is not None
+    assert tier.recurrent_store.enable_preemption_trigger is True
+    tier.close()
+
+
+def test_host_dram_kv_tier_fail_stops_on_copy_engine_error_and_opt_in_try_transfer() -> None:
+    buf = torch.zeros((4, 32), dtype=torch.uint8)
+    tier = HostDramKvTier(
+        [buf],
+        total_hbm_blocks=4,
+        num_dram_blocks=2,
+        device=torch.device("cpu"),
+    )
+    assert tier.contain_transfer_errors is False
+
+    calls = 0
+
+    def _boom(*_args, **_kwargs) -> None:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("simulated copy engine hardware fault")
+
+    tier._dispatch_validated_copies = _boom
+    with pytest.raises(DramKvTransferError, match="simulated copy engine hardware fault"):
+        tier.execute_transfers(
+            np.array([0], dtype=np.int32),
+            np.array([1], dtype=np.int32),
+            np.array([KV_TRANSFER_DIR_H2D], dtype=np.int32),
+            1,
+        )
+    assert tier.degraded is True
+    assert 1 in tier.quarantined_slots
+    assert calls == 1
+    status = tier.health_status()
+    assert status.fatal_errors == 1
+    assert status.degraded is True
+
+    # Follow-up execute_transfers() MUST ALSO raise (never silently return None).
+    with pytest.raises(DramKvTransferError, match="degraded"):
+        tier.execute_transfers(
+            np.array([0], dtype=np.int32),
+            np.array([0], dtype=np.int32),
+            np.array([KV_TRANSFER_DIR_H2D], dtype=np.int32),
+            1,
+        )
+    assert calls == 1
+    assert tier.health_status().skipped_ops_while_degraded == 1
+
+    # Explicit opt-in try_transfer() returns TransferBatchOutcome cleanly.
+    outcome = tier.try_transfer(
+        np.array([0], dtype=np.int32),
+        np.array([0], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_D2H], dtype=np.int32),
+        1,
+    )
+    assert isinstance(outcome, TransferBatchOutcome)
+    assert outcome.succeeded is False
+    assert outcome.degraded is True
+    assert outcome.skipped is True
+    assert calls == 1
+    tier.close()

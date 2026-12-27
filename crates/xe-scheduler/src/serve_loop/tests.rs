@@ -20,6 +20,7 @@ fn random_50_percent_cancellation_across_prefill_and_decode_leaks_zero_slots_or_
 
     let mut online = OnlineState {
         waiting: VecDeque::new(),
+        queued_tally: QueuedWorkloadTally::default(),
         active: Vec::new(),
         slot_to_active: vec![usize::MAX; max_seqs],
         meta: HashMap::new(),
@@ -241,6 +242,7 @@ fn eos_retirement_invalidates_prestaged_decode_step() {
 
     let mut online = OnlineState {
         waiting: VecDeque::new(),
+        queued_tally: QueuedWorkloadTally::default(),
         active: Vec::new(),
         slot_to_active: vec![usize::MAX; 4],
         meta: HashMap::new(),
@@ -339,6 +341,7 @@ fn retire_and_reclaim_propagate_nonzero_cached_prefix_tokens() {
 
     let mut online = OnlineState {
         waiting: VecDeque::new(),
+        queued_tally: QueuedWorkloadTally::default(),
         active: Vec::new(),
         slot_to_active: vec![usize::MAX; 4],
         meta: HashMap::new(),
@@ -576,6 +579,7 @@ fn apc_hybrid_cancellation_across_prefill_and_decode_leaks_zero_kv_or_checkpoint
 
     let mut online = OnlineState {
         waiting: VecDeque::new(),
+        queued_tally: QueuedWorkloadTally::default(),
         active: Vec::new(),
         slot_to_active: vec![usize::MAX; max_seqs],
         meta: HashMap::new(),
@@ -813,6 +817,7 @@ fn published_ahead_defers_eos_and_cancel_reclamation_until_drained_with_zero_lea
 
     let mut online = OnlineState {
         waiting: VecDeque::new(),
+        queued_tally: QueuedWorkloadTally::default(),
         active: Vec::new(),
         slot_to_active: vec![usize::MAX; 4],
         meta: HashMap::new(),
@@ -1520,6 +1525,7 @@ fn retire_and_reclaim_propagate_ledger_violations_instead_of_swallowing() {
     // 2) Active retirement via `reclaim_stopped_and_cancelled` must propagate `LedgerViolation`.
     let mut online = OnlineState {
         waiting: VecDeque::new(),
+        queued_tally: QueuedWorkloadTally::default(),
         active: Vec::new(),
         slot_to_active: vec![usize::MAX; 4],
         meta: HashMap::new(),
@@ -1723,4 +1729,1812 @@ fn apc_prefix_hit_coalesces_after_isolated_prewarm() {
         adaptive_idle_burst_tree(Some(&tree), true, gap, false, &history, Some(&warm_req))
             .is_none()
     );
+}
+
+#[test]
+fn mixed_step_workload_credits_both_prefill_and_decode_with_exact_variances() {
+    let slot_pool = SlotPool::new(8);
+    let now = Instant::now();
+    let make_prefill =
+        |id: usize, prompt_len: usize, computed: usize, prefilled: usize| ActiveSequence {
+            request_id: id,
+            slot_lease: slot_pool.allocate().expect("slot"),
+            prefix_lease: None,
+            kv_leases: Vec::new(),
+            page_ids: Vec::new(),
+            prompt_tokens: vec![1; prompt_len],
+            cache_key_tokens: None,
+            multimodal: None,
+            prefilled_tokens: prefilled,
+            computed_prompt_tokens: computed,
+            cached_prefix_tokens: computed,
+            initial_uncached_prompt_tokens: prompt_len - computed,
+            chunk_share_ceded_tokens: 0,
+            restore_checkpoint_id: -1,
+            pending_checkpoints: Vec::new(),
+            checkpoint_alloc_stopped: false,
+            current_seq_len: prefilled,
+            last_token: 1,
+            generated_tokens: Vec::new(),
+            generated_top2: Vec::new(),
+            ngram_index: None,
+            pending_draft_tokens: Vec::new(),
+            dspark_ctx_valid: true,
+            staged_verify: None,
+            sampling: SamplingParams::default(),
+            constraint: None,
+            target_output_len: 16,
+            reserved_pages: 4,
+            permit_time: now,
+            submit_time: now,
+            first_token_time: None,
+            last_token_time: None,
+        };
+    let make_decode = |id: usize, kv_before: usize, staged: Option<(usize, usize)>| {
+        let cur_len = match staged {
+            Some((start, k)) => start + 1 + k,
+            None => kv_before + 1,
+        };
+        ActiveSequence {
+            request_id: id,
+            slot_lease: slot_pool.allocate().expect("slot"),
+            prefix_lease: None,
+            kv_leases: Vec::new(),
+            page_ids: Vec::new(),
+            prompt_tokens: vec![2; 16],
+            cache_key_tokens: None,
+            multimodal: None,
+            prefilled_tokens: 16,
+            computed_prompt_tokens: 16,
+            cached_prefix_tokens: 0,
+            initial_uncached_prompt_tokens: 16,
+            chunk_share_ceded_tokens: 0,
+            restore_checkpoint_id: -1,
+            pending_checkpoints: Vec::new(),
+            checkpoint_alloc_stopped: false,
+            current_seq_len: cur_len,
+            last_token: 7,
+            generated_tokens: vec![7],
+            generated_top2: Vec::new(),
+            ngram_index: None,
+            pending_draft_tokens: Vec::new(),
+            dspark_ctx_valid: true,
+            staged_verify: staged,
+            sampling: SamplingParams::default(),
+            constraint: None,
+            target_output_len: 64,
+            reserved_pages: 8,
+            permit_time: now,
+            submit_time: now,
+            first_token_time: Some(now),
+            last_token_time: Some(now),
+        }
+    };
+
+    // Mixed step: 2 prefill sequences (lengths 0+100 -> mean 50, 40+60 -> mean 70; var = 100.0)
+    // and 2 decode sequences (kv=100, kv=300; mean=200, var=10000.0; one with 3 speculative drafts).
+    let active = vec![
+        make_prefill(1, 100, 0, 100),
+        make_prefill(2, 100, 40, 100),
+        make_decode(3, 100, None),
+        make_decode(4, 300, Some((300, 3))),
+    ];
+    let mut w = build_step_workload(&active, 40, 165, 256, 4_200, 1_700_000_000_000);
+    w.accepted_tokens = 2;
+    w.emitted_tokens = 4;
+
+    assert!(w.is_mixed);
+    assert_eq!(w.prefill_requests, 2);
+    assert_eq!(w.prefill_uncached_tokens, 160);
+    assert_eq!(w.prefill_cached_tokens, 40);
+    assert_eq!(w.prefill_restored_tokens, 40);
+    assert_eq!(w.decode_requests, 2);
+    assert_eq!(w.decode_kv_tokens, 400);
+    assert!((w.var_prefill_length - 100.0).abs() < 1e-9);
+    assert!((w.var_decode_kv_tokens - 10_000.0).abs() < 1e-9);
+    assert_eq!(w.draft_tokens, 3);
+    assert_eq!(w.verified_tokens, 5);
+    assert_eq!(w.scheduled_rows, 165);
+    assert_eq!(w.graph_rows, 256);
+
+    let metrics = OnlineMetrics::default();
+    metrics.record_step_workload(w);
+    // Mixed step MUST credit both prefill AND decode counters + step_mixed_count + decode KV tokens!
+    assert_eq!(metrics.step_mixed_count.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.step_prefill_count.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.step_decode_count.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        metrics.step_prefill_uncached_tokens.load(Ordering::Relaxed),
+        160
+    );
+    assert_eq!(
+        metrics.step_prefill_cached_tokens.load(Ordering::Relaxed),
+        40
+    );
+    assert_eq!(
+        metrics.step_prefill_restored_tokens.load(Ordering::Relaxed),
+        40
+    );
+    assert_eq!(metrics.step_decode_tokens.load(Ordering::Relaxed), 2);
+    assert_eq!(metrics.step_decode_kv_tokens.load(Ordering::Relaxed), 400);
+    assert_eq!(
+        metrics.scheduled_decode_kv_tokens.load(Ordering::Relaxed),
+        400
+    );
+    assert!((metrics.scheduled_prefill_length_variance() - 100.0).abs() < 1e-9);
+    assert!((metrics.scheduled_decode_kv_variance() - 10_000.0).abs() < 1e-9);
+    assert_eq!(metrics.recent_step_workloads().len(), 1);
+    assert_eq!(metrics.recent_step_samples().len(), 1);
+}
+
+#[test]
+fn queued_workload_tally_tracks_prefill_decode_refresh_and_variances_in_o1() {
+    let mut tally = QueuedWorkloadTally::default();
+    assert!(tally.is_empty());
+    assert_eq!(tally.summary(), QueuedWorkload::default());
+
+    // Add 2 prefill requests (lengths 100 and 300 -> sum=400, pop var=10000).
+    tally.add(1, false, 100);
+    tally.add(2, false, 300);
+    // Add 2 preempted decode requests (KV lengths 50 and 150 -> sum=200, pop var=2500).
+    tally.add(3, true, 50);
+    tally.add(4, true, 150);
+
+    let s = tally.summary();
+    assert_eq!(s.num_prefill_requests, 2);
+    assert_eq!(s.sum_prefill_tokens, 400);
+    assert!((s.var_prefill_length - 10_000.0).abs() < 1e-9);
+    assert_eq!(s.num_decode_requests, 2);
+    assert_eq!(s.sum_decode_kv_tokens, 200);
+    assert!((s.var_decode_kv_tokens - 2_500.0).abs() < 1e-9);
+
+    // Refresh request 2 from prefill(300) -> decode(250) moves buckets cleanly.
+    tally.refresh(2, true, 250);
+    let s2 = tally.summary();
+    assert_eq!(s2.num_prefill_requests, 1);
+    assert_eq!(s2.sum_prefill_tokens, 100);
+    assert_eq!(s2.var_prefill_length, 0.0);
+    assert_eq!(s2.num_decode_requests, 3);
+    assert_eq!(s2.sum_decode_kv_tokens, 450);
+
+    // Discard all requests -> exact zero sums and variances (no drift/underflow).
+    for id in [1, 2, 3, 4, 999] {
+        tally.discard(id);
+    }
+    assert!(tally.is_empty());
+    assert_eq!(tally.summary(), QueuedWorkload::default());
+}
+
+#[test]
+fn engine_activity_state_tracks_idle_busy_transitions_and_timestamps_lock_free() {
+    let metrics = OnlineMetrics::default();
+    let t0 = Instant::now();
+    let s0 = metrics.activity_snapshot_at(t0);
+    assert!(s0.is_idle);
+    assert_eq!(s0.idle_transitions_total, 0);
+
+    // 200ms idle -> transition to Executing.
+    let t1 = t0 + Duration::from_millis(200);
+    metrics.transition_activity_at(EngineActivityState::Executing, t1);
+    // Repeated transition to same state is a no-op.
+    metrics.transition_activity_at(
+        EngineActivityState::Executing,
+        t1 + Duration::from_millis(50),
+    );
+    let s1 = metrics.activity_snapshot_at(t1 + Duration::from_millis(300));
+    assert!(!s1.is_idle);
+    assert_eq!(s1.idle_transitions_total, 1);
+    assert!(s1.idle_seconds_total >= 0.19);
+    assert!(s1.busy_seconds_total >= 0.29);
+    assert!((s1.draining_seconds_total - 0.0).abs() < 1e-9);
+
+    // Executing -> Draining stays non-idle (no idle transition increment),
+    // and accumulates live draining time mutually exclusively from active execution.
+    let t2 = t1 + Duration::from_millis(300);
+    metrics.transition_activity_at(EngineActivityState::Draining, t2);
+    let s2_live = metrics.activity_snapshot_at(t2 + Duration::from_millis(60));
+    assert!(!s2_live.is_idle);
+    assert_eq!(s2_live.idle_transitions_total, 1);
+    assert!(s2_live.draining_seconds_total >= 0.055 && s2_live.draining_seconds_total < 0.12);
+    assert!(s2_live.busy_seconds_total >= 0.29 && s2_live.busy_seconds_total < 0.35);
+
+    // Draining -> Idle after 100ms increments idle transitions to 2.
+    let t3 = t2 + Duration::from_millis(100);
+    metrics.transition_activity_at(EngineActivityState::Idle, t3);
+    metrics.record_step_completed_at_unix_secs(1_735_000_000.5);
+
+    let s3 = metrics.activity_snapshot_at(t3 + Duration::from_millis(100));
+    assert!(s3.is_idle);
+    assert_eq!(s3.idle_transitions_total, 2);
+    assert!(s3.busy_seconds_total >= 0.29 && s3.busy_seconds_total < 0.40);
+    assert!(s3.draining_seconds_total >= 0.09 && s3.draining_seconds_total < 0.20);
+    assert!(s3.idle_seconds_total >= 0.29);
+    let total_secs = s3.idle_seconds_total + s3.busy_seconds_total + s3.draining_seconds_total;
+    assert!((0.68..0.85).contains(&total_secs));
+    assert!((s3.last_completed_step_timestamp_seconds - 1_735_000_000.5).abs() < 1e-6);
+}
+
+#[test]
+fn per_position_spec_metrics_record_proposed_and_accepted_counts() {
+    let metrics = OnlineMetrics::default();
+    // 5 proposed, 3 accepted -> positions 1..5 proposed, positions 1..3 accepted.
+    metrics.record_spec_position_outcomes(5, 3);
+    // 3 proposed, 0 accepted -> positions 1..3 proposed, 0 accepted.
+    metrics.record_spec_position_outcomes(3, 0);
+    // 7 proposed, 7 accepted -> positions 1..7 proposed and accepted.
+    metrics.record_spec_position_outcomes(7, 7);
+
+    let expected_proposed = [3u64, 3, 3, 2, 2, 1, 1];
+    let expected_accepted = [2u64, 2, 2, 1, 1, 1, 1];
+    for pos in 0..MAX_SPEC_POSITION_DEPTH {
+        assert_eq!(
+            metrics.spec_proposed_by_position[pos].load(Ordering::Relaxed),
+            expected_proposed[pos],
+            "mismatch proposed at position {}",
+            pos + 1
+        );
+        assert_eq!(
+            metrics.spec_accepted_by_position[pos].load(Ordering::Relaxed),
+            expected_accepted[pos],
+            "mismatch accepted at position {}",
+            pos + 1
+        );
+    }
+}
+
+#[test]
+fn fault_matrix_cancel_mid_prefill_leaks_zero_slots_pages_checkpoints_or_ledger() {
+    let max_seqs = 4usize;
+    let max_pages_per_seq = 8usize;
+    let page_block_tokens = 16usize;
+    let kv_capacity = 24usize;
+    let ckpt_capacity = 4usize;
+    let dummy_page = kv_capacity as i32;
+
+    let slot_pool = SlotPool::new(max_seqs as u32);
+    let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, kv_capacity);
+    let ckpt_pool = BlockPool::new(CacheGroupKind::RecurrentState, ckpt_capacity);
+    let mut ledger = xe_kv::XeLedger::new(kv_capacity, 2, true).expect("ledger");
+    let mut shadow_pt = vec![dummy_page; max_seqs * max_pages_per_seq];
+    let mut dirty = EMPTY_DIRTY_PT_SLOTS;
+    let pending = Arc::new(AtomicU64::new(1));
+    let metrics = OnlineMetrics::default();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = Arc::clone(&events);
+
+    let mut online = OnlineState {
+        waiting: VecDeque::new(),
+        queued_tally: QueuedWorkloadTally::default(),
+        active: Vec::new(),
+        slot_to_active: vec![usize::MAX; max_seqs],
+        meta: HashMap::new(),
+        cancelled: HashSet::new(),
+        completed_stops: HashSet::new(),
+        draining_finished: HashMap::new(),
+        eos_tokens: vec![2],
+        next_request_id: 2,
+        max_waiting: 8,
+        pre_staged: Some(11),
+        published_ahead: None,
+        pp_1f1b_split: None,
+        consecutive_prefills: 1,
+        steps: 1,
+        prev_l2_restored_tokens: 0,
+        ep_update_pending: false,
+        pending: Arc::clone(&pending),
+        harvest_scratch: Vec::new(),
+    };
+    online.meta.insert(
+        1,
+        OnlineSequenceMeta {
+            sink: Arc::new(move |ev| events_sink.lock().expect("lock").push(ev)),
+            first_token_observed: false,
+            last_token_time: None,
+        },
+    );
+
+    // Admit a 96-token prompt mid-prefill (only first 32 tokens / 2 KV pages + 1 checkpoint staged).
+    let slot = slot_pool.allocate().expect("slot");
+    let slot_id = slot.id() as usize;
+    let mut seq = ActiveSequence {
+        request_id: 1,
+        slot_lease: slot,
+        prefix_lease: None,
+        kv_leases: Vec::new(),
+        page_ids: Vec::new(),
+        prompt_tokens: vec![9; 96],
+        cache_key_tokens: None,
+        multimodal: None,
+        prefilled_tokens: 32,
+        computed_prompt_tokens: 32,
+        cached_prefix_tokens: 0,
+        initial_uncached_prompt_tokens: 96,
+        chunk_share_ceded_tokens: 0,
+        restore_checkpoint_id: -1,
+        pending_checkpoints: vec![(32, ckpt_pool.allocate(1).expect("ckpt"))],
+        checkpoint_alloc_stopped: false,
+        current_seq_len: 32,
+        last_token: 9,
+        generated_tokens: Vec::new(),
+        generated_top2: Vec::new(),
+        ngram_index: None,
+        pending_draft_tokens: Vec::new(),
+        dspark_ctx_valid: true,
+        staged_verify: None,
+        sampling: SamplingParams::default(),
+        constraint: None,
+        target_output_len: 16,
+        reserved_pages: 7,
+        permit_time: Instant::now(),
+        submit_time: Instant::now(),
+        first_token_time: None,
+        last_token_time: None,
+    };
+    let mut evictions = 0u64;
+    seq.ensure_kv_pages_with_cache(
+        32,
+        page_block_tokens,
+        max_pages_per_seq,
+        &kv_pool,
+        None,
+        &mut evictions,
+        Some(&mut ledger),
+        &mut shadow_pt,
+        &mut dirty,
+    )
+    .expect("mid-prefill pages");
+    assert_eq!(seq.page_ids.len(), 2);
+    online.slot_to_active[slot_id] = 0;
+    online.active.push(seq);
+
+    // Cancel mid-prefill before remaining prompt chunks execute.
+    online.cancelled.insert(1);
+    let mut page_table = ShadowPageTableHandle::new(
+        &mut shadow_pt,
+        &mut dirty,
+        page_block_tokens,
+        max_pages_per_seq,
+        dummy_page,
+    );
+    assert!(
+        reclaim_stopped_and_cancelled(&mut page_table, Some(&mut ledger), &mut online, &metrics)
+            .expect("reclaim mid-prefill")
+    );
+    assert!(online.active.is_empty());
+    assert!(online.meta.is_empty());
+    assert!(online.pre_staged.is_none());
+    assert_eq!(online.slot_to_active[slot_id], usize::MAX);
+    assert_eq!(slot_pool.available(), max_seqs);
+    assert_eq!(kv_pool.available(), kv_capacity);
+    assert_eq!(ckpt_pool.available(), ckpt_capacity);
+    assert_eq!(pending.load(Ordering::Relaxed), 0);
+    assert!(shadow_pt.iter().all(|&c| c == dummy_page));
+    ledger.verify_full_conservation().expect("ledger");
+    assert_eq!(ledger.counts().free, kv_capacity);
+    assert_eq!(ledger.counts().private, 0);
+    assert!(matches!(
+        events.lock().expect("lock").as_slice(),
+        [LoopEvent::Finished {
+            request_id: 1,
+            reason: LoopFinishReason::Cancelled,
+            cached_tokens: 0,
+        }]
+    ));
+}
+
+#[test]
+fn fault_matrix_cancel_after_decode_ahead_discards_stale_output_and_isolates_reused_slot() {
+    let max_seqs = 1usize; // Force immediate reuse of slot 0.
+    let max_pages_per_seq = 4usize;
+    let page_block_tokens = 16usize;
+    let kv_capacity = 16usize;
+    let dummy_page = kv_capacity as i32;
+
+    let slot_pool = SlotPool::new(max_seqs as u32);
+    let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, kv_capacity);
+    let mut ledger = xe_kv::XeLedger::new(kv_capacity, 2, false).expect("ledger");
+    let mut shadow_pt = vec![dummy_page; max_seqs * max_pages_per_seq];
+    let mut dirty = EMPTY_DIRTY_PT_SLOTS;
+    let pending = Arc::new(AtomicU64::new(1));
+    let metrics = OnlineMetrics::default();
+    let mut spec = SpeculativeConfig::default();
+
+    let events_a = Arc::new(Mutex::new(Vec::new()));
+    let sink_a = Arc::clone(&events_a);
+    let mut online = OnlineState {
+        waiting: VecDeque::new(),
+        queued_tally: QueuedWorkloadTally::default(),
+        active: Vec::new(),
+        slot_to_active: vec![usize::MAX; max_seqs],
+        meta: HashMap::new(),
+        cancelled: HashSet::new(),
+        completed_stops: HashSet::new(),
+        draining_finished: HashMap::new(),
+        eos_tokens: vec![2],
+        next_request_id: 2,
+        max_waiting: 8,
+        pre_staged: None,
+        published_ahead: Some((77, false)),
+        pp_1f1b_split: None,
+        consecutive_prefills: 0,
+        steps: 2,
+        prev_l2_restored_tokens: 0,
+        ep_update_pending: false,
+        pending: Arc::clone(&pending),
+        harvest_scratch: Vec::new(),
+    };
+    online.meta.insert(
+        1,
+        OnlineSequenceMeta {
+            sink: Arc::new(move |ev| sink_a.lock().expect("lock").push(ev)),
+            first_token_observed: true,
+            last_token_time: Some(Instant::now()),
+        },
+    );
+    let slot_a = slot_pool.allocate().expect("slot a");
+    let slot_id = slot_a.id() as usize;
+    let mut seq_a = ActiveSequence {
+        request_id: 1,
+        slot_lease: slot_a,
+        prefix_lease: None,
+        kv_leases: Vec::new(),
+        page_ids: Vec::new(),
+        prompt_tokens: vec![10; 8],
+        cache_key_tokens: None,
+        multimodal: None,
+        prefilled_tokens: 8,
+        computed_prompt_tokens: 8,
+        cached_prefix_tokens: 0,
+        initial_uncached_prompt_tokens: 8,
+        chunk_share_ceded_tokens: 0,
+        restore_checkpoint_id: -1,
+        pending_checkpoints: Vec::new(),
+        checkpoint_alloc_stopped: false,
+        current_seq_len: 10,
+        last_token: 42,
+        generated_tokens: vec![42],
+        generated_top2: Vec::new(),
+        ngram_index: None,
+        pending_draft_tokens: Vec::new(),
+        dspark_ctx_valid: true,
+        staged_verify: Some((9, 2)),
+        sampling: SamplingParams::default(),
+        constraint: None,
+        target_output_len: 32,
+        reserved_pages: 3,
+        permit_time: Instant::now(),
+        submit_time: Instant::now(),
+        first_token_time: Some(Instant::now()),
+        last_token_time: Some(Instant::now()),
+    };
+    let mut evictions = 0u64;
+    seq_a
+        .ensure_kv_pages_with_cache(
+            10,
+            page_block_tokens,
+            max_pages_per_seq,
+            &kv_pool,
+            None,
+            &mut evictions,
+            Some(&mut ledger),
+            &mut shadow_pt,
+            &mut dirty,
+        )
+        .expect("pages a");
+    online.slot_to_active[slot_id] = 0;
+    online.active.push(seq_a);
+
+    // Cancel seq A while decode-ahead step 77 is in flight.
+    online.cancelled.insert(1);
+    let mut page_table = ShadowPageTableHandle::new(
+        &mut shadow_pt,
+        &mut dirty,
+        page_block_tokens,
+        max_pages_per_seq,
+        dummy_page,
+    );
+    assert!(
+        !reclaim_stopped_and_cancelled(&mut page_table, Some(&mut ledger), &mut online, &metrics)
+            .expect("defer reclaim")
+    );
+    assert_eq!(
+        online.draining_finished.get(&1),
+        Some(&LoopFinishReason::Cancelled)
+    );
+
+    // Stale output arrives from in-flight decode-ahead step 77 for slot 0 -> MUST be discarded!
+    online.harvest_scratch.clear();
+    online.harvest_scratch.push(HarvestedOutput {
+        req_slot: slot_id as u32,
+        accepted_tokens: [999, 998, 0, 0, 0, 0, 0, 0],
+        accepted_len: 2,
+        accepted_logprobs_bits: [0; 8],
+        next_draft_tokens: [0; 8],
+        next_draft_len: 0,
+        runner_up_token: -1,
+        runner_up_logprob_bits: 0,
+    });
+    let (acc, emitted) = apply_harvested_outputs(
+        &mut online,
+        &metrics,
+        &mut spec,
+        &mut page_table,
+        Some(&mut ledger),
+        Instant::now(),
+    )
+    .expect("discard stale");
+    assert_eq!((acc, emitted), (0, 0));
+    assert!(
+        events_a.lock().expect("lock").is_empty(),
+        "stale token must never be emitted to cancelled sequence A"
+    );
+    assert!(online.active[0].staged_verify.is_none());
+
+    // In-flight step drains -> retire A cleanly.
+    online.published_ahead = None;
+    assert!(
+        retire_completed_sequences(&mut page_table, Some(&mut ledger), &mut online, &metrics)
+            .expect("retire a")
+    );
+    assert!(online.active.is_empty());
+    assert_eq!(slot_pool.available(), 1);
+    assert_eq!(kv_pool.available(), kv_capacity);
+
+    // A late/unmapped stale output for slot 0 while idle is also safely ignored.
+    let (acc2, emitted2) = apply_harvested_outputs(
+        &mut online,
+        &metrics,
+        &mut spec,
+        &mut page_table,
+        Some(&mut ledger),
+        Instant::now(),
+    )
+    .expect("ignore unmapped slot");
+    assert_eq!((acc2, emitted2), (0, 0));
+    assert!(shadow_pt.iter().all(|&c| c == dummy_page));
+
+    // Immediately reuse slot 0 for Request B and verify complete isolation.
+    let events_b = Arc::new(Mutex::new(Vec::new()));
+    let sink_b = Arc::clone(&events_b);
+    pending.fetch_add(1, Ordering::Relaxed);
+    online.meta.insert(
+        2,
+        OnlineSequenceMeta {
+            sink: Arc::new(move |ev| sink_b.lock().expect("lock").push(ev)),
+            first_token_observed: false,
+            last_token_time: None,
+        },
+    );
+    let slot_b = slot_pool.allocate().expect("reuse slot 0");
+    assert_eq!(slot_b.id() as usize, slot_id);
+    let mut seq_b = ActiveSequence {
+        request_id: 2,
+        slot_lease: slot_b,
+        prefix_lease: None,
+        kv_leases: Vec::new(),
+        page_ids: Vec::new(),
+        prompt_tokens: vec![20; 6],
+        cache_key_tokens: None,
+        multimodal: None,
+        prefilled_tokens: 6,
+        computed_prompt_tokens: 6,
+        cached_prefix_tokens: 0,
+        initial_uncached_prompt_tokens: 6,
+        chunk_share_ceded_tokens: 0,
+        restore_checkpoint_id: -1,
+        pending_checkpoints: Vec::new(),
+        checkpoint_alloc_stopped: false,
+        current_seq_len: 7,
+        last_token: 20,
+        generated_tokens: Vec::new(),
+        generated_top2: Vec::new(),
+        ngram_index: None,
+        pending_draft_tokens: Vec::new(),
+        dspark_ctx_valid: true,
+        staged_verify: None,
+        sampling: SamplingParams::default(),
+        constraint: None,
+        target_output_len: 1,
+        reserved_pages: 2,
+        permit_time: Instant::now(),
+        submit_time: Instant::now(),
+        first_token_time: None,
+        last_token_time: None,
+    };
+    seq_b
+        .ensure_kv_pages_with_cache(
+            7,
+            page_block_tokens,
+            max_pages_per_seq,
+            &kv_pool,
+            None,
+            &mut evictions,
+            Some(&mut ledger),
+            &mut shadow_pt,
+            &mut dirty,
+        )
+        .expect("pages b");
+    online.slot_to_active[slot_id] = 0;
+    online.active.push(seq_b);
+
+    online.harvest_scratch.clear();
+    online.harvest_scratch.push(HarvestedOutput {
+        req_slot: slot_id as u32,
+        accepted_tokens: [123, 0, 0, 0, 0, 0, 0, 0],
+        accepted_len: 1,
+        accepted_logprobs_bits: [0; 8],
+        next_draft_tokens: [0; 8],
+        next_draft_len: 0,
+        runner_up_token: -1,
+        runner_up_logprob_bits: 0,
+    });
+    let mut page_table = ShadowPageTableHandle::new(
+        &mut shadow_pt,
+        &mut dirty,
+        page_block_tokens,
+        max_pages_per_seq,
+        dummy_page,
+    );
+    let (_, emitted_b) = apply_harvested_outputs(
+        &mut online,
+        &metrics,
+        &mut spec,
+        &mut page_table,
+        Some(&mut ledger),
+        Instant::now(),
+    )
+    .expect("harvest b");
+    assert_eq!(emitted_b, 1);
+    assert!(
+        retire_completed_sequences(&mut page_table, Some(&mut ledger), &mut online, &metrics)
+            .expect("retire b")
+    );
+    let b_ev = events_b.lock().expect("lock");
+    assert!(matches!(
+        b_ev.as_slice(),
+        [
+            LoopEvent::Token {
+                request_id: 2,
+                token: 123,
+                ..
+            },
+            LoopEvent::Finished {
+                request_id: 2,
+                reason: LoopFinishReason::Length,
+                ..
+            }
+        ]
+    ));
+    assert_eq!(slot_pool.available(), 1);
+    assert_eq!(kv_pool.available(), kv_capacity);
+    ledger.verify_full_conservation().expect("ledger");
+}
+
+#[test]
+fn fault_matrix_partial_draft_accept_and_cancel_publishes_only_committed_prefix_to_apc() {
+    let max_seqs = 2usize;
+    let max_pages_per_seq = 8usize;
+    let page_block_tokens = 16usize;
+    let kv_capacity = 16usize;
+    let dummy_page = kv_capacity as i32;
+
+    let slot_pool = SlotPool::new(max_seqs as u32);
+    let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, kv_capacity);
+    let mut tree = PrefixTree::with_pages_per_node(16, 1).expect("tree");
+    let mut ledger = xe_kv::XeLedger::new(kv_capacity, 2, false).expect("ledger");
+    let mut shadow_pt = vec![dummy_page; max_seqs * max_pages_per_seq];
+    let mut dirty = EMPTY_DIRTY_PT_SLOTS;
+    let pending = Arc::new(AtomicU64::new(1));
+    let metrics = OnlineMetrics::default();
+    let mut spec = SpeculativeConfig {
+        method: SpeculativeMethod::Mtp,
+        num_speculative_tokens: 4,
+        ..SpeculativeConfig::default()
+    };
+
+    let mut online = OnlineState {
+        waiting: VecDeque::new(),
+        queued_tally: QueuedWorkloadTally::default(),
+        active: Vec::new(),
+        slot_to_active: vec![usize::MAX; max_seqs],
+        meta: HashMap::new(),
+        cancelled: HashSet::new(),
+        completed_stops: HashSet::new(),
+        draining_finished: HashMap::new(),
+        eos_tokens: vec![2],
+        next_request_id: 2,
+        max_waiting: 8,
+        pre_staged: None,
+        published_ahead: None,
+        pp_1f1b_split: None,
+        consecutive_prefills: 0,
+        steps: 2,
+        prev_l2_restored_tokens: 0,
+        ep_update_pending: false,
+        pending: Arc::clone(&pending),
+        harvest_scratch: Vec::new(),
+    };
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    online.meta.insert(
+        1,
+        OnlineSequenceMeta {
+            sink: Arc::new(move |ev| sink.lock().expect("lock").push(ev)),
+            first_token_observed: true,
+            last_token_time: Some(Instant::now()),
+        },
+    );
+
+    // 32-token committed prompt (2 full APC pages) + staged verify of 4 drafts at pos=30..35
+    // spanning onto a 3rd speculative KV page (`current_seq_len = 35` -> 3 pages).
+    let slot = slot_pool.allocate().expect("slot");
+    let slot_id = slot.id() as usize;
+    let mut seq = ActiveSequence {
+        request_id: 1,
+        slot_lease: slot,
+        prefix_lease: Some(tree.match_prefix(&[])),
+        kv_leases: Vec::new(),
+        page_ids: Vec::new(),
+        prompt_tokens: (100..132).collect(),
+        cache_key_tokens: None,
+        multimodal: None,
+        prefilled_tokens: 32,
+        computed_prompt_tokens: 0,
+        cached_prefix_tokens: 0,
+        initial_uncached_prompt_tokens: 32,
+        chunk_share_ceded_tokens: 0,
+        restore_checkpoint_id: -1,
+        pending_checkpoints: Vec::new(),
+        checkpoint_alloc_stopped: false,
+        current_seq_len: 35,
+        last_token: 131,
+        generated_tokens: Vec::new(),
+        generated_top2: Vec::new(),
+        ngram_index: None,
+        pending_draft_tokens: vec![501, 502, 503, 504],
+        dspark_ctx_valid: true,
+        staged_verify: Some((30, 4)),
+        sampling: SamplingParams::default(),
+        constraint: None,
+        target_output_len: 16,
+        reserved_pages: 4,
+        permit_time: Instant::now(),
+        submit_time: Instant::now(),
+        first_token_time: Some(Instant::now()),
+        last_token_time: Some(Instant::now()),
+    };
+    let mut evictions = 0u64;
+    seq.ensure_kv_pages_with_cache(
+        35,
+        page_block_tokens,
+        max_pages_per_seq,
+        &kv_pool,
+        Some(&mut tree),
+        &mut evictions,
+        Some(&mut ledger),
+        &mut shadow_pt,
+        &mut dirty,
+    )
+    .expect("pages including speculative suffix");
+    assert_eq!(seq.page_ids.len(), 3);
+    online.slot_to_active[slot_id] = 0;
+    online.active.push(seq);
+
+    // Promote committed prompt prefix (all 2 complete 16-token prompt pages = 32 tokens;
+    // the 3rd speculative suffix page must NOT be published to APC).
+    promote_completed_prefixes_in_batch(
+        &mut online.active,
+        Some(&mut tree),
+        false,
+        false,
+        1,
+        max_pages_per_seq,
+        Some(&mut ledger),
+        &mut shadow_pt,
+        &mut dirty,
+    )
+    .expect("promote committed prefix");
+    assert_eq!(tree.cached_kv_pages(), 2);
+
+    // Harvest partial draft accept: accepted_len = 2 (1 target + 1 draft accepted, 3 rejected).
+    // `current_seq_len` rewinds from 35 -> 32 (2 pages), freeing the 3rd speculative page!
+    online.harvest_scratch.clear();
+    online.harvest_scratch.push(HarvestedOutput {
+        req_slot: slot_id as u32,
+        accepted_tokens: [700, 501, 0, 0, 0, 0, 0, 0],
+        accepted_len: 2,
+        accepted_logprobs_bits: [0; 8],
+        next_draft_tokens: [0; 8],
+        next_draft_len: 0,
+        runner_up_token: -1,
+        runner_up_logprob_bits: 0,
+    });
+    let mut page_table = ShadowPageTableHandle::new(
+        &mut shadow_pt,
+        &mut dirty,
+        page_block_tokens,
+        max_pages_per_seq,
+        dummy_page,
+    );
+    let (acc_drafts, emitted) = apply_harvested_outputs(
+        &mut online,
+        &metrics,
+        &mut spec,
+        &mut page_table,
+        Some(&mut ledger),
+        Instant::now(),
+    )
+    .expect("partial accept harvest");
+    assert_eq!(acc_drafts, 1);
+    assert_eq!(emitted, 2);
+    assert_eq!(online.active[0].current_seq_len, 32);
+    assert_eq!(online.active[0].page_ids.len(), 2);
+    assert_eq!(
+        metrics.spec_proposed_by_position[0].load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        metrics.spec_proposed_by_position[3].load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        metrics.spec_accepted_by_position[0].load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        metrics.spec_accepted_by_position[1].load(Ordering::Relaxed),
+        0
+    );
+
+    // Immediately cancel right after partial accept.
+    online.cancelled.insert(1);
+    assert!(
+        reclaim_stopped_and_cancelled(&mut page_table, Some(&mut ledger), &mut online, &metrics)
+            .expect("cancel after partial accept")
+    );
+    assert!(online.active.is_empty());
+    // Only the 2 committed prompt prefix pages remain in APC (unpinned & evictable);
+    // the 3rd speculative suffix page was rewound and never entered APC.
+    assert_eq!(tree.cached_kv_pages(), 2);
+    assert_eq!(tree.evictable_kv_pages(), 2);
+    assert_eq!(kv_pool.available() + tree.cached_kv_pages(), kv_capacity);
+    let mut extended_probe: Vec<i32> = (100..132).collect();
+    extended_probe.extend_from_slice(&[700, 501, 502, 503, 504]);
+    let (matched_committed, _) = tree.peek_prefix_bounded(&extended_probe, 3);
+    assert_eq!(matched_committed, 2);
+    // Evicting APC returns every single physical KV page to free in both pool and ledger.
+    for victim in tree.evict_lru_victims(usize::MAX) {
+        for &pid in victim.lease.ids() {
+            ledger.release_shared_ref(pid).expect("evict");
+        }
+    }
+    assert_eq!(kv_pool.available(), kv_capacity);
+    assert_eq!(slot_pool.available(), max_seqs);
+    ledger
+        .verify_full_conservation()
+        .expect("ledger conservation");
+    assert_eq!(ledger.counts().free, kv_capacity);
+}
+
+#[test]
+fn fault_matrix_rapid_slot_reuse_isolation_across_64_cycles() {
+    let max_seqs = 1usize;
+    let max_pages_per_seq = 4usize;
+    let page_block_tokens = 16usize;
+    let kv_capacity = 12usize;
+    let dummy_page = kv_capacity as i32;
+
+    let slot_pool = SlotPool::new(max_seqs as u32);
+    let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, kv_capacity);
+    let mut ledger = xe_kv::XeLedger::new(kv_capacity, 2, false).expect("ledger");
+    let mut shadow_pt = vec![dummy_page; max_seqs * max_pages_per_seq];
+    let mut dirty = EMPTY_DIRTY_PT_SLOTS;
+    let pending = Arc::new(AtomicU64::new(0));
+    let metrics = OnlineMetrics::default();
+    let mut spec = SpeculativeConfig::default();
+
+    let mut online = OnlineState {
+        waiting: VecDeque::new(),
+        queued_tally: QueuedWorkloadTally::default(),
+        active: Vec::new(),
+        slot_to_active: vec![usize::MAX; max_seqs],
+        meta: HashMap::new(),
+        cancelled: HashSet::new(),
+        completed_stops: HashSet::new(),
+        draining_finished: HashMap::new(),
+        eos_tokens: vec![2],
+        next_request_id: 1,
+        max_waiting: 8,
+        pre_staged: None,
+        published_ahead: None,
+        pp_1f1b_split: None,
+        consecutive_prefills: 0,
+        steps: 0,
+        prev_l2_restored_tokens: 0,
+        ep_update_pending: false,
+        pending: Arc::clone(&pending),
+        harvest_scratch: Vec::new(),
+    };
+
+    for cycle in 1..=64u64 {
+        let req_events: Arc<Mutex<Vec<LoopEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_ref = Arc::clone(&req_events);
+        pending.fetch_add(1, Ordering::Relaxed);
+        online.meta.insert(
+            cycle,
+            OnlineSequenceMeta {
+                sink: Arc::new(move |ev| sink_ref.lock().expect("lock").push(ev)),
+                first_token_observed: false,
+                last_token_time: None,
+            },
+        );
+        online.queued_tally.add(cycle, false, 12);
+        online.queued_tally.discard(cycle);
+
+        let slot = slot_pool.allocate().expect("slot 0");
+        assert_eq!(slot.id(), 0);
+        // Shadow page table row must be completely clean before every new occupant.
+        assert!(shadow_pt.iter().all(|&c| c == dummy_page));
+
+        let mut seq = ActiveSequence {
+            request_id: cycle as usize,
+            slot_lease: slot,
+            prefix_lease: None,
+            kv_leases: Vec::new(),
+            page_ids: Vec::new(),
+            prompt_tokens: vec![cycle as i32; 12],
+            cache_key_tokens: None,
+            multimodal: None,
+            prefilled_tokens: 12,
+            computed_prompt_tokens: 12,
+            cached_prefix_tokens: 0,
+            initial_uncached_prompt_tokens: 12,
+            chunk_share_ceded_tokens: 0,
+            restore_checkpoint_id: -1,
+            pending_checkpoints: Vec::new(),
+            checkpoint_alloc_stopped: false,
+            current_seq_len: 13,
+            last_token: cycle as i32,
+            generated_tokens: Vec::new(),
+            generated_top2: Vec::new(),
+            ngram_index: None,
+            pending_draft_tokens: Vec::new(),
+            dspark_ctx_valid: true,
+            staged_verify: None,
+            sampling: SamplingParams::default(),
+            constraint: None,
+            target_output_len: 2,
+            reserved_pages: 2,
+            permit_time: Instant::now(),
+            submit_time: Instant::now(),
+            first_token_time: None,
+            last_token_time: None,
+        };
+        let mut evictions = 0u64;
+        seq.ensure_kv_pages_with_cache(
+            13,
+            page_block_tokens,
+            max_pages_per_seq,
+            &kv_pool,
+            None,
+            &mut evictions,
+            Some(&mut ledger),
+            &mut shadow_pt,
+            &mut dirty,
+        )
+        .expect("cycle kv");
+        online.slot_to_active[0] = 0;
+        online.active.push(seq);
+
+        let mut page_table = ShadowPageTableHandle::new(
+            &mut shadow_pt,
+            &mut dirty,
+            page_block_tokens,
+            max_pages_per_seq,
+            dummy_page,
+        );
+        let cycle_tok = (1000 + cycle) as i32;
+        online.harvest_scratch.clear();
+        online.harvest_scratch.push(HarvestedOutput {
+            req_slot: 0,
+            accepted_tokens: [cycle_tok, 0, 0, 0, 0, 0, 0, 0],
+            accepted_len: 1,
+            accepted_logprobs_bits: [0; 8],
+            next_draft_tokens: [0; 8],
+            next_draft_len: 0,
+            runner_up_token: -1,
+            runner_up_logprob_bits: 0,
+        });
+        apply_harvested_outputs(
+            &mut online,
+            &metrics,
+            &mut spec,
+            &mut page_table,
+            Some(&mut ledger),
+            Instant::now(),
+        )
+        .expect("cycle harvest");
+
+        if cycle % 2 == 0 {
+            online.cancelled.insert(cycle);
+            assert!(
+                reclaim_stopped_and_cancelled(
+                    &mut page_table,
+                    Some(&mut ledger),
+                    &mut online,
+                    &metrics
+                )
+                .expect("cycle cancel")
+            );
+        } else {
+            // Emit EOS on second step so odd cycles retire naturally.
+            online.harvest_scratch.clear();
+            online.harvest_scratch.push(HarvestedOutput {
+                req_slot: 0,
+                accepted_tokens: [2, 0, 0, 0, 0, 0, 0, 0],
+                accepted_len: 1,
+                accepted_logprobs_bits: [0; 8],
+                next_draft_tokens: [0; 8],
+                next_draft_len: 0,
+                runner_up_token: -1,
+                runner_up_logprob_bits: 0,
+            });
+            apply_harvested_outputs(
+                &mut online,
+                &metrics,
+                &mut spec,
+                &mut page_table,
+                Some(&mut ledger),
+                Instant::now(),
+            )
+            .expect("cycle eos harvest");
+            assert!(
+                retire_completed_sequences(
+                    &mut page_table,
+                    Some(&mut ledger),
+                    &mut online,
+                    &metrics
+                )
+                .expect("cycle retire")
+            );
+        }
+
+        // Every event received by this cycle's sink MUST carry `request_id == cycle`.
+        let recorded = req_events.lock().expect("lock");
+        assert!(!recorded.is_empty());
+        for ev in recorded.iter() {
+            let ev_id = match ev {
+                LoopEvent::Token { request_id, .. }
+                | LoopEvent::Finished { request_id, .. }
+                | LoopEvent::Failed { request_id, .. } => *request_id,
+            };
+            assert_eq!(ev_id, cycle, "cross-request event leak detected");
+        }
+        assert_eq!(online.slot_to_active[0], usize::MAX);
+        assert_eq!(slot_pool.available(), 1);
+        assert_eq!(kv_pool.available(), kv_capacity);
+        ledger.verify_full_conservation().expect("cycle ledger");
+    }
+
+    assert_eq!(pending.load(Ordering::Relaxed), 0);
+    assert!(online.queued_tally.is_empty());
+    assert_eq!(online.queued_tally.summary(), QueuedWorkload::default());
+}
+
+fn make_in_memory_engine_config(
+    label: &str,
+    speculative: SpeculativeConfig,
+    num_kv_pages: u32,
+    dram_kv_blocks: usize,
+) -> crate::EngineConfig {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    crate::EngineConfig {
+        shm_name: format!("xe_test_{label}_{}_{id}", std::process::id()),
+        geometry: xe_wire::ShmGeometry {
+            world_size: 1,
+            max_seqs: 4,
+            max_step_tokens: 64,
+            max_decoder_rows: 64,
+            max_pages_per_seq: 16,
+            page_block_tokens: 16,
+            spec_verify_width: if speculative.enabled() {
+                speculative.num_speculative_tokens as u32 + 1
+            } else {
+                4
+            },
+        },
+        max_prefill_chunk: 64,
+        steps: 1,
+        token_counts: vec![1],
+        launch: crate::WorkerLaunchConfig {
+            python_executable: std::path::PathBuf::from("python3"),
+            worker_root: std::path::PathBuf::from("."),
+            adaptive_wheel: None,
+            hidden_size: 64,
+            output_features: 64,
+            router_experts: 4,
+            router_top_k: 1,
+            allreduce_blocks: 1,
+            allreduce_threads: 32,
+            allreduce_blocks_explicit: false,
+            allreduce_threads_explicit: false,
+            model_dir: None,
+            num_kv_pages,
+            kv_calibration: None,
+            num_recurrent_checkpoints: 0,
+            dram_kv_blocks,
+            swa_kv_pages: 0,
+            max_model_len: Some(256),
+            disable_vision: true,
+            ep_placement_scope: "group".to_owned(),
+            ep_active_extra_replicas: 0,
+            shared_l2: xe_kv::SharedL2Config::default(),
+            attention_dp_width: 1,
+            cancel_flag: None,
+        },
+        speculative,
+        ready_timeout: Duration::from_secs(2),
+        step_timeout: Duration::from_secs(2),
+        heartbeat_timeout: Duration::from_secs(5),
+    }
+}
+
+#[test]
+fn worker_kv_transfer_error_prevents_apc_publish_drains_stale_outputs_and_releases_ledger_resources()
+ {
+    let cfg = make_in_memory_engine_config("kv_err", SpeculativeConfig::default(), 16, 4);
+    let mut engine = ServingEngine::new_for_in_memory_test(cfg).expect("in-memory engine");
+    engine.enable_prefix_caching(1, 0).expect("enable apc");
+    let dram_cfg = xe_kv::DramTierConfig::enabled(4, 0.25).expect("dram cfg");
+    engine
+        .enable_dram_kv_cache(dram_cfg)
+        .expect("enable dram cache");
+
+    // Seed Host DRAM index with one 16-token prefix block that will be requested for H2D reload.
+    let prompt: Vec<i32> = (100..133).collect();
+    {
+        let dram = engine.dram_cache.as_mut().expect("dram cache");
+        let op = dram
+            .admit_victim(prompt[..16].to_vec(), 0)
+            .expect("admit victim into dram");
+        assert!(!op.is_h2d);
+    }
+
+    // Also attach an active sequence holding private XeLedger pages + stale pre_staged/published_ahead state.
+    let max_seqs = 4usize;
+    let max_pages_per_seq = 16usize;
+    let page_block_tokens = 16usize;
+    let dummy_page = dummy_page_value(&engine);
+    let pending = Arc::new(AtomicU64::new(1));
+    let metrics = OnlineMetrics::default();
+    let recorded_events = Arc::new(Mutex::new(Vec::new()));
+    let sink_ref = Arc::clone(&recorded_events);
+    let mut online = OnlineState {
+        waiting: VecDeque::new(),
+        queued_tally: QueuedWorkloadTally::default(),
+        active: Vec::new(),
+        slot_to_active: vec![usize::MAX; max_seqs],
+        meta: HashMap::new(),
+        cancelled: HashSet::new(),
+        completed_stops: HashSet::new(),
+        draining_finished: HashMap::from([(99u64, LoopFinishReason::Length)]),
+        eos_tokens: vec![2],
+        next_request_id: 2,
+        max_waiting: 8,
+        pre_staged: Some(42),
+        published_ahead: Some((41, true)),
+        pp_1f1b_split: None,
+        consecutive_prefills: 0,
+        steps: 1,
+        prev_l2_restored_tokens: 0,
+        ep_update_pending: false,
+        pending: Arc::clone(&pending),
+        harvest_scratch: vec![HarvestedOutput {
+            req_slot: 0,
+            accepted_tokens: [777, 0, 0, 0, 0, 0, 0, 0],
+            accepted_len: 1,
+            accepted_logprobs_bits: [0; 8],
+            next_draft_tokens: [0; 8],
+            next_draft_len: 0,
+            runner_up_token: -1,
+            runner_up_logprob_bits: 0,
+        }],
+    };
+    online.meta.insert(
+        1,
+        OnlineSequenceMeta {
+            sink: Arc::new(move |ev| sink_ref.lock().expect("lock").push(ev)),
+            first_token_observed: false,
+            last_token_time: None,
+        },
+    );
+    let slot = engine.slot_pool.allocate().expect("slot");
+    let slot_id = slot.id() as usize;
+    let mut seq = ActiveSequence {
+        request_id: 1,
+        slot_lease: slot,
+        prefix_lease: None,
+        kv_leases: Vec::new(),
+        page_ids: Vec::new(),
+        prompt_tokens: vec![5; 16],
+        cache_key_tokens: None,
+        multimodal: None,
+        prefilled_tokens: 16,
+        computed_prompt_tokens: 16,
+        cached_prefix_tokens: 0,
+        initial_uncached_prompt_tokens: 16,
+        chunk_share_ceded_tokens: 0,
+        restore_checkpoint_id: -1,
+        pending_checkpoints: Vec::new(),
+        checkpoint_alloc_stopped: false,
+        current_seq_len: 17,
+        last_token: 5,
+        generated_tokens: Vec::new(),
+        generated_top2: Vec::new(),
+        ngram_index: None,
+        pending_draft_tokens: Vec::new(),
+        dspark_ctx_valid: true,
+        staged_verify: None,
+        sampling: SamplingParams::default(),
+        constraint: None,
+        target_output_len: 8,
+        reserved_pages: 2,
+        permit_time: Instant::now(),
+        submit_time: Instant::now(),
+        first_token_time: None,
+        last_token_time: None,
+    };
+    let mut evictions = 0u64;
+    seq.ensure_kv_pages_with_cache(
+        17,
+        page_block_tokens,
+        max_pages_per_seq,
+        &engine.kv_pool,
+        engine.prefix_tree.as_mut(),
+        &mut evictions,
+        Some(&mut engine.ledger),
+        &mut engine.shadow_page_table,
+        &mut engine.dirty_pt_slots,
+    )
+    .expect("active seq pages");
+    online.slot_to_active[slot_id] = 0;
+    online.active.push(seq);
+    assert_eq!(engine.ledger.counts().private, 2);
+
+    // Simulate worker failing StepOpcode::KvTransfer (e.g. DramKvTransferError / DramKvChecksumError):
+    // worker sets WORKER_STATUS_ERROR + error_code=1 for step 1 and signals done_fd.
+    {
+        let st = engine.coordinator.arena().worker_state(0).expect("r0");
+        st.ready_step_id.store(1, Ordering::Release);
+        st.status_code
+            .store(xe_wire::WORKER_STATUS_ERROR, Ordering::Release);
+        st.error_code.store(1, Ordering::Release);
+        engine.coordinator.signal_rank_done(0).expect("signal done");
+    }
+
+    let err = engine
+        .reload_dram_prefix_into_hbm(&prompt)
+        .expect_err("worker KV transfer error must fail-stop reload_dram_prefix_into_hbm");
+    assert!(
+        err.to_string().contains("reported worker error"),
+        "unexpected error: {err}"
+    );
+    // Failed H2D page MUST NOT be promoted into APC PrefixTree or Shared L2!
+    assert_eq!(
+        engine
+            .prefix_tree
+            .as_ref()
+            .expect("prefix tree")
+            .cached_kv_pages(),
+        0
+    );
+    assert_eq!(engine.ledger.counts().shared, 0);
+
+    // Now invoke serve-loop fault handler (`fail_all`): drains stale outputs, notifies requests,
+    // clears shadow page table + slot map, and releases all active XeLedger/slot/KV resources.
+    let mut page_table = ShadowPageTableHandle::new(
+        &mut engine.shadow_page_table,
+        &mut engine.dirty_pt_slots,
+        page_block_tokens,
+        max_pages_per_seq,
+        dummy_page,
+    );
+    fail_all(
+        &mut page_table,
+        Some(&mut engine.ledger),
+        &mut online,
+        &metrics,
+        &err.to_string(),
+    );
+
+    assert!(online.pre_staged.is_none());
+    assert!(online.published_ahead.is_none());
+    assert!(online.draining_finished.is_empty());
+    assert!(online.harvest_scratch.is_empty());
+    assert!(online.active.is_empty());
+    assert!(online.meta.is_empty());
+    assert_eq!(online.slot_to_active[slot_id], usize::MAX);
+    assert_eq!(pending.load(Ordering::Relaxed), 0);
+    assert_eq!(metrics.failed.load(Ordering::Relaxed), 1);
+    assert_eq!(engine.slot_pool.available(), max_seqs);
+    assert_eq!(engine.kv_pool.available(), 16);
+    assert!(engine.shadow_page_table.iter().all(|&p| p == dummy_page));
+    assert_eq!(engine.ledger.counts().private, 0);
+    assert_eq!(engine.ledger.counts().shared, 0);
+    engine
+        .ledger
+        .verify_full_conservation()
+        .expect("ledger conservation after worker fault");
+    assert!(matches!(
+        recorded_events.lock().expect("lock").as_slice(),
+        [LoopEvent::Failed { request_id: 1, .. }]
+    ));
+}
+
+#[test]
+fn adaptive_draft_policy_json_changes_scheduled_step_plan_draft_tokens_and_falls_back_safely() {
+    let policy_path = std::env::temp_dir().join(format!(
+        "xe_adaptive_policy_e2e_{}.json",
+        std::process::id()
+    ));
+    let registry_path = std::env::temp_dir().join(format!(
+        "xe_adaptive_policy_e2e_reg_{}.json",
+        std::process::id()
+    ));
+    let e2e_rev = "b4d8e48de8dd1316f4ab18a6eaabf8ecdaa98819";
+    let e2e_wheel_sha = "3834b9bf21babd2f4322329d1151bde902261da4c6bdcd441a80b7dca7036d96";
+    let policy_json = format!(
+        r#"{{
+        "schema": "evolith.adaptive_draft_policy.v1",
+        "enabled": true,
+        "advisory_only": false,
+        "approval_id": "apr-e2e-01",
+        "model": "qwen4-test",
+        "backend": "sm120",
+        "hardware": "RTX 5090",
+        "tp_size": 1,
+        "engine_revision": "{e2e_rev}",
+        "wheel_sha256": "{e2e_wheel_sha}",
+        "kv_bucket_unit": "per_request_mean_tokens",
+        "max_draft_tokens": 3,
+        "cudagraph_limit": 16,
+        "graph_buckets": [1, 4, 8, 16],
+        "kv_ms_per_token": 0.0,
+        "draft_kv_ms_per_token": 0.0,
+        "max_decode_kv_tokens": 100,
+        "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 4.5], [16, 9.0]],
+        "draft_ms_curve": [[1, 0.05], [4, 0.05], [8, 0.1]],
+        "acceptance_by_pos": [0.35, 0.35, 0.35, 0.1, 0.1, 0.1, 0.1],
+        "ema_alpha": 0.2
+    }}"#
+    );
+    std::fs::write(&policy_path, &policy_json).expect("write policy");
+    let e2e_digest =
+        crate::compute_adaptive_draft_policy_sha256(&policy_json).expect("e2e policy digest");
+    std::fs::write(
+        &registry_path,
+        format!(
+            r#"{{
+                "schema": "{}",
+                "records": [{{
+                    "approval_id": "apr-e2e-01",
+                    "status": "approved",
+                    "policy_sha256": "{e2e_digest}",
+                    "model": "qwen4-test",
+                    "backend": "sm120",
+                    "hardware": "RTX 5090",
+                    "tp_size": 1,
+                    "engine_revision": "{e2e_rev}",
+                    "wheel_sha256": "{e2e_wheel_sha}",
+                    "approved_by": "evolith-judge",
+                    "issued_at": "2026-12-27T08:00:00Z"
+                }}]
+            }}"#,
+            crate::POLICY_APPROVAL_REGISTRY_SCHEMA
+        ),
+    )
+    .expect("write e2e registry");
+
+    let build_two_active_seqs =
+        |engine: &mut ServingEngine, seq_len: usize| -> Vec<ActiveSequence> {
+            let mut seqs = Vec::new();
+            for rid in 1..=2usize {
+                let slot = engine.slot_pool.allocate().expect("slot");
+                let mut seq = ActiveSequence {
+                    request_id: rid,
+                    slot_lease: slot,
+                    prefix_lease: None,
+                    kv_leases: Vec::new(),
+                    page_ids: Vec::new(),
+                    prompt_tokens: vec![10; seq_len],
+                    cache_key_tokens: None,
+                    multimodal: None,
+                    prefilled_tokens: seq_len,
+                    computed_prompt_tokens: seq_len,
+                    cached_prefix_tokens: 0,
+                    initial_uncached_prompt_tokens: seq_len,
+                    chunk_share_ceded_tokens: 0,
+                    restore_checkpoint_id: -1,
+                    pending_checkpoints: Vec::new(),
+                    checkpoint_alloc_stopped: false,
+                    current_seq_len: seq_len,
+                    last_token: 42,
+                    generated_tokens: Vec::new(),
+                    generated_top2: Vec::new(),
+                    ngram_index: None,
+                    pending_draft_tokens: vec![101, 102, 103],
+                    dspark_ctx_valid: true,
+                    staged_verify: None,
+                    sampling: SamplingParams::default(),
+                    constraint: None,
+                    target_output_len: 16,
+                    reserved_pages: 8,
+                    permit_time: Instant::now(),
+                    submit_time: Instant::now(),
+                    first_token_time: None,
+                    last_token_time: None,
+                };
+                let mut evictions = 0u64;
+                seq.ensure_kv_pages_with_cache(
+                    seq_len,
+                    16,
+                    16,
+                    &engine.kv_pool,
+                    None,
+                    &mut evictions,
+                    Some(&mut engine.ledger),
+                    &mut engine.shadow_page_table,
+                    &mut engine.dirty_pt_slots,
+                )
+                .expect("seed pages");
+                seqs.push(seq);
+            }
+            seqs
+        };
+
+    // 1. Static / incompatible policy fallback keeps full static draft width K=3 -> 2 * (1 + 3) = 8 rows.
+    let wrong_model_exp = crate::AdaptiveDraftPolicyExpectations {
+        model: Some("wrong-model".to_owned()),
+        backend: Some("sm120".to_owned()),
+        hardware: Some("RTX 5090".to_owned()),
+        tp_size: Some(1),
+        engine_revision: Some(e2e_rev.to_owned()),
+        wheel_sha256: Some(e2e_wheel_sha.to_owned()),
+        actual_wheel_sha256: Some(e2e_wheel_sha.to_owned()),
+        approval_registry_path: Some(registry_path.clone()),
+        allow_advisory_shadow: false,
+    };
+    let (incompat_policy, fallback_reason) =
+        crate::AdaptiveDraftPolicy::load_from_json_file_or_fallback(&policy_path, &wrong_model_exp);
+    assert!(!incompat_policy.enabled);
+    assert!(
+        fallback_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("does not match expected model"))
+    );
+    let pin_only_exp = crate::AdaptiveDraftPolicyExpectations {
+        model: Some("qwen4-test".to_owned()),
+        backend: Some("sm120".to_owned()),
+        hardware: Some("RTX 5090".to_owned()),
+        tp_size: Some(1),
+        engine_revision: Some(e2e_rev.to_owned()),
+        wheel_sha256: Some(e2e_wheel_sha.to_owned()),
+        actual_wheel_sha256: None,
+        approval_registry_path: Some(registry_path.clone()),
+        allow_advisory_shadow: false,
+    };
+    let (pin_only_policy, pin_only_reason) =
+        crate::AdaptiveDraftPolicy::load_from_json_file_or_fallback(&policy_path, &pin_only_exp);
+    assert!(!pin_only_policy.enabled);
+    assert!(
+        pin_only_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("actual_wheel_sha256"))
+    );
+    let valid_exp = crate::AdaptiveDraftPolicyExpectations {
+        model: Some("qwen4-test".to_owned()),
+        backend: Some("sm120".to_owned()),
+        hardware: Some("RTX 5090".to_owned()),
+        tp_size: Some(1),
+        engine_revision: Some(e2e_rev.to_owned()),
+        wheel_sha256: Some(e2e_wheel_sha.to_owned()),
+        actual_wheel_sha256: Some(e2e_wheel_sha.to_owned()),
+        approval_registry_path: Some(registry_path.clone()),
+        allow_advisory_shadow: false,
+    };
+    let (missing_policy, missing_reason) =
+        crate::AdaptiveDraftPolicy::load_from_json_file_or_fallback(
+            std::path::Path::new("/nonexistent/evolith_policy.json"),
+            &valid_exp,
+        );
+    assert!(!missing_policy.enabled);
+    assert!(missing_reason.is_some());
+
+    let static_spec = SpeculativeConfig {
+        method: SpeculativeMethod::Mtp,
+        num_speculative_tokens: 3,
+        adaptive: incompat_policy,
+        ..SpeculativeConfig::default()
+    };
+    let mut static_engine = ServingEngine::new_for_in_memory_test(make_in_memory_engine_config(
+        "adapt_static",
+        static_spec,
+        32,
+        0,
+    ))
+    .expect("static engine");
+    let mut static_active = build_two_active_seqs(&mut static_engine, 16);
+    static_engine
+        .stage_decode_step(1, &mut static_active, 16, 16, true)
+        .expect("stage static decode");
+    let mut static_slot = static_engine.coordinator.plan_slot_mut(1).expect("slot 1");
+    let static_header = static_slot.header_mut().expect("hdr");
+    assert_eq!(static_header.num_seqs, 2);
+    assert_eq!(
+        static_header.num_encoder_tokens, 8,
+        "static K=3 across 2 seqs must schedule 2*(1+3)=8 verify rows"
+    );
+
+    // 2. Valid Evolith JSON policy loaded: bucket-4 cliff reduces K=3 -> K=1 -> 2 * (1 + 1) = 4 rows!
+    let loaded_policy = crate::AdaptiveDraftPolicy::load_from_json_file(&policy_path, &valid_exp)
+        .expect("load valid adaptive policy");
+    assert!(loaded_policy.enabled);
+    let adapt_spec = SpeculativeConfig {
+        method: SpeculativeMethod::Mtp,
+        num_speculative_tokens: 3,
+        adaptive: loaded_policy.clone(),
+        ..SpeculativeConfig::default()
+    };
+    let mut adapt_engine = ServingEngine::new_for_in_memory_test(make_in_memory_engine_config(
+        "adapt_cliff",
+        adapt_spec,
+        32,
+        0,
+    ))
+    .expect("adaptive engine");
+    let mut adapt_active = build_two_active_seqs(&mut adapt_engine, 16);
+    adapt_engine
+        .stage_decode_step(1, &mut adapt_active, 16, 16, true)
+        .expect("stage adaptive bucket-cliff decode");
+    let mut cliff_slot = adapt_engine.coordinator.plan_slot_mut(1).expect("slot 1");
+    let cliff_header = cliff_slot.header_mut().expect("hdr");
+    assert_eq!(cliff_header.num_seqs, 2);
+    assert_eq!(
+        cliff_header.num_encoder_tokens, 4,
+        "bucket-4 cliff must narrow draft width from 3 to 1 (2*(1+1)=4 rows)"
+    );
+
+    // 3. Under high KV (2 seqs * 64 tokens = 128 > max_decode_kv_tokens=100), adaptive bypasses to K=0 -> 2 rows!
+    let high_kv_spec = SpeculativeConfig {
+        method: SpeculativeMethod::Mtp,
+        num_speculative_tokens: 3,
+        adaptive: loaded_policy,
+        ..SpeculativeConfig::default()
+    };
+    let mut high_kv_engine = ServingEngine::new_for_in_memory_test(make_in_memory_engine_config(
+        "adapt_hikv",
+        high_kv_spec,
+        32,
+        0,
+    ))
+    .expect("high-kv adaptive engine");
+    let mut high_kv_active = build_two_active_seqs(&mut high_kv_engine, 64);
+    high_kv_engine
+        .stage_decode_step(1, &mut high_kv_active, 16, 16, true)
+        .expect("stage high-kv bypass decode");
+    let mut bypass_slot = high_kv_engine.coordinator.plan_slot_mut(1).expect("slot 1");
+    let bypass_header = bypass_slot.header_mut().expect("hdr");
+    assert_eq!(bypass_header.num_seqs, 2);
+    assert_eq!(
+        bypass_header.num_encoder_tokens, 2,
+        "high-KV adaptive bypass must narrow draft width to K=0 (2 pure-decode rows)"
+    );
+    assert_eq!(bypass_header.is_dspark_verify, 0);
+
+    let _ = std::fs::remove_file(&policy_path);
+    let _ = std::fs::remove_file(&registry_path);
+}
+
+#[test]
+fn adaptive_draft_policy_r20_step_plan_kv_unit_parity_heterogeneous_and_mixed_step() {
+    let policy_path =
+        std::env::temp_dir().join(format!("xe_r20_step_plan_{}.json", std::process::id()));
+    let registry_path =
+        std::env::temp_dir().join(format!("xe_r20_step_plan_reg_{}.json", std::process::id()));
+    let r20_rev = "b4d8e48de8dd1316f4ab18a6eaabf8ecdaa98819";
+    let r20_wheel_sha = "3834b9bf21babd2f4322329d1151bde902261da4c6bdcd441a80b7dca7036d96";
+    let policy_json = format!(
+        r#"{{
+        "schema": "evolith.adaptive_draft_policy.v1",
+        "enabled": true,
+        "advisory_only": false,
+        "approval_id": "apr-r20-step-plan",
+        "model": "qwen4-test",
+        "backend": "sm120",
+        "hardware": "RTX 5090",
+        "tp_size": 8,
+        "engine_revision": "{r20_rev}",
+        "wheel_sha256": "{r20_wheel_sha}",
+        "kv_bucket_unit": "per_request_mean_tokens",
+        "max_draft_tokens": 3,
+        "cudagraph_limit": 32,
+        "graph_buckets": [1, 4, 8, 16, 32],
+        "kv_ms_per_token": 0.0001,
+        "dense_ms_curve": [[1, 1.0], [8, 2.0], [32, 6.0]],
+        "draft_ms_curve": [[1, 0.1], [8, 0.2]],
+        "table": [
+            {{"batch_size": 8, "kv_bucket": 1024, "optimal_draft_width": 3}},
+            {{"batch_size": 8, "kv_bucket": 8192, "optimal_draft_width": 0}}
+        ]
+    }}"#
+    );
+    std::fs::write(&policy_path, &policy_json).expect("write policy");
+    let r20_digest =
+        crate::compute_adaptive_draft_policy_sha256(&policy_json).expect("r20 step plan digest");
+    std::fs::write(
+        &registry_path,
+        format!(
+            r#"{{
+                "schema": "{}",
+                "records": [{{
+                    "approval_id": "apr-r20-step-plan",
+                    "status": "approved",
+                    "policy_sha256": "{r20_digest}",
+                    "model": "qwen4-test",
+                    "backend": "sm120",
+                    "hardware": "RTX 5090",
+                    "tp_size": 8,
+                    "engine_revision": "{r20_rev}",
+                    "wheel_sha256": "{r20_wheel_sha}",
+                    "approved_by": "evolith-judge",
+                    "issued_at": "2026-12-27T08:00:00Z"
+                }}]
+            }}"#,
+            crate::POLICY_APPROVAL_REGISTRY_SCHEMA
+        ),
+    )
+    .expect("write r20 registry");
+    let expectations = crate::AdaptiveDraftPolicyExpectations {
+        model: Some("qwen4-test".to_owned()),
+        backend: Some("sm120".to_owned()),
+        hardware: Some("RTX 5090".to_owned()),
+        tp_size: Some(8),
+        engine_revision: Some(r20_rev.to_owned()),
+        wheel_sha256: Some(r20_wheel_sha.to_owned()),
+        actual_wheel_sha256: Some(r20_wheel_sha.to_owned()),
+        approval_registry_path: Some(registry_path.clone()),
+        allow_advisory_shadow: false,
+    };
+    let policy = crate::AdaptiveDraftPolicy::load_from_json_file(&policy_path, &expectations)
+        .expect("load R20 policy");
+
+    let build_engine_and_seqs =
+        |tag: &str, seq_lens: &[usize]| -> (ServingEngine, Vec<ActiveSequence>) {
+            let mut cfg = make_in_memory_engine_config(
+                tag,
+                SpeculativeConfig {
+                    method: SpeculativeMethod::Mtp,
+                    num_speculative_tokens: 3,
+                    adaptive: policy.clone(),
+                    ..SpeculativeConfig::default()
+                },
+                64,
+                0,
+            );
+            cfg.geometry.max_seqs = 16;
+            cfg.geometry.max_pages_per_seq = 1024;
+            cfg.launch.num_kv_pages = 8192;
+            cfg.launch.max_model_len = Some(16_384);
+            let mut engine = ServingEngine::new_for_in_memory_test(cfg).expect("engine");
+            let mut seqs = Vec::with_capacity(seq_lens.len());
+            for (idx, &seq_len) in seq_lens.iter().enumerate() {
+                let slot = engine.slot_pool.allocate().expect("slot");
+                let mut seq = ActiveSequence {
+                    request_id: idx + 1,
+                    slot_lease: slot,
+                    prefix_lease: None,
+                    kv_leases: Vec::new(),
+                    page_ids: Vec::new(),
+                    prompt_tokens: vec![7; seq_len],
+                    cache_key_tokens: None,
+                    multimodal: None,
+                    prefilled_tokens: seq_len,
+                    computed_prompt_tokens: seq_len,
+                    cached_prefix_tokens: 0,
+                    initial_uncached_prompt_tokens: seq_len,
+                    chunk_share_ceded_tokens: 0,
+                    restore_checkpoint_id: -1,
+                    pending_checkpoints: Vec::new(),
+                    checkpoint_alloc_stopped: false,
+                    current_seq_len: seq_len,
+                    last_token: 42,
+                    generated_tokens: Vec::new(),
+                    generated_top2: Vec::new(),
+                    ngram_index: None,
+                    pending_draft_tokens: vec![101, 102, 103],
+                    dspark_ctx_valid: true,
+                    staged_verify: None,
+                    sampling: SamplingParams::default(),
+                    constraint: None,
+                    target_output_len: 16,
+                    reserved_pages: 600,
+                    permit_time: Instant::now(),
+                    submit_time: Instant::now(),
+                    first_token_time: None,
+                    last_token_time: None,
+                };
+                let mut evictions = 0u64;
+                seq.ensure_kv_pages_with_cache(
+                    seq_len,
+                    16,
+                    1024,
+                    &engine.kv_pool,
+                    None,
+                    &mut evictions,
+                    Some(&mut engine.ledger),
+                    &mut engine.shadow_page_table,
+                    &mut engine.dirty_pt_slots,
+                )
+                .expect("seed pages");
+                seqs.push(seq);
+            }
+            (engine, seqs)
+        };
+
+    // 1. Exact R20 case: 8 seqs x 1024 KV = 8192 total -> per-req mean 1024 -> K=3 -> 8*(1+3)=32 verify rows!
+    let (mut eng_1024, mut seqs_1024) = build_engine_and_seqs("r20_8x1024", &[1024; 8]);
+    eng_1024
+        .stage_decode_step(1, &mut seqs_1024, 16, 1024, true)
+        .expect("stage 8x1024");
+    let mut slot_1024 = eng_1024.coordinator.plan_slot_mut(1).expect("slot");
+    let hdr_1024 = slot_1024.header_mut().expect("hdr");
+    assert_eq!(hdr_1024.num_seqs, 8);
+    assert_eq!(
+        hdr_1024.num_encoder_tokens, 32,
+        "R20: 8 seqs x 1024 KV must select K=3 -> 8*(1+3)=32 verify rows (matching Evolith lookup(8, 1024)=3)"
+    );
+
+    // 2. High-KV case: 8 seqs x 8192 KV = 65536 total -> per-req mean 8192 -> K=0 -> 8 pure-decode rows!
+    let (mut eng_8192, mut seqs_8192) = build_engine_and_seqs("r20_8x8192", &[8192; 8]);
+    eng_8192
+        .stage_decode_step(1, &mut seqs_8192, 16, 1024, true)
+        .expect("stage 8x8192");
+    let mut slot_8192 = eng_8192.coordinator.plan_slot_mut(1).expect("slot");
+    let hdr_8192 = slot_8192.header_mut().expect("hdr");
+    assert_eq!(hdr_8192.num_seqs, 8);
+    assert_eq!(
+        hdr_8192.num_encoder_tokens, 8,
+        "R20: 8 seqs x 8192 KV must select K=0 -> 8 pure-decode rows"
+    );
+
+    // 3. Heterogeneous contexts: 7x512 + 1x4096 = 7680 total -> mean 960 <= 1024 -> K=3 -> 32 verify rows!
+    let (mut eng_het, mut seqs_het) =
+        build_engine_and_seqs("r20_het", &[512, 512, 512, 512, 512, 512, 512, 4096]);
+    eng_het
+        .stage_decode_step(1, &mut seqs_het, 16, 1024, true)
+        .expect("stage heterogeneous");
+    let mut slot_het = eng_het.coordinator.plan_slot_mut(1).expect("slot");
+    let hdr_het = slot_het.header_mut().expect("hdr");
+    assert_eq!(hdr_het.num_seqs, 8);
+    assert_eq!(
+        hdr_het.num_encoder_tokens, 32,
+        "R20 heterogeneous 7x512 + 1x4096 (mean 960) must select K=3 -> 32 verify rows"
+    );
+
+    // 4. Mixed-step fallback: even at 8x8192 KV where decode table selects K=0, mixed step falls back to static K=3.
+    let spec_cfg = SpeculativeConfig {
+        method: SpeculativeMethod::Mtp,
+        num_speculative_tokens: 3,
+        adaptive: policy,
+        ..SpeculativeConfig::default()
+    };
+    assert_eq!(
+        spec_cfg.effective_num_tokens_for_step(8, 8 * 8192, false),
+        0
+    );
+    assert_eq!(spec_cfg.effective_num_tokens_for_step(8, 8 * 8192, true), 3);
+
+    let _ = std::fs::remove_file(&policy_path);
+    let _ = std::fs::remove_file(&registry_path);
 }

@@ -64,6 +64,78 @@ fn append_spec_decode_metrics(out: &mut String, metrics: &OnlineMetrics) {
             "# HELP xengine:spec_decode_mean_acceptance_length Mean accepted tokens per verification step\n# TYPE xengine:spec_decode_mean_acceptance_length gauge\nxengine:spec_decode_mean_acceptance_length {mean_acceptance}"
         );
     }
+    out.push_str("# HELP xengine:spec_proposed_by_position_total Speculative draft tokens proposed at each 1-indexed draft position\n# TYPE xengine:spec_proposed_by_position_total counter\n");
+    for pos in 0..xe_scheduler::MAX_SPEC_POSITION_DEPTH {
+        let val = metrics.spec_proposed_by_position[pos].load(Ordering::Relaxed);
+        let _ = writeln!(
+            out,
+            "xengine:spec_proposed_by_position_total{{position=\"{}\"}} {val}",
+            pos + 1
+        );
+    }
+    out.push_str("# HELP xengine:spec_accepted_by_position_total Speculative draft tokens accepted at each 1-indexed draft position\n# TYPE xengine:spec_accepted_by_position_total counter\n");
+    for pos in 0..xe_scheduler::MAX_SPEC_POSITION_DEPTH {
+        let val = metrics.spec_accepted_by_position[pos].load(Ordering::Relaxed);
+        let _ = writeln!(
+            out,
+            "xengine:spec_accepted_by_position_total{{position=\"{}\"}} {val}",
+            pos + 1
+        );
+    }
+}
+
+fn append_engine_activity_metrics(out: &mut String, snap: xe_scheduler::EngineActivitySnapshot) {
+    let _ = writeln!(
+        out,
+        "# HELP xengine:engine_idle 1 when the serving engine is idle, 0 when executing or draining\n# TYPE xengine:engine_idle gauge\nxengine:engine_idle {}",
+        u8::from(snap.is_idle)
+    );
+    let _ = writeln!(
+        out,
+        "# HELP xengine:engine_idle_seconds_total Cumulative seconds spent in the idle state\n# TYPE xengine:engine_idle_seconds_total counter\nxengine:engine_idle_seconds_total {:.6}",
+        snap.idle_seconds_total
+    );
+    let _ = writeln!(
+        out,
+        "# HELP xengine:engine_busy_seconds_total Cumulative seconds spent actively executing steps (mutually exclusive with idle and draining)\n# TYPE xengine:engine_busy_seconds_total counter\nxengine:engine_busy_seconds_total {:.6}",
+        snap.busy_seconds_total
+    );
+    let _ = writeln!(
+        out,
+        "# HELP xengine:engine_draining_seconds_total Cumulative seconds spent in the draining state (mutually exclusive with idle and busy)\n# TYPE xengine:engine_draining_seconds_total counter\nxengine:engine_draining_seconds_total {:.6}",
+        snap.draining_seconds_total
+    );
+    let _ = writeln!(
+        out,
+        "# HELP xengine:engine_idle_transitions_total Number of transitions between idle and non-idle states\n# TYPE xengine:engine_idle_transitions_total counter\nxengine:engine_idle_transitions_total {}",
+        snap.idle_transitions_total
+    );
+    let _ = writeln!(
+        out,
+        "# HELP xengine:last_completed_step_timestamp_seconds Unix epoch timestamp of the most recently completed GPU step\n# TYPE xengine:last_completed_step_timestamp_seconds gauge\nxengine:last_completed_step_timestamp_seconds {:.6}",
+        snap.last_completed_step_timestamp_seconds
+    );
+}
+
+fn escape_prom_label(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn append_render_fingerprint_info(out: &mut String, fingerprint: &str) {
+    let escaped = escape_prom_label(fingerprint);
+    let _ = writeln!(
+        out,
+        "# HELP xengine:render_fingerprint_info Deterministic cross-language render fingerprint (rf1)\n# TYPE xengine:render_fingerprint_info gauge\nxengine:render_fingerprint_info{{fingerprint=\"{escaped}\"}} 1"
+    );
 }
 
 pub(super) fn render_metrics(state: &AppState) -> String {
@@ -90,6 +162,14 @@ pub(super) fn render_metrics(state: &AppState) -> String {
         out.push_str(
             "# HELP xengine:triton_recompilations_total Runtime Triton JIT recompilations\n# TYPE xengine:triton_recompilations_total gauge\nxengine:triton_recompilations_total 0\n",
         );
+        append_engine_activity_metrics(
+            &mut out,
+            xe_scheduler::EngineActivitySnapshot {
+                is_idle: true,
+                ..Default::default()
+            },
+        );
+        append_render_fingerprint_info(&mut out, &state.render_fingerprint());
         return out;
     };
 
@@ -302,9 +382,76 @@ pub(super) fn render_metrics(state: &AppState) -> String {
     );
     let _ = writeln!(
         out,
+        "# HELP xengine:step_mixed_count_total Cumulative mixed prefill+decode GPU steps executed\n# TYPE xengine:step_mixed_count_total counter\nxengine:step_mixed_count_total {}",
+        metrics.step_mixed_count.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "# HELP xengine:step_decode_kv_tokens_total Cumulative decode KV context tokens read across GPU steps\n# TYPE xengine:step_decode_kv_tokens_total counter\nxengine:step_decode_kv_tokens_total {}",
+        metrics.step_decode_kv_tokens.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
         "# HELP xengine:step_duration_seconds_total Cumulative GPU step duration in seconds\n# TYPE xengine:step_duration_seconds_total counter\nxengine:step_duration_seconds_total {:.6}",
         metrics.step_duration_micros.load(Ordering::Relaxed) as f64 / 1e6
     );
+    let _ = writeln!(
+        out,
+        "# HELP xengine:scheduled_prefill_requests Prefill requests scheduled in the most recent GPU step\n# TYPE xengine:scheduled_prefill_requests gauge\nxengine:scheduled_prefill_requests {}",
+        metrics.scheduled_prefill_requests.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "# HELP xengine:scheduled_decode_requests Decode requests scheduled in the most recent GPU step\n# TYPE xengine:scheduled_decode_requests gauge\nxengine:scheduled_decode_requests {}",
+        metrics.scheduled_decode_requests.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "# HELP xengine:scheduled_decode_kv_tokens Sum of decode KV context tokens scheduled in the most recent GPU step\n# TYPE xengine:scheduled_decode_kv_tokens gauge\nxengine:scheduled_decode_kv_tokens {}",
+        metrics.scheduled_decode_kv_tokens.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "# HELP xengine:scheduled_prefill_length_variance Population variance of scheduled prefill lengths in the most recent step\n# TYPE xengine:scheduled_prefill_length_variance gauge\nxengine:scheduled_prefill_length_variance {:.6}",
+        metrics.scheduled_prefill_length_variance()
+    );
+    let _ = writeln!(
+        out,
+        "# HELP xengine:scheduled_decode_kv_variance Population variance of scheduled decode KV lengths in the most recent step\n# TYPE xengine:scheduled_decode_kv_variance gauge\nxengine:scheduled_decode_kv_variance {:.6}",
+        metrics.scheduled_decode_kv_variance()
+    );
+    let _ = writeln!(
+        out,
+        "# HELP xengine:queued_prefill_requests Waiting prefill requests currently in the scheduler queue\n# TYPE xengine:queued_prefill_requests gauge\nxengine:queued_prefill_requests {}",
+        metrics.queued_prefill_requests.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "# HELP xengine:queued_prefill_tokens Sum of prompt tokens across waiting prefill requests\n# TYPE xengine:queued_prefill_tokens gauge\nxengine:queued_prefill_tokens {}",
+        metrics.queued_prefill_tokens.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "# HELP xengine:queued_prefill_length_variance Population variance of prompt lengths across waiting prefill requests\n# TYPE xengine:queued_prefill_length_variance gauge\nxengine:queued_prefill_length_variance {:.6}",
+        metrics.queued_prefill_length_variance()
+    );
+    let _ = writeln!(
+        out,
+        "# HELP xengine:queued_decode_requests Waiting preempted/resuming decode requests in the scheduler queue\n# TYPE xengine:queued_decode_requests gauge\nxengine:queued_decode_requests {}",
+        metrics.queued_decode_requests.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "# HELP xengine:queued_decode_kv_tokens Sum of logical KV tokens across waiting decode requests\n# TYPE xengine:queued_decode_kv_tokens gauge\nxengine:queued_decode_kv_tokens {}",
+        metrics.queued_decode_kv_tokens.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "# HELP xengine:queued_decode_kv_variance Population variance of logical KV lengths across waiting decode requests\n# TYPE xengine:queued_decode_kv_variance gauge\nxengine:queued_decode_kv_variance {:.6}",
+        metrics.queued_decode_kv_variance()
+    );
+    append_engine_activity_metrics(&mut out, metrics.activity_snapshot());
+    append_render_fingerprint_info(&mut out, &state.render_fingerprint());
     let pd_role = state.pd_role_snapshot();
     let _ = writeln!(
         out,

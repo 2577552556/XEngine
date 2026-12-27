@@ -35,8 +35,10 @@ mod mock;
 
 use self::metrics::*;
 pub use self::metrics::{
-    EngineState, LoopFinishReason, OnlineMetrics, RequestShape, StepLogprob, StepRooflineSample,
-    StepTopLogprob, TPOT_BUCKET_BOUNDS_SECS, TTFT_BUCKET_BOUNDS_SECS, compute_step_logprob,
+    EngineActivitySnapshot, EngineActivityState, EngineState, LoopFinishReason,
+    MAX_SPEC_POSITION_DEPTH, OnlineMetrics, QueuedWorkload, QueuedWorkloadTally, RequestShape,
+    StepLogprob, StepRooflineSample, StepTopLogprob, StepWorkload, TPOT_BUCKET_BOUNDS_SECS,
+    TTFT_BUCKET_BOUNDS_SECS, compute_step_logprob, population_variance_u128,
 };
 pub use self::mock::{MockScript, spawn_mock};
 
@@ -96,6 +98,7 @@ struct OnlineSequenceMeta {
 
 struct OnlineState {
     waiting: VecDeque<PendingRequest>,
+    queued_tally: QueuedWorkloadTally,
     active: Vec<ActiveSequence>,
     slot_to_active: Vec<usize>,
     meta: HashMap<u64, OnlineSequenceMeta>,
@@ -481,6 +484,7 @@ fn run_loop(
     let max_seqs = engine.coordinator.config().geometry.max_seqs as usize;
     let mut online = OnlineState {
         waiting: VecDeque::new(),
+        queued_tally: QueuedWorkloadTally::default(),
         active: Vec::new(),
         slot_to_active: vec![usize::MAX; max_seqs],
         meta: HashMap::new(),
@@ -643,6 +647,7 @@ fn run_loop(
                             request_id as usize,
                             request.kv_pull_hint_tokens,
                         );
+                        let prompt_len = request.prompt_tokens.len();
                         online.waiting.push_back(PendingRequest {
                             request_id: request_id as usize,
                             prompt_tokens: request.prompt_tokens,
@@ -654,6 +659,7 @@ fn run_loop(
                             permit_time: now,
                             submit_time: now,
                         });
+                        online.queued_tally.add(request_id, false, prompt_len);
                         Ok(request_id)
                     };
                     reply.send(result);
@@ -666,6 +672,7 @@ fn run_loop(
                 }
                 Ok(LoopCommand::Drain) => {
                     draining = true;
+                    metrics.transition_activity(EngineActivityState::Draining);
                 }
                 Ok(LoopCommand::HotReload {
                     manifest_path,
@@ -703,6 +710,7 @@ fn run_loop(
                 Ok(LoopCommand::Shutdown) => {
                     draining = true;
                     shutting_down = true;
+                    metrics.transition_activity(EngineActivityState::Draining);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -840,6 +848,11 @@ fn run_loop(
 
         if online.published_ahead.is_none() && online.active.is_empty() && online.waiting.is_empty()
         {
+            metrics.transition_activity(if draining {
+                EngineActivityState::Draining
+            } else {
+                EngineActivityState::Idle
+            });
             if let Err(err) = engine.coordinator.check_workers_healthy() {
                 fault = Some(err.to_string());
                 break;
@@ -858,11 +871,21 @@ fn run_loop(
             continue;
         }
 
+        metrics.transition_activity(if draining {
+            EngineActivityState::Draining
+        } else {
+            EngineActivityState::Executing
+        });
         match online_step(&mut engine, &mut online, &metrics) {
             Ok(true) => {
                 update_gauges(&engine, &online, &metrics);
             }
             Ok(false) => {
+                metrics.transition_activity(if draining {
+                    EngineActivityState::Draining
+                } else {
+                    EngineActivityState::Idle
+                });
                 if let Err(err) = engine.coordinator.check_workers_healthy() {
                     fault = Some(err.to_string());
                     break;
@@ -881,7 +904,22 @@ fn run_loop(
         eprintln!("xengine_serve engine faulted: {message}");
         engine.poisoned = true;
         state.store(EngineState::Faulted as u8, Ordering::Release);
-        fail_all(&mut online, &metrics, &message);
+        let geom = engine.coordinator.config().geometry;
+        let dummy_page = dummy_page_value(&engine);
+        let mut page_table = ShadowPageTableHandle::new(
+            &mut engine.shadow_page_table,
+            &mut engine.dirty_pt_slots,
+            geom.page_block_tokens as usize,
+            geom.max_pages_per_seq as usize,
+            dummy_page,
+        );
+        fail_all(
+            &mut page_table,
+            Some(&mut engine.ledger),
+            &mut online,
+            &metrics,
+            &message,
+        );
         update_gauges(&engine, &online, &metrics);
         online.metrics_waiting_zero(&metrics);
         // Skip graceful shutdown on fault: `Drop` signals SHM abort and reaps workers immediately.
@@ -902,6 +940,7 @@ impl OnlineState {
     fn metrics_waiting_zero(&self, metrics: &OnlineMetrics) {
         metrics.waiting.store(0, Ordering::Relaxed);
         metrics.running.store(0, Ordering::Relaxed);
+        metrics.update_queued_workload(QueuedWorkload::default());
     }
 }
 
@@ -920,7 +959,13 @@ fn emit(online: &OnlineState, event: LoopEvent) {
     }
 }
 
-fn fail_all(online: &mut OnlineState, metrics: &OnlineMetrics, message: &str) {
+fn fail_all(
+    page_table: &mut ShadowPageTableHandle<'_>,
+    mut ledger: Option<&mut xe_kv::XeLedger>,
+    online: &mut OnlineState,
+    metrics: &OnlineMetrics,
+    message: &str,
+) {
     for request_id in online.meta.keys().copied().collect::<Vec<_>>() {
         emit(
             online,
@@ -934,9 +979,35 @@ fn fail_all(online: &mut OnlineState, metrics: &OnlineMetrics, message: &str) {
     online.pre_staged = None;
     online.published_ahead = None;
     online.draining_finished.clear();
+    online.harvest_scratch.clear();
+    online.cancelled.clear();
+    online.completed_stops.clear();
     online.meta.clear();
-    online.active.clear();
+    while !online.active.is_empty() {
+        let idx = online.active.len() - 1;
+        let finished = online.active.swap_remove(idx);
+        let slot_id = finished.slot_lease.id() as usize;
+        if slot_id < online.slot_to_active.len() {
+            online.slot_to_active[slot_id] = usize::MAX;
+        }
+        page_table.clear_row(slot_id);
+        if let Some(l) = ledger.as_deref_mut() {
+            let req_id = finished.request_id as u64;
+            for lease in &finished.kv_leases {
+                for &pid in lease.ids() {
+                    let _ = l.cancel_private_page(pid, req_id);
+                }
+            }
+            if let Some(pl) = finished.prefix_lease.as_ref() {
+                for pid in pl.retained_block_ids() {
+                    let _ = l.cancel_private_page(pid, req_id);
+                }
+            }
+        }
+        drop(finished);
+    }
     online.waiting.clear();
+    online.queued_tally.clear();
 }
 
 fn rewind_post_eos_pages(
@@ -1013,6 +1084,7 @@ fn reclaim_stopped_and_cancelled(
         let is_cancel = online.cancelled.contains(&id);
         if is_stop || is_cancel {
             online.waiting.remove(index);
+            online.queued_tally.discard(id);
             let reason = if is_stop {
                 metrics.finished.fetch_add(1, Ordering::Relaxed);
                 LoopFinishReason::StopToken
@@ -1261,10 +1333,25 @@ fn online_step(
             page_block_tokens,
             step_now,
         )?;
+        let mut active_decode_count = 0usize;
+        let mut active_decode_kv = 0u64;
+        for seq in &online.active {
+            if seq.prefilled_tokens == seq.prompt_tokens.len() {
+                active_decode_count += 1;
+                active_decode_kv = active_decode_kv.saturating_add(seq.current_seq_len as u64);
+            }
+        }
+        let has_partial_prefill_for_reclaim = active_decode_count != online.active.len();
+        let eff_spec_k = engine.speculative.effective_num_tokens_for_step(
+            online.active.len(),
+            active_decode_kv,
+            has_partial_prefill_for_reclaim,
+        );
         let spec_active_for_step = engine.speculative.enabled()
-            && !engine.speculative.is_batch_bypassed(online.active.len());
+            && !engine.speculative.is_batch_bypassed(online.active.len())
+            && eff_spec_k > 0;
         let step_tokens_per_seq = if spec_active_for_step {
-            1 + 2 * engine.speculative.effective_num_tokens(online.active.len())
+            1 + 2 * eff_spec_k
         } else {
             1
         };
@@ -1277,7 +1364,13 @@ fn online_step(
         )?;
         if preempted > 0 {
             metrics.preemptions.fetch_add(preempted, Ordering::Relaxed);
+            for req in online.waiting.iter().take(preempted as usize) {
+                online
+                    .queued_tally
+                    .add(req.request_id as u64, true, req.prompt_tokens.len());
+            }
         }
+        let active_before_mm = online.active.len();
         engine.prepare_admissible_multimodal_requests(
             &mut online.active,
             &mut online.slot_to_active,
@@ -1287,6 +1380,9 @@ fn online_step(
             max_pages_per_seq,
             step_now,
         )?;
+        for seq in &online.active[active_before_mm..] {
+            online.queued_tally.discard(seq.request_id as u64);
+        }
         let waiting_admissible = engine.front_request_admissible(
             &online.active,
             &online.waiting,
@@ -1296,18 +1392,25 @@ fn online_step(
         );
         engine.step_cursor += 1;
         let sid = engine.step_cursor;
-        let decode_active_count = online
-            .active
-            .iter()
-            .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
-            .count();
+        let mut decode_active_count = 0usize;
+        let mut decode_active_kv = 0u64;
+        for seq in &online.active {
+            if seq.prefilled_tokens == seq.prompt_tokens.len() {
+                decode_active_count += 1;
+                decode_active_kv = decode_active_kv.saturating_add(seq.current_seq_len as u64);
+            }
+        }
         let has_partial_prefill = decode_active_count != online.active.len();
         let use_spec_mixed = engine.max_mixed_step_tokens.is_some_and(|mixed_cap| {
             should_use_spec_mixed_step(
                 SpecMixedStepGate {
                     spec_enabled: engine.speculative.enabled(),
                     spec_mixed_prefill: engine.spec_mixed_prefill,
-                    num_spec_tokens: engine.speculative.effective_num_tokens(decode_active_count),
+                    num_spec_tokens: engine.speculative.effective_num_tokens_for_step(
+                        decode_active_count,
+                        decode_active_kv,
+                        true,
+                    ),
                     decode_active_count,
                     total_active_count: online.active.len(),
                     has_partial_prefill,
@@ -1323,6 +1426,7 @@ fn online_step(
         {
             let can_attempt_mixed = has_partial_prefill || waiting_admissible;
             if can_attempt_mixed {
+                let active_before_stage = online.active.len();
                 match engine.stage_mixed_step(
                     sid,
                     mixed_cap,
@@ -1332,6 +1436,9 @@ fn online_step(
                     step_now,
                 )? {
                     MixedStepOutcome::MixedOrPrefill { .. } => {
+                        for seq in &online.active[active_before_stage..] {
+                            online.queued_tally.discard(seq.request_id as u64);
+                        }
                         online.consecutive_prefills += 1;
                     }
                     MixedStepOutcome::PureDecodeFallback => {
@@ -1365,6 +1472,7 @@ fn online_step(
                     engine.max_prefill_coalesce_wait_ms,
                 );
             if run_prefill {
+                let active_before_stage = online.active.len();
                 engine.stage_prefill_step(
                     sid,
                     &mut online.active,
@@ -1372,6 +1480,9 @@ fn online_step(
                     &mut online.waiting,
                     step_now,
                 )?;
+                for seq in &online.active[active_before_stage..] {
+                    online.queued_tally.discard(seq.request_id as u64);
+                }
                 online.consecutive_prefills += 1;
             } else {
                 let spec_width = 1 + engine.speculative.num_speculative_tokens;
@@ -1579,53 +1690,160 @@ fn online_step(
 
     engine.wait_step_completed_fenced(step_id)?;
     let now = Instant::now();
-    {
-        let step_ms = now.duration_since(step_now).as_secs_f64() * 1_000.0;
-        let mut uncached_tokens = 0u32;
-        let mut cached_tokens = 0u32;
-        let mut decode_seqs = 0u32;
-        for seq in &online.active {
-            if seq.computed_prompt_tokens < seq.prefilled_tokens {
-                let delta = seq
-                    .prefilled_tokens
-                    .saturating_sub(seq.computed_prompt_tokens);
-                uncached_tokens = uncached_tokens.saturating_add(delta as u32);
-                cached_tokens = cached_tokens.saturating_add(seq.computed_prompt_tokens as u32);
-            } else if seq.prefilled_tokens == seq.prompt_tokens.len() {
-                decode_seqs = decode_seqs.saturating_add(1);
-            }
-        }
-        let is_decode = uncached_tokens == 0 && decode_seqs > 0;
-        let batch_size = if is_decode {
-            decode_seqs
-        } else {
-            online.active.len() as u32
-        };
-        let cur_l2_restored = engine
-            .dram_tier_stats()
-            .map_or(0, |s| s.dram_hits_tokens)
-            .saturating_add(engine.shared_l2_stats().map_or(0, |s| s.pull_hits_tokens));
-        let restored_tokens = cur_l2_restored
-            .saturating_sub(online.prev_l2_restored_tokens)
-            .min(u32::MAX as u64) as u32;
-        online.prev_l2_restored_tokens = cur_l2_restored;
-        if batch_size > 0 {
-            metrics.record_step_roofline(StepRooflineSample {
-                ts_ms: xe_kv::now_unix_ms(),
-                is_decode,
-                batch_size,
-                uncached_tokens,
-                cached_tokens,
-                restored_tokens,
-                step_ms,
-            });
-        }
-    }
+    let step_wall_us = now.duration_since(step_now).as_micros() as u64;
+    let cur_l2_restored = engine
+        .dram_tier_stats()
+        .map_or(0, |s| s.dram_hits_tokens)
+        .saturating_add(engine.shared_l2_stats().map_or(0, |s| s.pull_hits_tokens));
+    let restored_tokens = cur_l2_restored
+        .saturating_sub(online.prev_l2_restored_tokens)
+        .min(u32::MAX as u64) as u32;
+    online.prev_l2_restored_tokens = cur_l2_restored;
+    let (plan_scheduled_rows, plan_graph_rows) = engine.plan_row_counts(step_id).unwrap_or((0, 0));
+    let mut step_workload = build_step_workload(
+        &online.active,
+        restored_tokens,
+        plan_scheduled_rows,
+        plan_graph_rows,
+        step_wall_us,
+        xe_kv::now_unix_ms(),
+    );
 
     engine.harvested_outputs_into(step_id, &mut online.harvest_scratch)?;
 
     engine.promote_completed_prefixes(&mut online.active, max_pages_per_seq)?;
 
+    let dummy_page = dummy_page_value(engine);
+    let mut page_table = ShadowPageTableHandle::new(
+        &mut engine.shadow_page_table,
+        &mut engine.dirty_pt_slots,
+        page_block_tokens,
+        max_pages_per_seq,
+        dummy_page,
+    );
+    let (accepted_tokens, emitted_tokens) = apply_harvested_outputs(
+        online,
+        metrics,
+        &mut engine.speculative,
+        &mut page_table,
+        Some(&mut engine.ledger),
+        now,
+    )?;
+    step_workload.accepted_tokens = accepted_tokens;
+    step_workload.emitted_tokens = emitted_tokens;
+    if step_workload.prefill_requests > 0 || step_workload.decode_requests > 0 {
+        metrics.record_step_workload(step_workload);
+    }
+
+    let _ = retire_completed_sequences(&mut page_table, Some(&mut engine.ledger), online, metrics)?;
+    Ok(true)
+}
+
+/// Summarize scheduled prefill, decode, and mixed workload for one completed GPU step
+/// before `promote_completed_prefixes` advances `computed_prompt_tokens`.
+fn build_step_workload(
+    active: &[ActiveSequence],
+    restored_tokens: u32,
+    plan_scheduled_rows: u32,
+    plan_graph_rows: u32,
+    step_wall_us: u64,
+    ts_ms: u64,
+) -> StepWorkload {
+    let mut prefill_requests = 0u32;
+    let mut prefill_uncached_tokens = 0u32;
+    let mut prefill_cached_tokens = 0u32;
+    let mut prefill_2x_sum = 0u128;
+    let mut prefill_2x_sq_sum = 0u128;
+
+    let mut decode_requests = 0u32;
+    let mut decode_kv_tokens = 0u64;
+    let mut decode_kv_sum = 0u128;
+    let mut decode_kv_sq_sum = 0u128;
+    let mut draft_tokens = 0u32;
+    let mut verified_tokens = 0u32;
+
+    for seq in active {
+        if seq.computed_prompt_tokens < seq.prefilled_tokens {
+            let delta = seq
+                .prefilled_tokens
+                .saturating_sub(seq.computed_prompt_tokens);
+            let kv_before = seq.computed_prompt_tokens;
+            prefill_requests = prefill_requests.saturating_add(1);
+            prefill_uncached_tokens = prefill_uncached_tokens.saturating_add(delta as u32);
+            prefill_cached_tokens = prefill_cached_tokens.saturating_add(kv_before as u32);
+            // Twice the mean prefill context (`2 * kv_before + delta`), matching vLLM's
+            // `iteration_workload.py` exact half-token variance convention.
+            let doubled = (kv_before as u128)
+                .saturating_mul(2)
+                .saturating_add(delta as u128);
+            prefill_2x_sum = prefill_2x_sum.saturating_add(doubled);
+            prefill_2x_sq_sum = prefill_2x_sq_sum.saturating_add(doubled.saturating_mul(doubled));
+        } else if seq.prefilled_tokens == seq.prompt_tokens.len() {
+            decode_requests = decode_requests.saturating_add(1);
+            let (kv_before, drafts, verified) = match seq.staged_verify {
+                Some((start_pos, num_drafts)) => (start_pos, num_drafts, 1 + num_drafts),
+                None => (seq.current_seq_len.saturating_sub(1), 0, 1),
+            };
+            decode_kv_tokens = decode_kv_tokens.saturating_add(kv_before as u64);
+            let kv_u128 = kv_before as u128;
+            decode_kv_sum = decode_kv_sum.saturating_add(kv_u128);
+            decode_kv_sq_sum = decode_kv_sq_sum.saturating_add(kv_u128.saturating_mul(kv_u128));
+            draft_tokens = draft_tokens.saturating_add(drafts as u32);
+            verified_tokens = verified_tokens.saturating_add(verified as u32);
+        }
+    }
+
+    let is_mixed = prefill_requests > 0 && decode_requests > 0;
+    let computed_rows = prefill_uncached_tokens.saturating_add(verified_tokens);
+    let scheduled_rows = if plan_scheduled_rows > 0 {
+        plan_scheduled_rows
+    } else {
+        computed_rows
+    };
+    StepWorkload {
+        ts_ms,
+        prefill_requests,
+        prefill_uncached_tokens,
+        prefill_cached_tokens,
+        prefill_restored_tokens: restored_tokens,
+        decode_requests,
+        decode_kv_tokens,
+        var_decode_kv_tokens: population_variance_u128(
+            decode_requests as usize,
+            decode_kv_sum,
+            decode_kv_sq_sum,
+        ),
+        var_prefill_length: population_variance_u128(
+            prefill_requests as usize,
+            prefill_2x_sum,
+            prefill_2x_sq_sum,
+        ) / 4.0,
+        draft_tokens,
+        verified_tokens,
+        accepted_tokens: 0,
+        emitted_tokens: 0,
+        scheduled_rows,
+        graph_rows: plan_graph_rows,
+        step_wall_us,
+        is_mixed,
+    }
+}
+
+/// Apply harvested worker outputs to active sequences, discarding stale outputs for
+/// cancelled/stopped/draining/unmapped slots, rewinding rejected speculative suffix pages,
+/// and recording per-position speculative acceptance metrics.
+///
+/// Returns `(accepted_draft_tokens, emitted_tokens)`.
+fn apply_harvested_outputs(
+    online: &mut OnlineState,
+    metrics: &OnlineMetrics,
+    speculative: &mut SpeculativeConfig,
+    page_table: &mut ShadowPageTableHandle<'_>,
+    mut ledger: Option<&mut xe_kv::XeLedger>,
+    now: Instant,
+) -> Result<(u32, u32)> {
+    let mut total_accepted_drafts = 0u32;
+    let mut total_emitted = 0u32;
     let harvested_len = online.harvest_scratch.len();
     for out_idx in 0..harvested_len {
         let output = online.harvest_scratch[out_idx];
@@ -1701,37 +1919,34 @@ fn online_step(
                 break;
             }
         }
+        let effective_accepted = seq.generated_tokens.len() - generated_before;
+        total_emitted = total_emitted.saturating_add(effective_accepted as u32);
         if let Some((start_pos, num_drafts)) = staged {
-            let effective_accepted = seq.generated_tokens.len() - generated_before;
             seq.current_seq_len = start_pos + effective_accepted;
-            let dummy_page = dummy_page_value(engine);
-            let mut page_table = ShadowPageTableHandle::new(
-                &mut engine.shadow_page_table,
-                &mut engine.dirty_pt_slots,
-                page_block_tokens,
-                max_pages_per_seq,
-                dummy_page,
-            );
             rewind_rejected_suffix_pages(
                 seq,
                 seq.current_seq_len,
-                Some(&mut engine.ledger),
-                &mut page_table,
+                ledger.as_deref_mut(),
+                page_table,
             )?;
             if num_drafts > 0 {
+                let accepted_drafts = effective_accepted.saturating_sub(1);
+                total_accepted_drafts =
+                    total_accepted_drafts.saturating_add(accepted_drafts as u32);
                 metrics
                     .spec_decode_num_drafts
                     .fetch_add(1, Ordering::Relaxed);
                 metrics
                     .spec_decode_num_draft_tokens
                     .fetch_add(num_drafts as u64, Ordering::Relaxed);
-                metrics.spec_decode_num_accepted_tokens.fetch_add(
-                    effective_accepted.saturating_sub(1) as u64,
-                    Ordering::Relaxed,
-                );
+                metrics
+                    .spec_decode_num_accepted_tokens
+                    .fetch_add(accepted_drafts as u64, Ordering::Relaxed);
+                metrics.record_spec_position_outcomes(num_drafts, accepted_drafts);
+                speculative.observe_acceptance(num_drafts, accepted_drafts);
             }
         }
-        seq.refresh_draft_tokens(output.next_draft_slice(), &engine.speculative);
+        seq.refresh_draft_tokens(output.next_draft_slice(), speculative);
         for event_slot in token_events.iter_mut().take(token_events_len) {
             if let Some((request_id, token, logprob)) = event_slot.take() {
                 emit(
@@ -1746,17 +1961,7 @@ fn online_step(
             }
         }
     }
-
-    let dummy_page = dummy_page_value(engine);
-    let mut page_table = ShadowPageTableHandle::new(
-        &mut engine.shadow_page_table,
-        &mut engine.dirty_pt_slots,
-        page_block_tokens,
-        max_pages_per_seq,
-        dummy_page,
-    );
-    let _ = retire_completed_sequences(&mut page_table, Some(&mut engine.ledger), online, metrics)?;
-    Ok(true)
+    Ok((total_accepted_drafts, total_emitted))
 }
 
 fn pp_1f1b_cohorts_eligible(

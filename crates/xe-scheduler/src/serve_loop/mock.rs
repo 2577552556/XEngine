@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use xe_wire::LOGIT_MASK_WORDS;
 
 use super::{
-    EngineState, EventSink, LoopCommand, LoopEvent, LoopFinishReason, OnlineMetrics,
-    SamplingParams, ServeLoopHandle, StepLogprob, StepTopLogprob, SubmitError, TokenConstraint,
+    EngineActivityState, EngineState, EventSink, LoopCommand, LoopEvent, LoopFinishReason,
+    OnlineMetrics, QueuedWorkload, QueuedWorkloadTally, SamplingParams, ServeLoopHandle,
+    StepLogprob, StepTopLogprob, SubmitError, TokenConstraint,
 };
 
 // Mock loop (contract tests + Nebula integration harness)
@@ -94,6 +95,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
             );
             let mut active: Vec<MockSeq> = Vec::new();
             let mut waiting: VecDeque<MockWaiting> = VecDeque::new();
+            let mut queued_tally = QueuedWorkloadTally::default();
             let mut cancelled: HashSet<u64> = HashSet::new();
             let mut completed_stops: HashSet<u64> = HashSet::new();
             let mut next_id = 1u64;
@@ -122,6 +124,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                             }
                             let id = next_id;
                             next_id += 1;
+                            let prompt_len = request.prompt_tokens.len();
                             reply.send(Ok(id));
                             waiting.push_back((
                                 id,
@@ -129,6 +132,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                                 request.sampling,
                                 request.constraint,
                             ));
+                            queued_tally.add(id, false, prompt_len);
                         }
                         Ok(LoopCommand::Cancel(id)) => {
                             cancelled.insert(id);
@@ -138,6 +142,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                         }
                         Ok(LoopCommand::Drain) => {
                             draining = true;
+                            metrics.transition_activity(EngineActivityState::Draining);
                         }
                         Ok(LoopCommand::HotReload {
                             manifest_path,
@@ -181,6 +186,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                         Ok(LoopCommand::Shutdown) => {
                             draining = true;
                             shutting_down = true;
+                            metrics.transition_activity(EngineActivityState::Draining);
                         }
                         Err(std::sync::mpsc::TryRecvError::Empty) => break,
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -206,6 +212,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                     let id = waiting[w_idx].0;
                     if completed_stops.contains(&id) || cancelled.contains(&id) {
                         let (_, sink, _, _) = waiting.remove(w_idx).expect("waiting entry");
+                        queued_tally.discard(id);
                         let reason = if completed_stops.contains(&id) {
                             metrics.finished.fetch_add(1, Ordering::Relaxed);
                             LoopFinishReason::StopToken
@@ -252,6 +259,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                     let Some((id, sink, sampling, constraint)) = waiting.pop_front() else {
                         break;
                     };
+                    queued_tally.discard(id);
                     active.push(MockSeq {
                         id,
                         sink,
@@ -270,6 +278,14 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                 metrics
                     .running
                     .store(active.len() as u64, Ordering::Relaxed);
+                metrics.update_queued_workload(queued_tally.summary());
+                metrics.transition_activity(if draining {
+                    EngineActivityState::Draining
+                } else if active.is_empty() && waiting.is_empty() {
+                    EngineActivityState::Idle
+                } else {
+                    EngineActivityState::Executing
+                });
 
                 if shutting_down && waiting.is_empty() && active.is_empty() {
                     break;
@@ -284,6 +300,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                         continue;
                     }
                     progressed = true;
+                    metrics.record_step_completed_now();
                     let step_idx = active[idx].cursor;
                     if script.fail_after == Some(step_idx) {
                         let seq = active.swap_remove(idx);
@@ -389,6 +406,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                 metrics
                     .running
                     .store(active.len() as u64, Ordering::Relaxed);
+                metrics.update_queued_workload(queued_tally.summary());
 
                 if !progressed {
                     std::thread::sleep(Duration::from_millis(1));
@@ -396,6 +414,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
             }
             metrics.waiting.store(0, Ordering::Relaxed);
             metrics.running.store(0, Ordering::Relaxed);
+            metrics.update_queued_workload(QueuedWorkload::default());
         })
         .expect("spawn mock loop");
     if let Ok(mut guard) = handle.thread.lock() {

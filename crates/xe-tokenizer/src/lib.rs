@@ -10,7 +10,7 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
@@ -18,6 +18,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use serde::{Deserialize, Serialize};
 
 pub mod chat;
+pub mod fingerprint;
 pub mod multimodal;
 pub mod qwen4_tools;
 pub mod stream;
@@ -30,6 +31,14 @@ pub use chat::{
     ThinkingMode, VideoUrlField, normalize_hy4_thinking, normalize_qwen4_thinking,
     render_deepseek_segments_with_mm, render_qwen4_segments, render_qwen4_segments_with_mm,
     split_reasoning_content, split_reasoning_content_for_format,
+};
+pub use fingerprint::{
+    CONFIG_FILES as RF1_CONFIG_FILES, LAYOUT_VERSION as RF1_LAYOUT_VERSION,
+    PROCESSOR_FILES as RF1_PROCESSOR_FILES, RenderFingerprint,
+    TOKENIZER_FILES as RF1_TOKENIZER_FILES, build_manifest as build_rf1_manifest,
+    canonical_json as rf1_canonical_json, collect_files as collect_rf1_files,
+    compute_render_fingerprint, render_fingerprint as format_render_fingerprint,
+    renderer_tag as build_renderer_tag,
 };
 pub use multimodal::{
     DEEPSEEK_IMAGE_TOKEN, MAX_MULTIMODAL_ITEMS_PER_REQUEST, MAX_SINGLE_MEDIA_BYTES,
@@ -626,6 +635,7 @@ pub struct Tokenizer {
     generation_defaults: GenerationDefaults,
     multimodal_config: Option<MultimodalConfig>,
     pub model_dir: PathBuf,
+    rf1_files: Arc<BTreeMap<String, Option<String>>>,
     constraint_index: Arc<OnceLock<Arc<VocabConstraintIndex>>>,
     plain_segment_cache: Arc<RwLock<PlainSegmentCache>>,
 }
@@ -792,6 +802,9 @@ impl Tokenizer {
 
         let multimodal_config =
             MultimodalConfig::from_model_dir(&model_dir, |tok| inner.token_to_id(tok));
+        let rf1_files = Arc::new(fingerprint::collect_files(
+            &model_dir, &model_dir, &model_dir,
+        ));
 
         Ok(Self {
             inner,
@@ -804,9 +817,65 @@ impl Tokenizer {
             generation_defaults,
             multimodal_config,
             model_dir,
+            rf1_files,
             constraint_index: Arc::new(OnceLock::new()),
             plain_segment_cache: Arc::new(RwLock::new(PlainSegmentCache::default())),
         })
+    }
+
+    /// Compute the deterministic cross-language `rf1` render fingerprint from the
+    /// file hashes captured when this tokenizer was loaded and the active render flags.
+    pub fn render_fingerprint(
+        &self,
+        tokenizer_mode: &str,
+        max_model_len: Option<usize>,
+    ) -> RenderFingerprint {
+        let renderer = match tokenizer_mode {
+            "deepseek_v41" => "deepseek_v41",
+            "chatml" => "chatml",
+            "qwen4" => "qwen4",
+            "hy_v4_flash" | "hy4_flash" => "hy_v4_flash",
+            _ => match self.default_template_format() {
+                ChatTemplateFormat::DeepSeekV41 => "deepseek_v41",
+                ChatTemplateFormat::ChatMl => "chatml",
+                ChatTemplateFormat::Qwen4 => "qwen4",
+                ChatTemplateFormat::HyV4Flash => "hy_v4_flash",
+            },
+        };
+        let mut flags = BTreeMap::new();
+        flags.insert(
+            "tokenizer_mode".to_owned(),
+            serde_json::Value::String(tokenizer_mode.to_owned()),
+        );
+        flags.insert(
+            "renderer".to_owned(),
+            serde_json::Value::String(renderer.to_owned()),
+        );
+        flags.insert(
+            "multimodal_enabled".to_owned(),
+            serde_json::Value::Bool(self.multimodal_config.is_some()),
+        );
+        flags.insert(
+            "max_model_len".to_owned(),
+            match max_model_len {
+                Some(len) => serde_json::Value::from(len as u64),
+                None => serde_json::Value::Null,
+            },
+        );
+        let manifest = fingerprint::build_manifest(&self.rf1_files, &flags);
+        let tag = fingerprint::renderer_tag(env!("CARGO_PKG_VERSION"), renderer, "tokenizers/0.21")
+            .unwrap_or_else(|_| {
+                format!(
+                    "xengine-rs/{};renderer=auto;tokenizer=tokenizers/0.21",
+                    env!("CARGO_PKG_VERSION")
+                )
+            });
+        let fp = fingerprint::render_fingerprint(&manifest, &tag)
+            .unwrap_or_else(|_| format!("rf{}:{:064}:{tag}", fingerprint::LAYOUT_VERSION, 0u8));
+        RenderFingerprint {
+            render_fingerprint: fp,
+            manifest,
+        }
     }
 
     pub fn multimodal_config(&self) -> Option<&MultimodalConfig> {

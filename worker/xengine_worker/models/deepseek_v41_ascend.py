@@ -1173,6 +1173,8 @@ class DeepSeekV41AscendStepRunner:
                 numa_node=numa_node,
                 enable_driver_batch_memcpy=self.runtime_config.enable_driver_batch_memcpy,
                 codec=self.runtime_config.kv_dram_codec,
+                contain_transfer_errors=False,
+                verify_checksums=self.runtime_config.kv_offload_verify_checksums,
             )
             if self.use_dp_attn and self.dp_group is not None:
                 self._dp_page_valid_mask = np.zeros(self.total_128_blocks, dtype=np.uint8)

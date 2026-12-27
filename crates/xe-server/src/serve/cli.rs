@@ -63,6 +63,10 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --num-speculative-tokens K     Draft tokens per verify step, 1..=7\n\
   --spec-high-batch-threshold N  Active batch threshold for reduced speculative width (default: 0 = off)\n\
   --spec-high-batch-tokens K     Draft tokens per step when batch >= threshold (default: 0 = off)\n\
+  --spec-adaptive-policy PATH    Optional Evolith adaptive draft policy JSON (or XENGINE_SPEC_ADAPTIVE_POLICY)\n\
+  --spec-adaptive-approval-registry PATH Optional trusted policy approval registry JSON (or XENGINE_SPEC_ADAPTIVE_APPROVAL_REGISTRY)\n\
+  --spec-adaptive-actual-wheel PATH Wheel required for active policies (or XENGINE_ACTUAL_WHEEL_PATH)\n\
+  --hardware NAME                Optional hardware identity override for policy verification (or XENGINE_HARDWARE)\n\
   --prompt-lookup-max N          Maximum ngram suffix window (default: 5)\n\
   --prompt-lookup-min N          Minimum ngram suffix window (default: 2)\n";
 
@@ -121,6 +125,7 @@ pub struct ServeArgs {
     pub drain_timeout: Duration,
     pub python: String,
     pub worker_root: PathBuf,
+    pub adaptive_wheel: Option<PathBuf>,
     pub ready_timeout: Duration,
     pub step_timeout: Duration,
     pub max_mixed_step_tokens: Option<usize>,
@@ -227,6 +232,10 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--max-spec-batch-size",
         "--spec-high-batch-threshold",
         "--spec-high-batch-tokens",
+        "--spec-adaptive-policy",
+        "--spec-adaptive-approval-registry",
+        "--spec-adaptive-actual-wheel",
+        "--hardware",
         "--prompt-lookup-max",
         "--prompt-lookup-min",
     ];
@@ -336,6 +345,161 @@ fn parse_map_number<T: std::str::FromStr>(
     }
 }
 
+/// Runtime identity context used to verify adaptive draft policy artifacts.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AdaptivePolicyRuntimeContext {
+    pub env_policy_path: Option<String>,
+    pub env_approval_registry_path: Option<String>,
+    pub env_hardware: Option<String>,
+    pub engine_revision: Option<String>,
+    pub wheel_sha256: Option<String>,
+    pub actual_wheel_path: Option<String>,
+    pub actual_wheel_sha256: Option<String>,
+    pub auto_probe_wheel_sha256: bool,
+}
+
+fn probe_runtime_hardware(is_ascend_backend: bool, is_ascend_950_host: bool) -> Option<String> {
+    if is_ascend_backend {
+        return Some(
+            if is_ascend_950_host {
+                "Ascend 950PR"
+            } else {
+                "Ascend 910"
+            }
+            .to_owned(),
+        );
+    }
+    let entries = std::fs::read_dir("/proc/driver/nvidia/gpus").ok()?;
+    let mut gpu_dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .collect();
+    gpu_dirs.sort();
+    for dir in gpu_dirs {
+        let info_path = dir.join("information");
+        if let Ok(raw) = std::fs::read_to_string(info_path) {
+            for line in raw.lines() {
+                if let Some(model) = line.strip_prefix("Model:") {
+                    let trimmed = model.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_runtime_engine_revision() -> String {
+    xe_wire::BUILD_GIT_SHA
+        .map(str::to_owned)
+        .unwrap_or_else(|| version::ENGINE_VERSION.to_owned())
+}
+
+fn is_hex_sha256(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn read_pinned_evokernels_sha256(worker_root: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(worker_root.join("third_party/evokernels.sha256")).ok()?;
+    let token = raw.split_whitespace().next()?.trim();
+    if is_hex_sha256(token) {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn compute_wheel_file_sha256(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+
+    let meta = std::fs::metadata(path).map_err(|err| {
+        format!(
+            "failed to stat actual loaded wheel artifact `{}`: {err}",
+            path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "actual loaded wheel artifact `{}` is not a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(format!(
+            "actual loaded wheel artifact `{}` is empty (0 bytes)",
+            path.display()
+        ));
+    }
+    let mut file = std::fs::File::open(path).map_err(|err| {
+        format!(
+            "failed to open actual loaded wheel artifact `{}`: {err}",
+            path.display()
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_bytes = 0u64;
+    loop {
+        let n = file.read(&mut buf).map_err(|err| {
+            format!(
+                "failed to read actual loaded wheel artifact `{}`: {err}",
+                path.display()
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    if total_bytes == 0 {
+        return Err(format!(
+            "actual loaded wheel artifact `{}` is empty (0 bytes)",
+            path.display()
+        ));
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+fn resolve_actual_wheel_sha256(
+    actual_wheel_path: Option<&Path>,
+    env_actual_wheel_sha256: Option<&str>,
+) -> Result<Option<String>, String> {
+    let preverified_sha = match env_actual_wheel_sha256 {
+        Some(raw) => {
+            if !is_hex_sha256(raw) {
+                return Err(format!(
+                    "invalid `XENGINE_ACTUAL_WHEEL_SHA256` `{raw}` (expected 64 hex chars)"
+                ));
+            }
+            Some(raw.to_ascii_lowercase())
+        }
+        None => None,
+    };
+    if let Some(wheel_path) = actual_wheel_path {
+        let computed = compute_wheel_file_sha256(wheel_path)?;
+        if let Some(ref preverified) = preverified_sha
+            && !computed.eq_ignore_ascii_case(preverified)
+        {
+            return Err(format!(
+                "actual loaded wheel artifact `{}` SHA-256 `{computed}` disagrees with `XENGINE_ACTUAL_WHEEL_SHA256` `{preverified}`",
+                wheel_path.display()
+            ));
+        }
+        return Ok(Some(computed));
+    }
+    // An environment digest can corroborate the artifact but cannot replace it.
+    Ok(None)
+}
+
 impl ServeArgs {
     pub fn parse(argv: &[String]) -> Result<Self, String> {
         let env_api_key = std::env::var("XENGINE_API_KEY").ok();
@@ -364,7 +528,33 @@ impl ServeArgs {
         );
         let (env_ascend_dp_attn, env_ascend_dp_size) =
             xe_scheduler::parse_ascend_dp_env_from_process()?;
-        Self::parse_with_ascend_dp_env(
+        let is_ascend_950 = host_has_ascend_950_npu();
+        let is_ascend_backend = xe_scheduler::is_ascend_backend_name(env_backend.as_deref());
+        let env_hardware = std::env::var("XENGINE_HARDWARE")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| probe_runtime_hardware(is_ascend_backend, is_ascend_950));
+        let actual_wheel_path = std::env::var("XENGINE_ACTUAL_WHEEL_PATH")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let actual_wheel_sha256 = std::env::var("XENGINE_ACTUAL_WHEEL_SHA256")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let adaptive_ctx = AdaptivePolicyRuntimeContext {
+            env_policy_path: std::env::var("XENGINE_SPEC_ADAPTIVE_POLICY").ok(),
+            env_approval_registry_path: std::env::var("XENGINE_SPEC_ADAPTIVE_APPROVAL_REGISTRY")
+                .ok(),
+            env_hardware,
+            engine_revision: Some(resolve_runtime_engine_revision()),
+            wheel_sha256: None,
+            actual_wheel_path,
+            actual_wheel_sha256,
+            auto_probe_wheel_sha256: true,
+        };
+        Self::parse_with_adaptive_runtime_context(
             argv,
             env_api_key.as_deref(),
             env_remote_metrics,
@@ -373,7 +563,8 @@ impl ServeArgs {
             env_backend.as_deref(),
             env_ascend_dp_attn,
             env_ascend_dp_size,
-            host_has_ascend_950_npu(),
+            is_ascend_950,
+            &adaptive_ctx,
         )
     }
 
@@ -425,6 +616,7 @@ impl ServeArgs {
         )
     }
 
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "CLI runtime environment bundle for deterministic test injection"
@@ -439,6 +631,71 @@ impl ServeArgs {
         env_ascend_dp_attn: bool,
         env_ascend_dp_size: usize,
         is_ascend_950_host: bool,
+    ) -> Result<Self, String> {
+        Self::parse_with_ascend_dp_env_and_adaptive_policy(
+            argv,
+            env_api_key,
+            env_remote_metrics,
+            env_swa_kv_pages,
+            env_disable_vision,
+            env_backend,
+            env_ascend_dp_attn,
+            env_ascend_dp_size,
+            is_ascend_950_host,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "CLI runtime environment bundle for deterministic test injection"
+    )]
+    pub(crate) fn parse_with_ascend_dp_env_and_adaptive_policy(
+        argv: &[String],
+        env_api_key: Option<&str>,
+        env_remote_metrics: Option<bool>,
+        env_swa_kv_pages: Option<&str>,
+        env_disable_vision: Option<bool>,
+        env_backend: Option<&str>,
+        env_ascend_dp_attn: bool,
+        env_ascend_dp_size: usize,
+        is_ascend_950_host: bool,
+        env_spec_adaptive_policy: Option<&str>,
+    ) -> Result<Self, String> {
+        let adaptive_ctx = AdaptivePolicyRuntimeContext {
+            env_policy_path: env_spec_adaptive_policy.map(str::to_owned),
+            ..AdaptivePolicyRuntimeContext::default()
+        };
+        Self::parse_with_adaptive_runtime_context(
+            argv,
+            env_api_key,
+            env_remote_metrics,
+            env_swa_kv_pages,
+            env_disable_vision,
+            env_backend,
+            env_ascend_dp_attn,
+            env_ascend_dp_size,
+            is_ascend_950_host,
+            &adaptive_ctx,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "CLI runtime environment bundle for deterministic test injection"
+    )]
+    pub(crate) fn parse_with_adaptive_runtime_context(
+        argv: &[String],
+        env_api_key: Option<&str>,
+        env_remote_metrics: Option<bool>,
+        env_swa_kv_pages: Option<&str>,
+        env_disable_vision: Option<bool>,
+        env_backend: Option<&str>,
+        env_ascend_dp_attn: bool,
+        env_ascend_dp_size: usize,
+        is_ascend_950_host: bool,
+        adaptive_ctx: &AdaptivePolicyRuntimeContext,
     ) -> Result<Self, String> {
         let values = validate_known_flags(argv)?;
         let model_dir_raw = values
@@ -771,6 +1028,11 @@ impl ServeArgs {
                     .to_owned(),
             );
         }
+        if speculative_method == SpeculativeMethod::None
+            && values.contains_key("--spec-adaptive-policy")
+        {
+            return Err("--spec-adaptive-policy requires --speculative-method".to_owned());
+        }
         if speculative_method != SpeculativeMethod::Ngram
             && (values.contains_key("--prompt-lookup-max")
                 || values.contains_key("--prompt-lookup-min"))
@@ -820,6 +1082,116 @@ impl ServeArgs {
             && !is_ascend_backend
             && !is_dcu_backend
             && !matches!(normalized_backend.as_deref(), Some("sail" | "ppu"));
+        let effective_policy_backend = normalized_backend.as_deref().unwrap_or("sm120");
+        let worker_root = values
+            .get("--worker-root")
+            .map(PathBuf::from)
+            .unwrap_or_else(default_worker_root);
+        let expected_hardware = values
+            .get("--hardware")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                adaptive_ctx
+                    .env_hardware
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        let expected_wheel_sha256 = adaptive_ctx
+            .wheel_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                if adaptive_ctx.auto_probe_wheel_sha256 {
+                    read_pinned_evokernels_sha256(&worker_root)
+                } else {
+                    None
+                }
+            });
+        let approval_registry_path =
+            if let Some(cli_reg) = values.get("--spec-adaptive-approval-registry") {
+                let trimmed = cli_reg.trim();
+                if trimmed.is_empty() {
+                    return Err("--spec-adaptive-approval-registry must not be empty".to_owned());
+                }
+                Some(PathBuf::from(trimmed))
+            } else {
+                adaptive_ctx
+                    .env_approval_registry_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            };
+        let actual_wheel_path = if let Some(cli_wheel) = values.get("--spec-adaptive-actual-wheel")
+        {
+            let trimmed = cli_wheel.trim();
+            if trimmed.is_empty() {
+                return Err("--spec-adaptive-actual-wheel must not be empty".to_owned());
+            }
+            Some(PathBuf::from(trimmed))
+        } else {
+            adaptive_ctx
+                .actual_wheel_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        };
+        let env_actual_wheel_sha256 = adaptive_ctx
+            .actual_wheel_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let actual_wheel_sha256 =
+            resolve_actual_wheel_sha256(actual_wheel_path.as_deref(), env_actual_wheel_sha256)?;
+        let adaptive_expectations = xe_scheduler::AdaptiveDraftPolicyExpectations {
+            model: Some(served_model_name.clone()),
+            backend: Some(effective_policy_backend.to_owned()),
+            hardware: expected_hardware,
+            tp_size: Some((world_size as usize) / attention_dp_width),
+            engine_revision: adaptive_ctx.engine_revision.clone(),
+            wheel_sha256: expected_wheel_sha256,
+            actual_wheel_sha256,
+            approval_registry_path,
+            allow_advisory_shadow: false,
+        };
+        let adaptive_policy = if let Some(cli_policy_path) = values.get("--spec-adaptive-policy") {
+            let trimmed = cli_policy_path.trim();
+            if trimmed.is_empty() {
+                return Err("--spec-adaptive-policy must not be empty".to_owned());
+            }
+            xe_scheduler::AdaptiveDraftPolicy::load_from_json_file(
+                Path::new(trimmed),
+                &adaptive_expectations,
+            )
+            .map_err(|err| format!("--spec-adaptive-policy `{trimmed}`: {err}"))?
+        } else if speculative_method != SpeculativeMethod::None
+            && let Some(env_policy_path) = adaptive_ctx
+                .env_policy_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let (policy, fallback_reason) =
+                xe_scheduler::AdaptiveDraftPolicy::load_from_json_file_or_fallback(
+                    Path::new(env_policy_path),
+                    &adaptive_expectations,
+                );
+            if let Some(reason) = fallback_reason {
+                eprintln!(
+                    "xengine serve: ignoring XENGINE_SPEC_ADAPTIVE_POLICY={env_policy_path:?} \
+                     and falling back to static speculative draft width: {reason}"
+                );
+            }
+            policy
+        } else {
+            xe_scheduler::AdaptiveDraftPolicy::default()
+        };
         let speculative = SpeculativeConfig {
             method: speculative_method,
             num_speculative_tokens,
@@ -833,6 +1205,7 @@ impl ServeArgs {
             high_batch_threshold: parse_map_number(&values, "--spec-high-batch-threshold", 0usize)?,
             high_batch_num_tokens: parse_map_number(&values, "--spec-high-batch-tokens", 0usize)?,
             allow_stochastic_verify,
+            adaptive: adaptive_policy,
         };
         speculative.validate()?;
         if speculative_method == SpeculativeMethod::Dspark && !is_dsv41 {
@@ -1080,10 +1453,8 @@ impl ServeArgs {
                 .get("--python")
                 .cloned()
                 .unwrap_or_else(default_python_executable),
-            worker_root: values
-                .get("--worker-root")
-                .map(PathBuf::from)
-                .unwrap_or_else(default_worker_root),
+            worker_root,
+            adaptive_wheel: actual_wheel_path,
             ready_timeout: Duration::from_secs(ready_timeout_secs),
             step_timeout: Duration::from_secs(step_timeout_secs),
             max_mixed_step_tokens: values
@@ -1306,6 +1677,7 @@ impl ServeArgs {
             launch: WorkerLaunchConfig {
                 python_executable: PathBuf::from(&self.python),
                 worker_root: self.worker_root.clone(),
+                adaptive_wheel: self.adaptive_wheel.clone(),
                 hidden_size: 5120,
                 output_features: 129_280,
                 router_experts: 384,
