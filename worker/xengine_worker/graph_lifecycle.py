@@ -72,6 +72,38 @@ def clear_named_graph_dicts(obj: Any, attr_names: Sequence[str]) -> int:
     return cleared
 
 
+class PrivateCudaCaptureStream:
+    """Owns a non-pooled CUDA stream for CUDA Graph warmup and capture.
+
+    Reusing a pooled ``torch.cuda.Stream`` across transient captures can free a
+    cuBLAS workspace still referenced by a live captured graph. Keeping a
+    runner-owned ``cuda.core`` stream outside PyTorch's stream pool prevents
+    workspace invalidation until graph teardown calls ``close()``.
+    """
+
+    def __init__(self) -> None:
+        self._owner: Any = None
+
+    @property
+    def is_open(self) -> bool:
+        return self._owner is not None
+
+    def stream(self, device: Any) -> Any:
+        import torch
+
+        if self._owner is None:
+            from cuda.core import Device
+
+            dev_idx = getattr(device, "index", None)
+            cu_dev = Device(int(dev_idx) if dev_idx is not None else int(torch.cuda.current_device()))
+            cu_dev.set_current()
+            self._owner = cu_dev.create_stream()
+        return torch.cuda.ExternalStream(int(self._owner.handle), device=device)
+
+    def close(self) -> None:
+        self._owner = None
+
+
 @dataclass
 class _RegisteredStage:
     name: str

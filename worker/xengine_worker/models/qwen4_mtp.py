@@ -252,9 +252,20 @@ class Qwen4MtpDrafter:
         self.saved_idx_k_tail_buf.zero_()
         self._pending_chunk_tail.clear()
 
-    def close(self) -> None:
+    def clear_graphs(self) -> None:
         self.mtp_graphs.clear()
         self.mtp_tail_graph = None
+        self.mtp_batch_tail_graphs.clear()
+
+    def has_captured_graphs(self) -> bool:
+        return bool(
+            self.mtp_graphs
+            or self.mtp_tail_graph is not None
+            or self.mtp_batch_tail_graphs
+        )
+
+    def close(self) -> None:
+        self.clear_graphs()
         self._pending_chunk_tail.clear()
 
     def _forward_gpu(
@@ -671,6 +682,7 @@ class Qwen4MtpDrafter:
             self.step_positions_gpu.copy_(step_pos.to(self.device))
             self.step_seq_lens_gpu.copy_((step_pos + 1).to(self.device))
 
+            capture_stream.wait_stream(torch.cuda.current_stream(self.device))
             with torch.cuda.stream(capture_stream):
                 for _ in range(2):
                     self._run_verify_draft_chain(m)
@@ -691,6 +703,7 @@ class Qwen4MtpDrafter:
             step_pos = torch.arange(1, 1 + k, dtype=torch.int32)
             self.step_positions_gpu.copy_(step_pos.to(self.device))
             self.step_seq_lens_gpu.copy_((step_pos + 1).to(self.device))
+            capture_stream.wait_stream(torch.cuda.current_stream(self.device))
             with torch.cuda.stream(capture_stream):
                 for _ in range(2):
                     self._run_autoregressive_tail(self.tail_hidden_buf)
@@ -714,6 +727,7 @@ class Qwen4MtpDrafter:
                 self.batch_draft_tokens_gpu[:, :b, :].zero_()
                 for s_i in range(k):
                     self.batch_step_positions_gpu[s_i, :b].fill_(1 + s_i)
+                capture_stream.wait_stream(torch.cuda.current_stream(self.device))
                 with torch.cuda.stream(capture_stream):
                     for _ in range(2):
                         self._run_batched_autoregressive_tail(b)

@@ -446,6 +446,7 @@ class Qwen35MtpDrafter:
             self.step_positions_gpu.copy_(step_pos.to(self.device))
             self.step_seq_lens_gpu.copy_((step_pos + 1).to(self.device))
 
+            capture_stream.wait_stream(torch.cuda.current_stream(self.device))
             with torch.cuda.stream(capture_stream):
                 for _ in range(2):
                     self._run_verify_draft_chain(m)
@@ -466,6 +467,7 @@ class Qwen35MtpDrafter:
             step_pos = torch.arange(1, 1 + k, dtype=torch.int32)
             self.step_positions_gpu.copy_(step_pos.to(self.device))
             self.step_seq_lens_gpu.copy_((step_pos + 1).to(self.device))
+            capture_stream.wait_stream(torch.cuda.current_stream(self.device))
             with torch.cuda.stream(capture_stream):
                 for _ in range(2):
                     self._run_autoregressive_tail(self.tail_hidden_buf)

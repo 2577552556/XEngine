@@ -522,6 +522,7 @@ class DeepSeekV41Sm120DSparkDrafter:
             self.draft_last_ctx_pos_gpu[:b].zero_()
             self.draft_swa_bt_gpu[:b].zero_()
 
+            capture_stream.wait_stream(torch.cuda.current_stream(runner.device))
             with torch.cuda.stream(capture_stream):
                 for _ in range(2):
                     self._run_draft_forward_and_markov(b)
@@ -578,6 +579,7 @@ class DeepSeekV41Sm120DSparkDrafter:
                     self.store_context_kv_graphed(vr, mx)
                     self._run_draft_forward_and_markov(vb)
 
+                capture_stream.wait_stream(torch.cuda.current_stream(runner.device))
                 with torch.cuda.stream(capture_stream):
                     for _ in range(2):
                         _run_post_verify()

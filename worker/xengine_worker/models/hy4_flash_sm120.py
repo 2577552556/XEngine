@@ -33,6 +33,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from xengine_worker.exec_audit import ExecutionPathAuditor
+from xengine_worker.graph_lifecycle import PrivateCudaCaptureStream
 from evokernels.sm120.hy4_ops import (
     HY4_MLA_DECODE_SPLITS,
     hy4_apply_interleaved_rope_inplace,
@@ -625,6 +626,7 @@ class Hy4FlashStepRunner:
             from xengine_worker.models.hy4_dfly2 import Hy4DFly2Drafter
 
             self.dfly_drafter = Hy4DFly2Drafter(self)
+        self._capture_stream = PrivateCudaCaptureStream()
         self.decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.sparse_decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
@@ -2616,7 +2618,7 @@ class Hy4FlashStepRunner:
         if not buckets:
             return
         graph_pool = torch.cuda.graph_pool_handle()
-        capture_stream = torch.cuda.Stream(device=self.device)
+        capture_stream = self._capture_stream.stream(self.device)
 
         self.dec_token_ids_gpu.zero_()
         self.dec_positions_gpu.zero_()
@@ -2626,8 +2628,9 @@ class Hy4FlashStepRunner:
         self.page_table_gpu.fill_(self.dummy_page)
 
         for b in buckets:
-            for _ in range(2):
-                with torch.cuda.stream(capture_stream):
+            capture_stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(capture_stream):
+                for _ in range(2):
                     self._run_decode_bucket_forward(b, use_sparse_indexer=False)
             capture_stream.synchronize()
             if self.exchange_group is not None:
@@ -2642,8 +2645,9 @@ class Hy4FlashStepRunner:
             self.decode_graphs[b] = g
 
             # Capture long-context (`> index_topk`) sparse-indexer decode graph sharing `graph_pool`:
-            for _ in range(2):
-                with torch.cuda.stream(capture_stream):
+            capture_stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(capture_stream):
+                for _ in range(2):
                     self._run_decode_bucket_forward(b, use_sparse_indexer=True)
             capture_stream.synchronize()
             if self.exchange_group is not None:
@@ -2663,8 +2667,9 @@ class Hy4FlashStepRunner:
             self.ver_positions_gpu.zero_()
             self.ver_req_slot_ids_gpu.fill_(self.dummy_slot)
             for vb in self.verify_buckets:
-                for _ in range(2):
-                    with torch.cuda.stream(capture_stream):
+                capture_stream.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(capture_stream):
+                    for _ in range(2):
                         self._run_verify_bucket_forward(vb, use_sparse_indexer=False)
                 capture_stream.synchronize()
                 if self.exchange_group is not None:
@@ -2678,8 +2683,9 @@ class Hy4FlashStepRunner:
                     dist.barrier(group=self.exchange_group)
                 self.verify_graphs[vb] = gv
 
-                for _ in range(2):
-                    with torch.cuda.stream(capture_stream):
+                capture_stream.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(capture_stream):
+                    for _ in range(2):
                         self._run_verify_bucket_forward(vb, use_sparse_indexer=True)
                 capture_stream.synchronize()
                 if self.exchange_group is not None:
@@ -3118,6 +3124,7 @@ class Hy4FlashStepRunner:
         self.sparse_decode_graphs.clear()
         self.verify_graphs.clear()
         self.sparse_verify_graphs.clear()
+        self._capture_stream.close()
         if self.argmax_channel is not None:
             self.argmax_channel.close(abort=abort)
             self.argmax_channel = None

@@ -68,7 +68,7 @@ from evokernels.sm120.qwen4_ops import (
     widen_streams_4x,
 )
 from evokernels.sm120.shm_allreduce import HostMappedShmAllReduce
-from xengine_worker.graph_lifecycle import GraphLifecycleRegistry
+from xengine_worker.graph_lifecycle import GraphLifecycleRegistry, PrivateCudaCaptureStream
 from xengine_worker.models._qwen4_common import has_nvfp4_experts
 from xengine_worker.models._qwen4_mxfp8 import unpack_nvfp4_embedding
 from xengine_worker.models._qwen4_sm120_weights import (
@@ -902,6 +902,7 @@ class Qwen4StepRunner:
         ]
         self._mm_start_event: torch.cuda.Event = torch.cuda.Event(enable_timing=True)
         self._mm_end_event: torch.cuda.Event = torch.cuda.Event(enable_timing=True)
+        self._capture_stream = PrivateCudaCaptureStream()
         self.decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         verify_width = self.num_spec_tokens + 1
@@ -2500,13 +2501,14 @@ class Qwen4StepRunner:
             return
 
         graph_pool = torch.cuda.graph_pool_handle()
-        capture_stream = torch.cuda.Stream(device=self.device)
+        capture_stream = self._graph_capture_stream()
         for b in buckets:
             self.dec_token_ids_gpu[:b].zero_()
             self.dec_positions_gpu[:b].zero_()
             self.dec_rope_positions_gpu[:b].zero_()
             self.dec_req_slot_ids_gpu[:b].fill_(self.dummy_slot)
             self.dec_seq_lens_gpu[:b].zero_()
+            capture_stream.wait_stream(torch.cuda.current_stream(self.device))
             with torch.cuda.stream(capture_stream):
                 for _ in range(2):
                     self._run_decode_bucket_forward(b)
@@ -2536,6 +2538,7 @@ class Qwen4StepRunner:
                 if self.save_slot_ids_gpu is not None:
                     self.save_slot_ids_gpu[:rows].fill_(-1)
                 qsl_b = self.verify_qsl_gpu[: b + 1]
+                capture_stream.wait_stream(torch.cuda.current_stream(self.device))
                 with torch.cuda.stream(capture_stream):
                     for _ in range(2):
                         self._run_prefill_varlen_forward(
@@ -3510,6 +3513,11 @@ class Qwen4StepRunner:
         )
         self.exec_auditor.set_captured_buckets(sorted(self.decode_graphs.keys()))
 
+    def _graph_capture_stream(self) -> torch.cuda.ExternalStream:
+        # A later capture on a recycled PyTorch stream can free cuBLAS workspace
+        # still referenced by a live graph. Keep the stream outside that pool.
+        return self._capture_stream.stream(self.device)
+
     def _build_graph_registry(self) -> GraphLifecycleRegistry:
         reg = GraphLifecycleRegistry(owner=self)
         reg.register_stage("decode", ["decode_graphs"])
@@ -3517,14 +3525,30 @@ class Qwen4StepRunner:
 
         def _clear_mtp() -> None:
             if self.mtp_drafter is not None:
-                self.mtp_drafter.mtp_graphs.clear()
-                if hasattr(self.mtp_drafter, "mtp_tail_graph"):
-                    self.mtp_drafter.mtp_tail_graph = None
+                if hasattr(self.mtp_drafter, "clear_graphs"):
+                    self.mtp_drafter.clear_graphs()
+                else:
+                    self.mtp_drafter.mtp_graphs.clear()
+                    if hasattr(self.mtp_drafter, "mtp_tail_graph"):
+                        self.mtp_drafter.mtp_tail_graph = None
+                    if hasattr(self.mtp_drafter, "mtp_batch_tail_graphs"):
+                        self.mtp_drafter.mtp_batch_tail_graphs.clear()
+
+        def _mtp_active() -> bool:
+            if self.mtp_drafter is None:
+                return False
+            if hasattr(self.mtp_drafter, "has_captured_graphs"):
+                return bool(self.mtp_drafter.has_captured_graphs())
+            return bool(
+                getattr(self.mtp_drafter, "mtp_graphs", None)
+                or getattr(self.mtp_drafter, "mtp_tail_graph", None) is not None
+                or getattr(self.mtp_drafter, "mtp_batch_tail_graphs", None)
+            )
 
         reg.register_stage(
             "mtp",
             on_clear=_clear_mtp,
-            is_active=lambda: bool(self.mtp_drafter is not None and self.mtp_drafter.mtp_graphs),
+            is_active=_mtp_active,
         )
         return reg
 
@@ -3548,6 +3572,7 @@ class Qwen4StepRunner:
         if self.mtp_drafter is not None:
             self.mtp_drafter.close()
             self.mtp_drafter = None
+        self._capture_stream.close()
         self.argmax_channel.close(abort=abort)
         if self.communicator is not None:
             self.communicator.close(abort=abort)

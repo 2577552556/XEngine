@@ -274,3 +274,128 @@ def test_clear_named_graph_dicts_handles_missing_and_non_containers() -> None:
     assert cleared == 2
     assert d.mtp_full_graphs == {}
     assert d.mtp_tail_graphs == []
+
+
+def test_sm120_private_capture_stream_wait_and_mtp_cleanup_ast_ratchet() -> None:
+    """CPU-side AST/source ratchet for:
+    - P1-01: every `with torch.cuda.stream(capture_stream):` across all SM120 runners &
+      drafters is immediately preceded by `capture_stream.wait_stream(...)`.
+    - P1-02: `qwen4_mtp.py` clears `self.mtp_batch_tail_graphs` on teardown.
+    - P2-01: all SM120 model runners use `PrivateCudaCaptureStream` (never pooled
+      `torch.cuda.Stream(...)` for graph capture and never bare `torch.cuda.graph(g)`
+      without an explicit `stream=...`)."""
+    import ast
+    from pathlib import Path
+
+    models_dir = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
+    sm120_runners = (
+        "qwen4_sm120.py",
+        "deepseek_v41_sm120.py",
+        "hy4_flash_sm120.py",
+        "qwen35_dense_sm120.py",
+        "qwen35_moe.py",
+    )
+    sm120_drafters = (
+        "qwen4_mtp.py",
+        "deepseek_v41_sm120_dspark.py",
+        "hy4_dfly2.py",
+        "qwen35_mtp.py",
+    )
+
+    def _is_capture_stream_with(node: ast.AST) -> bool:
+        if not isinstance(node, ast.With):
+            return False
+        for item in node.items:
+            call = item.context_expr
+            if (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and call.func.attr == "stream"
+                and len(call.args) == 1
+                and isinstance(call.args[0], ast.Name)
+                and call.args[0].id == "capture_stream"
+            ):
+                return True
+        return False
+
+    def _is_wait_stream_stmt(stmt: ast.AST) -> bool:
+        if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+            return False
+        func = stmt.value.func
+        return (
+            isinstance(func, ast.Attribute)
+            and func.attr == "wait_stream"
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "capture_stream"
+        )
+
+    def _is_torch_cuda_call(node: ast.AST, attr: str) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == attr
+            and isinstance(node.func.value, ast.Attribute)
+            and node.func.value.attr == "cuda"
+        )
+
+    for filename in sm120_runners + sm120_drafters:
+        src = (models_dir / filename).read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=filename)
+
+        checked_wait = 0
+        checked_graph = 0
+        for node in ast.walk(tree):
+            for body_attr in ("body", "orelse"):
+                stmts = getattr(node, body_attr, None)
+                if not isinstance(stmts, list):
+                    continue
+                for idx, stmt in enumerate(stmts):
+                    if _is_capture_stream_with(stmt):
+                        checked_wait += 1
+                        assert idx > 0 and _is_wait_stream_stmt(stmts[idx - 1]), (
+                            f"[P1-01] {filename}:{stmt.lineno} enters `with torch.cuda.stream(capture_stream):` "
+                            "without an immediately preceding `capture_stream.wait_stream(...)` | "
+                            "why: input buffer fills on current_stream race with warmup on capture_stream | "
+                            "Fix: call `capture_stream.wait_stream(torch.cuda.current_stream(self.device))` first."
+                        )
+            if isinstance(node, ast.With):
+                for item in node.items:
+                    if _is_torch_cuda_call(item.context_expr, "graph"):
+                        checked_graph += 1
+                        kw_names = {kw.arg for kw in item.context_expr.keywords}
+                        assert "stream" in kw_names, (
+                            f"[P2-01] {filename}:{node.lineno} calls `torch.cuda.graph(...)` without `stream=` | "
+                            "why: bare torch.cuda.graph() borrows a pooled PyTorch stream whose reuse frees cuBLAS workspaces | "
+                            "Fix: pass a `PrivateCudaCaptureStream.stream(self.device)` handle via `stream=capture_stream`."
+                        )
+            if isinstance(node, ast.Assign) and _is_torch_cuda_call(node.value, "Stream"):
+                for target in node.targets:
+                    t_name = (
+                        target.id
+                        if isinstance(target, ast.Name)
+                        else target.attr
+                        if isinstance(target, ast.Attribute)
+                        else ""
+                    )
+                    assert t_name not in {"capture_stream", "tail_stream"}, (
+                        f"[P2-01] {filename}:{node.lineno} assigns pooled `torch.cuda.Stream(...)` to `{t_name}` | "
+                        "why: stream pool wraparound after 32 transient streams invalidates cuBLAS workspaces in live graphs | "
+                        "Fix: allocate via `PrivateCudaCaptureStream().stream(self.device)` and release in `close()`."
+                    )
+
+        assert checked_wait > 0, f"expected at least one capture_stream block in {filename}"
+        assert checked_graph > 0, f"expected at least one torch.cuda.graph() call in {filename}"
+        if filename in sm120_runners:
+            assert "PrivateCudaCaptureStream" in src, (
+                f"[P2-01] {filename} must manage its CUDA graph capture stream with `PrivateCudaCaptureStream`"
+            )
+            assert "_capture_stream.close()" in src, (
+                f"[P2-01] {filename} must call `self._capture_stream.close()` during runner teardown"
+            )
+
+    mtp_src = (models_dir / "qwen4_mtp.py").read_text(encoding="utf-8")
+    assert "self.mtp_batch_tail_graphs.clear()" in mtp_src, (
+        "[P1-02] qwen4_mtp.py must clear `self.mtp_batch_tail_graphs` during teardown | "
+        "why: stale batched MTP tail graphs survive clear_all/recapture failure/close | "
+        "Fix: clear `self.mtp_batch_tail_graphs` inside `clear_graphs()` and `close()`."
+    )

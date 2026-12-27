@@ -625,8 +625,9 @@ class Hy4DFly2Drafter:
         self.sparse_past_gpu.fill_(-1)
 
         for b in self.draft_buckets:
-            for _ in range(2):
-                with torch.cuda.stream(capture_stream):
+            capture_stream.wait_stream(torch.cuda.current_stream(self.runner.device))
+            with torch.cuda.stream(capture_stream):
+                for _ in range(2):
                     self._run_draft_bucket_forward(b, use_sparse_past=False)
             capture_stream.synchronize()
             if self.runner.exchange_group is not None:
@@ -640,8 +641,9 @@ class Hy4DFly2Drafter:
                 dist.barrier(group=self.runner.exchange_group)
             self.dfly_graphs[b] = g
 
-            for _ in range(2):
-                with torch.cuda.stream(capture_stream):
+            capture_stream.wait_stream(torch.cuda.current_stream(self.runner.device))
+            with torch.cuda.stream(capture_stream):
+                for _ in range(2):
                     self._run_draft_bucket_forward(b, use_sparse_past=True)
             capture_stream.synchronize()
             if self.runner.exchange_group is not None:
