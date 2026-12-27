@@ -5874,6 +5874,7 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
         env_hardware: Some("RTX 5090".to_owned()),
         engine_revision: Some(pinned_rev.to_owned()),
         wheel_sha256: Some(pinned_sha.to_owned()),
+        actual_wheel_path: None,
         actual_wheel_sha256: Some(pinned_sha.to_owned()),
         auto_probe_wheel_sha256: false,
     };
@@ -6145,6 +6146,338 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
         wheel_pin_err.contains("does not match actual loaded wheel"),
         "err={wheel_pin_err}"
     );
+
+    // 4c. R32 repro: declared pin alone (`actual_wheel_sha256 = None`, even with
+    //     `auto_probe_wheel_sha256 = true` and a valid `third_party/evokernels.sha256` file!)
+    //     MUST be rejected on CLI and fall back safely to static draft width on env.
+    let fake_worker_root = dir.join("fake_worker");
+    std::fs::create_dir_all(fake_worker_root.join("third_party")).expect("mkdir third_party");
+    std::fs::write(
+        fake_worker_root.join("third_party/evokernels.sha256"),
+        format!("{pinned_sha}  evokernels-0.2.10-py3-none-any.whl\n"),
+    )
+    .expect("write evokernels.sha256");
+
+    let mut pin_only_cli_ctx = runtime_ctx(None);
+    pin_only_cli_ctx.wheel_sha256 = None;
+    pin_only_cli_ctx.actual_wheel_path = None;
+    pin_only_cli_ctx.actual_wheel_sha256 = None;
+    pin_only_cli_ctx.auto_probe_wheel_sha256 = true;
+    let pin_only_cli_err = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--worker-root",
+            &fake_worker_root.to_string_lossy(),
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &valid_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &pin_only_cli_ctx,
+    )
+    .expect_err("R32: declared pin alone without actual loaded wheel must fail closed on CLI");
+    assert!(
+        pin_only_cli_err.contains(
+            "active adaptive draft policy requires verified actual loaded wheel SHA-256 (`actual_wheel_sha256`); declared pin alone is insufficient"
+        ),
+        "err={pin_only_cli_err}"
+    );
+
+    let mut pin_only_env_ctx = runtime_ctx(Some(&valid_path));
+    pin_only_env_ctx.wheel_sha256 = None;
+    pin_only_env_ctx.actual_wheel_path = None;
+    pin_only_env_ctx.actual_wheel_sha256 = None;
+    pin_only_env_ctx.auto_probe_wheel_sha256 = true;
+    let pin_only_env = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--worker-root",
+            &fake_worker_root.to_string_lossy(),
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &pin_only_env_ctx,
+    )
+    .expect("R32: declared pin alone on env must fall back safely to static draft width");
+    assert!(!pin_only_env.speculative.adaptive.enabled);
+
+    // 4d. R32: invalid non-64-hex XENGINE_ACTUAL_WHEEL_SHA256 MUST fail explicitly.
+    let mut bad_hex_ctx = runtime_ctx(None);
+    bad_hex_ctx.actual_wheel_sha256 = Some("not-a-64-hex-sha".to_owned());
+    let bad_hex_err = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &valid_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &bad_hex_ctx,
+    )
+    .expect_err("R32: invalid non-64-hex XENGINE_ACTUAL_WHEEL_SHA256 must be rejected");
+    assert!(
+        bad_hex_err.contains("XENGINE_ACTUAL_WHEEL_SHA256"),
+        "err={bad_hex_err}"
+    );
+
+    // 4e. R32: real wheel file hashing via `--spec-adaptive-actual-wheel` and `XENGINE_ACTUAL_WHEEL_PATH`:
+    //     - empty/missing file rejected
+    //     - mismatched wheel file bytes vs declared pin rejected
+    //     - disagreement between wheel file SHA-256 and XENGINE_ACTUAL_WHEEL_SHA256 rejected
+    //     - genuine wheel file whose real SHA-256 matches pin, policy, and approval record ACCEPTED!
+    let empty_wheel_path = dir.join("empty.whl");
+    std::fs::write(&empty_wheel_path, b"").expect("write empty whl");
+    let mut wheel_file_ctx = runtime_ctx(None);
+    wheel_file_ctx.actual_wheel_sha256 = None;
+    let empty_wheel_err = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &valid_path.to_string_lossy(),
+            "--spec-adaptive-actual-wheel",
+            &empty_wheel_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &wheel_file_ctx,
+    )
+    .expect_err("empty wheel file must be rejected");
+    assert!(empty_wheel_err.contains("empty"), "err={empty_wheel_err}");
+
+    let mismatched_wheel_path = dir.join("evokernels-tampered.whl");
+    std::fs::write(&mismatched_wheel_path, b"PK\x03\x04tampered-wheel-payload")
+        .expect("write mismatched wheel");
+    let mismatched_wheel_err = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &valid_path.to_string_lossy(),
+            "--spec-adaptive-actual-wheel",
+            &mismatched_wheel_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &wheel_file_ctx,
+    )
+    .expect_err("mismatched wheel file bytes vs declared pin must be rejected");
+    assert!(
+        mismatched_wheel_err.contains("does not match actual loaded wheel"),
+        "err={mismatched_wheel_err}"
+    );
+
+    // Genuine wheel file hashed on disk matching declared pin, policy, and approval record.
+    let genuine_wheel_path = dir.join("evokernels-genuine.whl");
+    std::fs::write(
+        &genuine_wheel_path,
+        b"PK\x03\x04genuine-evokernels-wheel-bytes-v0.2.10",
+    )
+    .expect("write genuine wheel");
+    let genuine_wheel_sha =
+        super::cli::compute_wheel_file_sha256(&genuine_wheel_path).expect("hash genuine wheel");
+    let genuine_wheel_policy_json = format!(
+        r#"{{
+            "schema": "evolith.adaptive_draft_policy.v1",
+            "enabled": true,
+            "advisory_only": false,
+            "approval_id": "apr-cli-real-whl",
+            "model": "qwen4-served",
+            "backend": "sm120",
+            "hardware": "RTX 5090",
+            "tp_size": 1,
+            "engine_revision": "{pinned_rev}",
+            "wheel_sha256": "{genuine_wheel_sha}",
+            "kv_bucket_unit": "per_request_mean_tokens",
+            "max_draft_tokens": 3,
+            "cudagraph_limit": 16,
+            "graph_buckets": [1, 4, 8, 16],
+            "kv_ms_per_token": 0.0001,
+            "dense_ms_curve": [[1, 1.0], [4, 1.5], [8, 3.0], [16, 6.0]]
+        }}"#
+    );
+    let genuine_wheel_policy_path =
+        write_policy("genuine_wheel_policy.json", &genuine_wheel_policy_json);
+    let genuine_wheel_policy_digest =
+        xe_scheduler::compute_adaptive_draft_policy_sha256(&genuine_wheel_policy_json)
+            .expect("genuine wheel policy digest");
+    let genuine_wheel_registry_path = dir.join("genuine_wheel_registry.json");
+    std::fs::write(
+        &genuine_wheel_registry_path,
+        format!(
+            r#"{{
+                "schema": "{}",
+                "records": [{{
+                    "approval_id": "apr-cli-real-whl",
+                    "status": "approved",
+                    "policy_sha256": "{genuine_wheel_policy_digest}",
+                    "model": "qwen4-served",
+                    "backend": "sm120",
+                    "hardware": "RTX 5090",
+                    "tp_size": 1,
+                    "engine_revision": "{pinned_rev}",
+                    "wheel_sha256": "{genuine_wheel_sha}",
+                    "approved_by": "evolith-judge",
+                    "issued_at": "2026-12-27T08:00:00Z"
+                }}]
+            }}"#,
+            xe_scheduler::POLICY_APPROVAL_REGISTRY_SCHEMA
+        ),
+    )
+    .expect("write genuine wheel registry");
+
+    // Both XENGINE_ACTUAL_WHEEL_PATH and XENGINE_ACTUAL_WHEEL_SHA256 set and disagreeing -> explicit error!
+    let disagree_ctx = super::cli::AdaptivePolicyRuntimeContext {
+        env_policy_path: None,
+        env_approval_registry_path: Some(
+            genuine_wheel_registry_path.to_string_lossy().into_owned(),
+        ),
+        env_hardware: Some("RTX 5090".to_owned()),
+        engine_revision: Some(pinned_rev.to_owned()),
+        wheel_sha256: Some(genuine_wheel_sha.clone()),
+        actual_wheel_path: Some(genuine_wheel_path.to_string_lossy().into_owned()),
+        actual_wheel_sha256: Some(pinned_sha.to_owned()),
+        auto_probe_wheel_sha256: false,
+    };
+    let disagree_err = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &genuine_wheel_policy_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &disagree_ctx,
+    )
+    .expect_err(
+        "disagreement between XENGINE_ACTUAL_WHEEL_PATH and XENGINE_ACTUAL_WHEEL_SHA256 must fail",
+    );
+    assert!(
+        disagree_err.contains("disagrees with `XENGINE_ACTUAL_WHEEL_SHA256`"),
+        "err={disagree_err}"
+    );
+
+    // Accepted via `--spec-adaptive-actual-wheel <PATH>`!
+    let real_whl_cli_ctx = super::cli::AdaptivePolicyRuntimeContext {
+        env_policy_path: None,
+        env_approval_registry_path: Some(
+            genuine_wheel_registry_path.to_string_lossy().into_owned(),
+        ),
+        env_hardware: Some("RTX 5090".to_owned()),
+        engine_revision: Some(pinned_rev.to_owned()),
+        wheel_sha256: Some(genuine_wheel_sha.clone()),
+        actual_wheel_path: None,
+        actual_wheel_sha256: None,
+        auto_probe_wheel_sha256: false,
+    };
+    let real_whl_cli_ok = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+            "--spec-adaptive-policy",
+            &genuine_wheel_policy_path.to_string_lossy(),
+            "--spec-adaptive-actual-wheel",
+            &genuine_wheel_path.to_string_lossy(),
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &real_whl_cli_ctx,
+    )
+    .expect("genuine wheel file hashed via --spec-adaptive-actual-wheel must activate");
+    assert!(real_whl_cli_ok.speculative.adaptive.enabled);
+
+    // Accepted via `XENGINE_ACTUAL_WHEEL_PATH` env!
+    let real_whl_env_ctx = super::cli::AdaptivePolicyRuntimeContext {
+        env_policy_path: Some(genuine_wheel_policy_path.to_string_lossy().into_owned()),
+        env_approval_registry_path: Some(
+            genuine_wheel_registry_path.to_string_lossy().into_owned(),
+        ),
+        env_hardware: Some("RTX 5090".to_owned()),
+        engine_revision: Some(pinned_rev.to_owned()),
+        wheel_sha256: Some(genuine_wheel_sha),
+        actual_wheel_path: Some(genuine_wheel_path.to_string_lossy().into_owned()),
+        actual_wheel_sha256: None,
+        auto_probe_wheel_sha256: false,
+    };
+    let real_whl_env_ok = ServeArgs::parse_with_adaptive_runtime_context(
+        &base_argv(&[
+            "--speculative-method",
+            "mtp",
+            "--num-speculative-tokens",
+            "3",
+        ]),
+        None,
+        None,
+        None,
+        None,
+        Some("sm120"),
+        true,
+        0,
+        false,
+        &real_whl_env_ctx,
+    )
+    .expect("genuine wheel file hashed via XENGINE_ACTUAL_WHEEL_PATH must activate");
+    assert!(real_whl_env_ok.speculative.adaptive.enabled);
 
     let bad_backend = ServeArgs::parse_with_adaptive_runtime_context(
         &base_argv(&[

@@ -3082,6 +3082,7 @@ fn adaptive_draft_policy_json_changes_scheduled_step_plan_draft_tokens_and_falls
         std::process::id()
     ));
     let e2e_rev = "b4d8e48de8dd1316f4ab18a6eaabf8ecdaa98819";
+    let e2e_wheel_sha = "3834b9bf21babd2f4322329d1151bde902261da4c6bdcd441a80b7dca7036d96";
     let policy_json = format!(
         r#"{{
         "schema": "evolith.adaptive_draft_policy.v1",
@@ -3093,6 +3094,7 @@ fn adaptive_draft_policy_json_changes_scheduled_step_plan_draft_tokens_and_falls
         "hardware": "RTX 5090",
         "tp_size": 1,
         "engine_revision": "{e2e_rev}",
+        "wheel_sha256": "{e2e_wheel_sha}",
         "kv_bucket_unit": "per_request_mean_tokens",
         "max_draft_tokens": 3,
         "cudagraph_limit": 16,
@@ -3123,6 +3125,7 @@ fn adaptive_draft_policy_json_changes_scheduled_step_plan_draft_tokens_and_falls
                     "hardware": "RTX 5090",
                     "tp_size": 1,
                     "engine_revision": "{e2e_rev}",
+                    "wheel_sha256": "{e2e_wheel_sha}",
                     "approved_by": "evolith-judge",
                     "issued_at": "2026-12-27T08:00:00Z"
                 }}]
@@ -3196,8 +3199,10 @@ fn adaptive_draft_policy_json_changes_scheduled_step_plan_draft_tokens_and_falls
         hardware: Some("RTX 5090".to_owned()),
         tp_size: Some(1),
         engine_revision: Some(e2e_rev.to_owned()),
+        wheel_sha256: Some(e2e_wheel_sha.to_owned()),
+        actual_wheel_sha256: Some(e2e_wheel_sha.to_owned()),
         approval_registry_path: Some(registry_path.clone()),
-        ..crate::AdaptiveDraftPolicyExpectations::default()
+        allow_advisory_shadow: false,
     };
     let (incompat_policy, fallback_reason) =
         crate::AdaptiveDraftPolicy::load_from_json_file_or_fallback(&policy_path, &wrong_model_exp);
@@ -3207,14 +3212,35 @@ fn adaptive_draft_policy_json_changes_scheduled_step_plan_draft_tokens_and_falls
             .as_deref()
             .is_some_and(|r| r.contains("does not match expected model"))
     );
+    let pin_only_exp = crate::AdaptiveDraftPolicyExpectations {
+        model: Some("qwen4-test".to_owned()),
+        backend: Some("sm120".to_owned()),
+        hardware: Some("RTX 5090".to_owned()),
+        tp_size: Some(1),
+        engine_revision: Some(e2e_rev.to_owned()),
+        wheel_sha256: Some(e2e_wheel_sha.to_owned()),
+        actual_wheel_sha256: None,
+        approval_registry_path: Some(registry_path.clone()),
+        allow_advisory_shadow: false,
+    };
+    let (pin_only_policy, pin_only_reason) =
+        crate::AdaptiveDraftPolicy::load_from_json_file_or_fallback(&policy_path, &pin_only_exp);
+    assert!(!pin_only_policy.enabled);
+    assert!(
+        pin_only_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("actual_wheel_sha256"))
+    );
     let valid_exp = crate::AdaptiveDraftPolicyExpectations {
         model: Some("qwen4-test".to_owned()),
         backend: Some("sm120".to_owned()),
         hardware: Some("RTX 5090".to_owned()),
         tp_size: Some(1),
         engine_revision: Some(e2e_rev.to_owned()),
+        wheel_sha256: Some(e2e_wheel_sha.to_owned()),
+        actual_wheel_sha256: Some(e2e_wheel_sha.to_owned()),
         approval_registry_path: Some(registry_path.clone()),
-        ..crate::AdaptiveDraftPolicyExpectations::default()
+        allow_advisory_shadow: false,
     };
     let (missing_policy, missing_reason) =
         crate::AdaptiveDraftPolicy::load_from_json_file_or_fallback(
@@ -3316,6 +3342,7 @@ fn adaptive_draft_policy_r20_step_plan_kv_unit_parity_heterogeneous_and_mixed_st
     let registry_path =
         std::env::temp_dir().join(format!("xe_r20_step_plan_reg_{}.json", std::process::id()));
     let r20_rev = "b4d8e48de8dd1316f4ab18a6eaabf8ecdaa98819";
+    let r20_wheel_sha = "3834b9bf21babd2f4322329d1151bde902261da4c6bdcd441a80b7dca7036d96";
     let policy_json = format!(
         r#"{{
         "schema": "evolith.adaptive_draft_policy.v1",
@@ -3327,6 +3354,7 @@ fn adaptive_draft_policy_r20_step_plan_kv_unit_parity_heterogeneous_and_mixed_st
         "hardware": "RTX 5090",
         "tp_size": 8,
         "engine_revision": "{r20_rev}",
+        "wheel_sha256": "{r20_wheel_sha}",
         "kv_bucket_unit": "per_request_mean_tokens",
         "max_draft_tokens": 3,
         "cudagraph_limit": 32,
@@ -3357,6 +3385,7 @@ fn adaptive_draft_policy_r20_step_plan_kv_unit_parity_heterogeneous_and_mixed_st
                     "hardware": "RTX 5090",
                     "tp_size": 8,
                     "engine_revision": "{r20_rev}",
+                    "wheel_sha256": "{r20_wheel_sha}",
                     "approved_by": "evolith-judge",
                     "issued_at": "2026-12-27T08:00:00Z"
                 }}]
@@ -3371,8 +3400,10 @@ fn adaptive_draft_policy_r20_step_plan_kv_unit_parity_heterogeneous_and_mixed_st
         hardware: Some("RTX 5090".to_owned()),
         tp_size: Some(8),
         engine_revision: Some(r20_rev.to_owned()),
+        wheel_sha256: Some(r20_wheel_sha.to_owned()),
+        actual_wheel_sha256: Some(r20_wheel_sha.to_owned()),
         approval_registry_path: Some(registry_path.clone()),
-        ..crate::AdaptiveDraftPolicyExpectations::default()
+        allow_advisory_shadow: false,
     };
     let policy = crate::AdaptiveDraftPolicy::load_from_json_file(&policy_path, &expectations)
         .expect("load R20 policy");

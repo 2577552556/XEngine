@@ -533,8 +533,9 @@ impl AdaptiveDraftPolicy {
     /// - `advisory_only == true` (default when omitted) is rejected for live execution unless
     ///   `expectations.allow_advisory_shadow` is true (in which case `enabled = false, shadow_only = true`).
     /// - Active policies (`enabled == true && advisory_only == false`) MUST provide non-empty
-    ///   `approval_id`, non-empty `hardware`, `tp_size >= 1`, and match all non-empty runtime
-    ///   expectations (`model`, `backend`, `hardware`, `tp_size`, `engine_revision`, `wheel_sha256`).
+    ///   `approval_id`, non-empty `hardware`, `tp_size >= 1`, valid 64-hex `wheel_sha256`, and
+    ///   match all runtime expectations (`model`, `backend`, `hardware`, `tp_size`,
+    ///   `engine_revision`, verified `actual_wheel_sha256`, and optional declared pin `wheel_sha256`).
     /// - `kv_bucket_unit` is mandatory (`"per_request_mean_tokens"` or `"batch_total_tokens"`).
     pub fn load_from_json_file(
         path: &Path,
@@ -1047,41 +1048,55 @@ fn verify_active_policy_governance(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let actual_wheel = expectations
+    let Some(actual_wheel) = expectations
         .actual_wheel_sha256
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let (Some(pinned), Some(actual)) = (exp_wheel, actual_wheel)
-        && !pinned.eq_ignore_ascii_case(actual)
-    {
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(
+            "active adaptive draft policy requires verified actual loaded wheel SHA-256 (`actual_wheel_sha256`); declared pin alone is insufficient"
+                .to_owned(),
+        );
+    };
+    if !is_hex_sha256(actual_wheel) {
         return Err(format!(
-            "declared wheel pin `{pinned}` does not match actual loaded wheel `{actual}`"
+            "active adaptive draft policy requires valid 64-hex `actual_wheel_sha256` (got `{actual_wheel}`)"
         ));
     }
     if let Some(pinned) = exp_wheel {
-        let Some(policy_wheel) = policy_wheel_sha256 else {
+        if !is_hex_sha256(pinned) {
             return Err(format!(
-                "adaptive draft policy missing required `wheel_sha256` (expected `{pinned}`)"
+                "runtime declared wheel pin `wheel_sha256` `{pinned}` is invalid (expected 64 hex chars)"
             ));
-        };
-        if !policy_wheel.eq_ignore_ascii_case(pinned) {
+        }
+        if !pinned.eq_ignore_ascii_case(actual_wheel) {
             return Err(format!(
-                "adaptive draft policy wheel_sha256 `{policy_wheel}` does not match expected wheel_sha256 `{pinned}`"
+                "declared wheel pin `{pinned}` does not match actual loaded wheel `{actual_wheel}`"
             ));
         }
     }
-    if let Some(actual) = actual_wheel {
-        let Some(policy_wheel) = policy_wheel_sha256 else {
-            return Err(format!(
-                "adaptive draft policy missing required `wheel_sha256` for actual loaded wheel `{actual}`"
-            ));
-        };
-        if !policy_wheel.eq_ignore_ascii_case(actual) {
-            return Err(format!(
-                "adaptive draft policy wheel_sha256 `{policy_wheel}` does not match actual loaded wheel `{actual}`"
-            ));
-        }
+    let Some(policy_wheel) = policy_wheel_sha256 else {
+        return Err(format!(
+            "adaptive draft policy missing required `wheel_sha256` for actual loaded wheel `{actual_wheel}`"
+        ));
+    };
+    if !is_hex_sha256(policy_wheel) {
+        return Err(format!(
+            "adaptive draft policy `wheel_sha256` `{policy_wheel}` is invalid (expected 64 hex chars)"
+        ));
+    }
+    if let Some(pinned) = exp_wheel
+        && !policy_wheel.eq_ignore_ascii_case(pinned)
+    {
+        return Err(format!(
+            "adaptive draft policy wheel_sha256 `{policy_wheel}` does not match expected wheel_sha256 `{pinned}`"
+        ));
+    }
+    if !policy_wheel.eq_ignore_ascii_case(actual_wheel) {
+        return Err(format!(
+            "adaptive draft policy wheel_sha256 `{policy_wheel}` does not match actual loaded wheel `{actual_wheel}`"
+        ));
     }
 
     let Some(registry_path) = expectations
@@ -1198,50 +1213,37 @@ fn verify_active_policy_governance(
             "approval record `{policy_approval_id}` engine_revision `{rec_rev}` does not match policy `{policy_rev}` and runtime `{exp_rev}`"
         ));
     }
-    let rec_wheel = record
+    let Some(rec_wheel) = record
         .wheel_sha256
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if policy_wheel_sha256.is_some()
-        || rec_wheel.is_some()
-        || exp_wheel.is_some()
-        || actual_wheel.is_some()
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(format!(
+            "approval record `{policy_approval_id}` missing required `wheel_sha256`"
+        ));
+    };
+    if !is_hex_sha256(rec_wheel) {
+        return Err(format!(
+            "approval record `{policy_approval_id}` has invalid `wheel_sha256` `{rec_wheel}` (expected 64 hex chars)"
+        ));
+    }
+    if !rec_wheel.eq_ignore_ascii_case(policy_wheel) {
+        return Err(format!(
+            "approval record `{policy_approval_id}` wheel_sha256 `{rec_wheel}` does not match policy wheel_sha256 `{policy_wheel}`"
+        ));
+    }
+    if !rec_wheel.eq_ignore_ascii_case(actual_wheel) {
+        return Err(format!(
+            "approval record `{policy_approval_id}` wheel_sha256 `{rec_wheel}` does not match actual loaded wheel `{actual_wheel}`"
+        ));
+    }
+    if let Some(pinned) = exp_wheel
+        && !rec_wheel.eq_ignore_ascii_case(pinned)
     {
-        let Some(pw) = policy_wheel_sha256 else {
-            return Err(format!(
-                "adaptive draft policy missing `wheel_sha256` required by approval record `{policy_approval_id}`"
-            ));
-        };
-        let Some(rw) = rec_wheel else {
-            return Err(format!(
-                "approval record `{policy_approval_id}` missing required `wheel_sha256`"
-            ));
-        };
-        if !rw.eq_ignore_ascii_case(pw) {
-            return Err(format!(
-                "approval record `{policy_approval_id}` wheel_sha256 `{rw}` does not match policy wheel_sha256 `{pw}`"
-            ));
-        }
-        if exp_wheel.is_none() && actual_wheel.is_none() {
-            return Err(format!(
-                "approval record `{policy_approval_id}` binds wheel_sha256 `{rw}` but runtime wheel identity is missing (fail-closed)"
-            ));
-        }
-        if let Some(pinned) = exp_wheel
-            && !rw.eq_ignore_ascii_case(pinned)
-        {
-            return Err(format!(
-                "approval record `{policy_approval_id}` wheel_sha256 `{rw}` does not match runtime wheel_sha256 `{pinned}`"
-            ));
-        }
-        if let Some(actual) = actual_wheel
-            && !rw.eq_ignore_ascii_case(actual)
-        {
-            return Err(format!(
-                "approval record `{policy_approval_id}` wheel_sha256 `{rw}` does not match actual loaded wheel `{actual}`"
-            ));
-        }
+        return Err(format!(
+            "approval record `{policy_approval_id}` wheel_sha256 `{rec_wheel}` does not match runtime wheel_sha256 `{pinned}`"
+        ));
     }
     Ok(())
 }
@@ -3300,6 +3302,127 @@ mod tests {
             "err={wheel_err}"
         );
 
+        // 6b. R32 repro: declared pin alone (`wheel_sha256: Some(good_sha), actual_wheel_sha256: None`)
+        //     MUST be rejected (never activate from declared pin without verified actual loaded wheel).
+        let mut pin_only_exp = base_exp.clone();
+        pin_only_exp.actual_wheel_sha256 = None;
+        let pin_only_err = AdaptiveDraftPolicy::load_from_json_file(&genuine_path, &pin_only_exp)
+            .expect_err("R32: declared pin alone (actual_wheel_sha256=None) must be rejected");
+        assert!(
+            pin_only_err.contains(
+                "active adaptive draft policy requires verified actual loaded wheel SHA-256 (`actual_wheel_sha256`); declared pin alone is insufficient"
+            ),
+            "err={pin_only_err}"
+        );
+
+        // 6c. R32: invalid non-64-hex `actual_wheel_sha256` MUST be rejected.
+        let mut bad_actual_exp = base_exp.clone();
+        bad_actual_exp.actual_wheel_sha256 = Some("not-a-valid-sha256".to_owned());
+        let bad_actual_err =
+            AdaptiveDraftPolicy::load_from_json_file(&genuine_path, &bad_actual_exp)
+                .expect_err("R32: invalid non-64-hex actual_wheel_sha256 must be rejected");
+        assert!(
+            bad_actual_err.contains("valid 64-hex `actual_wheel_sha256`"),
+            "err={bad_actual_err}"
+        );
+
+        // 6d. R32: unconditionally fail-closed even when policy/record/pin all omit `wheel_sha256`
+        //     if `actual_wheel_sha256` is missing, and also reject policy/record missing `wheel_sha256`.
+        let no_wheel_policy_json = format!(
+            r#"{{
+                "schema": "evolith.adaptive_draft_policy.v1",
+                "enabled": true,
+                "advisory_only": false,
+                "approval_id": "apr-r32-nowheel",
+                "model": "qwen4-test",
+                "backend": "sm120",
+                "hardware": "RTX 5090",
+                "tp_size": 8,
+                "engine_revision": "{good_rev}",
+                "kv_bucket_unit": "per_request_mean_tokens",
+                "max_draft_tokens": 3,
+                "cudagraph_limit": 32,
+                "graph_buckets": [1, 8, 32],
+                "kv_ms_per_token": 0.0001,
+                "dense_ms_curve": [[1, 1.0], [8, 2.0], [32, 6.0]]
+            }}"#
+        );
+        let no_wheel_digest =
+            compute_adaptive_draft_policy_sha256(&no_wheel_policy_json).expect("no_wheel digest");
+        let no_wheel_policy_path = dir.join("no_wheel_policy.json");
+        std::fs::write(&no_wheel_policy_path, &no_wheel_policy_json).expect("write no_wheel");
+        let no_wheel_reg_path = dir.join("no_wheel_registry.json");
+        std::fs::write(
+            &no_wheel_reg_path,
+            format!(
+                r#"{{
+                    "schema": "{POLICY_APPROVAL_REGISTRY_SCHEMA}",
+                    "records": [
+                        {{
+                            "approval_id": "apr-r32-nowheel",
+                            "status": "approved",
+                            "policy_sha256": "{no_wheel_digest}",
+                            "model": "qwen4-test",
+                            "backend": "sm120",
+                            "hardware": "RTX 5090",
+                            "tp_size": 8,
+                            "engine_revision": "{good_rev}",
+                            "approved_by": "evolith-judge",
+                            "issued_at": "2026-12-27T08:00:00Z"
+                        }},
+                        {{
+                            "approval_id": "apr-r26-approved",
+                            "status": "approved",
+                            "policy_sha256": "{genuine_digest}",
+                            "model": "qwen4-test",
+                            "backend": "sm120",
+                            "hardware": "RTX 5090",
+                            "tp_size": 8,
+                            "engine_revision": "{good_rev}",
+                            "approved_by": "evolith-judge",
+                            "issued_at": "2026-12-27T08:00:00Z"
+                        }}
+                    ]
+                }}"#
+            ),
+        )
+        .expect("write no_wheel registry");
+        let mut no_wheel_exp = base_exp.clone();
+        no_wheel_exp.wheel_sha256 = None;
+        no_wheel_exp.actual_wheel_sha256 = None;
+        no_wheel_exp.approval_registry_path = Some(no_wheel_reg_path.clone());
+        let no_wheel_none_err =
+            AdaptiveDraftPolicy::load_from_json_file(&no_wheel_policy_path, &no_wheel_exp)
+                .expect_err("R32: active policy with no actual_wheel_sha256 must always fail");
+        assert!(
+            no_wheel_none_err.contains("actual_wheel_sha256"),
+            "err={no_wheel_none_err}"
+        );
+        no_wheel_exp.actual_wheel_sha256 = Some(good_sha.to_owned());
+        let missing_policy_wheel_err =
+            AdaptiveDraftPolicy::load_from_json_file(&no_wheel_policy_path, &no_wheel_exp)
+                .expect_err("R32: policy missing wheel_sha256 must fail");
+        assert!(
+            missing_policy_wheel_err.contains("missing required `wheel_sha256`"),
+            "err={missing_policy_wheel_err}"
+        );
+        let missing_rec_wheel_err =
+            AdaptiveDraftPolicy::load_from_json_file(&genuine_path, &no_wheel_exp)
+                .expect_err("R32: approval record missing wheel_sha256 must fail");
+        assert!(
+            missing_rec_wheel_err.contains("missing required `wheel_sha256`"),
+            "err={missing_rec_wheel_err}"
+        );
+
+        // 6e. R32: verified `actual_wheel_sha256` matching policy & approval record activates
+        //     even when optional declared pin `wheel_sha256` is omitted.
+        let mut actual_only_exp = base_exp.clone();
+        actual_only_exp.wheel_sha256 = None;
+        let actual_only_loaded =
+            AdaptiveDraftPolicy::load_from_json_file(&genuine_path, &actual_only_exp)
+                .expect("verified actual_wheel_sha256 matching policy & record must activate");
+        assert!(actual_only_loaded.enabled);
+
         // 7. Genuine approved policy with matching registry record & runtime identity activates (`enabled=true`).
         let loaded = AdaptiveDraftPolicy::load_from_json_file(&genuine_path, &base_exp)
             .expect("genuine approved policy must activate");
@@ -3326,6 +3449,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let r20_rev = "b4d8e48de8dd1316f4ab18a6eaabf8ecdaa98819";
+        let r20_wheel_sha = "3834b9bf21babd2f4322329d1151bde902261da4c6bdcd441a80b7dca7036d96";
         let per_req_json = format!(
             r#"{{
                 "schema": "evolith.adaptive_draft_policy.v1",
@@ -3337,6 +3461,7 @@ mod tests {
                 "hardware": "RTX 5090",
                 "tp_size": 8,
                 "engine_revision": "{r20_rev}",
+                "wheel_sha256": "{r20_wheel_sha}",
                 "kv_bucket_unit": "per_request_mean_tokens",
                 "max_draft_tokens": 3,
                 "cudagraph_limit": 32,
@@ -3369,6 +3494,7 @@ mod tests {
                         "hardware": "RTX 5090",
                         "tp_size": 8,
                         "engine_revision": "{r20_rev}",
+                        "wheel_sha256": "{r20_wheel_sha}",
                         "approved_by": "evolith-judge",
                         "issued_at": "2026-12-27T08:00:00Z"
                     }}]
@@ -3382,8 +3508,10 @@ mod tests {
             hardware: Some("RTX 5090".to_owned()),
             tp_size: Some(8),
             engine_revision: Some(r20_rev.to_owned()),
+            wheel_sha256: Some(r20_wheel_sha.to_owned()),
+            actual_wheel_sha256: Some(r20_wheel_sha.to_owned()),
             approval_registry_path: Some(r20_registry),
-            ..AdaptiveDraftPolicyExpectations::default()
+            allow_advisory_shadow: false,
         };
 
         // 1. Missing or unknown kv_bucket_unit MUST be rejected.

@@ -65,6 +65,7 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --spec-high-batch-tokens K     Draft tokens per step when batch >= threshold (default: 0 = off)\n\
   --spec-adaptive-policy PATH    Optional Evolith adaptive draft policy JSON (or XENGINE_SPEC_ADAPTIVE_POLICY)\n\
   --spec-adaptive-approval-registry PATH Optional trusted policy approval registry JSON (or XENGINE_SPEC_ADAPTIVE_APPROVAL_REGISTRY)\n\
+  --spec-adaptive-actual-wheel PATH Optional actual loaded wheel artifact path for SHA-256 verification (or XENGINE_ACTUAL_WHEEL_PATH)\n\
   --hardware NAME                Optional hardware identity override for policy verification (or XENGINE_HARDWARE)\n\
   --prompt-lookup-max N          Maximum ngram suffix window (default: 5)\n\
   --prompt-lookup-min N          Minimum ngram suffix window (default: 2)\n";
@@ -232,6 +233,7 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--spec-high-batch-tokens",
         "--spec-adaptive-policy",
         "--spec-adaptive-approval-registry",
+        "--spec-adaptive-actual-wheel",
         "--hardware",
         "--prompt-lookup-max",
         "--prompt-lookup-min",
@@ -350,6 +352,7 @@ pub(crate) struct AdaptivePolicyRuntimeContext {
     pub env_hardware: Option<String>,
     pub engine_revision: Option<String>,
     pub wheel_sha256: Option<String>,
+    pub actual_wheel_path: Option<String>,
     pub actual_wheel_sha256: Option<String>,
     pub auto_probe_wheel_sha256: bool,
 }
@@ -392,14 +395,107 @@ fn resolve_runtime_engine_revision() -> String {
         .unwrap_or_else(|| version::ENGINE_VERSION.to_owned())
 }
 
+fn is_hex_sha256(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub(crate) fn read_pinned_evokernels_sha256(worker_root: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(worker_root.join("third_party/evokernels.sha256")).ok()?;
     let token = raw.split_whitespace().next()?.trim();
-    if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if is_hex_sha256(token) {
         Some(token.to_ascii_lowercase())
     } else {
         None
     }
+}
+
+pub(crate) fn compute_wheel_file_sha256(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+
+    let meta = std::fs::metadata(path).map_err(|err| {
+        format!(
+            "failed to stat actual loaded wheel artifact `{}`: {err}",
+            path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "actual loaded wheel artifact `{}` is not a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(format!(
+            "actual loaded wheel artifact `{}` is empty (0 bytes)",
+            path.display()
+        ));
+    }
+    let mut file = std::fs::File::open(path).map_err(|err| {
+        format!(
+            "failed to open actual loaded wheel artifact `{}`: {err}",
+            path.display()
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_bytes = 0u64;
+    loop {
+        let n = file.read(&mut buf).map_err(|err| {
+            format!(
+                "failed to read actual loaded wheel artifact `{}`: {err}",
+                path.display()
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    if total_bytes == 0 {
+        return Err(format!(
+            "actual loaded wheel artifact `{}` is empty (0 bytes)",
+            path.display()
+        ));
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+fn resolve_actual_wheel_sha256(
+    actual_wheel_path: Option<&Path>,
+    env_actual_wheel_sha256: Option<&str>,
+) -> Result<Option<String>, String> {
+    let preverified_sha = match env_actual_wheel_sha256 {
+        Some(raw) => {
+            if !is_hex_sha256(raw) {
+                return Err(format!(
+                    "invalid `XENGINE_ACTUAL_WHEEL_SHA256` `{raw}` (expected 64 hex chars)"
+                ));
+            }
+            Some(raw.to_ascii_lowercase())
+        }
+        None => None,
+    };
+    if let Some(wheel_path) = actual_wheel_path {
+        let computed = compute_wheel_file_sha256(wheel_path)?;
+        if let Some(ref preverified) = preverified_sha
+            && !computed.eq_ignore_ascii_case(preverified)
+        {
+            return Err(format!(
+                "actual loaded wheel artifact `{}` SHA-256 `{computed}` disagrees with `XENGINE_ACTUAL_WHEEL_SHA256` `{preverified}`",
+                wheel_path.display()
+            ));
+        }
+        return Ok(Some(computed));
+    }
+    Ok(preverified_sha)
 }
 
 impl ServeArgs {
@@ -437,6 +533,10 @@ impl ServeArgs {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .or_else(|| probe_runtime_hardware(is_ascend_backend, is_ascend_950));
+        let actual_wheel_path = std::env::var("XENGINE_ACTUAL_WHEEL_PATH")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         let actual_wheel_sha256 = std::env::var("XENGINE_ACTUAL_WHEEL_SHA256")
             .ok()
             .map(|s| s.trim().to_owned())
@@ -448,6 +548,7 @@ impl ServeArgs {
             env_hardware,
             engine_revision: Some(resolve_runtime_engine_revision()),
             wheel_sha256: None,
+            actual_wheel_path,
             actual_wheel_sha256,
             auto_probe_wheel_sha256: true,
         };
@@ -1024,12 +1125,28 @@ impl ServeArgs {
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from)
             };
-        let actual_wheel_sha256 = adaptive_ctx
+        let actual_wheel_path = if let Some(cli_wheel) = values.get("--spec-adaptive-actual-wheel")
+        {
+            let trimmed = cli_wheel.trim();
+            if trimmed.is_empty() {
+                return Err("--spec-adaptive-actual-wheel must not be empty".to_owned());
+            }
+            Some(PathBuf::from(trimmed))
+        } else {
+            adaptive_ctx
+                .actual_wheel_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        };
+        let env_actual_wheel_sha256 = adaptive_ctx
             .actual_wheel_sha256
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .filter(|s| !s.is_empty());
+        let actual_wheel_sha256 =
+            resolve_actual_wheel_sha256(actual_wheel_path.as_deref(), env_actual_wheel_sha256)?;
         let adaptive_expectations = xe_scheduler::AdaptiveDraftPolicyExpectations {
             model: Some(served_model_name.clone()),
             backend: Some(effective_policy_backend.to_owned()),
