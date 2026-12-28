@@ -3992,6 +3992,9 @@ async fn admin_kv_retention_and_step_stats_endpoints_work_end_to_end() {
     assert_eq!(st4, 200, "step-stats failed: {b4}");
     let v4: Value = serde_json::from_str(&b4).expect("json");
     assert_eq!(v4["prefill_steps"], 1);
+    assert_eq!(v4["prefill_only_us_total"], 18500);
+    assert_eq!(v4["decode_only_us_total"], 0);
+    assert_eq!(v4["mixed_step_us_total"], 0);
     assert_eq!(v4["prefill_uncached_tokens_total"], 512);
     assert_eq!(v4["samples"].as_array().map(Vec::len), Some(1));
 

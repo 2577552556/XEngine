@@ -3603,3 +3603,21 @@ fn adaptive_draft_policy_r20_step_plan_kv_unit_parity_heterogeneous_and_mixed_st
     let _ = std::fs::remove_file(&policy_path);
     let _ = std::fs::remove_file(&registry_path);
 }
+
+#[test]
+fn mixed_wall_time_is_not_double_counted() {
+    let m = OnlineMetrics::default();
+    for (prefill_requests, decode_requests, step_wall_us) in [(1, 0, 31), (0, 2, 47), (1, 2, 61)] {
+        m.record_step_workload(StepWorkload {
+            prefill_requests,
+            decode_requests,
+            step_wall_us,
+            is_mixed: prefill_requests > 0 && decode_requests > 0,
+            ..Default::default()
+        });
+    }
+    assert_eq!(m.prefill_only_micros.load(Ordering::Relaxed), 31);
+    assert_eq!(m.decode_only_micros.load(Ordering::Relaxed), 47);
+    assert_eq!(m.mixed_step_micros.load(Ordering::Relaxed), 61);
+    assert_eq!(m.step_duration_micros.load(Ordering::Relaxed), 139);
+}

@@ -486,6 +486,9 @@ pub struct OnlineMetrics {
     pub step_decode_tokens: AtomicU64,
     pub step_decode_kv_tokens: AtomicU64,
     pub step_duration_micros: AtomicU64,
+    pub prefill_only_micros: AtomicU64,
+    pub decode_only_micros: AtomicU64,
+    pub mixed_step_micros: AtomicU64,
     pub scheduled_prefill_requests: AtomicU64,
     pub scheduled_decode_requests: AtomicU64,
     pub scheduled_decode_kv_tokens: AtomicU64,
@@ -582,12 +585,18 @@ impl OnlineMetrics {
         self.step_duration_micros
             .fetch_add(workload.step_wall_us, Ordering::Relaxed);
         if workload.is_mixed {
+            self.mixed_step_micros
+                .fetch_add(workload.step_wall_us, Ordering::Relaxed);
             self.step_mixed_count.fetch_add(1, Ordering::Relaxed);
             self.step_prefill_count.fetch_add(1, Ordering::Relaxed);
             self.step_decode_count.fetch_add(1, Ordering::Relaxed);
         } else if workload.prefill_requests > 0 {
+            self.prefill_only_micros
+                .fetch_add(workload.step_wall_us, Ordering::Relaxed);
             self.step_prefill_count.fetch_add(1, Ordering::Relaxed);
         } else if workload.decode_requests > 0 {
+            self.decode_only_micros
+                .fetch_add(workload.step_wall_us, Ordering::Relaxed);
             self.step_decode_count.fetch_add(1, Ordering::Relaxed);
         }
 
@@ -674,10 +683,13 @@ impl OnlineMetrics {
         self.step_duration_micros
             .fetch_add(dur_us, Ordering::Relaxed);
         if sample.is_decode {
+            self.decode_only_micros.fetch_add(dur_us, Ordering::Relaxed);
             self.step_decode_count.fetch_add(1, Ordering::Relaxed);
             self.step_decode_tokens
                 .fetch_add(sample.batch_size as u64, Ordering::Relaxed);
         } else {
+            self.prefill_only_micros
+                .fetch_add(dur_us, Ordering::Relaxed);
             self.step_prefill_count.fetch_add(1, Ordering::Relaxed);
             self.step_prefill_uncached_tokens
                 .fetch_add(sample.uncached_tokens as u64, Ordering::Relaxed);
