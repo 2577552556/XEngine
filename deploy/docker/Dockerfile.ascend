@@ -46,19 +46,27 @@ RUN pip install --no-cache-dir --no-deps --no-build-isolation /opt/xengine/worke
 
 # Pre-build and ELF-audit pure C-ABI Ascend C AOT ops (`libxengine_ascend_ops_<soc>.so`)
 # on CPU when the CANN toolkit is available inside BASE_IMAGE.
-RUN if [ "${BUILD_AOT_OPS}" = "1" ] && { [ -d /usr/local/Ascend/cann ] || [ -d /usr/local/Ascend/ascend-toolkit/latest ]; }; then \
-      chmod +x /opt/xengine/scripts/build_ascend_aot.sh && \
-      /opt/xengine/scripts/build_ascend_aot.sh \
-        --soc "${SOC_VERSION}" \
-        --build-dir /tmp/xengine-ascend-aot-build \
-        --install-prebuilt && \
-      rm -rf /tmp/xengine-ascend-aot-build; \
+RUN if [ "${BUILD_AOT_OPS}" = "1" ]; then \
+      cann_root=""; \
+      for cand in /usr/local/Ascend/cann /usr/local/Ascend/cann-* /usr/local/Ascend/ascend-toolkit/latest; do \
+        if [ -d "${cand}" ]; then cann_root="${cand}"; break; fi; \
+      done; \
+      if [ -n "${cann_root}" ]; then \
+        chmod +x /opt/xengine/scripts/build_ascend_aot.sh && \
+        /opt/xengine/scripts/build_ascend_aot.sh \
+          --soc "${SOC_VERSION}" \
+          --cann "${cann_root}" \
+          --build-dir /tmp/xengine-ascend-aot-build \
+          --install-prebuilt && \
+        rm -rf /tmp/xengine-ascend-aot-build; \
+      fi; \
     fi
 
 # Layered read-only precompiled cache mount point alongside writable /tmp / /model caches.
 RUN mkdir -p /opt/xengine-jit-cache
 
-ARG TASK_QUEUE_ENABLE=2
+# TASK_QUEUE_ENABLE=2 fails torch.npu.graph capture (ERR00007) on CANN 9.2/9.3.
+ARG TASK_QUEUE_ENABLE=1
 
 ENV XENGINE_BACKEND=ascend \
     XENGINE_WORKER_ROOT=/opt/xengine/worker \

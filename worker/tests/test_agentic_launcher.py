@@ -132,3 +132,25 @@ def test_5090_repeat_profile_isolates_deterministic_settings(monkeypatch):
     assert env["B12X_DYNAMIC_DETERMINISTIC_OUTPUT"] == "0"
     assert env["XENGINE_SHM_MAX_AR_NUMEL"] == "1024"
     assert "--enable-prefix-caching" in args
+
+
+def test_agentic_forwards_python_and_optional_worker_root(monkeypatch):
+    import sys
+
+    monkeypatch.setenv("PROFILE", "default")
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    monkeypatch.delenv("XENGINE_WORKER_ROOT", raising=False)
+    (args, _), _ = LAUNCHER["commands"]("a" * 64, "qwen4")
+    assert args[args.index("--python") + 1] == sys.executable
+    assert "--worker-root" not in args
+
+    monkeypatch.setenv("XENGINE_WORKER_ROOT", "/opt/xengine/worker-1.7.9")
+    (args2, _), _ = LAUNCHER["commands"]("a" * 64, "qwen4")
+    assert args2[args2.index("--python") + 1] == sys.executable
+    assert args2[args2.index("--worker-root") + 1] == "/opt/xengine/worker-1.7.9"
+
+
+def test_ascend_dockerfile_defaults_task_queue_enable_1():
+    dockerfile = (Path(__file__).resolve().parents[2] / "deploy/docker/Dockerfile.ascend").read_text()
+    assert "ARG TASK_QUEUE_ENABLE=1" in dockerfile
+    assert "/usr/local/Ascend/cann-*" in dockerfile
