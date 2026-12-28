@@ -64,7 +64,12 @@ def commands(token, model):
         model,
         "--world-size",
         world,
+        "--python",
+        sys.executable,
     ]
+    worker_root = os.environ.get("XENGINE_WORKER_ROOT", "").strip()
+    if worker_root:
+        engine.extend(["--worker-root", worker_root])
     profile = os.environ.get("PROFILE", "default")
     if profile == "deepseek-v41-5090":
         if world != "8" or os.environ.get("MAX_MODEL_LEN", "16384") != "16384":
