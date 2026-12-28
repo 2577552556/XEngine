@@ -753,11 +753,11 @@ impl OnlineMetrics {
     pub fn record_spec_position_outcomes(&self, num_drafts: usize, accepted_drafts: usize) {
         let proposed = num_drafts.min(self.spec_proposed_by_position.len());
         let accepted = accepted_drafts.min(proposed);
-        for pos in 0..proposed {
-            self.spec_proposed_by_position[pos].fetch_add(1, Ordering::Relaxed);
+        for counter in &self.spec_proposed_by_position[..proposed] {
+            counter.fetch_add(1, Ordering::Relaxed);
         }
-        for pos in 0..accepted {
-            self.spec_accepted_by_position[pos].fetch_add(1, Ordering::Relaxed);
+        for counter in &self.spec_accepted_by_position[..accepted] {
+            counter.fetch_add(1, Ordering::Relaxed);
         }
     }
 
