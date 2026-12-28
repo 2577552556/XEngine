@@ -14,10 +14,11 @@ ARG POLICY_FILE=docs/benchmarks/sail_zw810e_dsv41_approved_policy.json
 ARG XENGINE_GIT_REV=unknown
 
 FROM ${RUST_IMAGE} AS rust-builder
+ARG XENGINE_GIT_REV
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --release -p xe-server && \
+RUN XENGINE_GIT_SHA="$XENGINE_GIT_REV" cargo build --release -p xe-server && \
     strip target/release/xe-server
 
 FROM ${BASE_IMAGE} AS runtime

@@ -1566,6 +1566,7 @@ fn short_prefill_uses_uncached_suffix_and_reserves_sampling_token() {
     let mut history = BurstHistory {
         previous: IDLE_MULTI_DP_IMMEDIATE_BATCH_SEQS,
         current: 1,
+        ..BurstHistory::default()
     };
     let block = IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS;
     let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
@@ -1613,9 +1614,9 @@ fn short_prefill_uses_uncached_suffix_and_reserves_sampling_token() {
     req.prompt_tokens.truncate(7);
     assert!(history.should_wait(&req, &tree, block, block));
     for _ in 0..IDLE_MULTI_DP_IMMEDIATE_BATCH_SEQS {
-        history.observe_submit(false);
+        history.observe_submit(false, false);
     }
-    history.observe_submit(true);
+    history.observe_submit(true, false);
     assert!(!history.should_wait(&req, &tree, block, block));
     req.prompt_tokens.resize(block + 1, 1);
     assert!(history.should_wait(&req, &tree, block, block));
@@ -1638,23 +1639,23 @@ fn short_prefill_uses_uncached_suffix_and_reserves_sampling_token() {
 fn isolated_requests_skip_idle_wait_until_overlap_is_observed() {
     let mut history = BurstHistory::default();
     for _ in 0..3 {
-        history.observe_submit(true);
+        history.observe_submit(true, false);
         assert!(!history.expect_overlap());
     }
-    history.observe_submit(false);
+    history.observe_submit(false, false);
     assert!(history.expect_overlap());
-    history.observe_submit(true);
+    history.observe_submit(true, false);
     assert!(history.expect_overlap());
-    history.observe_submit(true);
+    history.observe_submit(true, false);
     assert!(!history.expect_overlap());
 }
 
 #[test]
 fn apc_prefix_hit_coalesces_after_isolated_prewarm() {
     let mut history = BurstHistory::default();
-    // Simulate a c=1 prewarm followed by the first request of a shared-prefix c=8 burst.
-    history.observe_submit(true);
-    history.observe_submit(true);
+    // Simulate a cold c=1 prewarm followed by the first request of a shared-prefix c=8 burst.
+    history.observe_submit(true, false);
+    history.observe_submit(true, true);
     assert!(!history.expect_overlap());
 
     let block = IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS;
@@ -1671,7 +1672,7 @@ fn apc_prefix_hit_coalesces_after_isolated_prewarm() {
 
     let mut prompt = shared_prefix;
     prompt.extend_from_slice(&[9i32; 527]);
-    let gap = Duration::from_millis(4);
+    let gap = Duration::from_millis(10);
     let warm_req = PendingRequest {
         request_id: 2,
         prompt_tokens: prompt,
@@ -1693,7 +1694,7 @@ fn apc_prefix_hit_coalesces_after_isolated_prewarm() {
         single_dp_gap: gap,
         first_gap: gap,
         attention_dp_width: 1,
-        max_prefill_coalesce_wait_ms: 4,
+        max_prefill_coalesce_wait_ms: 25,
         max_seqs: 64,
         max_waiting: 64,
         queued_prefill_tokens: 527,
@@ -1729,6 +1730,70 @@ fn apc_prefix_hit_coalesces_after_isolated_prewarm() {
         adaptive_idle_burst_tree(Some(&tree), true, gap, false, &history, Some(&warm_req))
             .is_none()
     );
+}
+
+#[test]
+fn steady_warm_c1_skips_idle_wait_while_interleaved_prewarm_bursts_coalesce() {
+    let block = IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS;
+    let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
+    let tree = PrefixTree::new(block as u32).expect("tree");
+    let shared_prefix = vec![7i32; block * 4];
+    let pages = (0..4)
+        .map(|_| pool.allocate(1).expect("page"))
+        .collect::<Vec<_>>();
+    let lease = tree
+        .extend_prefix(tree.match_prefix(&[]), &shared_prefix, pages)
+        .expect("extend");
+    drop(lease);
+
+    let mut prompt = shared_prefix;
+    prompt.extend_from_slice(&[9i32; 527]);
+    let gap = Duration::from_millis(10);
+    let warm_req = PendingRequest {
+        request_id: 10,
+        prompt_tokens: prompt,
+        cache_key_tokens: None,
+        multimodal: None,
+        target_output_len: 512,
+        sampling: SamplingParams::default(),
+        constraint: None,
+        permit_time: Instant::now(),
+        submit_time: Instant::now(),
+    };
+
+    // 1. Steady warm c=1 after a cold prewarm: probes once on r1, then r2/r3 skip idle wait.
+    let mut c1 = BurstHistory::default();
+    c1.observe_submit(true, false); // cold prewarm
+    c1.observe_submit(true, true); // warm c=1 r1
+    assert!(adaptive_idle_burst_tree(Some(&tree), true, gap, true, &c1, Some(&warm_req)).is_some());
+    c1.observe_submit(true, true); // warm c=1 r2 (or per-round warm prewarm)
+    assert!(adaptive_idle_burst_tree(Some(&tree), true, gap, true, &c1, Some(&warm_req)).is_none());
+    c1.observe_submit(true, true); // warm c=1 r3
+    assert!(adaptive_idle_burst_tree(Some(&tree), true, gap, true, &c1, Some(&warm_req)).is_none());
+
+    // 2. Repeated c=8 warm bursts with a single-request warm prewarm between every round.
+    let mut c8 = BurstHistory::default();
+    c8.observe_submit(true, false); // r1 cold prewarm
+    c8.observe_submit(true, true); // r1 req #1
+    assert!(adaptive_idle_burst_tree(Some(&tree), true, gap, true, &c8, Some(&warm_req)).is_some());
+    for _ in 1..8 {
+        c8.observe_submit(false, true);
+    }
+    // Round 2: warm c=1 prewarm followed by r2 req #1 must still coalesce.
+    c8.observe_submit(true, true); // r2 warm prewarm (single request)
+    c8.observe_submit(true, true); // r2 req #1
+    assert!(adaptive_idle_burst_tree(Some(&tree), true, gap, true, &c8, Some(&warm_req)).is_some());
+    for _ in 1..8 {
+        c8.observe_submit(false, true);
+    }
+
+    // 3. Transition from c=8 burst to steady warm c=1 without a cold prewarm decays after
+    // two isolated APC requests.
+    c8.observe_submit(true, true); // single warm #1
+    c8.observe_submit(true, true); // single warm #2 (still probes once after burst)
+    assert!(adaptive_idle_burst_tree(Some(&tree), true, gap, true, &c8, Some(&warm_req)).is_some());
+    c8.observe_submit(true, true); // single warm #3 -> steady c=1, no idle wait
+    assert!(adaptive_idle_burst_tree(Some(&tree), true, gap, true, &c8, Some(&warm_req)).is_none());
 }
 
 #[test]

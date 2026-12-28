@@ -627,11 +627,7 @@ fn run_loop(
                         metrics.rejected_overloaded.fetch_add(1, Ordering::Relaxed);
                         Err(SubmitError::Overloaded)
                     } else {
-                        if adaptive {
-                            bursts.observe_submit(
-                                online.active.is_empty() && online.waiting.is_empty(),
-                            );
-                        }
+                        let was_idle = online.active.is_empty() && online.waiting.is_empty();
                         let request_id = online.next_request_id;
                         online.next_request_id += 1;
                         let now = Instant::now();
@@ -659,6 +655,16 @@ fn run_loop(
                             permit_time: now,
                             submit_time: now,
                         });
+                        if adaptive {
+                            let apc_hit = engine.prefix_tree.as_ref().is_some_and(|tree| {
+                                online.waiting.back().is_some_and(|req| {
+                                    req.multimodal.is_none()
+                                        && req.uncached_prompt_tokens(tree)
+                                            < req.prompt_tokens.len()
+                                })
+                            });
+                            bursts.observe_submit(was_idle, apc_hit);
+                        }
                         online.queued_tally.add(request_id, false, prompt_len);
                         Ok(request_id)
                     };
@@ -2047,19 +2053,46 @@ const IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS: usize = 512;
 struct BurstHistory {
     previous: usize,
     current: usize,
+    current_apc_hit: bool,
+    consecutive_single_apc: usize,
+    last_multi_burst: bool,
 }
 
 impl BurstHistory {
-    fn observe_submit(&mut self, idle: bool) {
+    fn observe_submit(&mut self, idle: bool, apc_hit: bool) {
         if idle {
+            if self.current > 1 {
+                self.consecutive_single_apc = 0;
+                self.last_multi_burst = true;
+            } else if self.current == 1 {
+                if self.current_apc_hit {
+                    self.consecutive_single_apc = self.consecutive_single_apc.saturating_add(1);
+                    if self.consecutive_single_apc >= 2 {
+                        self.last_multi_burst = false;
+                    }
+                } else {
+                    // An isolated cold/uncached request (e.g. cold prewarm) starts a fresh
+                    // prefix regime, so probe the very next APC-hitting wave once.
+                    self.consecutive_single_apc = 0;
+                    self.last_multi_burst = false;
+                }
+            }
             self.previous = self.current;
             self.current = 0;
+            self.current_apc_hit = false;
         }
         self.current = self.current.saturating_add(1);
+        self.current_apc_hit |= apc_hit;
     }
 
     fn expect_overlap(&self) -> bool {
         self.previous > 1 || self.current > 1
+    }
+
+    fn should_probe_apc_burst(&self) -> bool {
+        self.expect_overlap()
+            || self.consecutive_single_apc == 0
+            || (self.last_multi_burst && self.consecutive_single_apc == 1)
     }
 
     fn should_wait(
@@ -2101,10 +2134,11 @@ fn adaptive_idle_burst_tree<'a>(
             && !single_dp_gap.is_zero()
             && active_empty
             && (bursts.expect_overlap()
-                || front.is_some_and(|req| {
-                    req.multimodal.is_none()
-                        && req.uncached_prompt_tokens(tree) < req.prompt_tokens.len()
-                }))
+                || (bursts.should_probe_apc_burst()
+                    && front.is_some_and(|req| {
+                        req.multimodal.is_none()
+                            && req.uncached_prompt_tokens(tree) < req.prompt_tokens.len()
+                    })))
     })
 }
 
