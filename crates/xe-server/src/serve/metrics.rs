@@ -65,8 +65,8 @@ fn append_spec_decode_metrics(out: &mut String, metrics: &OnlineMetrics) {
         );
     }
     out.push_str("# HELP xengine:spec_proposed_by_position_total Speculative draft tokens proposed at each 1-indexed draft position\n# TYPE xengine:spec_proposed_by_position_total counter\n");
-    for pos in 0..xe_scheduler::MAX_SPEC_POSITION_DEPTH {
-        let val = metrics.spec_proposed_by_position[pos].load(Ordering::Relaxed);
+    for (pos, counter) in metrics.spec_proposed_by_position.iter().enumerate() {
+        let val = counter.load(Ordering::Relaxed);
         let _ = writeln!(
             out,
             "xengine:spec_proposed_by_position_total{{position=\"{}\"}} {val}",
@@ -74,8 +74,8 @@ fn append_spec_decode_metrics(out: &mut String, metrics: &OnlineMetrics) {
         );
     }
     out.push_str("# HELP xengine:spec_accepted_by_position_total Speculative draft tokens accepted at each 1-indexed draft position\n# TYPE xengine:spec_accepted_by_position_total counter\n");
-    for pos in 0..xe_scheduler::MAX_SPEC_POSITION_DEPTH {
-        let val = metrics.spec_accepted_by_position[pos].load(Ordering::Relaxed);
+    for (pos, counter) in metrics.spec_accepted_by_position.iter().enumerate() {
+        let val = counter.load(Ordering::Relaxed);
         let _ = writeln!(
             out,
             "xengine:spec_accepted_by_position_total{{position=\"{}\"}} {val}",

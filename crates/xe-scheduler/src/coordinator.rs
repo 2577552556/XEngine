@@ -883,9 +883,8 @@ impl AdaptiveDraftPolicy {
         let alpha = self.ema_alpha.clamp(1e-4, 1.0);
         let max_pos = num_drafts.min(self.acceptance_by_pos.len());
         let accepted = accepted_drafts.min(max_pos);
-        for pos in 0..accepted {
-            let cur = self.acceptance_by_pos[pos];
-            self.acceptance_by_pos[pos] = ((1.0 - alpha) * cur + alpha * 1.0).clamp(0.0, 1.0);
+        for value in &mut self.acceptance_by_pos[..accepted] {
+            *value = ((1.0 - alpha) * *value + alpha).clamp(0.0, 1.0);
         }
         if accepted < max_pos {
             let cur = self.acceptance_by_pos[accepted];
@@ -1352,10 +1351,19 @@ impl SpeculativeConfig {
         decode_kv_tokens: u64,
         is_mixed_step: bool,
     ) -> usize {
+        self.draft_width_with_context(active_batch_size, || (decode_kv_tokens, is_mixed_step))
+    }
+
+    pub(crate) fn draft_width_with_context(
+        &self,
+        active_batch_size: usize,
+        context: impl FnOnce() -> (u64, bool),
+    ) -> usize {
         let static_k = self.effective_num_tokens(active_batch_size);
         if static_k == 0 || !self.adaptive.enabled {
             return static_k;
         }
+        let (decode_kv_tokens, is_mixed_step) = context();
         if is_mixed_step && !self.adaptive.allow_mixed_step_adaptive {
             return static_k;
         }
@@ -2836,6 +2844,36 @@ mod tests {
         };
         assert!(capped_kv.select_draft_width(1, 16_384, 5) > 0);
         assert_eq!(capped_kv.select_draft_width(1, 32_769, 5), 0);
+    }
+
+    #[test]
+    fn draft_context_is_lazy_for_static_and_bypassed_steps() {
+        let mut config = SpeculativeConfig {
+            method: SpeculativeMethod::Mtp,
+            num_speculative_tokens: 3,
+            high_batch_threshold: 4,
+            high_batch_num_tokens: 2,
+            max_spec_batch_size: 8,
+            ..SpeculativeConfig::default()
+        };
+        for (batch, expected) in [(1, 3), (4, 2), (8, 2), (9, 0)] {
+            assert_eq!(
+                config.draft_width_with_context(batch, || panic!("static scan")),
+                expected
+            );
+        }
+        config.adaptive.enabled = true;
+        assert_eq!(
+            config.draft_width_with_context(9, || panic!("bypassed scan")),
+            0
+        );
+        let mut scanned = false;
+        let k = config.draft_width_with_context(4, || {
+            scanned = true;
+            (4096, true)
+        });
+        assert!(scanned);
+        assert_eq!(k, config.effective_num_tokens_for_step(4, 4096, true));
     }
 
     #[test]

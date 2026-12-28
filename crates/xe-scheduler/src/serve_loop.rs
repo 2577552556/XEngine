@@ -1339,28 +1339,21 @@ fn online_step(
             page_block_tokens,
             step_now,
         )?;
-        let mut active_decode_count = 0usize;
-        let mut active_decode_kv = 0u64;
-        for seq in &online.active {
-            if seq.prefilled_tokens == seq.prompt_tokens.len() {
-                active_decode_count += 1;
-                active_decode_kv = active_decode_kv.saturating_add(seq.current_seq_len as u64);
-            }
-        }
-        let has_partial_prefill_for_reclaim = active_decode_count != online.active.len();
-        let eff_spec_k = engine.speculative.effective_num_tokens_for_step(
-            online.active.len(),
-            active_decode_kv,
-            has_partial_prefill_for_reclaim,
-        );
-        let spec_active_for_step = engine.speculative.enabled()
-            && !engine.speculative.is_batch_bypassed(online.active.len())
-            && eff_spec_k > 0;
-        let step_tokens_per_seq = if spec_active_for_step {
-            1 + 2 * eff_spec_k
-        } else {
-            1
-        };
+        let eff_spec_k = engine
+            .speculative
+            .draft_width_with_context(online.active.len(), || {
+                let mut kv = 0u64;
+                let mut mixed = false;
+                for seq in &online.active {
+                    if seq.prefilled_tokens == seq.prompt_tokens.len() {
+                        kv = kv.saturating_add(seq.current_seq_len as u64);
+                    } else {
+                        mixed = true;
+                    }
+                }
+                (kv, mixed)
+            });
+        let step_tokens_per_seq = 1 + 2 * eff_spec_k;
         let preempted = engine.reclaim_kv_for_decode_step(
             &mut online.active,
             &mut online.slot_to_active,
