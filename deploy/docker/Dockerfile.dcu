@@ -15,10 +15,11 @@ ARG XENGINE_DCU_GFX_ARCH=gfx936
 ARG XENGINE_GIT_REV=unknown
 
 FROM ${RUST_IMAGE} AS rust-builder
+ARG XENGINE_GIT_REV
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --release -p xe-server && \
+RUN XENGINE_GIT_SHA="$XENGINE_GIT_REV" cargo build --release -p xe-server && \
     strip target/release/xe-server target/release/xengine
 
 FROM ${BASE_IMAGE} AS runtime

@@ -3391,7 +3391,11 @@ fn launch_engine(
                 && args.enable_prefix_caching
                 && args.attention_dp_width == 1
             {
-                let gap = Duration::from_millis(4);
+                // 10 ms covers 60K+ concurrent HTTP/JSON/tokenization arrival jitter so
+                // shared-prefix bursts coalesce into a single prefill wave instead of
+                // splitting across two ~110 ms prefill steps; steady c=1 warm traffic
+                // bypasses this wait via BurstHistory::should_probe_apc_burst().
+                let gap = Duration::from_millis(10);
                 engine.set_adaptive_idle_burst_gap(gap);
                 idle_burst_gap_us = gap.as_micros() as u64;
             }
