@@ -90,9 +90,53 @@ pub enum SubmitError {
     Unavailable(EngineState),
 }
 
+enum FirstToken {
+    Waiting,
+    Scheduled(Instant),
+    Observed,
+}
+
+impl FirstToken {
+    fn schedule(&mut self, step_start: Instant) {
+        if matches!(self, Self::Waiting) {
+            *self = Self::Scheduled(step_start);
+        }
+    }
+
+    fn observe(&mut self, metrics: &OnlineMetrics, permit: Instant, now: Instant) {
+        if let Self::Scheduled(start) = *self
+            && permit <= start
+            && start <= now
+        {
+            let wait = start.duration_since(permit).as_micros() as u64;
+            let total = now.duration_since(permit).as_micros() as u64;
+            metrics
+                .first_schedule_wait_us
+                .fetch_add(wait, Ordering::Relaxed);
+            metrics
+                .schedule_to_first_token_us
+                .fetch_add(total - wait, Ordering::Relaxed);
+            metrics.first_token_splits.fetch_add(1, Ordering::Relaxed);
+        }
+        *self = Self::Observed;
+    }
+}
+
+impl OnlineState {
+    fn mark_admissions(&mut self, previous_len: usize, step_start: Instant) {
+        for seq in &self.active[previous_len..] {
+            let id = seq.request_id as u64;
+            self.queued_tally.discard(id);
+            if let Some(meta) = self.meta.get_mut(&id) {
+                meta.first_token.schedule(step_start);
+            }
+        }
+    }
+}
+
 struct OnlineSequenceMeta {
     sink: EventSink,
-    first_token_observed: bool,
+    first_token: FirstToken,
     last_token_time: Option<Instant>,
 }
 
@@ -635,7 +679,7 @@ fn run_loop(
                             request_id,
                             OnlineSequenceMeta {
                                 sink: request.sink,
-                                first_token_observed: false,
+                                first_token: FirstToken::Waiting,
                                 last_token_time: None,
                             },
                         );
@@ -1379,9 +1423,7 @@ fn online_step(
             max_pages_per_seq,
             step_now,
         )?;
-        for seq in &online.active[active_before_mm..] {
-            online.queued_tally.discard(seq.request_id as u64);
-        }
+        online.mark_admissions(active_before_mm, step_now);
         let waiting_admissible = engine.front_request_admissible(
             &online.active,
             &online.waiting,
@@ -1439,9 +1481,7 @@ fn online_step(
                 }
                 match outcome {
                     MixedStepOutcome::MixedOrPrefill { .. } => {
-                        for seq in &online.active[active_before_stage..] {
-                            online.queued_tally.discard(seq.request_id as u64);
-                        }
+                        online.mark_admissions(active_before_stage, step_now);
                         online.consecutive_prefills += 1;
                     }
                     MixedStepOutcome::PureDecodeFallback => {
@@ -1483,9 +1523,7 @@ fn online_step(
                     &mut online.waiting,
                     step_now,
                 )?;
-                for seq in &online.active[active_before_stage..] {
-                    online.queued_tally.discard(seq.request_id as u64);
-                }
+                online.mark_admissions(active_before_stage, step_now);
                 online.consecutive_prefills += 1;
             } else {
                 let spec_width = 1 + engine.speculative.num_speculative_tokens;
@@ -1879,11 +1917,11 @@ fn apply_harvested_outputs(
             let request_id = {
                 let req_id_u64 = seq.request_id as u64;
                 if let Some(meta) = online.meta.get_mut(&req_id_u64) {
-                    if !meta.first_token_observed {
+                    if !matches!(meta.first_token, FirstToken::Observed) {
                         let (ttft_us, _) =
                             first_token_latency_us(seq.permit_time, seq.submit_time, now);
                         metrics.observe_ttft_us(ttft_us);
-                        meta.first_token_observed = true;
+                        meta.first_token.observe(metrics, seq.permit_time, now);
                         seq.first_token_time = Some(now);
                     } else {
                         let prev = meta.last_token_time.unwrap_or(now);

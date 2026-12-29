@@ -194,3 +194,19 @@ sampling interval and numeric shapes. Concurrency is active sequences at the
 start of a retirement pass. TTFT covers permit to first token. Decode time
 covers first to last generated token. Lengths count scheduler tokens, including
 any generated stop token. These observations cannot establish kernel timings.
+
+### First-token timing
+
+The online scheduler exposes three cumulative counters in `GET /admin/step-stats`.
+`first_token_splits_total` counts requests with a recorded first admission
+and a first generated token. `first_schedule_wait_us_total` sums the time
+from scheduler permit to the start of the step that first admits the request.
+`schedule_to_first_token_us_total` sums the remaining time to the first
+generated token. This includes step planning, prefill, batch waits and any
+rescheduling. Readmission preserves the initial boundary. Requests cancelled
+before the first token do not contribute. HTTP and gateway waits precede
+the scheduler permit and are excluded.
+
+Take deltas across an isolated run with idle endpoints at both boundaries.
+Counters are read independently. Check coverage before dividing either time
+delta by the count delta to obtain a request mean in microseconds.

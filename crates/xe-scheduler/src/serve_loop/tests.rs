@@ -76,7 +76,7 @@ fn random_50_percent_cancellation_across_prefill_and_decode_leaks_zero_slots_or_
                 id,
                 OnlineSequenceMeta {
                     sink: Arc::new(|_| {}),
-                    first_token_observed: false,
+                    first_token: FirstToken::Waiting,
                     last_token_time: None,
                 },
             );
@@ -285,7 +285,7 @@ fn eos_retirement_invalidates_prestaged_decode_step() {
         1,
         OnlineSequenceMeta {
             sink: Arc::new(move |ev| events_sink.lock().expect("lock").push(ev)),
-            first_token_observed: true,
+            first_token: FirstToken::Observed,
             last_token_time: Some(Instant::now()),
         },
     );
@@ -387,7 +387,7 @@ fn retire_and_reclaim_propagate_nonzero_cached_prefix_tokens() {
             req_id,
             OnlineSequenceMeta {
                 sink: Arc::new(move |ev| sink_ref.lock().expect("lock").push(ev)),
-                first_token_observed: true,
+                first_token: FirstToken::Observed,
                 last_token_time: Some(Instant::now()),
             },
         );
@@ -637,7 +637,7 @@ fn apc_hybrid_cancellation_across_prefill_and_decode_leaks_zero_kv_or_checkpoint
                 id,
                 OnlineSequenceMeta {
                     sink: Arc::new(|_| {}),
-                    first_token_observed: false,
+                    first_token: FirstToken::Waiting,
                     last_token_time: None,
                 },
             );
@@ -860,7 +860,7 @@ fn published_ahead_defers_eos_and_cancel_reclamation_until_drained_with_zero_lea
         1,
         OnlineSequenceMeta {
             sink: Arc::new(move |ev| sink_eos.lock().expect("lock").push(ev)),
-            first_token_observed: true,
+            first_token: FirstToken::Observed,
             last_token_time: Some(Instant::now()),
         },
     );
@@ -868,7 +868,7 @@ fn published_ahead_defers_eos_and_cancel_reclamation_until_drained_with_zero_lea
         2,
         OnlineSequenceMeta {
             sink: Arc::new(move |ev| sink_cancel.lock().expect("lock").push(ev)),
-            first_token_observed: true,
+            first_token: FirstToken::Observed,
             last_token_time: Some(Instant::now()),
         },
     );
@@ -2112,7 +2112,7 @@ fn fault_matrix_cancel_mid_prefill_leaks_zero_slots_pages_checkpoints_or_ledger(
         1,
         OnlineSequenceMeta {
             sink: Arc::new(move |ev| events_sink.lock().expect("lock").push(ev)),
-            first_token_observed: false,
+            first_token: FirstToken::Waiting,
             last_token_time: None,
         },
     );
@@ -2251,7 +2251,7 @@ fn fault_matrix_cancel_after_decode_ahead_discards_stale_output_and_isolates_reu
         1,
         OnlineSequenceMeta {
             sink: Arc::new(move |ev| sink_a.lock().expect("lock").push(ev)),
-            first_token_observed: true,
+            first_token: FirstToken::Observed,
             last_token_time: Some(Instant::now()),
         },
     );
@@ -2385,7 +2385,7 @@ fn fault_matrix_cancel_after_decode_ahead_discards_stale_output_and_isolates_reu
         2,
         OnlineSequenceMeta {
             sink: Arc::new(move |ev| sink_b.lock().expect("lock").push(ev)),
-            first_token_observed: false,
+            first_token: FirstToken::Waiting,
             last_token_time: None,
         },
     );
@@ -2544,7 +2544,7 @@ fn fault_matrix_partial_draft_accept_and_cancel_publishes_only_committed_prefix_
         1,
         OnlineSequenceMeta {
             sink: Arc::new(move |ev| sink.lock().expect("lock").push(ev)),
-            first_token_observed: true,
+            first_token: FirstToken::Observed,
             last_token_time: Some(Instant::now()),
         },
     );
@@ -2748,7 +2748,7 @@ fn fault_matrix_rapid_slot_reuse_isolation_across_64_cycles() {
             cycle,
             OnlineSequenceMeta {
                 sink: Arc::new(move |ev| sink_ref.lock().expect("lock").push(ev)),
-                first_token_observed: false,
+                first_token: FirstToken::Waiting,
                 last_token_time: None,
             },
         );
@@ -3029,7 +3029,7 @@ fn worker_kv_transfer_error_prevents_apc_publish_drains_stale_outputs_and_releas
         1,
         OnlineSequenceMeta {
             sink: Arc::new(move |ev| sink_ref.lock().expect("lock").push(ev)),
-            first_token_observed: false,
+            first_token: FirstToken::Waiting,
             last_token_time: None,
         },
     );
@@ -3639,4 +3639,27 @@ fn mixed_wall_time_is_not_double_counted() {
     assert_eq!(m.decode_only_micros.load(Ordering::Relaxed), 47);
     assert_eq!(m.mixed_step_micros.load(Ordering::Relaxed), 61);
     assert_eq!(m.step_duration_micros.load(Ordering::Relaxed), 139);
+}
+
+#[test]
+fn first_token_split_preserves_initial_admission_and_excludes_unmeasured_waits() {
+    let metrics = OnlineMetrics::default();
+    let permit = Instant::now();
+    let start = permit + std::time::Duration::from_nanos(2_700);
+    let end = start + std::time::Duration::from_nanos(3_800);
+    let mut token = FirstToken::Waiting;
+    token.schedule(start);
+    token.schedule(end);
+    token.observe(&metrics, permit, end);
+    token.schedule(end);
+    token.observe(&metrics, permit, end);
+    FirstToken::Waiting.observe(&metrics, permit, end);
+    FirstToken::Scheduled(end).observe(&metrics, permit, start);
+    FirstToken::Scheduled(permit).observe(&metrics, start, end);
+    assert_eq!(metrics.first_token_splits.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.first_schedule_wait_us.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        metrics.schedule_to_first_token_us.load(Ordering::Relaxed),
+        4
+    );
 }
