@@ -362,12 +362,24 @@ def load_deepseek_v41_ascend_safetensors_weights(self: Any, idx_path: Path) -> N
     modelslim = idx_path.name == "quant_model_weights.safetensors.index.json"
     if modelslim and not (
         self._cube_w4a8_enabled
-        and self.moe_ep_size == self.world_size == 8
+        and self.tp_size == self.moe_ep_size == self.world_size == 8
+        and self.dp_size == 1
         and self.ascend_cfg.enable_engram_cpu_offload
         and not self._mega_moe_enabled
     ):
-        raise ValueError("ModelSlim V4.1 requires 8-way Cube W4A8 and Engram CPU offload")
+        raise ValueError("ModelSlim V4.1 requires TP8/EP8/DP1 Cube W4A8 and Engram CPU offload")
     if modelslim:
+        if (
+            self.n_routed_experts != 384
+            or self.local_num_experts != 48
+            or self.num_experts_per_tok != 6
+            or self.hidden_size != 5120
+            or self.moe_inter_size != 2304
+        ):
+            raise ValueError(
+                "ModelSlim W4A8 requires 384 experts (48 per rank), top-6 routing, "
+                "hidden size 5120 and MoE intermediate size 2304"
+            )
         comm = self._cube_ep_comm
         if (
             comm is None

@@ -2294,7 +2294,6 @@ extern "C" __global__ __aicore__ void dsv41_mix_w4a8_moe(
             auto w13Sc = MixUbAlloc<float>(ub, scale_planes * 2 * I, off);
             auto actBuf = MixUbAlloc<int32_t>(ub, 8 * I, off);           // 72 KB (4 tokens * 2 * I)
             auto rowF = MixUbAlloc<float>(ub, I, off);                   // 9 KB
-            auto hiI32 = MixUbAlloc<int32_t>(ub, I, off);                // 9 KB
             auto qHalf = MixUbAlloc<half>(ub, I, off);                   // 4.5 KB
             auto loHalf = MixUbAlloc<half>(ub, I, off);                  // 4.5 KB
             auto hiS4Bytes = MixUbAlloc<int8_t>(ub, I / 2, off);         // 1.15 KB
@@ -2448,6 +2447,8 @@ extern "C" __global__ __aicore__ void dsv41_mix_w4a8_moe(
                             AscendC::PipeBarrier<PIPE_V>();
                             AscendC::Maxs(gF, gF, -qmax, I);
                             AscendC::PipeBarrier<PIPE_V>();
+                            // The gate row is dead after the FP32 cast and vector barrier.
+                            auto hiI32 = gRow;
                             AscendC::Cast(hiI32, gF, AscendC::RoundMode::CAST_RINT, I);
                             AscendC::PipeBarrier<PIPE_V>();
                             AscendC::Cast(gF, hiI32, AscendC::RoundMode::CAST_NONE, I);

@@ -100,8 +100,24 @@ def test_cube_w4a8_rounds_before_signed_nibble_split() -> None:
         )
 
 
-@pytest.mark.parametrize("missing", ["comm", "_p2p_enabled", "_p2p_peer_ptrs", "_p2p_epoch"])
-def test_modelslim_rejects_w8a8_fallback(tmp_path, missing) -> None:
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("_cube_ep_comm", None, "requires P2P"),
+        ("_p2p_enabled", False, "requires P2P"),
+        ("_p2p_peer_ptrs", None, "requires P2P"),
+        ("_p2p_epoch", None, "requires P2P"),
+        ("tp_size", 4, "TP8/EP8/DP1"),
+        ("dp_size", 2, "TP8/EP8/DP1"),
+        ("moe_ep_size", 4, "TP8/EP8/DP1"),
+        ("n_routed_experts", 385, "384 experts"),
+        ("local_num_experts", 32, "48 per rank"),
+        ("num_experts_per_tok", 8, "top-6"),
+        ("hidden_size", 4096, "hidden size"),
+        ("moe_inter_size", 2560, "intermediate size"),
+    ],
+)
+def test_modelslim_rejects_unsupported_config(tmp_path, field, value, error) -> None:
     from types import SimpleNamespace
 
     pytest.importorskip("torch")
@@ -113,17 +129,23 @@ def test_modelslim_rejects_w8a8_fallback(tmp_path, missing) -> None:
     idx = tmp_path / "quant_model_weights.safetensors.index.json"
     idx.write_text('{"weight_map": {}}')
     comm = SimpleNamespace(_p2p_enabled=True, _p2p_peer_ptrs=object(), _p2p_epoch=object())
-    if missing != "comm":
-        setattr(comm, missing, None)
     runner = SimpleNamespace(
         _cube_w4a8_enabled=True,
-        _cube_ep_comm=None if missing == "comm" else comm,
+        _cube_ep_comm=comm,
+        tp_size=8,
+        dp_size=1,
+        n_routed_experts=384,
+        local_num_experts=48,
+        num_experts_per_tok=6,
+        hidden_size=5120,
+        moe_inter_size=2304,
         moe_ep_size=8,
         world_size=8,
         ascend_cfg=SimpleNamespace(enable_engram_cpu_offload=True),
         _mega_moe_enabled=False,
     )
-    with pytest.raises(ValueError, match="requires P2P"):
+    setattr(comm if field.startswith("_p2p_") else runner, field, value)
+    with pytest.raises(ValueError, match=error):
         load_deepseek_v41_ascend_safetensors_weights(runner, idx)
 
 
@@ -157,3 +179,30 @@ def test_mhc_comb_routes_source_streams_to_destination_columns(device) -> None:
             use_ascendc=native,
         )
         torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("planes", [1, 2])
+def test_cube_w4a8_stage3_ub_budget(planes) -> None:
+    import re
+    from pathlib import Path
+
+    src = Path(__file__).parents[1] / "xengine_worker/kernels_ascend/csrc/dsv41_mix_kernels.cpp"
+    kernel = src.read_text().split("void dsv41_mix_w4a8_moe(", 1)[1]
+    budget = int(kernel.split("pipe.InitBuffer(ub, ", 1)[1].split(" * 1024);", 1)[0]) * 1024
+    stage = kernel.split("// Stage 3: swiglu_quant_a2_zz", 1)[1].split("// Stage 5a", 1)[0]
+    tile = int(stage.split("TILE_N = ", 1)[1].split(";", 1)[0])
+    widths = {"int32_t": 4, "uint32_t": 4, "float": 4, "half": 2, "int8_t": 1}
+    dims = {"I": 2304, "TILE_N": tile, "scale_planes": planes}
+    allocs = re.findall(r"MixUbAlloc<(\w+)>\(ub, ([^,]+), off\)", stage)
+    assert len(allocs) == stage.count("MixUbAlloc") > 0
+    used = 0
+    for dtype, expr in allocs:
+        factors, _, divisor = expr.partition(" / ")
+        size = widths[dtype]
+        for term in factors.split(" * "):
+            size *= int(term) if term.isdecimal() else dims[term]
+        used += (size // int(divisor or 1) + 31) & ~31
+    assert used <= budget, (
+        f"[W4A8-UB] Stage 3 needs {used} bytes but reserves {budget} "
+        "| Out-of-bounds UB writes can corrupt results | Fix: shorten scratch lifetimes"
+    )
