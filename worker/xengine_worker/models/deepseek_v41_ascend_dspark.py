@@ -524,7 +524,7 @@ class DeepSeekV41AscendDSparkDrafter:
                 toks_sp = torch.zeros(m_chunk, dtype=torch.int64, device=runner.device)
             else:
                 toks_sp = F.pad(toks_i64[tok_beg:rows], (0, tok_end - rows))
-            emb_sp = F.embedding(toks_sp, runner.embed_weight)
+            emb_sp = F.embedding(toks_sp, runner.dspark_embed_weight)
             h_sp = runner.h_stream_buf[0][:m_chunk]
             h_sp.copy_(emb_sp.unsqueeze(1).expand(m_chunk, runner.hc_mult, runner.hidden_size))
             h_mid_sp = runner.h_stream_buf[1][:m_chunk]
@@ -595,7 +595,7 @@ class DeepSeekV41AscendDSparkDrafter:
                     hc_fn_kn_nd=stage0.hc_attn_fn_kn_nd,
                 )
         else:
-            emb = F.embedding(toks_i64, runner.embed_weight)
+            emb = F.embedding(toks_i64, runner.dspark_embed_weight)
             h = runner.h_stream_buf[0][:rows]
             h.copy_(emb.unsqueeze(1).expand(rows, runner.hc_mult, runner.hidden_size))
             pre_mix = runner.pre_mix_buf[0][:rows]

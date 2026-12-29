@@ -5,7 +5,7 @@
 // 1. dsv41_sparse_mla_fwd          : Direct paged sparse MLA (D=512, shared K=V latent, attn_sink)
 // 2. dsv41_sparse_mla_splitk       : 48-core Split-K Stage 1 for low-batch decode (rows <= 16)
 // 3. dsv41_sparse_mla_splitk_reduce: Exact log-sum-exp Stage 2 reduction + attn_sink normalization
-// 4. dsv41_mhc_post_add            : Fused 4-stream mHC residual update (comb @ h + post * sub_out)
+// 4. dsv41_mhc_post_add            : Fused 4-stream mHC residual update (comb.T @ h + post * sub_out)
 //
 // Design invariants (from ResearchBoost-Agent ascend-opt playbook):
 // - 192 KB UB static arena via 32B-aligned UbAlloc (working set <= 96 KB)
@@ -513,7 +513,7 @@ extern "C" __global__ __aicore__ void dsv41_sparse_mla_splitk_reduce(
 
 // ============================================================================
 // 4. Fused 4-Stream mHC Post-Residual Update
-//    h_out[r, s, d] = sum_j(comb[r, s, j] * h_in[r, j, d]) + post[r, s] * sub_out[r, d]
+//    h_out[r, s, d] = sum_j(comb[r, j, s] * h_in[r, j, d]) + post[r, s] * sub_out[r, d]
 // ============================================================================
 extern "C" __global__ __aicore__ void dsv41_mhc_post_add(
     GM_ADDR sub_out_gm,
@@ -590,7 +590,7 @@ extern "C" __global__ __aicore__ void dsv41_mhc_post_add(
         for (int32_t j = 0; j < 4; ++j) {
             auto src_j = hInFp32[j * MHC_D_CHUNK];
             for (int32_t s = 0; s < 4; ++s) {
-                float c_sj = combBuf.GetValue(s * 4 + j);
+                float c_sj = combBuf.GetValue(j * 4 + s);
                 AscendC::Axpy(outFp32[s * MHC_D_CHUNK], src_j, c_sj, dn);
             }
         }
@@ -939,7 +939,7 @@ extern "C" __global__ __aicore__ void dsv41_mhc_post_pre_rmsnorm(
             for (int32_t j = 0; j < 4; ++j) {
                 auto src_j = hInChunkFp32[j * chunk];
                 for (int32_t s = 0; s < 4; ++s) {
-                    AscendC::Axpy(outChunkFp32[s * chunk], src_j, c_val[s * 4 + j], chunk);
+                    AscendC::Axpy(outChunkFp32[s * chunk], src_j, c_val[j * 4 + s], chunk);
                 }
                 AscendC::PipeBarrier<PIPE_V>();
             }
@@ -1255,7 +1255,7 @@ extern "C" __global__ __aicore__ void dsv41_mhc_post_pre_rmsnorm(
             for (int32_t j = 0; j < 4; ++j) {
                 auto src_j = hInChunkFp32[j * FUSED_CHUNK];
                 for (int32_t s = 0; s < 4; ++s) {
-                    AscendC::Axpy(outChunkFp32[s * FUSED_CHUNK], src_j, c_val[s * 4 + j], dn);
+                    AscendC::Axpy(outChunkFp32[s * FUSED_CHUNK], src_j, c_val[j * 4 + s], dn);
                 }
                 AscendC::PipeBarrier<PIPE_V>();
             }

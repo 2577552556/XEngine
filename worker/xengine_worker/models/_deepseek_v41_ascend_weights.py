@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from xengine_worker.ascend_config import resolve_w8a8_attn_enabled
 from xengine_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
 from xengine_worker.models._deepseek_v41_common import _build_engram_tables
+from xengine_worker.models import _deepseek_v41_modelslim as slim
 from xengine_worker.models._fp8_scale_utils import (
     dequant_fp8_float_tensors as _dequant_fp8_float_tensors,
     slice_fp8_scale_safetensor as _slice_fp8_scale_safetensor,
@@ -56,6 +57,8 @@ class _AscendEngramWeights:
     embed_scale_u8: torch.Tensor
     qk_prod_f32: torch.Tensor
     wkv_bf16: torch.Tensor
+    code_is_int8: bool = False
+    rotation: torch.Tensor | None = None
 
 
 @dataclass
@@ -356,12 +359,52 @@ def load_deepseek_v41_ascend_safetensors_weights(self: Any, idx_path: Path) -> N
     from safetensors import safe_open
 
     weight_map: dict[str, str] = json.loads(idx_path.read_text(encoding="utf-8"))["weight_map"]
+    modelslim = idx_path.name == "quant_model_weights.safetensors.index.json"
+    if modelslim and not (
+        self._cube_w4a8_enabled
+        and self.tp_size == self.moe_ep_size == self.world_size == 8
+        and self.dp_size == 1
+        and self.ascend_cfg.enable_engram_cpu_offload
+        and not self._mega_moe_enabled
+    ):
+        raise ValueError("ModelSlim V4.1 requires TP8/EP8/DP1 Cube W4A8 and Engram CPU offload")
+    if modelslim:
+        if (
+            self.n_routed_experts != 384
+            or self.local_num_experts != 48
+            or self.num_experts_per_tok != 6
+            or self.hidden_size != 5120
+            or self.moe_inter_size != 2304
+        ):
+            raise ValueError(
+                "ModelSlim W4A8 requires 384 experts (48 per rank), top-6 routing, "
+                "hidden size 5120 and MoE intermediate size 2304"
+            )
+        comm = self._cube_ep_comm
+        if (
+            comm is None
+            or not comm._p2p_enabled
+            or comm._p2p_peer_ptrs is None
+            or comm._p2p_epoch is None
+        ):
+            raise ValueError("ModelSlim W4A8 requires P2P, the W8A8 fallback cannot read INT4")
     r = self.tp_rank
     vpr = self.vocab_per_rank
     ipr = self.inter_per_rank
     local_q_dim = self.local_heads * self.head_dim
     nz = self.ascend_cfg.use_nz_weights and not self.ascend_cfg.no_aclnn
 
+    rotation = None
+    if modelslim:
+        ext = ascend_ops.get_ascend_ops_extension()
+        if ext is None or not ext.has_w4a8_bias:
+            raise ValueError("ModelSlim requires a rebuilt Ascend W4A8 v2 kernel")
+        with safe_open(str(self.model_dir / "optional/quarot.safetensors"), framework="pt") as rot:
+            matrix = rot.get_tensor("global_rotation")
+            block = matrix[:32, :32].contiguous()
+            if not torch.equal(matrix, torch.block_diag(*([block] * (self.hidden_size // 32)))):
+                raise ValueError("ModelSlim Engram requires identical 32x32 rotation blocks")
+            rotation = block.float().to(self.device)
     shards: dict[str, Any] = {}
 
     def _get_tensor(
@@ -410,7 +453,12 @@ def load_deepseek_v41_ascend_safetensors_weights(self: Any, idx_path: Path) -> N
             w = wf.get_tensor(w_key)
 
         scale_key = f"{base_key}.scale"
-        if scale_key in weight_map:
+        if modelslim and w.dtype == torch.int8:
+            w, channel = slim.read_channel(_get_tensor, base_key, row_slice)
+            if col_slice is not None:
+                w = w[:, slice(*col_slice)]
+            w = (w.float() * channel[:, None]).to(torch.bfloat16)
+        elif scale_key in weight_map:
             sh = weight_map[scale_key]
             f = shards.get(sh)
             if f is None:
@@ -471,7 +519,16 @@ def load_deepseek_v41_ascend_safetensors_weights(self: Any, idx_path: Path) -> N
         self.dspark_lm_head_i8_scale = None
         self.dspark_lm_head_mxfp8 = None
         self.dspark_lm_head_mxfp8_sf = None
-        if (
+        self.dspark_embed_weight = self.embed_weight
+        self.dspark_head_weight = self.lm_head_weight
+        if self.dspark_enabled and modelslim:
+            embed, head = slim.draft_vocab(
+                _get_tensor, self.num_mtp_layers, r, vpr, self.hidden_size, self.vocab_size
+            )
+            self.dspark_embed_weight = embed.to(self.device)
+            self.dspark_head_weight = head.to(self.device)
+            del embed, head
+        elif (
             self.dspark_enabled
             and self._mxfp8_dense_enabled
             and (self.hidden_size % 64) == 0
@@ -547,7 +604,7 @@ def load_deepseek_v41_ascend_safetensors_weights(self: Any, idx_path: Path) -> N
         _aiv_cores_load = (
             ascend_ops.get_npu_vector_core_num() if self.device.type == "npu" else 0
         )
-        _allow_w8a8_attn = resolve_w8a8_attn_enabled(
+        _allow_w8a8_attn = not modelslim and resolve_w8a8_attn_enabled(
             self.ascend_cfg.w8a8_attn, aiv_cores=_aiv_cores_load
         )
         can_w8a8_wq_b = (
@@ -573,7 +630,8 @@ def load_deepseek_v41_ascend_safetensors_weights(self: Any, idx_path: Path) -> N
             and self.head_dim == 512
         )
         can_w8a8_wq_kv_base = (
-            (self._mega_moe_enabled or self._cube_moe_enabled)
+            not modelslim
+            and (self._mega_moe_enabled or self._cube_moe_enabled)
             and self.tp_size > 1
             and self._mm_x_pad_buf is not None
             and self._mm_out_ag_buf is not None
@@ -584,6 +642,9 @@ def load_deepseek_v41_ascend_safetensors_weights(self: Any, idx_path: Path) -> N
         )
         self.layers = []
         for lid in range(self.num_layers):
+            if modelslim and lid and lid % 8 == 0 and self.hccl_group is not None:
+                # Bound rank skew from host-side repacking before the HCCL watchdog fires.
+                torch.distributed.barrier(group=self.hccl_group)
             p = f"layers.{lid}"
             cr = self.compress_ratios[lid]
             cur_kv_src = -1
@@ -751,54 +812,59 @@ def load_deepseek_v41_ascend_safetensors_weights(self: Any, idx_path: Path) -> N
                     embed_scale_u8=es_u8,
                     qk_prod_f32=(qw * kw).contiguous(),
                     wkv_bf16=ewkv,
+                    code_is_int8=modelslim,
+                    rotation=rotation,
                 )
             exp_ipr = self.expert_inter_size
             full_ep_experts = self.moe_ep_size == self.world_size and self.moe_ep_size > 1
-            w13_p = torch.zeros(
-                (self.local_num_experts, 2 * exp_ipr, self.hidden_size // 2),
-                dtype=torch.uint8,
-                device=self.device,
-            )
-            w13_s = torch.zeros(
-                (self.local_num_experts, 2 * exp_ipr, self.hidden_size // 32),
-                dtype=torch.uint8,
-                device=self.device,
-            )
-            w2_p = torch.zeros(
-                (self.local_num_experts, self.hidden_size, exp_ipr // 2),
-                dtype=torch.uint8,
-                device=self.device,
-            )
-            w2_s = torch.zeros(
-                (self.local_num_experts, self.hidden_size, exp_ipr // 32),
-                dtype=torch.uint8,
-                device=self.device,
-            )
-            exp_row_sl = None if full_ep_experts else (r * exp_ipr, (r + 1) * exp_ipr)
-            exp_w2_col_sl = (
-                None if full_ep_experts else (r * (exp_ipr // 2), (r + 1) * (exp_ipr // 2))
-            )
-            exp_w2s_col_sl = (
-                None if full_ep_experts else (r * (exp_ipr // 32), (r + 1) * (exp_ipr // 32))
-            )
-            for local_eid in range(self.local_num_experts):
-                global_eid = self.expert_start_id + local_eid
-                ep = f"{p}.ffn.experts.{global_eid}"
-                if f"{ep}.w1.weight" in weight_map:
-                    w1_p = _get_tensor(f"{ep}.w1.weight", row_slice=exp_row_sl)
-                    w3_p = _get_tensor(f"{ep}.w3.weight", row_slice=exp_row_sl)
-                    w13_p[local_eid, :exp_ipr].copy_(w1_p.view(torch.uint8).to(self.device))
-                    w13_p[local_eid, exp_ipr:].copy_(w3_p.view(torch.uint8).to(self.device))
-                    if f"{ep}.w1.scale" in weight_map:
-                        w1_s = _get_tensor(f"{ep}.w1.scale", row_slice=exp_row_sl)
-                        w3_s = _get_tensor(f"{ep}.w3.scale", row_slice=exp_row_sl)
-                        w13_s[local_eid, :exp_ipr].copy_(w1_s.view(torch.uint8).to(self.device))
-                        w13_s[local_eid, exp_ipr:].copy_(w3_s.view(torch.uint8).to(self.device))
-                    w2_t = _get_tensor(f"{ep}.w2.weight", col_slice=exp_w2_col_sl)
-                    w2_p[local_eid].copy_(w2_t.view(torch.uint8).to(self.device))
-                    if f"{ep}.w2.scale" in weight_map:
-                        w2_st = _get_tensor(f"{ep}.w2.scale", col_slice=exp_w2s_col_sl)
-                        w2_s[local_eid].copy_(w2_st.view(torch.uint8).to(self.device))
+            if modelslim:
+                w13_p = w13_s = w2_p = w2_s = None
+            else:
+                w13_p = torch.zeros(
+                    (self.local_num_experts, 2 * exp_ipr, self.hidden_size // 2),
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                w13_s = torch.zeros(
+                    (self.local_num_experts, 2 * exp_ipr, self.hidden_size // 32),
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                w2_p = torch.zeros(
+                    (self.local_num_experts, self.hidden_size, exp_ipr // 2),
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                w2_s = torch.zeros(
+                    (self.local_num_experts, self.hidden_size, exp_ipr // 32),
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                exp_row_sl = None if full_ep_experts else (r * exp_ipr, (r + 1) * exp_ipr)
+                exp_w2_col_sl = (
+                    None if full_ep_experts else (r * (exp_ipr // 2), (r + 1) * (exp_ipr // 2))
+                )
+                exp_w2s_col_sl = (
+                    None if full_ep_experts else (r * (exp_ipr // 32), (r + 1) * (exp_ipr // 32))
+                )
+                for local_eid in range(self.local_num_experts):
+                    global_eid = self.expert_start_id + local_eid
+                    ep = f"{p}.ffn.experts.{global_eid}"
+                    if f"{ep}.w1.weight" in weight_map:
+                        w1_p = _get_tensor(f"{ep}.w1.weight", row_slice=exp_row_sl)
+                        w3_p = _get_tensor(f"{ep}.w3.weight", row_slice=exp_row_sl)
+                        w13_p[local_eid, :exp_ipr].copy_(w1_p.view(torch.uint8).to(self.device))
+                        w13_p[local_eid, exp_ipr:].copy_(w3_p.view(torch.uint8).to(self.device))
+                        if f"{ep}.w1.scale" in weight_map:
+                            w1_s = _get_tensor(f"{ep}.w1.scale", row_slice=exp_row_sl)
+                            w3_s = _get_tensor(f"{ep}.w3.scale", row_slice=exp_row_sl)
+                            w13_s[local_eid, :exp_ipr].copy_(w1_s.view(torch.uint8).to(self.device))
+                            w13_s[local_eid, exp_ipr:].copy_(w3_s.view(torch.uint8).to(self.device))
+                        w2_t = _get_tensor(f"{ep}.w2.weight", col_slice=exp_w2_col_sl)
+                        w2_p[local_eid].copy_(w2_t.view(torch.uint8).to(self.device))
+                        if f"{ep}.w2.scale" in weight_map:
+                            w2_st = _get_tensor(f"{ep}.w2.scale", col_slice=exp_w2s_col_sl)
+                            w2_s[local_eid].copy_(w2_st.view(torch.uint8).to(self.device))
 
             # On 16-die (TP=8 Attn + EP=16 MoE), convert 24 full local MXFP4 experts to
             # per-channel W8A16 int8 (cos_sim >= 0.99993 vs MXFP4) so runtime executes on
@@ -828,7 +894,11 @@ def load_deepseek_v41_ascend_safetensors_weights(self: Any, idx_path: Path) -> N
             keep_w13_s: torch.Tensor | None = w13_s
             keep_w2_p: torch.Tensor | None = w2_p
             keep_w2_s: torch.Tensor | None = w2_s
-            if self.moe_ep_size >= 2 and self._mega_mxfp4_enabled:
+            if modelslim:
+                cube_w13_nz, cube_w13_sc_f32, cube_w2_nz, cube_w2_sc_f32 = slim.load_experts(
+                    _get_tensor, p, self.expert_start_id, self.local_num_experts, self.device
+                )
+            elif self.moe_ep_size >= 2 and self._mega_mxfp4_enabled:
                 n_loc = self.local_num_experts
                 mm_w13_list = []
                 mm_w2_list = []
@@ -1078,7 +1148,17 @@ def load_deepseek_v41_ascend_safetensors_weights(self: Any, idx_path: Path) -> N
             gate_w_nz = ascend_ops.cast_weight_nz(gate_w_raw.contiguous(), enable=nz).t()
             shared_w13_sp: torch.Tensor | None = None
             shared_w2_sp: torch.Tensor | None = None
-            if self._mega_moe_enabled or self._cube_moe_enabled:
+            if modelslim:
+                shared = f"{p}.ffn.shared_experts"
+                w1, s1 = slim.read_channel(_get_tensor, shared + ".w1")
+                w3, s3 = slim.read_channel(_get_tensor, shared + ".w3")
+                w2, s2 = slim.read_channel(_get_tensor, shared + ".w2")
+                shared_w13_i8 = torch.cat((w1, w3)).to(self.device).t()
+                shared_w13_i8_sc = torch.cat((s1, s3)).to(self.device, torch.bfloat16)
+                shared_w2_i8 = ascend_ops.cast_weight_nz(w2.to(self.device), enable=nz).t()
+                shared_w2_i8_sc = s2.to(self.device, torch.bfloat16)
+                shared_w13 = shared_w2 = torch.empty(0, dtype=torch.bfloat16, device=self.device)
+            elif self._mega_moe_enabled or self._cube_moe_enabled:
                 # Quantize unsharded native-FP8 shared_experts (w13, w2) to per-channel W8A8:
                 # w13 as ND NT (50.5us vs 60.3us NZ), w2 as NZ.T (36.3/38.4us vs 37.7/40.4us NZ),
                 # while keeping native-BF16 router gate.weight exact BF16 NZ.T (16.6us vs 18.3us)!
@@ -1378,7 +1458,14 @@ def load_deepseek_v41_ascend_safetensors_weights(self: Any, idx_path: Path) -> N
             wq_b_i8_sc: torch.Tensor | None = None
             wq_b_mxfp8: torch.Tensor | None = None
             wq_b_mxfp8_sf: torch.Tensor | None = None
-            if can_w8a8_wq_b:
+            if modelslim:
+                q, scale = slim.read_channel(
+                    _get_tensor, f"{p}.attn.wq_b", (r * local_q_dim, (r + 1) * local_q_dim)
+                )
+                wq_b_i8 = ascend_ops.cast_weight_nz(q.to(self.device), enable=nz).t()
+                wq_b_i8_sc = scale.to(self.device, torch.bfloat16)
+                wq_b_w = empty_bf16
+            elif can_w8a8_wq_b:
                 wq_b_raw = _load_linear_bf16(
                     f"{p}.attn.wq_b",
                     row_slice=(r * local_q_dim, (r + 1) * local_q_dim),
@@ -1575,50 +1662,70 @@ def load_deepseek_v41_ascend_safetensors_weights(self: Any, idx_path: Path) -> N
             d_exp_ipr = exp_ipr
             for stg in range(self.num_mtp_layers):
                 mp = f"mtp.{stg}"
-                ew13_p_list = []
-                ew13_s_list = []
-                ew2_p_list = []
-                ew2_s_list = []
-                for eid in range(d_exp_lo, d_exp_hi):
-                    ep = f"{mp}.ffn.experts.{eid}"
-                    if full_ep_experts:
-                        ew1_w = _get_tensor(f"{ep}.w1.weight")
-                        ew1_s = _get_tensor(f"{ep}.w1.scale")
-                        ew3_w = _get_tensor(f"{ep}.w3.weight")
-                        ew3_s = _get_tensor(f"{ep}.w3.scale")
-                        ew2_w = _get_tensor(f"{ep}.w2.weight")
-                        ew2_s = _get_tensor(f"{ep}.w2.scale")
-                    else:
-                        ew1_w = _get_tensor(
-                            f"{ep}.w1.weight", row_slice=(r * ipr, (r + 1) * ipr)
+                draft13 = draft2 = None
+                if modelslim:
+
+                    def load_draft(mp: str, names: tuple[str, ...]) -> torch.Tensor:
+                        weights = [
+                            _get_tensor(f"{mp}.ffn.experts.{eid}.{name}.weight")
+                            for eid in range(d_exp_lo, d_exp_hi)
+                            for name in names
+                        ]
+                        if any(w.dtype != torch.bfloat16 for w in weights):
+                            raise ValueError("ModelSlim DSpark experts must be BF16")
+                        return (
+                            torch.stack(weights)
+                            .view(d_n_loc, -1, weights[0].shape[-1])
+                            .to(self.device)
                         )
-                        ew1_s = _get_tensor(
-                            f"{ep}.w1.scale", row_slice=(r * ipr, (r + 1) * ipr)
-                        )
-                        ew3_w = _get_tensor(
-                            f"{ep}.w3.weight", row_slice=(r * ipr, (r + 1) * ipr)
-                        )
-                        ew3_s = _get_tensor(
-                            f"{ep}.w3.scale", row_slice=(r * ipr, (r + 1) * ipr)
-                        )
-                        ew2_w = _get_tensor(
-                            f"{ep}.w2.weight", col_slice=(r * (ipr // 2), (r + 1) * (ipr // 2))
-                        )
-                        ew2_s = _get_tensor(
-                            f"{ep}.w2.scale", col_slice=(r * (ipr // 32), (r + 1) * (ipr // 32))
-                        )
-                    ew13_p_list.append(torch.cat((ew1_w, ew3_w), dim=0))
-                    ew13_s_list.append(torch.cat((ew1_s, ew3_s), dim=0))
-                    ew2_p_list.append(ew2_w)
-                    ew2_s_list.append(ew2_s)
-                dw13_p = torch.stack(ew13_p_list, dim=0).to(self.device)
-                dw13_s = torch.stack(ew13_s_list, dim=0).to(self.device)
-                dw2_p = torch.stack(ew2_p_list, dim=0).to(self.device)
-                dw2_s = torch.stack(ew2_s_list, dim=0).to(self.device)
-                dw13_p_u8 = dw13_p.view(torch.uint8).contiguous()
-                dw13_s_u8 = dw13_s.view(torch.uint8).contiguous()
-                dw2_p_u8 = dw2_p.view(torch.uint8).contiguous()
-                dw2_s_u8 = dw2_s.view(torch.uint8).contiguous()
+
+                    draft13 = load_draft(mp, ("w1", "w3"))
+                    draft2 = load_draft(mp, ("w2",))
+                else:
+                    ew13_p_list = []
+                    ew13_s_list = []
+                    ew2_p_list = []
+                    ew2_s_list = []
+                    for eid in range(d_exp_lo, d_exp_hi):
+                        ep = f"{mp}.ffn.experts.{eid}"
+                        if full_ep_experts:
+                            ew1_w = _get_tensor(f"{ep}.w1.weight")
+                            ew1_s = _get_tensor(f"{ep}.w1.scale")
+                            ew3_w = _get_tensor(f"{ep}.w3.weight")
+                            ew3_s = _get_tensor(f"{ep}.w3.scale")
+                            ew2_w = _get_tensor(f"{ep}.w2.weight")
+                            ew2_s = _get_tensor(f"{ep}.w2.scale")
+                        else:
+                            ew1_w = _get_tensor(
+                                f"{ep}.w1.weight", row_slice=(r * ipr, (r + 1) * ipr)
+                            )
+                            ew1_s = _get_tensor(
+                                f"{ep}.w1.scale", row_slice=(r * ipr, (r + 1) * ipr)
+                            )
+                            ew3_w = _get_tensor(
+                                f"{ep}.w3.weight", row_slice=(r * ipr, (r + 1) * ipr)
+                            )
+                            ew3_s = _get_tensor(
+                                f"{ep}.w3.scale", row_slice=(r * ipr, (r + 1) * ipr)
+                            )
+                            ew2_w = _get_tensor(
+                                f"{ep}.w2.weight", col_slice=(r * (ipr // 2), (r + 1) * (ipr // 2))
+                            )
+                            ew2_s = _get_tensor(
+                                f"{ep}.w2.scale", col_slice=(r * (ipr // 32), (r + 1) * (ipr // 32))
+                            )
+                        ew13_p_list.append(torch.cat((ew1_w, ew3_w), dim=0))
+                        ew13_s_list.append(torch.cat((ew1_s, ew3_s), dim=0))
+                        ew2_p_list.append(ew2_w)
+                        ew2_s_list.append(ew2_s)
+                    dw13_p = torch.stack(ew13_p_list, dim=0).to(self.device)
+                    dw13_s = torch.stack(ew13_s_list, dim=0).to(self.device)
+                    dw2_p = torch.stack(ew2_p_list, dim=0).to(self.device)
+                    dw2_s = torch.stack(ew2_s_list, dim=0).to(self.device)
+                    dw13_p_u8 = dw13_p.view(torch.uint8).contiguous()
+                    dw13_s_u8 = dw13_s.view(torch.uint8).contiguous()
+                    dw2_p_u8 = dw2_p.view(torch.uint8).contiguous()
+                    dw2_s_u8 = dw2_s.view(torch.uint8).contiguous()
                 d_mm_w13_list: list[torch.Tensor] | None = None
                 d_mm_w2_list: list[torch.Tensor] | None = None
                 d_mm_w13_sc_i64: list[torch.Tensor] | None = None
@@ -1636,7 +1743,10 @@ def load_deepseek_v41_ascend_safetensors_weights(self: Any, idx_path: Path) -> N
                 dw13_mxfp4_sf: torch.Tensor | None = None
                 dw2_mxfp4_nz: torch.Tensor | None = None
                 dw2_mxfp4_sf: torch.Tensor | None = None
-                if self._dspark_mega_moe_sym_buf is not None and self._mega_mxfp4_enabled:
+                if modelslim:
+                    if self._dspark_mega_moe_sym_buf is not None:
+                        raise ValueError("ModelSlim BF16 draft experts require grouped matmul")
+                elif self._dspark_mega_moe_sym_buf is not None and self._mega_mxfp4_enabled:
                     d_mm_w13_list = []
                     d_mm_w2_list = []
                     d_mm_w13_sc_i64 = []
@@ -1828,12 +1938,8 @@ def load_deepseek_v41_ascend_safetensors_weights(self: Any, idx_path: Path) -> N
                 m_sh_w13_sp: torch.Tensor | None = None
                 m_sh_w2_sp: torch.Tensor | None = None
                 if self._dspark_mega_moe_sym_buf is not None:
-                    m_sh_w1_full = _load_linear_bf16(
-                        f"{mp}.ffn.shared_experts.w1", use_nz=False
-                    )
-                    m_sh_w3_full = _load_linear_bf16(
-                        f"{mp}.ffn.shared_experts.w3", use_nz=False
-                    )
+                    m_sh_w1_full = _load_linear_bf16(f"{mp}.ffn.shared_experts.w1", use_nz=False)
+                    m_sh_w3_full = _load_linear_bf16(f"{mp}.ffn.shared_experts.w3", use_nz=False)
                     m_w13_f = torch.cat((m_sh_w1_full, m_sh_w3_full), dim=0).float()
                     m_sc13 = m_w13_f.abs().amax(dim=-1, keepdim=True).clamp(min=1.0e-8) / 127.0
                     m_q13 = (
@@ -1914,6 +2020,12 @@ def load_deepseek_v41_ascend_safetensors_weights(self: Any, idx_path: Path) -> N
                         col_slice=(r * ipr, (r + 1) * ipr),
                         pre_transpose=True,
                     )
+                # TP all-reduce must sum disjoint intermediate channels.
+                if modelslim and (
+                    m_sh_w13.shape != (self.hidden_size, 2 * ipr)
+                    or m_sh_w2.shape != (ipr, self.hidden_size)
+                ):
+                    raise ValueError("ModelSlim DSpark shared expert must be TP-sharded")
                 del m_gate_raw
                 m_wo_a_nz_groups: tuple[torch.Tensor, ...] | None = None
                 m_wo_a_i8_groups: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None
@@ -2264,8 +2376,8 @@ def load_deepseek_v41_ascend_safetensors_weights(self: Any, idx_path: Path) -> N
                         shared_w13_i8_scale=m_sh_w13_i8_sc,
                         shared_w2_i8=m_sh_w2_i8,
                         shared_w2_i8_scale=m_sh_w2_i8_sc,
-                        experts_w13_bf16=None,
-                        experts_w2_bf16=None,
+                        experts_w13_bf16=draft13,
+                        experts_w2_bf16=draft2,
                         experts_w13_packed=None,
                         experts_w13_scale=None,
                         experts_w2_packed=None,

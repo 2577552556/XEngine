@@ -173,19 +173,19 @@ if _HAS_TRITON:
             h3 = tl.load(h_base + 3 * hidden + offs).to(tl.float32)
             tl.store(
                 o_base + 0 * hidden + offs,
-                (c00 * h0 + c01 * h1 + c02 * h2 + c03 * h3 + p0 * s).to(tl.bfloat16),
+                (c00 * h0 + c10 * h1 + c20 * h2 + c30 * h3 + p0 * s).to(tl.bfloat16),
             )
             tl.store(
                 o_base + 1 * hidden + offs,
-                (c10 * h0 + c11 * h1 + c12 * h2 + c13 * h3 + p1 * s).to(tl.bfloat16),
+                (c01 * h0 + c11 * h1 + c21 * h2 + c31 * h3 + p1 * s).to(tl.bfloat16),
             )
             tl.store(
                 o_base + 2 * hidden + offs,
-                (c20 * h0 + c21 * h1 + c22 * h2 + c23 * h3 + p2 * s).to(tl.bfloat16),
+                (c02 * h0 + c12 * h1 + c22 * h2 + c32 * h3 + p2 * s).to(tl.bfloat16),
             )
             tl.store(
                 o_base + 3 * hidden + offs,
-                (c30 * h0 + c31 * h1 + c32 * h2 + c33 * h3 + p3 * s).to(tl.bfloat16),
+                (c03 * h0 + c13 * h1 + c23 * h2 + c33 * h3 + p3 * s).to(tl.bfloat16),
             )
 
     @triton.jit
@@ -257,10 +257,10 @@ if _HAS_TRITON:
             h1 = tl.load(h_base + 1 * hidden + offs).to(tl.float32)
             h2 = tl.load(h_base + 2 * hidden + offs).to(tl.float32)
             h3 = tl.load(h_base + 3 * hidden + offs).to(tl.float32)
-            o0_bf = (c00 * h0 + c01 * h1 + c02 * h2 + c03 * h3 + po0 * s).to(tl.bfloat16)
-            o1_bf = (c10 * h0 + c11 * h1 + c12 * h2 + c13 * h3 + po1 * s).to(tl.bfloat16)
-            o2_bf = (c20 * h0 + c21 * h1 + c22 * h2 + c23 * h3 + po2 * s).to(tl.bfloat16)
-            o3_bf = (c30 * h0 + c31 * h1 + c32 * h2 + c33 * h3 + po3 * s).to(tl.bfloat16)
+            o0_bf = (c00 * h0 + c10 * h1 + c20 * h2 + c30 * h3 + po0 * s).to(tl.bfloat16)
+            o1_bf = (c01 * h0 + c11 * h1 + c21 * h2 + c31 * h3 + po1 * s).to(tl.bfloat16)
+            o2_bf = (c02 * h0 + c12 * h1 + c22 * h2 + c32 * h3 + po2 * s).to(tl.bfloat16)
+            o3_bf = (c03 * h0 + c13 * h1 + c23 * h2 + c33 * h3 + po3 * s).to(tl.bfloat16)
             tl.store(ho_base + 0 * hidden + offs, o0_bf)
             tl.store(ho_base + 1 * hidden + offs, o1_bf)
             tl.store(ho_base + 2 * hidden + offs, o2_bf)
