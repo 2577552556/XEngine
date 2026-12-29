@@ -869,6 +869,9 @@ class DeepSeekV41AscendStepRunner:
         )
         self.is_synthetic_weights: bool = False
         idx_path = self.model_dir / "model.safetensors.index.json"
+        if not idx_path.is_file():
+            idx_path = self.model_dir / "quant_model_weights.safetensors.index.json"
+        self._modelslim = idx_path.is_file() and idx_path.name.startswith("quant_model_")
         if idx_path.is_file():
             self._load_safetensors_weights(idx_path)
         elif self.ascend_cfg.allow_synthetic_weights:
@@ -1779,6 +1782,7 @@ class DeepSeekV41AscendStepRunner:
                 vocab_start_idx=eng.vocab_start_idx,
                 vocab_end_idx=eng.vocab_end_idx,
                 pad_compressed_id=self.engram_pad_comp_id,
+                code_is_int8=eng.code_is_int8,
                 out=loc_emb_all,
             )
             red_emb_all = self.engram_red_buf[:tot_rows]
@@ -1809,6 +1813,7 @@ class DeepSeekV41AscendStepRunner:
                     vocab_start_idx=eng.vocab_start_idx,
                     vocab_end_idx=eng.vocab_end_idx,
                     pad_compressed_id=self.engram_pad_comp_id,
+                    code_is_int8=eng.code_is_int8,
                     out=cpu_emb,
                 )
                 loc_emb.copy_(cpu_emb, non_blocking=True)
@@ -1827,6 +1832,7 @@ class DeepSeekV41AscendStepRunner:
                     vocab_start_idx=eng.vocab_start_idx,
                     vocab_end_idx=eng.vocab_end_idx,
                     pad_compressed_id=self.engram_pad_comp_id,
+                    code_is_int8=eng.code_is_int8,
                     out=loc_emb,
                 )
             red_emb = self.engram_red_buf[:rows]
@@ -1843,7 +1849,11 @@ class DeepSeekV41AscendStepRunner:
                         is_image_mask[tok_beg : tok_beg + valid_sp].unsqueeze(1), 0.0
                     )
                 ascend_ops.engram_gated_residual_npu(
-                    h_stream[:valid_sp], kv_proj, eng.qk_prod_f32, norm_eps=self.norm_eps
+                    h_stream[:valid_sp],
+                    kv_proj,
+                    eng.qk_prod_f32,
+                    norm_eps=self.norm_eps,
+                    rotation_block_f32=eng.rotation,
                 )
             return
         kv_proj = self.engram_kv_buf[:rows]
@@ -1851,7 +1861,11 @@ class DeepSeekV41AscendStepRunner:
         if is_image_mask is not None:
             kv_proj.masked_fill_(is_image_mask.unsqueeze(1), 0.0)
         ascend_ops.engram_gated_residual_npu(
-            h_stream, kv_proj, eng.qk_prod_f32, norm_eps=self.norm_eps
+            h_stream,
+            kv_proj,
+            eng.qk_prod_f32,
+            norm_eps=self.norm_eps,
+            rotation_block_f32=eng.rotation,
         )
 
     def _run_compressor_and_indexer(
@@ -2882,7 +2896,7 @@ class DeepSeekV41AscendStepRunner:
 
         use_seq_shared = (
             not use_mixed_shared
-            and uniform_width > 1
+            and (uniform_width > 1 or (uniform_width == 1 and self._modelslim))
             and rows == eff_num_seqs * uniform_width
             and self.device.type == "npu"
             and attn_backend in ("auto", "eager_bf16")
@@ -5307,6 +5321,9 @@ class DeepSeekV41AscendStepRunner:
                             (8 * 1024 * 1024) // (self.world_size * self.hidden_size * 2),
                             (8 * 1024 * 1024) // (self.world_size * (self.hidden_size + 64)),
                         )
+                        if self._cube_w4a8_enabled and self.local_num_experts == 48:
+                            # 24 experts per pass, 8 tokens per slot, 128 slots.
+                            max_m_p2p = min(max_m_p2p, 16)
                         for m0 in range(0, m_chunk, max_m_p2p):
                             m1 = min(m_chunk, m0 + max_m_p2p)
                             mc = m1 - m0
@@ -6095,7 +6112,8 @@ class DeepSeekV41AscendStepRunner:
                 sx,
             )
         assert hidden is not None
-        ascend_ops.dense_bf16_gemm(hidden, self.lm_head_weight.t(), out=out)
+        weight = self.dspark_head_weight if for_dspark else self.lm_head_weight
+        ascend_ops.dense_bf16_gemm(hidden, weight.t(), out=out)
         return out
 
     def _run_decode_bucket_forward(

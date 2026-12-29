@@ -1644,6 +1644,7 @@ extern "C" __global__ __aicore__ void dsv41_mix_w4a8_moe(
     int32_t E_loc,
     int32_t top_k,
     int32_t max_slots,
+    int32_t scale_planes,
     float swiglu_limit)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
@@ -1651,7 +1652,7 @@ extern "C" __global__ __aicore__ void dsv41_mix_w4a8_moe(
 #if !defined(__DAV_C310__) && !defined(XENGINE_ASCEND_950)
     // ========================================================================
     // AIC PATH (20 Cube Cores): Native 4-bit mad_s4 W4A8 GMM13 + GMM2
-    //   Exact signed 4-bit activation bit-split: x = 16 * x_hi + x_lo
+    //   Exact signed 4-bit activation bit-split: x - shift = 16 * x_hi + x_lo
     //   Cols 0..7 = x_hi, Cols 8..15 = x_lo inside the same MT=16 Cube tile!
     // ========================================================================
     if ASCEND_IS_AIC {
@@ -1741,6 +1742,10 @@ extern "C" __global__ __aicore__ void dsv41_mix_w4a8_moe(
     }
 
     // ========================================================================
+    // ModelSlim stores per-channel scale and 8 * scale * sum(weight).
+    // Split q-8 into signed nibbles to cover the full [-127,127] range.
+    const float qmax = scale_planes == 2 ? 127.0f : 119.0f;
+    const float shift = scale_planes == 2 ? 8.0f : 0.0f;
     // AIV PATH (40 Vector Cores): Stages 1 -> 3 -> 5 (W4A8 bit-split)
     // ========================================================================
     if ASCEND_IS_AIV {
@@ -1806,19 +1811,21 @@ extern "C" __global__ __aicore__ void dsv41_mix_w4a8_moe(
 
                 float amax = maxBuf.GetValue(0);
                 if (amax < 1.0e-8f) amax = 1.0e-8f;
-                float sc = amax / 119.0f;
-                float inv_sc = 119.0f / amax;
+                float sc = amax / qmax;
+                float inv_sc = qmax / amax;
 
-                // Quantize to integer in [-119, 119] and pre-split x = 16 * x_hi + x_lo ONCE per local token
+                // Quantize to integer in [-qmax, qmax] and pre-split x - shift = 16 * x_hi + x_lo ONCE per local token
                 AscendC::Muls(xFp32, xFp32, inv_sc, H);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Mins(xFp32, xFp32, 119.0f, H);
+                AscendC::Mins(xFp32, xFp32, qmax, H);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Maxs(xFp32, xFp32, -119.0f, H);
+                AscendC::Maxs(xFp32, xFp32, -qmax, H);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Cast(qHalf, xFp32, AscendC::RoundMode::CAST_RINT, H);
+                AscendC::Cast(hiI32, xFp32, AscendC::RoundMode::CAST_RINT, H);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Cast(xFp32, qHalf, AscendC::RoundMode::CAST_NONE, H);
+                AscendC::Cast(xFp32, hiI32, AscendC::RoundMode::CAST_NONE, H);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Adds(xFp32, xFp32, -shift, H);
                 AscendC::PipeBarrier<PIPE_V>();
 
                 AscendC::Adds(absFp32, xFp32, 8.0f, H);
@@ -2284,7 +2291,7 @@ extern "C" __global__ __aicore__ void dsv41_mix_w4a8_moe(
             auto cTileU = MixUbAlloc<int32_t>(ub, TILE_N * 16, off);     // 16 KB (reused as uF)
             auto tmpLoG = MixUbAlloc<int32_t>(ub, 4 * TILE_N, off);      // 4 KB
             auto tmpLoU = MixUbAlloc<int32_t>(ub, 4 * TILE_N, off);      // 4 KB
-            auto w13Sc = MixUbAlloc<float>(ub, 2 * I, off);              // 18 KB
+            auto w13Sc = MixUbAlloc<float>(ub, scale_planes * 2 * I, off);
             auto actBuf = MixUbAlloc<int32_t>(ub, 8 * I, off);           // 72 KB (4 tokens * 2 * I)
             auto rowF = MixUbAlloc<float>(ub, I, off);                   // 9 KB
             auto hiI32 = MixUbAlloc<int32_t>(ub, I, off);                // 9 KB
@@ -2333,7 +2340,7 @@ extern "C" __global__ __aicore__ void dsv41_mix_w4a8_moe(
                     int32_t eid = slotEidBuf.GetValue(slot);
                     int32_t cnt = slotCntBuf.GetValue(slot);
                     AscendC::DataCopy(xScBuf, xScG[static_cast<int64_t>(slot) * 8], 8);
-                    AscendC::DataCopy(w13Sc, w13ScG[static_cast<int64_t>(eid) * 2 * I], 2 * I);
+                    AscendC::DataCopy(w13Sc, w13ScG[static_cast<int64_t>(eid) * scale_planes * 2 * I], scale_planes * 2 * I);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
@@ -2394,6 +2401,11 @@ extern "C" __global__ __aicore__ void dsv41_mix_w4a8_moe(
                             AscendC::Mul(gF, gF, w13Sc[0], I);
                             AscendC::Mul(uF, uF, w13Sc[I], I);
                             AscendC::PipeBarrier<PIPE_V>();
+                            if (scale_planes == 2) {
+                                AscendC::Add(gF, gF, w13Sc[2 * I], I);
+                                AscendC::Add(uF, uF, w13Sc[3 * I], I);
+                                AscendC::PipeBarrier<PIPE_V>();
+                            }
                             AscendC::Muls(gF, gF, x_sc, I);
                             AscendC::Muls(uF, uF, x_sc, I);
                             AscendC::PipeBarrier<PIPE_V>();
@@ -2425,20 +2437,22 @@ extern "C" __global__ __aicore__ void dsv41_mix_w4a8_moe(
 
                             float amax = maxBuf.GetValue(0);
                             if (amax < 1.0e-8f) amax = 1.0e-8f;
-                            float sc = amax / 119.0f;
-                            float inv_sc = 119.0f / amax;
+                            float sc = amax / qmax;
+                            float inv_sc = qmax / amax;
                             scOutBuf.SetValue(m, sc);
 
-                            // Quantize to integer in [-119, 119], then split x = 16 * x_hi + x_lo
+                            // Quantize to integer in [-qmax, qmax], then split x - shift = 16 * x_hi + x_lo
                             AscendC::Muls(gF, gF, inv_sc, I);
                             AscendC::PipeBarrier<PIPE_V>();
-                            AscendC::Mins(gF, gF, 119.0f, I);
+                            AscendC::Mins(gF, gF, qmax, I);
                             AscendC::PipeBarrier<PIPE_V>();
-                            AscendC::Maxs(gF, gF, -119.0f, I);
+                            AscendC::Maxs(gF, gF, -qmax, I);
                             AscendC::PipeBarrier<PIPE_V>();
-                            AscendC::Cast(qHalf, gF, AscendC::RoundMode::CAST_RINT, I);
+                            AscendC::Cast(hiI32, gF, AscendC::RoundMode::CAST_RINT, I);
                             AscendC::PipeBarrier<PIPE_V>();
-                            AscendC::Cast(gF, qHalf, AscendC::RoundMode::CAST_NONE, I);
+                            AscendC::Cast(gF, hiI32, AscendC::RoundMode::CAST_NONE, I);
+                            AscendC::PipeBarrier<PIPE_V>();
+                            AscendC::Adds(gF, gF, -shift, I);
                             AscendC::PipeBarrier<PIPE_V>();
 
                             AscendC::Adds(tF, gF, 8.0f, I);
@@ -2498,7 +2512,7 @@ extern "C" __global__ __aicore__ void dsv41_mix_w4a8_moe(
             auto gatherOff = MixUbAlloc<uint32_t>(ub, TILE_H, off);
             auto c2Tile0 = MixUbAlloc<int32_t>(ub, TILE_H * 16, off);
             auto c2Tile1 = MixUbAlloc<int32_t>(ub, TILE_H * 16, off);
-            auto w2ScFp32 = MixUbAlloc<float>(ub, H, off);
+            auto w2ScFp32 = MixUbAlloc<float>(ub, scale_planes * H, off);
             auto rowI32 = MixUbAlloc<int32_t>(ub, TILE_H, off);
             auto rowI32Lo = MixUbAlloc<int32_t>(ub, TILE_H, off);
             auto rowFp32 = MixUbAlloc<float>(ub, TILE_H, off);
@@ -2534,7 +2548,7 @@ extern "C" __global__ __aicore__ void dsv41_mix_w4a8_moe(
                     int32_t eid = slotEidBuf.GetValue(slot);
                     int32_t cnt = slotCntBuf.GetValue(slot);
                     AscendC::DataCopy(a2ScBuf, a2ScG[static_cast<int64_t>(slot) * 8], 8);
-                    AscendC::DataCopy(w2ScFp32, w2ScG[static_cast<int64_t>(eid) * H], H);
+                    AscendC::DataCopy(w2ScFp32, w2ScG[static_cast<int64_t>(eid) * scale_planes * H], scale_planes * H);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
@@ -2583,6 +2597,10 @@ extern "C" __global__ __aicore__ void dsv41_mix_w4a8_moe(
                             AscendC::PipeBarrier<PIPE_V>();
                             AscendC::Mul(rowFp32, rowFp32, w2ScFp32[h0], TILE_H);
                             AscendC::PipeBarrier<PIPE_V>();
+                            if (scale_planes == 2) {
+                                AscendC::Add(rowFp32, rowFp32, w2ScFp32[H + h0], TILE_H);
+                                AscendC::PipeBarrier<PIPE_V>();
+                            }
                             AscendC::Muls(rowFp32, rowFp32, a2sc, TILE_H);
                             AscendC::PipeBarrier<PIPE_V>();
                             AscendC::Cast(slotOutBf16[m * TILE_H], rowFp32, AscendC::RoundMode::CAST_RINT, TILE_H);

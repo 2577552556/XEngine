@@ -1367,7 +1367,7 @@ void xengine_launch_mix_w8a8_moe(
         swiglu_limit);
 }
 
-void xengine_launch_mix_w4a8_moe(
+void xengine_launch_mix_w4a8_moe_v2(
     void* x_slice,
     void* topk_ids,
     void* topk_w,
@@ -1402,6 +1402,7 @@ void xengine_launch_mix_w4a8_moe(
     int32_t E_loc,
     int32_t top_k,
     int32_t max_slots,
+    int32_t scale_planes,
     float swiglu_limit,
     void* stream)
 {
@@ -1449,6 +1450,7 @@ void xengine_launch_mix_w4a8_moe(
         E_loc,
         top_k,
         max_slots,
+        scale_planes,
         swiglu_limit);
 }
 

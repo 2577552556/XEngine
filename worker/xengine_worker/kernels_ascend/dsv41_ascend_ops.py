@@ -530,11 +530,17 @@ class _AscendCOpsBridge:
                 [ctypes.c_void_p] * 25 + [ctypes.c_int32] * 9 + [ctypes.c_float, ctypes.c_void_p]
             )
             lib.xengine_launch_mix_w8a8_moe.restype = None
-        if hasattr(lib, "xengine_launch_mix_w4a8_moe"):
-            lib.xengine_launch_mix_w4a8_moe.argtypes = (
-                [ctypes.c_void_p] * 25 + [ctypes.c_int32] * 9 + [ctypes.c_float, ctypes.c_void_p]
+        self._mix_w4a8 = getattr(lib, "xengine_launch_mix_w4a8_moe_v2", None)
+        self.has_w4a8_bias = self._mix_w4a8 is not None
+        if not self.has_w4a8_bias:
+            self._mix_w4a8 = getattr(lib, "xengine_launch_mix_w4a8_moe", None)
+        if self._mix_w4a8 is not None:
+            self._mix_w4a8.argtypes = (
+                [ctypes.c_void_p] * 25
+                + [ctypes.c_int32] * (10 if self.has_w4a8_bias else 9)
+                + [ctypes.c_float, ctypes.c_void_p]
             )
-            lib.xengine_launch_mix_w4a8_moe.restype = None
+            self._mix_w4a8.restype = None
         if hasattr(lib, "xengine_launch_swa_mla_kv_gather"):
             lib.xengine_launch_swa_mla_kv_gather.argtypes = [
                 ctypes.c_void_p,
@@ -2399,7 +2405,7 @@ class _AscendCOpsBridge:
 
     def has_mix_w4a8_moe(self) -> bool:
         return (
-            hasattr(self._lib, "xengine_launch_mix_w4a8_moe")
+            self._mix_w4a8 is not None
             and not _detect_soc_version().startswith("Ascend950")
         )
 
@@ -2441,7 +2447,57 @@ class _AscendCOpsBridge:
         max_slots: int,
         swiglu_limit: float = 10.0,
     ) -> torch.Tensor:
-        self._lib.xengine_launch_mix_w4a8_moe(
+        if e_loc == 48:
+            tmp = torch.empty_like(moe_out)
+            for lo in (0, 24):
+                s = slice(lo, lo + 24)
+                self.mix_w4a8_moe(
+                    x_slice,
+                    topk_ids,
+                    topk_w,
+                    w13_nz[s],
+                    w13_sc[s],
+                    w2_nz[s],
+                    w2_sc[s],
+                    peer_ptrs,
+                    epoch,
+                    x_pack,
+                    x_ag,
+                    slot_eid,
+                    slot_cnt,
+                    slot_tok,
+                    slot_xsc,
+                    tok_map,
+                    num_act,
+                    route_ws,
+                    a13_zz,
+                    c13_i32,
+                    a2_zz,
+                    a2_sc,
+                    c2_i32,
+                    y_all,
+                    tmp if lo else moe_out,
+                    hidden_size=hidden_size,
+                    inter_dim=inter_dim,
+                    rank=rank,
+                    world_size=world_size,
+                    e_lo=e_lo + lo,
+                    e_loc=24,
+                    top_k=top_k,
+                    max_slots=max_slots,
+                    swiglu_limit=swiglu_limit,
+                )
+            return moe_out.add_(tmp)
+        planes = 2 if w13_sc.ndim == 3 else 1
+        if planes == 2 and (
+            not self.has_w4a8_bias
+            or inter_dim != 2304
+            or hidden_size != 5120
+            or w13_sc.shape != (e_loc, 2, 2 * inter_dim)
+            or w2_sc.shape != (e_loc, 2, hidden_size)
+        ):
+            raise ValueError("Expected V4.1 ModelSlim scale/bias planes and W4A8 v2 kernel")
+        self._mix_w4a8(
             x_slice.data_ptr(),
             topk_ids.data_ptr(),
             topk_w.data_ptr(),
@@ -2476,6 +2532,7 @@ class _AscendCOpsBridge:
             int(e_loc),
             int(top_k),
             int(max_slots),
+            *((planes,) if self.has_w4a8_bias else ()),
             float(swiglu_limit),
             self._stream_ptr(x_slice.device),
         )
@@ -2922,7 +2979,6 @@ def _get_ue8m0_lut(device: torch.device) -> torch.Tensor:
 
 
 _INT8_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
-_ROT_T_BF16_CACHE: dict[tuple[int, int, int, torch.device], torch.Tensor] = {}
 
 
 def _get_int8_lut(device: torch.device) -> torch.Tensor:
@@ -2932,23 +2988,6 @@ def _get_int8_lut(device: torch.device) -> torch.Tensor:
         lut = torch.tensor(vals, dtype=torch.float32, device=device)
         _INT8_LUT_CACHE[device] = lut
     return lut
-
-
-def _get_rot_t_bf16(rotation_block_f32: torch.Tensor) -> torch.Tensor:
-    key = (
-        id(rotation_block_f32),
-        int(rotation_block_f32.data_ptr()),
-        int(rotation_block_f32._version),
-        rotation_block_f32.device,
-    )
-    cached = _ROT_T_BF16_CACHE.get(key)
-    if cached is not None:
-        return cached
-    rot_t = rotation_block_f32.t().to(torch.bfloat16).contiguous()
-    if len(_ROT_T_BF16_CACHE) >= 32:
-        _ROT_T_BF16_CACHE.clear()
-    _ROT_T_BF16_CACHE[key] = rot_t
-    return rot_t
 
 
 def _find_cann_root() -> Path | None:
@@ -3921,7 +3960,7 @@ def mhc_post(
     out: torch.Tensor,
     use_ascendc: bool = True,
 ) -> torch.Tensor:
-    """Fused 4-stream mHC residual update: `h_out = comb @ h_in + post * sub_out`."""
+    """Fused 4-stream mHC residual update: `h_out = comb.T @ h_in + post * sub_out`."""
     if use_ascendc and sub_out.device.type == "npu":
         ext = get_ascend_ops_extension()
         if ext is not None:
@@ -3947,7 +3986,7 @@ def mhc_post(
 
         if is_triton_mhc_available():
             return triton_mhc_post_4stream(sub_out, h_in, post_mix, comb_mix, out)
-    comb_part = torch.bmm(comb_mix, h_in.float())
+    comb_part = torch.bmm(comb_mix.transpose(1, 2), h_in.float())
     post_part = post_mix.unsqueeze(-1) * sub_out.float().unsqueeze(1)
     out.copy_((comb_part + post_part).to(h_in.dtype))
     return out
@@ -5484,28 +5523,15 @@ def engram_gated_residual_npu(
         and kv_proj.shape == (rows, 5 * hidden)
         and qk_prod_f32.shape == (4, hidden)
         and h_stream.is_contiguous()
-        and (
-            rotation_block_f32 is None
-            or (
-                rotation_block_f32.ndim == 2
-                and rotation_block_f32.shape[0] == rotation_block_f32.shape[1]
-                and rotation_block_f32.shape[0] > 0
-                and hidden % int(rotation_block_f32.shape[0]) == 0
-            )
-        )
+        and rotation_block_f32 is None
     ):
         ext = get_ascend_ops_extension()
         if ext is not None and ext.has_engram_gated_residual():
             kv_c = kv_proj if kv_proj.is_contiguous() else kv_proj.contiguous()
             qk_c = qk_prod_f32 if qk_prod_f32.is_contiguous() else qk_prod_f32.contiguous()
-            h_orig_bf16: torch.Tensor | None = None
-            if rotation_block_f32 is not None:
-                bsz = int(rotation_block_f32.shape[0])
-                rot_t_bf16 = _get_rot_t_bf16(rotation_block_f32)
-                h_orig_bf16 = torch.mm(h_stream.view(-1, bsz), rot_t_bf16).view_as(h_stream)
             return ext.engram_gated_residual(
                 h_stream,
-                h_orig_bf16,
+                None,
                 kv_c,
                 qk_c,
                 norm_eps=norm_eps,
@@ -5516,7 +5542,7 @@ def engram_gated_residual_npu(
     orig_f32 = h_f32
     if rotation_block_f32 is not None:
         bsz = int(rotation_block_f32.shape[0])
-        orig_f32 = (orig_f32.unflatten(-1, (-1, bsz)) @ rotation_block_f32.t()).flatten(-2)
+        orig_f32 = torch.mm(h_f32.reshape(-1, bsz), rotation_block_f32.t()).view_as(h_f32)
     rstd = torch.rsqrt(orig_f32.square().mean(-1) + norm_eps) * torch.rsqrt(
         key_f32.square().mean(-1) + norm_eps
     )
@@ -6032,7 +6058,13 @@ def dsv41_moe_forward(
 
     # Fast path 0: Native CANN W8A16 Hardware Cube npu_grouped_matmul (16-die EP=16 / EP=2!)
     # Uses npu_moe_init_routing_v2(active_expert_range=[lo, hi]) + W8A16 Cube GMM + safe unpermute.
-    if (
+    bf16_ep = (
+        use_ep_slice
+        and experts_w13_bf16 is not None
+        and experts_w2_bf16 is not None
+        and x_norm.device.type == "npu"
+    )
+    if bf16_ep or (
         experts_w13_i8 is not None
         and experts_w13_i8_scale is not None
         and experts_w13_i8_offset is not None
@@ -6054,7 +6086,35 @@ def dsv41_moe_forward(
         use_w8a8 = (rows >= 4 or experts_w13_i8_scale_f32 is not None) and hasattr(
             torch_npu, "npu_dynamic_quant"
         )
-        if use_w8a8:
+        if bf16_ep:
+            expanded_x, expanded_row_idx, group_list, _ = torch_npu.npu_moe_init_routing_v2(
+                x_norm,
+                topk_ids,
+                active_num=rows * top_k,
+                expert_capacity=0,
+                expert_num=n_total_exp,
+                drop_pad_mode=0,
+                expert_tokens_num_type=0,
+                expert_tokens_num_flag=True,
+                active_expert_range=[ep_lo, ep_hi],
+                quant_mode=-1,
+                row_idx_type=0,
+            )
+
+            def grouped(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+                return torch_npu.npu_grouped_matmul(
+                    [x],
+                    [w.transpose(1, 2)],
+                    group_list=group_list,
+                    split_item=3,
+                    group_type=0,
+                    group_list_type=0,
+                )[0]
+
+            gu = grouped(expanded_x, experts_w13_bf16)
+            inter = dsv41_swiglu_limited(gu, swiglu_limit=swiglu_limit)
+            y_sorted = grouped(inter, experts_w2_bf16)
+        elif use_w8a8:
             x_i8, expanded_row_idx, group_list, x_sc = torch_npu.npu_moe_init_routing_v2(
                 x_norm,
                 topk_ids,
