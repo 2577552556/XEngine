@@ -11,10 +11,12 @@ from xengine_worker.warmup_regime import CaptureDescriptor
 _GraphT = TypeVar("_GraphT")
 
 DEFAULT_LONG_DECODE_TIER_LEN: int = 32768
-MAX_AUTO_LONG_DECODE_TIER_LEN: int = 131072
+MAX_AUTO_LONG_DECODE_TIER_LEN: int = 524288
 EXTRA_LONG_DECODE_TIERS: tuple[tuple[int, tuple[int, ...]], ...] = (
     (65536, (1, 2, 4, 8, 16)),
     (131072, (1, 2, 4, 8)),
+    (262144, (1, 2, 4)),
+    (524288, (1, 2)),
 )
 PREFILL_ALL_KEYS_ROW_BUCKETS: tuple[int, ...] = (
     16,
@@ -94,8 +96,8 @@ def plan_long_decode_tiers(
     """Plan ascending `(max_seq_len, buckets)` tiers above `decode_graph_max_seq_len`.
 
     Preserves the full-bucket `32768` tier unchanged for `4K..32K` requests while adding
-    bounded `64K` and `128K` tiers when `max_model_len > 32768` so long-context decode
-    never falls back to eager Python dispatch.
+    bounded `64K`, `128K`, `256K`, and `512K` tiers when `max_model_len > 32768` so
+    long-context decode never falls back to eager Python dispatch.
     """
     all_buckets = tuple(sorted({int(b) for b in decode_buckets if int(b) > 0}))
     if not all_buckets or max_model_len <= decode_graph_max_seq_len:

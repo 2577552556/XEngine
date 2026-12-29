@@ -712,11 +712,20 @@ def test_dsv41_host_embedding_is_opt_in() -> None:
 def test_dsv41_sm120_long_graph_limit() -> None:
     key = "XENGINE_DSV41_SM120_GRAPH_MAX_LEN"
     assert WorkerRuntimeConfig.from_env({}).dsv41_sm120_graph_max_len == 32768
-    for limit in (32768, 65536, 131072):
+    for limit in (32768, 65536, 131072, 262144, 512000, 524288):
         assert WorkerRuntimeConfig.from_env({key: str(limit)}).dsv41_sm120_graph_max_len == limit
-    for invalid in ("", "-1", "65537", "131071", "131073", "524288", "auto"):
+    for invalid in ("", "-1", "65537", "131071", "131073", "1048576", "auto"):
         with pytest.raises(ValueError, match=key):
             WorkerRuntimeConfig.from_env({key: invalid})
+
+
+def test_dsv41_load_workers_opt_in() -> None:
+    key = "XENGINE_DSV41_LOAD_WORKERS"
+    assert WorkerRuntimeConfig.from_env({}).dsv41_load_workers == 0
+    assert WorkerRuntimeConfig.from_env({key: "1"}).dsv41_load_workers == 1
+    assert WorkerRuntimeConfig.from_env({key: "4"}).dsv41_load_workers == 4
+    with pytest.raises(ValueError, match=key):
+        WorkerRuntimeConfig.from_env({key: "-1"})
 
 
 def test_dsv41_decode_cluster_limit_requires_deterministic_moe():
