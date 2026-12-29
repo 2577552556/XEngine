@@ -1141,6 +1141,8 @@ async fn admin_step_stats(State(state): State<Arc<AppState>>, req: Request<Body>
             "prefill_steps": metrics.step_prefill_count.load(Ordering::Relaxed),
             "decode_steps": metrics.step_decode_count.load(Ordering::Relaxed),
             "mixed_steps": metrics.step_mixed_count.load(Ordering::Relaxed),
+            "spec_mixed_staged_total": metrics.spec_mixed_staged.load(Ordering::Relaxed),
+            "spec_mixed_decode_fallback_total": metrics.spec_mixed_decode_fallback.load(Ordering::Relaxed),
             "prefill_uncached_tokens_total": metrics.step_prefill_uncached_tokens.load(Ordering::Relaxed),
             "prefill_cached_tokens_total": metrics.step_prefill_cached_tokens.load(Ordering::Relaxed),
             "prefill_restored_tokens_total": metrics.step_prefill_restored_tokens.load(Ordering::Relaxed),

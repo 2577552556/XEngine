@@ -1426,14 +1426,18 @@ fn online_step(
             let can_attempt_mixed = has_partial_prefill || waiting_admissible;
             if can_attempt_mixed {
                 let active_before_stage = online.active.len();
-                match engine.stage_mixed_step(
+                let outcome = engine.stage_mixed_step(
                     sid,
                     mixed_cap,
                     &mut online.active,
                     &mut online.slot_to_active,
                     &mut online.waiting,
                     step_now,
-                )? {
+                )?;
+                if use_spec_mixed {
+                    record_spec_mixed_plan(metrics, &outcome);
+                }
+                match outcome {
                     MixedStepOutcome::MixedOrPrefill { .. } => {
                         for seq in &online.active[active_before_stage..] {
                             online.queued_tally.discard(seq.request_id as u64);
@@ -2002,6 +2006,19 @@ struct SpecMixedStepGate {
     max_seqs: usize,
     mixed_cap: usize,
     max_prefill_coalesce_wait_ms: u64,
+}
+
+fn record_spec_mixed_plan(metrics: &OnlineMetrics, outcome: &MixedStepOutcome) {
+    let counter = match outcome {
+        MixedStepOutcome::MixedOrPrefill {
+            had_decodes: true, ..
+        } => &metrics.spec_mixed_staged,
+        MixedStepOutcome::PureDecodeFallback => &metrics.spec_mixed_decode_fallback,
+        MixedStepOutcome::MixedOrPrefill {
+            had_decodes: false, ..
+        } => return,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
 }
 
 fn should_use_spec_mixed_step(gate: SpecMixedStepGate, waiting: &VecDeque<PendingRequest>) -> bool {

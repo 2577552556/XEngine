@@ -480,6 +480,10 @@ pub struct OnlineMetrics {
     pub step_prefill_count: AtomicU64,
     pub step_decode_count: AtomicU64,
     pub step_mixed_count: AtomicU64,
+    /// Speculative mixed plans staged before worker execution.
+    pub spec_mixed_staged: AtomicU64,
+    /// Speculative mixed attempts that staged a pure decode plan.
+    pub spec_mixed_decode_fallback: AtomicU64,
     pub step_prefill_uncached_tokens: AtomicU64,
     pub step_prefill_cached_tokens: AtomicU64,
     pub step_prefill_restored_tokens: AtomicU64,

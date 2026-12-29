@@ -3995,6 +3995,8 @@ async fn admin_kv_retention_and_step_stats_endpoints_work_end_to_end() {
     assert_eq!(v4["prefill_only_us_total"], 18500);
     assert_eq!(v4["decode_only_us_total"], 0);
     assert_eq!(v4["mixed_step_us_total"], 0);
+    assert_eq!(v4["spec_mixed_staged_total"], 0);
+    assert_eq!(v4["spec_mixed_decode_fallback_total"], 0);
     assert_eq!(v4["prefill_uncached_tokens_total"], 512);
     assert_eq!(v4["samples"].as_array().map(Vec::len), Some(1));
 
