@@ -4,6 +4,25 @@
 use super::*;
 
 #[test]
+fn speculative_mixed_plans_exclude_prefill_only_and_completed_steps() {
+    let metrics = OnlineMetrics::default();
+    for had_decodes in [false, true] {
+        let outcome = MixedStepOutcome::MixedOrPrefill {
+            had_decodes,
+            had_chunk: false,
+        };
+        record_spec_mixed_plan(&metrics, &outcome);
+    }
+    record_spec_mixed_plan(&metrics, &MixedStepOutcome::PureDecodeFallback);
+    assert_eq!(metrics.spec_mixed_staged.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        metrics.spec_mixed_decode_fallback.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(metrics.step_mixed_count.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn random_50_percent_cancellation_across_prefill_and_decode_leaks_zero_slots_or_kv_pages() {
     let max_seqs = 8usize;
     let max_pages_per_seq = 8usize;
