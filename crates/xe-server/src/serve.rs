@@ -1147,6 +1147,9 @@ async fn admin_step_stats(State(state): State<Arc<AppState>>, req: Request<Body>
             "decode_tokens_total": metrics.step_decode_tokens.load(Ordering::Relaxed),
             "decode_kv_tokens_total": metrics.step_decode_kv_tokens.load(Ordering::Relaxed),
             "step_duration_ms_total": metrics.step_duration_micros.load(Ordering::Relaxed) as f64 / 1000.0,
+            "prefill_only_us_total": metrics.prefill_only_micros.load(Ordering::Relaxed),
+            "decode_only_us_total": metrics.decode_only_micros.load(Ordering::Relaxed),
+            "mixed_step_us_total": metrics.mixed_step_micros.load(Ordering::Relaxed),
             "samples": samples,
         })),
     )
