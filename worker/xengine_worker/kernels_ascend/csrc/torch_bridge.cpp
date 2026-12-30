@@ -1454,6 +1454,11 @@ void xengine_launch_mix_w4a8_moe_v2(
         swiglu_limit);
 }
 
+int32_t xengine_mix_w4a8_moe_max_e_loc()
+{
+    return 64;
+}
+
 void xengine_launch_swa_mla_kv_gather(
     void* kv_arena,
     void* swa_rel_i32,

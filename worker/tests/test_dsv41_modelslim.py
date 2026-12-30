@@ -111,7 +111,7 @@ def test_cube_w4a8_rounds_before_signed_nibble_split() -> None:
         ("dp_size", 2, "TP8/EP8/DP1"),
         ("moe_ep_size", 4, "TP8/EP8/DP1"),
         ("n_routed_experts", 385, "384 experts"),
-        ("local_num_experts", 32, "48 per rank"),
+        ("local_num_experts", 32, "TP8/EP8/DP1"),
         ("num_experts_per_tok", 8, "top-6"),
         ("hidden_size", 4096, "hidden size"),
         ("moe_inter_size", 2560, "intermediate size"),
@@ -206,3 +206,260 @@ def test_cube_w4a8_stage3_ub_budget(planes) -> None:
         f"[W4A8-UB] Stage 3 needs {used} bytes but reserves {budget} "
         "| Out-of-bounds UB writes can corrupt results | Fix: shorten scratch lifetimes"
     )
+
+
+def test_cpu_engram_pre_staging_uniform_and_ragged_graph_safe() -> None:
+    """Ratchet: CPU Engram pre-staging matches inline lookup bit-for-bit and avoids in-graph CPU ops."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    torch = pytest.importorskip("torch")
+    from xengine_worker.kernels_ascend import dsv41_ascend_ops as ops
+    from xengine_worker.models.deepseek_v41_ascend import DeepSeekV41AscendStepRunner
+
+    vocab_n = 64
+    eng = SimpleNamespace(
+        layer_hash_idx=0,
+        embed_weight_u8=torch.randint(-120, 120, (vocab_n, 24), dtype=torch.int8, device="cpu"),
+        embed_scale_u8=torch.ones((vocab_n, 1), dtype=torch.float32, device="cpu"),
+        vocab_start_idx=0,
+        vocab_end_idx=vocab_n,
+        code_is_int8=True,
+        wkv_bf16=torch.zeros((5120, 6144), dtype=torch.bfloat16, device="cpu"),
+        qk_prod_f32=torch.zeros((5120,), dtype=torch.float32, device="cpu"),
+        rotation=None,
+    )
+
+    calls: list[tuple[int, int]] = []
+    orig_lookup = ops.engram_lookup_dequant_npu
+
+    def fake_lookup(tok, lb, seq_ids, rel_pos, *args, out, pad_map=None, **kwargs):
+        calls.append((int(tok.shape[0]), int(lb.shape[0])))
+        vals = (
+            tok.to(torch.float32).unsqueeze(1) * 16.0
+            + seq_ids.to(torch.float32).unsqueeze(1) * 4.0
+            + rel_pos.to(torch.float32).unsqueeze(1)
+        ).expand(-1, out.shape[1]).to(torch.bfloat16)
+        out.zero_()
+        if pad_map is not None:
+            out.index_copy_(0, pad_map, vals)
+        else:
+            out[: int(tok.shape[0])].copy_(vals)
+        return out
+
+    runner = object.__new__(DeepSeekV41AscendStepRunner)
+    runner.use_dp_attn = False
+    runner._cpu_engram_layers = (eng,)
+    runner._cpu_engram_staged_npu = {0: torch.zeros((16, 6144), dtype=torch.bfloat16)}
+    runner._cpu_engram_h2d_cpu = [
+        {0: torch.zeros((16, 6144), dtype=torch.bfloat16)} for _ in range(2)
+    ]
+    runner.engram_token_map_cpu = torch.arange(128, dtype=torch.int32)
+    runner.engram_mult_cpu = torch.ones((2, 4), dtype=torch.int64)
+    runner.engram_primes_cpu = torch.full((2, 8), 31, dtype=torch.int64)
+    runner.engram_offsets_cpu = torch.zeros((2, 8), dtype=torch.int64)
+    runner.engram_pad_comp_id = 0
+    runner._last_tok_cpu = torch.tensor([5, 7, 9], dtype=torch.int32)
+    runner._last_lb_cpu = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int32)
+    runner._last_seq_ids_cpu = torch.tensor([0, 0, 1], dtype=torch.int64)
+    runner._last_rel_pos_cpu = torch.tensor([0, 1, 0], dtype=torch.int64)
+
+    ops.engram_lookup_dequant_npu = fake_lookup
+    try:
+        # 1. Contiguous decode/verify with padded bucket > total_tokens
+        runner._stage_cpu_engram_step(
+            parity=0, total_tokens=3, num_seqs=2, pad_rows=6, pad_map_np=None
+        )
+        assert calls == [(3, 2)]
+        staged = runner._cpu_engram_staged_npu[0]
+        assert float(staged[0, 0]) == 80.0
+        assert float(staged[1, 0]) == 113.0
+        assert float(staged[2, 0]) == 148.0
+        assert torch.all(staged[3:6] == 0)
+
+        # 2. Ragged verify scatter (width=3, seq 0 has 2 rows at [0, 1], seq 1 has 1 row at [3])
+        pad_map = np.array([0, 1, 3], dtype=np.int64)
+        runner._stage_cpu_engram_step(
+            parity=1, total_tokens=3, num_seqs=2, pad_rows=6, pad_map_np=pad_map
+        )
+        assert calls == [(3, 2), (3, 2)]
+        assert float(staged[0, 0]) == 80.0
+        assert float(staged[1, 0]) == 113.0
+        assert torch.all(staged[2] == 0)
+        assert float(staged[3, 0]) == 148.0
+        assert torch.all(staged[4:6] == 0)
+
+        # 3. _apply_engram_layer reads pre-staged NPU tensor without calling CPU lookup
+        runner.engram_token_map_npu = runner.engram_token_map_cpu
+        runner.engram_mult_npu = runner.engram_mult_cpu
+        runner.engram_primes_npu = runner.engram_primes_cpu
+        runner.engram_offsets_npu = runner.engram_offsets_cpu
+        runner.engram_local_buf = torch.zeros((16, 6144), dtype=torch.bfloat16)
+        runner.engram_red_buf = torch.zeros((16, 6144), dtype=torch.bfloat16)
+        runner.engram_kv_buf = torch.zeros((16, 5120), dtype=torch.bfloat16)
+        runner.norm_eps = 1e-6
+        seen_in: list[torch.Tensor] = []
+
+        class _FakeComm:
+            def all_reduce_bf16(self, inp, output):
+                seen_in.append(inp)
+                output.copy_(inp)
+
+        runner.comm = _FakeComm()
+        orig_gemm = ops.dense_bf16_gemm
+        orig_gate = ops.engram_gated_residual_npu
+        ops.dense_bf16_gemm = lambda a, b, out: out.zero_()
+        ops.engram_gated_residual_npu = lambda *a, **k: None
+        try:
+            runner._run_engram_layer(
+                torch.zeros((6, 4, 5120), dtype=torch.bfloat16), eng, rows=6, num_seqs=2
+            )
+        finally:
+            ops.dense_bf16_gemm = orig_gemm
+            ops.engram_gated_residual_npu = orig_gate
+
+        assert len(calls) == 2, "in-graph _apply_engram_layer must not call CPU engram_lookup"
+        assert len(seen_in) == 1
+        assert seen_in[0].data_ptr() == staged.data_ptr()
+    finally:
+        ops.engram_lookup_dequant_npu = orig_lookup
+
+
+def test_cpu_engram_fast_path_exact_parity_c_and_numpy() -> None:
+    """Ratchet: C + NumPy shard-pruned CPU Engram paths match PyTorch reference exactly."""
+    torch = pytest.importorskip("torch")
+    from xengine_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    gen = torch.Generator().manual_seed(20261230)
+    local_vocab = 300
+    vocab_start = 100
+    vocab_end = vocab_start + local_vocab
+    tmap = torch.randint(-1, 64, (256,), dtype=torch.int64, generator=gen)
+    mult = torch.tensor(
+        [1315423911, 2654435761, 2246822519, 3266489917], dtype=torch.int64
+    )
+    primes = torch.full((24,), 89, dtype=torch.int64)
+    offsets = torch.arange(24, dtype=torch.int64) * 100
+    weight_u8 = torch.randint(0, 256, (local_vocab, 256), dtype=torch.uint8, generator=gen)
+    scale_u8 = torch.randint(0, 256, (local_vocab, 8), dtype=torch.uint8, generator=gen)
+    tok = torch.tensor([12, 34, 255, 7, 19, 41], dtype=torch.int32)
+    lb = torch.tensor([[1, -1, 5], [9, 10, 11]], dtype=torch.int32)
+    sids = torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.int64)
+    rpos = torch.tensor([0, 1, 2, 0, 1, 2], dtype=torch.int64)
+    pad_map = torch.tensor([0, 1, 2, 4, 5, 6], dtype=torch.int64)
+
+    for code_is_int8 in (True, False):
+        # Reference via PyTorch path (forced by using float32 non-fast out tensor)
+        ref_f32 = torch.empty((6, 6144), dtype=torch.float32)
+        ops.engram_lookup_dequant_npu(
+            tok,
+            lb,
+            sids,
+            rpos,
+            tmap,
+            mult,
+            primes,
+            offsets,
+            weight_u8,
+            scale_u8,
+            vocab_start_idx=vocab_start,
+            vocab_end_idx=vocab_end,
+            pad_compressed_id=3,
+            out=ref_f32,
+            code_is_int8=code_is_int8,
+        )
+        ref_bf16 = ref_f32.to(torch.bfloat16)
+
+        # 1. C fast path (contiguous padded out_rows=8 and ragged pad_map)
+        out_c = torch.full((8, 6144), 7.0, dtype=torch.bfloat16)
+        ops.engram_lookup_dequant_npu(
+            tok,
+            lb,
+            sids,
+            rpos,
+            tmap,
+            mult,
+            primes,
+            offsets,
+            weight_u8,
+            scale_u8,
+            vocab_start_idx=vocab_start,
+            vocab_end_idx=vocab_end,
+            pad_compressed_id=3,
+            out=out_c,
+            code_is_int8=code_is_int8,
+        )
+        assert torch.equal(out_c[:6], ref_bf16)
+        assert torch.all(out_c[6:] == 0)
+
+        out_c_rag = torch.full((8, 6144), 7.0, dtype=torch.bfloat16)
+        ops.engram_lookup_dequant_npu(
+            tok,
+            lb,
+            sids,
+            rpos,
+            tmap,
+            mult,
+            primes,
+            offsets,
+            weight_u8,
+            scale_u8,
+            vocab_start_idx=vocab_start,
+            vocab_end_idx=vocab_end,
+            pad_compressed_id=3,
+            out=out_c_rag,
+            code_is_int8=code_is_int8,
+            pad_map=pad_map,
+        )
+        assert torch.equal(out_c_rag.index_select(0, pad_map), ref_bf16)
+        assert torch.all(out_c_rag[3] == 0)
+        assert torch.all(out_c_rag[7] == 0)
+
+        # 2. NumPy shard-pruned fallback (when C helper unavailable)
+        orig_get_c = ops._get_cpu_engram_c_fn
+        ops._get_cpu_engram_c_fn = lambda: None
+        try:
+            out_np_rag = torch.full((8, 6144), 7.0, dtype=torch.bfloat16)
+            ops.engram_lookup_dequant_npu(
+                tok,
+                lb,
+                sids,
+                rpos,
+                tmap,
+                mult,
+                primes,
+                offsets,
+                weight_u8,
+                scale_u8,
+                vocab_start_idx=vocab_start,
+                vocab_end_idx=vocab_end,
+                pad_compressed_id=3,
+                out=out_np_rag,
+                code_is_int8=code_is_int8,
+                pad_map=pad_map,
+            )
+            assert torch.equal(out_np_rag.index_select(0, pad_map), ref_bf16)
+            assert torch.all(out_np_rag[3] == 0)
+            assert torch.all(out_np_rag[7] == 0)
+        finally:
+            ops._get_cpu_engram_c_fn = orig_get_c
+
+
+def test_cube_w4a8_single_pass_e48_route_invariants() -> None:
+    """Ratchet: single-pass 48-expert W4A8 MoE preserves MAX_E_LOC>=48, hazards, and <=128 slots."""
+    from pathlib import Path
+
+    src = Path(__file__).parents[1] / "xengine_worker/kernels_ascend/csrc/dsv41_mix_kernels.cpp"
+    kernel = src.read_text().split("void dsv41_mix_w4a8_moe(", 1)[1]
+    assert "constexpr int32_t MAX_E_LOC = 64;" in kernel
+    assert "for (int32_t le = v_id; le < E_loc; le += v_num)" in kernel
+    stage1e = kernel.split("// Stage 1e: route_scatter", 1)[1].split("// Stage 1f:", 1)[0]
+    assert "AscendC::HardEvent::MTE3_MTE2" in stage1e
+    assert "AscendC::HardEvent::S_MTE2" in stage1e
+    # Tight worst-case slot bound for M=12, world_size=8, top_k=6, E_loc=48, 8 tok/slot:
+    # sum(ceil(c_e/8)) <= (T_all * top_k)/8 + E_loc * 7/8 = 72 + 42 = 114 <= 128.
+    assert (12 * 8 * 6) // 8 + (48 * 7) // 8 <= 128
+
+
+

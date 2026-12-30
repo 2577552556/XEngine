@@ -1893,7 +1893,7 @@ class DeepSeekV41AscendDSparkDrafter:
         # `verify_batch`, and return `DEVICE_DRAFT_SENTINEL` (-2) immediately
         # so Rust streams SSE tokens and stages the next verify step while
         # `draft_graph` is still executing on the NPU!
-        if not runner._has_cpu_engram:
+        if not runner._has_cpu_engram or not runner.use_dp_attn:
             if n > 0:
                 self._scatter_slots_cpu[dp][:n].copy_(
                     torch.from_numpy(slots.astype(np.int64, copy=False))
