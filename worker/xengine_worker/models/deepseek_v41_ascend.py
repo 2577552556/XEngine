@@ -31,6 +31,7 @@ import torch.nn.functional as F
 from xengine_worker.ascend_config import (
     build_mega_moe_active_mask_slice,
     is_mxfp8_triton_aligned,
+    w4a8_route_chunk_limit,
     wrap_guarded_mega_moe,
 )
 from xengine_worker.env_config import WorkerRuntimeConfig
@@ -62,6 +63,7 @@ from xengine_worker.models._deepseek_v41_ascend_weights import (
     load_deepseek_v41_ascend_safetensors_weights,
 )
 from xengine_worker.models.deepseek_v41_ascend_dspark import (
+    DEVICE_DRAFT_SENTINEL,
     DeepSeekV41AscendDSparkDrafter,
 )
 from xengine_worker.multimodal import (
@@ -606,7 +608,7 @@ class DeepSeekV41AscendStepRunner:
             )
             self._cube_num_act_buf = torch.empty((8,), dtype=torch.int32, device=self.device)
             self._cube_route_ws_buf = torch.empty(
-                (64 + 64 * 2048,), dtype=torch.int32, device=self.device
+                (128 + 128 * 2048,), dtype=torch.int32, device=self.device
             )
             self._cube_a13_zz_buf = torch.empty(
                 (max_slots, self.hidden_size // 32, 16, 32), dtype=torch.int8, device=self.device
@@ -917,7 +919,7 @@ class DeepSeekV41AscendStepRunner:
         if self._kv_fp8_enabled and self.has_mla_compressor:
             self._warmup_fp8_sfa_kernels()
         self._warmup_per_row_kv_gather_kernels()
-        if self.ascend_cfg.enable_npugraph and not self._has_cpu_engram:
+        if self.ascend_cfg.enable_npugraph and (not self._has_cpu_engram or not self.use_dp_attn):
             self._capture_decode_graphs()
 
         self._penalty_state: SlotPenaltyState | None = None
@@ -1596,6 +1598,36 @@ class DeepSeekV41AscendStepRunner:
             lw.engram is not None and lw.engram.embed_weight_u8.device.type == "cpu"
             for lw in self.layers
         )
+        self._cpu_engram_layers: tuple[Any, ...] = (
+            tuple(
+                lw.engram
+                for lw in self.layers
+                if lw.engram is not None and lw.engram.embed_weight_u8.device.type == "cpu"
+            )
+            if self._has_cpu_engram and not self.use_dp_attn
+            else ()
+        )
+        self._cpu_engram_staged_npu: dict[int, torch.Tensor] = {
+            eng.layer_hash_idx: torch.zeros(
+                (self._local_max_r, 6144), dtype=torch.bfloat16, device=self.device
+            )
+            for eng in self._cpu_engram_layers
+        }
+        _pin_cpu_engram = self.device.type == "npu"
+        self._cpu_engram_h2d_cpu: list[dict[int, torch.Tensor]] = [
+            {
+                eng.layer_hash_idx: torch.zeros(
+                    (self._local_max_r, 6144),
+                    dtype=torch.bfloat16,
+                    pin_memory=_pin_cpu_engram,
+                )
+                for eng in self._cpu_engram_layers
+            }
+            for _ in range(2)
+        ]
+        if self._cpu_engram_layers:
+            for eng in self._cpu_engram_layers:
+                ascend_ops.warmup_cpu_engram_fast_path(code_is_int8=eng.code_is_int8)
         self._prev_launched_parity: int = -1
         self._prev_sample_slots: list[int] = []
 
@@ -1792,31 +1824,35 @@ class DeepSeekV41AscendStepRunner:
         else:
             loc_emb = self.engram_local_buf[:rows]
             if eng.embed_weight_u8.device.type == "cpu":
-                assert (
-                    self._last_tok_cpu is not None
-                    and self._last_lb_cpu is not None
-                    and self._last_seq_ids_cpu is not None
-                    and self._last_rel_pos_cpu is not None
-                )
-                cpu_emb = torch.empty((rows, 6144), dtype=torch.bfloat16, device="cpu")
-                ascend_ops.engram_lookup_dequant_npu(
-                    self._last_tok_cpu[:rows],
-                    self._last_lb_cpu[:num_seqs],
-                    self._last_seq_ids_cpu[:rows],
-                    self._last_rel_pos_cpu[:rows],
-                    self.engram_token_map_cpu,
-                    self.engram_mult_cpu[eng.layer_hash_idx],
-                    self.engram_primes_cpu[eng.layer_hash_idx],
-                    self.engram_offsets_cpu[eng.layer_hash_idx],
-                    eng.embed_weight_u8,
-                    eng.embed_scale_u8,
-                    vocab_start_idx=eng.vocab_start_idx,
-                    vocab_end_idx=eng.vocab_end_idx,
-                    pad_compressed_id=self.engram_pad_comp_id,
-                    code_is_int8=eng.code_is_int8,
-                    out=cpu_emb,
-                )
-                loc_emb.copy_(cpu_emb, non_blocking=True)
+                staged_npu = self._cpu_engram_staged_npu.get(eng.layer_hash_idx)
+                if staged_npu is not None and rows <= staged_npu.shape[0]:
+                    loc_emb = staged_npu[:rows]
+                else:
+                    assert (
+                        self._last_tok_cpu is not None
+                        and self._last_lb_cpu is not None
+                        and self._last_seq_ids_cpu is not None
+                        and self._last_rel_pos_cpu is not None
+                    )
+                    cpu_emb = torch.empty((rows, 6144), dtype=torch.bfloat16, device="cpu")
+                    ascend_ops.engram_lookup_dequant_npu(
+                        self._last_tok_cpu[:rows],
+                        self._last_lb_cpu[:num_seqs],
+                        self._last_seq_ids_cpu[:rows],
+                        self._last_rel_pos_cpu[:rows],
+                        self.engram_token_map_cpu,
+                        self.engram_mult_cpu[eng.layer_hash_idx],
+                        self.engram_primes_cpu[eng.layer_hash_idx],
+                        self.engram_offsets_cpu[eng.layer_hash_idx],
+                        eng.embed_weight_u8,
+                        eng.embed_scale_u8,
+                        vocab_start_idx=eng.vocab_start_idx,
+                        vocab_end_idx=eng.vocab_end_idx,
+                        pad_compressed_id=self.engram_pad_comp_id,
+                        code_is_int8=eng.code_is_int8,
+                        out=cpu_emb,
+                    )
+                    loc_emb.copy_(cpu_emb, non_blocking=True)
             else:
                 ascend_ops.engram_lookup_dequant_npu(
                     self.token_ids_npu[:rows],
@@ -1867,6 +1903,52 @@ class DeepSeekV41AscendStepRunner:
             norm_eps=self.norm_eps,
             rotation_block_f32=eng.rotation,
         )
+
+    def _stage_cpu_engram_step(
+        self,
+        *,
+        parity: int,
+        total_tokens: int,
+        num_seqs: int,
+        pad_rows: int,
+        pad_map_np: np.ndarray | None = None,
+    ) -> None:
+        """Compute CPU-resident Engram embeddings ahead of backbone / NPUGraph execution."""
+        if not self._cpu_engram_layers or total_tokens <= 0:
+            return
+        assert (
+            self._last_tok_cpu is not None
+            and self._last_lb_cpu is not None
+            and self._last_seq_ids_cpu is not None
+            and self._last_rel_pos_cpu is not None
+        )
+        tok_cpu = self._last_tok_cpu[:total_tokens]
+        lb_cpu = self._last_lb_cpu[:num_seqs]
+        seq_ids_cpu = self._last_seq_ids_cpu[:total_tokens]
+        rel_pos_cpu = self._last_rel_pos_cpu[:total_tokens]
+        pad_idx_cpu = torch.from_numpy(pad_map_np) if pad_map_np is not None else None
+        for eng in self._cpu_engram_layers:
+            lidx = eng.layer_hash_idx
+            h2d = self._cpu_engram_h2d_cpu[parity][lidx][:pad_rows]
+            ascend_ops.engram_lookup_dequant_npu(
+                tok_cpu,
+                lb_cpu,
+                seq_ids_cpu,
+                rel_pos_cpu,
+                self.engram_token_map_cpu,
+                self.engram_mult_cpu[lidx],
+                self.engram_primes_cpu[lidx],
+                self.engram_offsets_cpu[lidx],
+                eng.embed_weight_u8,
+                eng.embed_scale_u8,
+                vocab_start_idx=eng.vocab_start_idx,
+                vocab_end_idx=eng.vocab_end_idx,
+                pad_compressed_id=self.engram_pad_comp_id,
+                code_is_int8=eng.code_is_int8,
+                pad_map=pad_idx_cpu,
+                out=h2d,
+            )
+            self._cpu_engram_staged_npu[lidx][:pad_rows].copy_(h2d, non_blocking=True)
 
     def _run_compressor_and_indexer(
         self,
@@ -5321,9 +5403,17 @@ class DeepSeekV41AscendStepRunner:
                             (8 * 1024 * 1024) // (self.world_size * self.hidden_size * 2),
                             (8 * 1024 * 1024) // (self.world_size * (self.hidden_size + 64)),
                         )
-                        if self._cube_w4a8_enabled and self.local_num_experts == 48:
-                            # 24 experts per pass, 8 tokens per slot, 128 slots.
-                            max_m_p2p = min(max_m_p2p, 16)
+                        if self._cube_w4a8_enabled:
+                            max_m_p2p = min(
+                                max_m_p2p,
+                                w4a8_route_chunk_limit(
+                                    world_size=self.world_size,
+                                    local_experts=self.local_num_experts,
+                                    max_e_loc=cube_ext.mix_w4a8_max_e_loc,
+                                    top_k=lw.top_k,
+                                    max_slots=self._cube_moe_max_slots,
+                                ),
+                            )
                         for m0 in range(0, m_chunk, max_m_p2p):
                             m1 = min(m_chunk, m0 + max_m_p2p)
                             mc = m1 - m0
@@ -7270,11 +7360,10 @@ class DeepSeekV41AscendStepRunner:
                                 self._run_verify_bucket_forward(vb, w_hi, 0, max_seq_len_bound=tier)
                             self.verify_graphs_high_batch[(tier, vb)] = vg_hi
 
-            # Capture short/medium prefill NPUGraph buckets (`tier=512`, w=128/256) sharing
-            # the same graph_pool to eliminate ~240ms eager Python dispatch overhead on
-            # prefill steps interleaved with decode.
+            # Capture short/medium prefill & mixed NPUGraph buckets (`tier=256/512`, w=128/256)
+            # used by `_launch_dp2` when `use_dp_attn` is active.
             short_tiers = tuple(t for t in self.decode_graph_tiers if t in (256, 512))
-            if short_tiers:
+            if short_tiers and self.use_dp_attn:
                 max_m_chunk_graph = 512
                 prefill_specs: list[tuple[int, int, int]] = []
                 for ptier in short_tiers:
@@ -7480,7 +7569,8 @@ class DeepSeekV41AscendStepRunner:
                                 vb, v_w, pb, pw, 0, max_seq_len_bound=mtier
                             )
                         self.mixed_graphs_by_spec[(mtier, vb, pb, pw)] = mg
-                    self.dspark_drafter.capture_graphs(graph_pool, capture_stream)
+            if self.dspark_drafter is not None:
+                self.dspark_drafter.capture_graphs(graph_pool, capture_stream)
 
             torch.npu.synchronize(self.device)
             # Clear dummy state written during graph warmup/capture
@@ -7637,7 +7727,7 @@ class DeepSeekV41AscendStepRunner:
             is_spec_step
             and total_tokens > 0
             and self.dspark_drafter is not None
-            and not self._has_cpu_engram
+            and (not self._has_cpu_engram or not self.use_dp_attn)
         ):
             self.dspark_drafter.resolve_device_tokens(
                 self.token_ids_npu[:total_tokens],
@@ -7661,6 +7751,7 @@ class DeepSeekV41AscendStepRunner:
                 # Drain previous step's D2H copy so CPU-resident Engram sees exact sampled token
                 if self._prev_launched_parity >= 0 and self._prev_sample_slots:
                     self.end_events[self._prev_launched_parity].synchronize()
+                    self._npugraph_in_flight = False
                     prev_toks = self.out_io_cpu_tokens[self._prev_launched_parity][
                         : len(self._prev_sample_slots)
                     ].tolist()
@@ -7675,8 +7766,22 @@ class DeepSeekV41AscendStepRunner:
                     self._slot_lb_cpu[sl, 0:2] = dev_lb_cpu[s_i, 1:3]
                     self._slot_lb_cpu[sl, 2] = dev_tok_cpu[s_i]
             else:
+                tok_engram_np = tok_np
+                if (
+                    self._has_cpu_engram
+                    and self.dspark_drafter is not None
+                    and total_tokens > 0
+                    and np.any(tok_np == DEVICE_DRAFT_SENTINEL)
+                ):
+                    if self.dspark_drafter._draft_d2h_pending is not None:
+                        self.dspark_drafter.draft_done_event.synchronize()
+                        self._npugraph_in_flight = False
+                        self.dspark_drafter.materialize_pending_d2h()
+                    tok_engram_np = self.dspark_drafter.resolve_host_tokens(
+                        tok_np, slot_np, q_start_np
+                    )
                 lb_np = plan.engram_prev_window(num_seqs).astype(np.int32, copy=True)
-                self._last_tok_cpu = torch.from_numpy(tok_np.astype(np.int32, copy=True))
+                self._last_tok_cpu = torch.from_numpy(tok_engram_np.astype(np.int32, copy=True))
                 self._last_lb_cpu = torch.from_numpy(lb_np)
                 if not use_dev_tok:
                     h2d_lb = self._h2d_lb_cpu[parity][:num_seqs]
@@ -7687,18 +7792,21 @@ class DeepSeekV41AscendStepRunner:
                     sl = int(seq_slots_np[s_i])
                     s_beg = int(q_start_np[s_i])
                     s_end = int(q_start_np[s_i + 1])
-                    seq_hist = np.concatenate([lb_np[s_i], tok_np[s_beg:s_end].astype(np.int32)])
+                    seq_hist = np.concatenate(
+                        [lb_np[s_i], tok_engram_np[s_beg:s_end].astype(np.int32)]
+                    )
                     self._slot_lb_cpu[sl] = seq_hist[-3:]
             self._last_seq_ids_cpu = torch.from_numpy(row_seq_ids.copy())
             self._last_rel_pos_cpu = torch.from_numpy(row_rel_pos.copy())
 
+        cpu_engram_graph_ok = (not self._has_cpu_engram) or bool(self._cpu_engram_staged_npu)
         use_graph = (
             is_decode_only
             and not use_sampling
             and not use_penalty
             and not use_logit_mask
             and total_tokens == num_seqs
-            and not self._has_cpu_engram
+            and cpu_engram_graph_ok
             and (bool(self.decode_graphs) or bool(self.decode_graphs_by_tier))
         )
         verify_width = self.num_spec_tokens + 1
@@ -7706,7 +7814,7 @@ class DeepSeekV41AscendStepRunner:
             is_spec_step
             and self.dspark_drafter is not None
             and not (use_sampling or use_penalty or use_logit_mask)
-            and not self._has_cpu_engram
+            and cpu_engram_graph_ok
             and bool(self.verify_graphs_by_tier)
         )
         is_uniform_verify = (
@@ -7862,6 +7970,14 @@ class DeepSeekV41AscendStepRunner:
                 self._stage_mega_active_mask(
                     pad_rows=bucket, parity=parity, active_rows=total_tokens
                 )
+            if self._cpu_engram_layers:
+                self._stage_cpu_engram_step(
+                    parity=parity,
+                    total_tokens=total_tokens,
+                    num_seqs=num_seqs,
+                    pad_rows=bucket,
+                    pad_map_np=pad_map_np if is_ragged_verify else None,
+                )
             if self.flash_offload is not None:
                 self.flash_offload.wait_h2d_on_compute_stream()
             graph.replay()
@@ -7897,6 +8013,14 @@ class DeepSeekV41AscendStepRunner:
             self._stage_mega_active_mask(
                 pad_rows=total_tokens, parity=parity, active_rows=total_tokens
             )
+            if self._cpu_engram_layers:
+                self._stage_cpu_engram_step(
+                    parity=parity,
+                    total_tokens=total_tokens,
+                    num_seqs=num_seqs,
+                    pad_rows=total_tokens,
+                    pad_map_np=None,
+                )
             final_h = self._forward_backbone(
                 rows=total_tokens,
                 num_seqs=num_seqs,

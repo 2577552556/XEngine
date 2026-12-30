@@ -3142,7 +3142,9 @@ class DeepSeekV41Sm120StepRunner:
                 try:
                     torch.cuda.synchronize(self.device)
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).warning(
+                        "CUDA synchronization failed before pinned memory cleanup", exc_info=True
+                    )
             self.layers = []
             self.mapped_pairs = []
             self.staged_weights = []
