@@ -13,13 +13,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-import torch
 
-from xengine_worker.models._deepseek_v41_sm120_weights import (
-    _alloc_exact_pinned,
-    _stream_engram_slice_into,
-    release_exact_pinned_allocs,
-)
+torch = pytest.importorskip("torch")
 
 
 class _FakeHmExt:
@@ -39,6 +34,11 @@ class _FakeHmExt:
 
 
 def test_alloc_exact_pinned_uses_4k_page_alignment_and_releases() -> None:
+    from xengine_worker.models._deepseek_v41_sm120_weights import (
+        _alloc_exact_pinned,
+        release_exact_pinned_allocs,
+    )
+
     ext = _FakeHmExt()
     registry: list[tuple[int, mmap.mmap]] = []
     # Shape chosen so power-of-2 rounding would nearly double memory (5 MiB -> 8 MiB)
@@ -72,6 +72,8 @@ def test_alloc_exact_pinned_uses_4k_page_alignment_and_releases() -> None:
 
 
 def test_alloc_exact_pinned_closes_mmap_on_register_error() -> None:
+    from xengine_worker.models._deepseek_v41_sm120_weights import _alloc_exact_pinned
+
     ext = _FakeHmExt(fail_register=True)
     registry: list[tuple[int, mmap.mmap]] = []
     with patch("torch.cuda.device", return_value=nullcontext()):
@@ -87,6 +89,8 @@ def test_alloc_exact_pinned_closes_mmap_on_register_error() -> None:
 
 
 def test_stream_engram_slice_into_reads_exact_bytes(tmp_path: Path) -> None:
+    from xengine_worker.models._deepseek_v41_sm120_weights import _stream_engram_slice_into
+
     safetensors_torch = pytest.importorskip("safetensors.torch")
     w = torch.randint(0, 256, (100, 256), dtype=torch.uint8)
     s = torch.randint(0, 256, (100, 8), dtype=torch.uint8)
