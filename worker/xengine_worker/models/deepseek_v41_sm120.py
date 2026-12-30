@@ -101,6 +101,7 @@ from xengine_worker.models._deepseek_v41_common import (
     _precompute_cos_sin_np,
     can_use_ragged_verify_graph,
     stage_and_sample_stochastic_logits,
+    stage_and_sample_stochastic_verify_logits,
 )
 from xengine_worker.models.deepseek_v41_sm120_dspark import DeepSeekV41Sm120DSparkDrafter
 from xengine_worker.graph_lifecycle import GraphLifecycleRegistry, PrivateCudaCaptureStream
@@ -456,11 +457,19 @@ class DeepSeekV41Sm120StepRunner:
                 self.ar_mhc = cand_ar_mhc
             else:
                 cand_ar_mhc.close(abort=False)
+        max_spec_b = self.runtime_config.max_spec_batch_size
+        eff_spec_b = min(self.max_seqs, max_spec_b) if max_spec_b > 0 else self.max_seqs
+        spec_verify_rows = (
+            min(eff_spec_b * (self.num_spec_tokens + 1), 512, self.max_step_tokens)
+            if (self.spec_method != "none" and self.num_spec_tokens > 0)
+            else 0
+        )
+        self._max_samp_rows = max(self.max_seqs, spec_verify_rows, 64)
         self.shm_ag = HostMappedShmAllGather(
             name=f"{allreduce_name}_ag",
             rank=self.rank,
             world_size=self.world_size,
-            capacity_input_elements=max(self.max_seqs, 64) * self.vocab_per_rank,
+            capacity_input_elements=self._max_samp_rows * self.vocab_per_rank,
             blocks=allreduce_blocks,
             threads=allreduce_threads,
             exchange_group=self.exchange_group,
@@ -1002,7 +1011,7 @@ class DeepSeekV41Sm120StepRunner:
         self._out_tokens_np = self.out_tokens_cpu.numpy()
         self._out_logprobs_np = self.out_logprobs_cpu.numpy()
 
-        max_samp = max(self.max_seqs, 64)
+        max_samp = self._max_samp_rows
         self.full_logits_ag_buf = torch.empty((max_samp, self.vocab_size), dtype=torch.bfloat16, device=self.device)
         self._penalty_state: SlotPenaltyState | None = None
         self.samp_temps_cpu = torch.zeros((max_samp,), dtype=torch.float32, pin_memory=True)
@@ -1962,6 +1971,48 @@ class DeepSeekV41Sm120StepRunner:
             use_logit_mask=use_logit_mask,
         )
 
+    def _apply_stochastic_verify_sampling(
+        self,
+        plan: StepPlanView,
+        local_logits: torch.Tensor,
+        *,
+        num_seqs: int,
+        q_start_np: np.ndarray,
+        total_tokens: int,
+    ) -> None:
+        """Exact lossless stochastic speculative verification (`T > 0`, no penalties/constraints)."""
+        if total_tokens > self._max_samp_rows:
+            raise RuntimeError(
+                f"Stochastic verify batch total_tokens={total_tokens} exceeds "
+                f"sampling buffer capacity={self._max_samp_rows}"
+            )
+        full_ag = self.full_logits_ag_buf[:total_tokens]
+        self.shm_ag.all_gather(local_logits, output=full_ag)
+        stage_and_sample_stochastic_verify_logits(
+            plan=plan,
+            logits=full_ag[:, : self.vocab_size],
+            num_seqs=num_seqs,
+            q_start_np=q_start_np,
+            total_tokens=total_tokens,
+            vocab_size=self.vocab_size,
+            world_size=1,
+            tp_group=None,
+            temp_np=self.samp_temps_cpu.numpy(),
+            top_p_np=self.samp_top_p_cpu.numpy(),
+            top_k_np=self.samp_top_k_cpu.numpy(),
+            seed_np=self.samp_seeds_cpu.numpy(),
+            temp_cpu=self.samp_temps_cpu,
+            top_p_cpu=self.samp_top_p_cpu,
+            top_k_cpu=self.samp_top_k_cpu,
+            seed_cpu=self.samp_seeds_cpu,
+            temp_gpu=self.samp_temps_gpu,
+            top_p_gpu=self.samp_top_p_gpu,
+            top_k_gpu=self.samp_top_k_gpu,
+            seed_gpu=self.samp_seeds_gpu,
+            out_tokens_gpu=self.out_tokens_gpu,
+            out_logprobs_gpu=self.out_logprobs_gpu,
+        )
+
     def _commit_decode_slot_state(self, num_seqs: int) -> None:
         s_idx = self.slots_gpu[:num_seqs]
         new_tok = self.out_tokens_gpu[:num_seqs, 0]
@@ -2270,8 +2321,9 @@ class DeepSeekV41Sm120StepRunner:
                     dist.barrier(group=self.exchange_group)
 
                     vg_long = torch.cuda.CUDAGraph()
+                    v_mx_long: torch.Tensor | None = None
                     with torch.cuda.graph(vg_long, pool=graph_pool, stream=capture_stream):
-                        vh, _ = self._forward_backbone(
+                        vh, v_mx_long = self._forward_backbone(
                             rows=rows,
                             num_seqs=vb,
                             qsl_gpu=self.verify_qsl_gpu[: vb + 1],
@@ -2282,6 +2334,8 @@ class DeepSeekV41Sm120StepRunner:
                     capture_stream.synchronize()
                     dist.barrier(group=self.exchange_group)
                     tier_vgraphs[vb] = vg_long
+                    if vb not in self.verify_graph_main_x or self.verify_graph_main_x[vb] is None:
+                        self.verify_graph_main_x[vb] = v_mx_long
                 self.long_verify_tiers.append((tier_len, tier_vgraphs))
             if self.long_verify_tiers:
                 self.long_verify_graphs = self.long_verify_tiers[0][1]
@@ -2369,11 +2423,19 @@ class DeepSeekV41Sm120StepRunner:
         v_bucket = 0
         verify_graph_obj: torch.cuda.CUDAGraph | None = None
         is_ragged_verify = False
+        can_stochastic_verify = (
+            not is_sampling
+            or (
+                not is_penalty
+                and not is_logit_mask
+                and total_tokens <= self._max_samp_rows
+            )
+        )
         if (
             is_spec_step
             and (self.verify_graphs or self.long_verify_tiers)
             and num_sample == total_tokens
-            and not is_sampling
+            and can_stochastic_verify
         ):
             for tier_len, tier_vgraphs in (
                 (self.decode_graph_max_seq_len, self.verify_graphs),
@@ -2621,6 +2683,7 @@ class DeepSeekV41Sm120StepRunner:
                 self.dspark_drafter is not None
                 and self.runtime_config.enable_fused_spec_graph
                 and self.dspark_drafter.has_fused_post_verify_graph(v_bucket)
+                and not (is_sampling and is_ragged_verify)
             )
             max_ctx_v = min(self.max_model_len, pt_np.shape[1] * 128)
             if use_fused_spec:
@@ -2652,6 +2715,19 @@ class DeepSeekV41Sm120StepRunner:
                 used_graph=True,
             )
             verify_graph_obj.replay()
+            if is_sampling:
+                if is_ragged_verify:
+                    real_r = self._verify_real_rows_gpu[:total_tokens]
+                    local_bf16 = self.logits_bf16_buf.index_select(0, real_r)
+                else:
+                    local_bf16 = self.logits_bf16_buf[:total_tokens]
+                self._apply_stochastic_verify_sampling(
+                    plan,
+                    local_bf16,
+                    num_seqs=num_seqs,
+                    q_start_np=q_start_np,
+                    total_tokens=total_tokens,
+                )
             if use_fused_spec:
                 assert self.dspark_drafter is not None
                 self.dspark_drafter.post_verify_draft_graphs[v_bucket].replay()
@@ -2689,12 +2765,20 @@ class DeepSeekV41Sm120StepRunner:
             if is_ragged_verify:
                 real_r = self._verify_real_rows_gpu[:total_tokens]
                 main_x_out = raw_mx.index_select(0, real_r) if raw_mx is not None else None
-                self.out_tokens_cpu[parity, :num_sample].copy_(
-                    self.out_tokens_gpu.index_select(0, real_r), non_blocking=True
-                )
-                self.out_logprobs_cpu[parity, :num_sample].copy_(
-                    self.out_logprobs_gpu.index_select(0, real_r), non_blocking=True
-                )
+                if is_sampling:
+                    self.out_tokens_cpu[parity, :num_sample].copy_(
+                        self.out_tokens_gpu[:num_sample], non_blocking=True
+                    )
+                    self.out_logprobs_cpu[parity, :num_sample].copy_(
+                        self.out_logprobs_gpu[:num_sample], non_blocking=True
+                    )
+                else:
+                    self.out_tokens_cpu[parity, :num_sample].copy_(
+                        self.out_tokens_gpu.index_select(0, real_r), non_blocking=True
+                    )
+                    self.out_logprobs_cpu[parity, :num_sample].copy_(
+                        self.out_logprobs_gpu.index_select(0, real_r), non_blocking=True
+                    )
             else:
                 main_x_out = raw_mx[:total_tokens] if raw_mx is not None else None
                 self.out_tokens_cpu[parity, :num_sample].copy_(
@@ -2894,14 +2978,28 @@ class DeepSeekV41Sm120StepRunner:
                 return_local_logits=is_sampling,
             )
             if is_sampling and local_bf16 is not None:
-                self._apply_stochastic_sampling(
-                    plan,
-                    local_bf16,
-                    num_sample,
-                    use_penalty=is_penalty,
-                    use_logit_mask=is_logit_mask,
-                    sample_slots_np=seq_slots_np if is_decode else slot_np[sample_rows_np],
-                )
+                if (
+                    is_spec_step
+                    and not is_penalty
+                    and not is_logit_mask
+                    and num_sample == total_tokens
+                ):
+                    self._apply_stochastic_verify_sampling(
+                        plan,
+                        local_bf16,
+                        num_seqs=num_seqs,
+                        q_start_np=q_start_np,
+                        total_tokens=total_tokens,
+                    )
+                else:
+                    self._apply_stochastic_sampling(
+                        plan,
+                        local_bf16,
+                        num_sample,
+                        use_penalty=is_penalty,
+                        use_logit_mask=is_logit_mask,
+                        sample_slots_np=seq_slots_np if is_decode else slot_np[sample_rows_np],
+                    )
         if is_decode:
             self._commit_decode_slot_state(num_seqs)
 

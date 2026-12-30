@@ -200,11 +200,21 @@ def commands(token, model):
         else 32768
     )
     if max_len_arg > 131072:
-        gateway_env.setdefault("NEBULA_PROXY_FIRST_BYTE_TIMEOUT_MS", "1800000")
-        gateway_env.setdefault("NEBULA_PROXY_FIRST_BYTE_TOTAL_BUDGET_MS", "1800000")
-        gateway_env.setdefault("NEBULA_PROXY_STREAM_IDLE_TIMEOUT_MS", "600000")
-        gateway_env.setdefault("NEBULA_GATEWAY_MAX_REQUEST_BODY_BYTES", "67108864")
-        gateway_env.setdefault("NEBULA_ROUTER_MAX_REQUEST_BODY_BYTES", "67108864")
+        gateway_env["NEBULA_PROXY_FIRST_BYTE_TIMEOUT_MS"] = os.environ.get(
+            "NEBULA_PROXY_FIRST_BYTE_TIMEOUT_MS", "1800000"
+        )
+        gateway_env["NEBULA_PROXY_FIRST_BYTE_TOTAL_BUDGET_MS"] = os.environ.get(
+            "NEBULA_PROXY_FIRST_BYTE_TOTAL_BUDGET_MS", "1800000"
+        )
+        gateway_env["NEBULA_PROXY_STREAM_IDLE_TIMEOUT_MS"] = os.environ.get(
+            "NEBULA_PROXY_STREAM_IDLE_TIMEOUT_MS", "600000"
+        )
+        gateway_env["NEBULA_GATEWAY_MAX_REQUEST_BODY_BYTES"] = os.environ.get(
+            "NEBULA_GATEWAY_MAX_REQUEST_BODY_BYTES", "67108864"
+        )
+        gateway_env["NEBULA_ROUTER_MAX_REQUEST_BODY_BYTES"] = os.environ.get(
+            "NEBULA_ROUTER_MAX_REQUEST_BODY_BYTES", "67108864"
+        )
         if "NEBULA_REQUEST_TIMEOUT_SECS" not in os.environ:
             gateway_env["NEBULA_REQUEST_TIMEOUT_SECS"] = "1800"
     gateway = [

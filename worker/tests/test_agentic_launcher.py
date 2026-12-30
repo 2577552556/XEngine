@@ -193,3 +193,10 @@ def test_5090_500k_profile_and_long_context_gateway_timeouts(monkeypatch):
     _, (_, gw_default_500k) = LAUNCHER["commands"]("a" * 64, "ds41")
     assert gw_default_500k["NEBULA_REQUEST_TIMEOUT_SECS"] == "1800"
     assert gw_default_500k["NEBULA_PROXY_FIRST_BYTE_TIMEOUT_MS"] == "1800000"
+
+    # Explicit NEBULA_PROXY_* / body-limit env overrides must be honored instead of overwritten.
+    monkeypatch.setenv("NEBULA_PROXY_FIRST_BYTE_TIMEOUT_MS", "3600000")
+    monkeypatch.setenv("NEBULA_GATEWAY_MAX_REQUEST_BODY_BYTES", "134217728")
+    _, (_, gw_override) = LAUNCHER["commands"]("a" * 64, "ds41")
+    assert gw_override["NEBULA_PROXY_FIRST_BYTE_TIMEOUT_MS"] == "3600000"
+    assert gw_override["NEBULA_GATEWAY_MAX_REQUEST_BODY_BYTES"] == "134217728"
