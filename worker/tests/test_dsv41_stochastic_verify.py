@@ -25,6 +25,11 @@ def test_sm120_and_sail_wire_stochastic_verify_sampling() -> None:
         assert "max_spec_batch_size" in src, f"{fname} should bound _max_samp_rows by max_spec_batch_size"
         assert "and not is_sampling" not in src, f"{fname} still blocks verify graphs on is_sampling"
 
+    hy4_src = (MODELS_DIR / "hy4_flash_sm120.py").read_text(encoding="utf-8")
+    assert ast.parse(hy4_src, filename="hy4_flash_sm120.py") is not None
+    assert "def _apply_stochastic_verify_sampling(" in hy4_src
+    assert "self._apply_stochastic_verify_sampling(" in hy4_src
+
 
 def test_stage_and_sample_stochastic_verify_logits_expands_per_seq_params(
     monkeypatch: pytest.MonkeyPatch,

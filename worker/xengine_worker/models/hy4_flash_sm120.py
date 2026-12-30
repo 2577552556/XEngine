@@ -2797,6 +2797,78 @@ class Hy4FlashStepRunner:
         self.out_logprobs_gpu[:count, 0].copy_(sampled_lps.view(torch.int32))
         self.out_logprobs_gpu[:count, 1].copy_(ru_lps.view(torch.int32))
 
+    def _apply_stochastic_verify_sampling(
+        self,
+        plan: StepPlanView,
+        num_seqs: int,
+        q_start_np: np.ndarray,
+        total_tokens: int,
+        parity: int,
+    ) -> None:
+        """Exact lossless stochastic DFly2 verification (`T > 0`, no penalties/constraints)."""
+        temps_seq = plan.temperatures(num_seqs)
+        top_p_seq = plan.top_p(num_seqs)
+        top_k_seq = plan.top_k(num_seqs)
+        seeds_seq = plan.rng_seeds(num_seqs)
+
+        t_dst = self._sample_temp_np[parity]
+        p_dst = self._sample_top_p_np[parity]
+        k_dst = self._sample_top_k_np[parity]
+        s_dst = self._sample_seed_np[parity]
+        mask64 = 0xFFFF_FFFF_FFFF_FFFF
+        for seq_idx in range(num_seqs):
+            begin = int(q_start_np[seq_idx])
+            end = int(q_start_np[seq_idx + 1])
+            t_dst[begin:end] = temps_seq[seq_idx]
+            p_dst[begin:end] = top_p_seq[seq_idx]
+            k_dst[begin:end] = top_k_seq[seq_idx]
+            base_seed = int(seeds_seq[seq_idx]) & mask64
+            for rel in range(end - begin):
+                if rel == 0:
+                    z = base_seed
+                else:
+                    x = (base_seed + rel * 0x9E37_79B9_7F4A_7C15) & mask64
+                    x = ((x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9) & mask64
+                    x = ((x ^ (x >> 27)) * 0x94D0_49BB_1331_11EB) & mask64
+                    z = (x ^ (x >> 31)) & mask64
+                s_dst[begin + rel] = z - (1 << 64) if z >= (1 << 63) else z
+
+        no_truncation_hint = bool(np.all(top_k_seq <= 0) and np.all(top_p_seq >= 1.0))
+        max_top_k_hint = (
+            int(top_k_seq.max())
+            if (not no_truncation_hint and num_seqs > 0 and bool(np.all(top_k_seq > 0)))
+            else 0
+        )
+        self.sample_temp_gpu[:total_tokens].copy_(
+            self.sample_temp_cpu[parity, :total_tokens], non_blocking=True
+        )
+        self.sample_top_p_gpu[:total_tokens].copy_(
+            self.sample_top_p_cpu[parity, :total_tokens], non_blocking=True
+        )
+        self.sample_top_k_gpu[:total_tokens].copy_(
+            self.sample_top_k_cpu[parity, :total_tokens], non_blocking=True
+        )
+        self.sample_seed_gpu[:total_tokens].copy_(
+            self.sample_seed_cpu[parity, :total_tokens], non_blocking=True
+        )
+        sampled, sampled_lps, ru_toks, ru_lps = sample_tp8_logits(
+            self.logits_local_buf[:total_tokens],
+            temperatures=self.sample_temp_gpu[:total_tokens],
+            top_p=self.sample_top_p_gpu[:total_tokens],
+            top_k=self.sample_top_k_gpu[:total_tokens],
+            rng_seeds=self.sample_seed_gpu[:total_tokens],
+            tp_group=self.nccl_group,
+            world_size=self.world_size,
+            vocab_size=self.config.vocab_size,
+            return_top2=True,
+            max_top_k_hint=max_top_k_hint,
+            no_truncation_hint=no_truncation_hint,
+        )
+        self.out_tokens_gpu[:total_tokens, 0].copy_(sampled)
+        self.out_tokens_gpu[:total_tokens, 1].copy_(ru_toks)
+        self.out_logprobs_gpu[:total_tokens, 0].copy_(sampled_lps.view(torch.int32))
+        self.out_logprobs_gpu[:total_tokens, 1].copy_(ru_lps.view(torch.int32))
+
     def execute(self, plan: StepPlanView, header: StepHeader) -> tuple[list[SeqResult], int]:
         return self.finish(self.launch(plan, header))
 
@@ -2929,6 +3001,7 @@ class Hy4FlashStepRunner:
                         and num_sample == total_tokens
                         and total_tokens == num_seqs * width
                         and bool(np.all(q_lens == width))
+                        and (not is_sampling or (not is_penalty and not is_logit_mask))
                     )
                     else 0
                 )
@@ -2955,13 +3028,8 @@ class Hy4FlashStepRunner:
                     )
                     active_ver_graphs[v_bucket].replay()
                     if is_sampling and num_sample > 0:
-                        self._apply_stochastic_sampling(
-                            plan,
-                            num_sample,
-                            parity,
-                            use_penalty=is_penalty,
-                            use_logit_mask=is_logit_mask,
-                            sample_slots_np=slot_np,
+                        self._apply_stochastic_verify_sampling(
+                            plan, num_seqs, q_start_np, num_sample, parity
                         )
                     self._copy_out_io_to_host(num_sample, parity)
                 else:
@@ -2977,13 +3045,23 @@ class Hy4FlashStepRunner:
                         defer_engram_commit=is_spec_step,
                     )
                     if is_sampling and num_sample > 0:
-                        self._apply_stochastic_sampling(
-                            plan,
-                            num_sample,
-                            parity,
-                            use_penalty=is_penalty,
-                            use_logit_mask=is_logit_mask,
-                        )
+                        if (
+                            is_spec_step
+                            and not is_penalty
+                            and not is_logit_mask
+                            and num_sample == total_tokens
+                        ):
+                            self._apply_stochastic_verify_sampling(
+                                plan, num_seqs, q_start_np, total_tokens, parity
+                            )
+                        else:
+                            self._apply_stochastic_sampling(
+                                plan,
+                                num_sample,
+                                parity,
+                                use_penalty=is_penalty,
+                                use_logit_mask=is_logit_mask,
+                            )
                         for sample_idx, req_slot in sampled_slots:
                             self.last_token_gpu[req_slot] = self.out_tokens_gpu[sample_idx, 0]
                     if (self.rank == 0 or is_spec_step) and num_sample > 0:
