@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import gc
 import json
+import logging
 import mmap
 import os
 from pathlib import Path
@@ -203,7 +204,9 @@ def release_exact_pinned_allocs(
             try:
                 hm_ext.unregister_mapped_host(host_addr)
             except Exception:
-                pass
+                logging.getLogger(__name__).warning(
+                    "Failed to unregister mapped host memory during cleanup", exc_info=True
+                )
         if not mm.closed:
             try:
                 mm.close()
