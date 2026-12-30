@@ -317,6 +317,7 @@ class WorkerRuntimeConfig:
     dsv41_decode_clusters: int = 0
     dsv41_tail_graphs: int = 0
     dsv41_host_embedding: bool = False
+    dsv41_load_workers: int = 0
     dsv41_sm120_graph_max_len: int = 32768
     explicit_dsv41_sm120_graph_max_len: bool = False
     ep_placement_scope: str = "group"
@@ -568,11 +569,17 @@ class WorkerRuntimeConfig:
             )
         explicit_graph_limit = "XENGINE_DSV41_SM120_GRAPH_MAX_LEN" in env
         graph_limit = env.get("XENGINE_DSV41_SM120_GRAPH_MAX_LEN", "32768").strip()
-        if graph_limit not in ("32768", "65536", "131072"):
-            raise ValueError("XENGINE_DSV41_SM120_GRAPH_MAX_LEN must be 32768, 65536 or 131072")
+        if graph_limit not in ("32768", "65536", "131072", "262144", "512000", "524288"):
+            raise ValueError(
+                "XENGINE_DSV41_SM120_GRAPH_MAX_LEN must be 32768, 65536, 131072, "
+                "262144, 512000 or 524288"
+            )
         host_embedding = env.get("XENGINE_DSV41_HOST_EMBEDDING", "0").strip()
         if host_embedding not in ("0", "1"):
             raise ValueError("XENGINE_DSV41_HOST_EMBEDDING must be 0 or 1")
+        load_workers = env_int("XENGINE_DSV41_LOAD_WORKERS", 0, environ=env)
+        if load_workers < 0:
+            raise ValueError("XENGINE_DSV41_LOAD_WORKERS must be >= 0")
         pxb_prefill = env_int("XENGINE_DSV41_PXB_PREFILL", 0, environ=env)
         if pxb_prefill not in (0, 1):
             raise ValueError("XENGINE_DSV41_PXB_PREFILL must be 0 or 1")
@@ -716,6 +723,7 @@ class WorkerRuntimeConfig:
             dsv41_decode_clusters=decode_clusters,
             dsv41_tail_graphs=tail_graphs,
             dsv41_host_embedding=host_embedding == "1",
+            dsv41_load_workers=load_workers,
             dsv41_sm120_graph_max_len=int(graph_limit),
             explicit_dsv41_sm120_graph_max_len=explicit_graph_limit,
             ep_placement_scope=ep_placement_scope,
