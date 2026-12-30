@@ -9,11 +9,16 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import gc
 import json
+import mmap
+import os
+from pathlib import Path
+import struct
 import time
 from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from evokernels.sm120.dsv41_native_ops import (
     B12xMxfp4MoeWeights,
@@ -121,6 +126,133 @@ class _Sm120LaunchedStep:
 
 
 
+_ENGRAM_STREAM_CHUNK_BYTES = 64 * 1024 * 1024
+
+
+def _evict_file_page_cache(path: str | Path) -> None:
+    """Advise the OS kernel to drop clean page-cache pages for a finished weight shard."""
+    if not hasattr(os, "posix_fadvise"):
+        return
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _alloc_exact_pinned(
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    *,
+    device: torch.device,
+    hm_ext: Any,
+    registry: list[tuple[int, mmap.mmap]],
+) -> torch.Tensor:
+    """Allocate 4 KiB page-aligned CUDA-registered host memory without power-of-2 rounding.
+
+    PyTorch's `CachingHostAllocator` rounds `pin_memory=True` allocations up to the next
+    power of two (wasting +75 GiB on 6000D Engram tables and +183 GiB on 5090 18-layer
+    host-offloaded deployments). Anonymous `mmap` + `cudaHostRegisterMapped` pins only the
+    exact 4 KiB-aligned byte count while remaining UVA-mapped and `is_pinned() == True`.
+    """
+    numel = 1
+    for dim in shape:
+        numel *= int(dim)
+    nbytes = numel * torch.empty((), dtype=dtype).element_size()
+    aligned = (nbytes + 4095) & ~4095
+    mm = mmap.mmap(
+        -1,
+        aligned,
+        flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+        prot=mmap.PROT_READ | mmap.PROT_WRITE,
+    )
+    try:
+        tensor = torch.frombuffer(mm, dtype=dtype, count=numel).view(shape)
+        with torch.cuda.device(device):
+            hm_ext.register_mapped_host(tensor.data_ptr(), aligned)
+    except BaseException:
+        mm.close()
+        raise
+    registry.append((tensor.data_ptr(), mm))
+    return tensor
+
+
+def release_exact_pinned_allocs(
+    registry: list[tuple[int, mmap.mmap]],
+    hm_ext: Any | None = None,
+) -> None:
+    """Unregister and unmap exact-pinned host buffers allocated during weight loading."""
+    if not registry:
+        return
+    if hm_ext is None:
+        try:
+            from evokernels.sm120.shm_allreduce import get_host_mapped_allreduce_extension
+
+            hm_ext = get_host_mapped_allreduce_extension()
+        except Exception:
+            hm_ext = None
+    items = list(registry)
+    registry.clear()
+    for host_addr, mm in items:
+        if hm_ext is not None:
+            try:
+                hm_ext.unregister_mapped_host(host_addr)
+            except Exception:
+                pass
+        if not mm.closed:
+            try:
+                mm.close()
+            except BufferError:
+                pass
+
+
+def _stream_engram_slice_into(
+    rf: Any,
+    *,
+    header: dict[str, Any],
+    header_len: int,
+    key: str,
+    lo_row: int,
+    hi_row: int,
+    dst: torch.Tensor,
+) -> None:
+    """Stream `[lo_row:hi_row]` of a safetensors Engram tensor directly into pinned memory."""
+    if hi_row <= lo_row:
+        return
+    meta = header[key]
+    data_lo, data_hi = meta["data_offsets"]
+    row_bytes = int(dst.stride(0)) * int(dst.element_size())
+    total_rows = int(meta["shape"][0])
+    if (data_hi - data_lo) != total_rows * row_bytes:
+        raise ValueError(
+            f"Unexpected byte size for {key}: data_bytes={data_hi - data_lo}, "
+            f"expected {total_rows} * {row_bytes}"
+        )
+    start_off = 8 + header_len + data_lo + lo_row * row_bytes
+    total_bytes = (hi_row - lo_row) * row_bytes
+    mv = memoryview(dst.numpy()).cast("B")
+    rf.seek(start_off)
+    off = 0
+    has_fadvise = hasattr(os, "posix_fadvise")
+    fd = rf.fileno()
+    while off < total_bytes:
+        want = min(_ENGRAM_STREAM_CHUNK_BYTES, total_bytes - off)
+        n = rf.readinto(mv[off : off + want])
+        if not n:
+            raise EOFError(f"Short read on {key} at {off}/{total_bytes}")
+        if has_fadvise:
+            try:
+                os.posix_fadvise(fd, start_off + off, n, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+        off += n
+
+
 def load_deepseek_v41_sm120_weights(self: Any) -> None:
     from safetensors import safe_open
 
@@ -138,28 +270,48 @@ def load_deepseek_v41_sm120_weights(self: Any) -> None:
 
     self.staged_weights: list[B12xMxfp4MoeWeights] = []
     self.mapped_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+    self._exact_pinned_allocs: list[tuple[int, mmap.mmap]] = []
     host_layers = self.runtime_config.dsv41_host_expert_layers
     if host_layers and (self.ep_plan is None or host_layers > self.num_layers):
         raise ValueError("Host expert layers require node EP and cannot exceed model depth")
-    if host_layers:
-        from evokernels.sm120.shm_allreduce import get_host_mapped_allreduce_extension
+    from evokernels.sm120.shm_allreduce import get_host_mapped_allreduce_extension
 
-        mapped_view = get_host_mapped_allreduce_extension().mapped_expert_view
+    hm_ext = get_host_mapped_allreduce_extension()
+    mapped_view = hm_ext.mapped_expert_view if host_layers else None
     use_node_ep = self.ep_plan is not None
     ep_resident = self.ep_plan.resident_experts(r) if self.ep_plan is not None else ()
     local_num_experts = len(ep_resident) if use_node_ep else self.n_routed_experts
     moe_inter_local = self.moe_inter_size if use_node_ep else ipr
     exp_buffers: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
     for lid in range(self.num_layers):
-        # Keep block scales resident. Place packed bytes directly in pinned
-        # memory during loading, before any per-layer GPU repacking.
-        storage = {"device": "cpu", "pin_memory": True} if lid < host_layers else {"device": self.device}
-        exp_buffers[lid] = (
-            torch.empty((local_num_experts, 2 * moe_inter_local, self.hidden_size // 2), dtype=torch.uint8, **storage),
-            torch.empty((local_num_experts, 2 * moe_inter_local, self.hidden_size // 32), dtype=torch.uint8, device=self.device),
-            torch.empty((local_num_experts, self.hidden_size, moe_inter_local // 2), dtype=torch.uint8, **storage),
-            torch.empty((local_num_experts, self.hidden_size, moe_inter_local // 32), dtype=torch.uint8, device=self.device),
-        )
+        # Keep block scales resident. Place packed bytes directly in exact 4 KiB
+        # page-aligned pinned memory during loading, avoiding PyTorch power-of-2 padding.
+        if lid < host_layers:
+            exp_buffers[lid] = (
+                _alloc_exact_pinned(
+                    (local_num_experts, 2 * moe_inter_local, self.hidden_size // 2),
+                    torch.uint8,
+                    device=self.device,
+                    hm_ext=hm_ext,
+                    registry=self._exact_pinned_allocs,
+                ),
+                torch.empty((local_num_experts, 2 * moe_inter_local, self.hidden_size // 32), dtype=torch.uint8, device=self.device),
+                _alloc_exact_pinned(
+                    (local_num_experts, self.hidden_size, moe_inter_local // 2),
+                    torch.uint8,
+                    device=self.device,
+                    hm_ext=hm_ext,
+                    registry=self._exact_pinned_allocs,
+                ),
+                torch.empty((local_num_experts, self.hidden_size, moe_inter_local // 32), dtype=torch.uint8, device=self.device),
+            )
+        else:
+            exp_buffers[lid] = (
+                torch.empty((local_num_experts, 2 * moe_inter_local, self.hidden_size // 2), dtype=torch.uint8, device=self.device),
+                torch.empty((local_num_experts, 2 * moe_inter_local, self.hidden_size // 32), dtype=torch.uint8, device=self.device),
+                torch.empty((local_num_experts, self.hidden_size, moe_inter_local // 2), dtype=torch.uint8, device=self.device),
+                torch.empty((local_num_experts, self.hidden_size, moe_inter_local // 32), dtype=torch.uint8, device=self.device),
+            )
     mtp_exp_buffers: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
     if self.dspark_enabled:
         for stg in range(self.num_mtp_layers):
@@ -170,14 +322,26 @@ def load_deepseek_v41_sm120_weights(self: Any) -> None:
                 torch.empty((self.dspark_n_experts, self.hidden_size, ipr // 32), dtype=torch.uint8, device=self.device),
             )
 
-    # Preallocate pinned-host Engram shards (UVA zero-copy!)
+    # Preallocate exact-size page-aligned pinned-host Engram shards (UVA zero-copy, zero pow2 waste)
     engram_host_bufs: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
     for eng_idx, lid in enumerate(self.engram_layer_ids):
         tot_rows = self.engram_num_embeddings[eng_idx]
         part_rows = (tot_rows + self.world_size - 1) // self.world_size
         engram_host_bufs[lid] = (
-            torch.zeros((part_rows, 256), dtype=torch.uint8, pin_memory=True),
-            torch.zeros((part_rows, 8), dtype=torch.uint8, pin_memory=True),
+            _alloc_exact_pinned(
+                (part_rows, 256),
+                torch.uint8,
+                device=self.device,
+                hm_ext=hm_ext,
+                registry=self._exact_pinned_allocs,
+            ),
+            _alloc_exact_pinned(
+                (part_rows, 8),
+                torch.uint8,
+                device=self.device,
+                hm_ext=hm_ext,
+                registry=self._exact_pinned_allocs,
+            ),
         )
 
     tasks_by_shard: dict[str, list[tuple[str, Any]]] = {}
@@ -418,8 +582,31 @@ def load_deepseek_v41_sm120_weights(self: Any) -> None:
         shard_item: tuple[str, list[tuple[str, Any]]],
     ) -> list[tuple[str, Any, torch.Tensor | None]]:
         shard_file, entries = shard_item
+        shard_path = str(self.model_dir / shard_file)
         out_items: list[tuple[str, Any, torch.Tensor | None]] = []
-        with safe_open(str(self.model_dir / shard_file), framework="pt", device="cpu") as f:
+        # Pure-Engram shards (94 GiB each in DS-V4.1) bypass safe_open mmap completely
+        # and stream directly into pinned host buffers with zero temporary copies.
+        if entries and all(spec[0] in ("engram_host_w", "engram_host_s") for _, spec in entries):
+            with open(shard_path, "rb", buffering=0) as rf:
+                header_len = struct.unpack("<Q", rf.read(8))[0]
+                header = json.loads(rf.read(header_len))
+                for key, spec in entries:
+                    kind, eng_lid, lo_e, hi_e = spec
+                    if hi_e > lo_e:
+                        dst = engram_host_bufs[eng_lid][0 if kind == "engram_host_w" else 1][: hi_e - lo_e]
+                        _stream_engram_slice_into(
+                            rf,
+                            header=header,
+                            header_len=header_len,
+                            key=key,
+                            lo_row=lo_e,
+                            hi_row=hi_e,
+                            dst=dst,
+                        )
+                    out_items.append((key, spec, None))
+            return out_items
+
+        with safe_open(shard_path, framework="pt", device="cpu") as f:
             for key, spec in entries:
                 kind = spec[0]
                 sl = f.get_slice(key)
@@ -446,19 +633,22 @@ def load_deepseek_v41_sm120_weights(self: Any) -> None:
                             ),
                         )
                     )
-                elif kind == "engram_host_w":
+                elif kind in ("engram_host_w", "engram_host_s"):
                     _, eng_lid, lo_e, hi_e = spec
                     if hi_e > lo_e:
-                        engram_host_bufs[eng_lid][0][: hi_e - lo_e].copy_(
-                            sl[lo_e:hi_e].contiguous().view(torch.uint8)
-                        )
-                    out_items.append((key, spec, None))
-                elif kind == "engram_host_s":
-                    _, eng_lid, lo_e, hi_e = spec
-                    if hi_e > lo_e:
-                        engram_host_bufs[eng_lid][1][: hi_e - lo_e].copy_(
-                            sl[lo_e:hi_e].contiguous().view(torch.uint8)
-                        )
+                        dst = engram_host_bufs[eng_lid][0 if kind == "engram_host_w" else 1][: hi_e - lo_e]
+                        with open(shard_path, "rb", buffering=0) as rf:
+                            header_len = struct.unpack("<Q", rf.read(8))[0]
+                            header = json.loads(rf.read(header_len))
+                            _stream_engram_slice_into(
+                                rf,
+                                header=header,
+                                header_len=header_len,
+                                key=key,
+                                lo_row=lo_e,
+                                hi_row=hi_e,
+                                dst=dst,
+                            )
                     out_items.append((key, spec, None))
                 elif kind in ("exp_w13_p", "exp_w13_s", "mtp_w13_p", "mtp_w13_s"):
                     out_items.append(
@@ -480,14 +670,28 @@ def load_deepseek_v41_sm120_weights(self: Any) -> None:
                             sl[:, r * (ipr // 32) : (r + 1) * (ipr // 32)].contiguous().view(torch.uint8),
                         )
                     )
+                elif kind == "ep_w13_p" and spec[1] < host_layers:
+                    _, lid_h, slot_h, row_off_h = spec
+                    exp_buffers[lid_h][0][slot_h, row_off_h : row_off_h + moe_inter_local].copy_(
+                        sl[:].contiguous().view(torch.uint8)
+                    )
+                    out_items.append((key, ("_done",), None))
+                elif kind == "ep_w2_p" and spec[1] < host_layers:
+                    _, lid_h, slot_h = spec
+                    exp_buffers[lid_h][2][slot_h].copy_(sl[:].contiguous().view(torch.uint8))
+                    out_items.append((key, ("_done",), None))
                 elif kind in ("ep_w13_p", "ep_w13_s", "ep_w2_p", "ep_w2_s"):
                     out_items.append((key, spec, sl[:].contiguous().view(torch.uint8)))
+        _evict_file_page_cache(shard_path)
         return out_items
 
     shard_items = sorted(tasks_by_shard.items())
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        for b_start in range(0, len(shard_items), 8):
-            for shard_out in pool.map(_load_shard_cpu, shard_items[b_start : b_start + 8]):
+    load_workers = self.runtime_config.dsv41_load_workers
+    if load_workers <= 0:
+        load_workers = 1 if host_layers > 0 else 4
+    with ThreadPoolExecutor(max_workers=load_workers) as pool:
+        for b_start in range(0, len(shard_items), load_workers):
+            for shard_out in pool.map(_load_shard_cpu, shard_items[b_start : b_start + load_workers]):
                 for key, spec, cpu_t in shard_out:
                     kind = spec[0]
                     if kind in ("full", "row_slice", "col_slice", "scale_row_slice", "scale_col_slice"):
@@ -547,11 +751,25 @@ def load_deepseek_v41_sm120_weights(self: Any) -> None:
                         mtp_exp_buffers[stg][3][e_id].copy_(cpu_t, non_blocking=True)
             torch.cuda.synchronize(self.device)
 
-    if self.runtime_config.dsv41_host_embedding:
-        from evokernels.sm120.shm_allreduce import map_host_embedding
+    if dist.is_initialized() and getattr(self, "exchange_group", None) is not None:
+        dist.barrier(group=self.exchange_group)
+    if r == 0:
+        for sf in set(weight_map.values()):
+            _evict_file_page_cache(self.model_dir / sf)
 
+    if self.runtime_config.dsv41_host_embedding:
         with torch.cuda.device(self.device):
-            self.embed_weight = map_host_embedding(loaded_cpu.pop("embed.weight"))
+            ew = loaded_cpu.pop("embed.weight")
+            ep = _alloc_exact_pinned(
+                tuple(ew.shape),
+                torch.bfloat16,
+                device=self.device,
+                hm_ext=hm_ext,
+                registry=self._exact_pinned_allocs,
+            )
+            ep.copy_(ew)
+            del ew
+            self.embed_weight = hm_ext.mapped_expert_view(ep.view(torch.uint8)).view(torch.bfloat16)
     else:
         self.embed_weight = loaded_cpu.pop("embed.weight").to(device=self.device, dtype=torch.bfloat16).contiguous()
     self.final_norm_weight = loaded_cpu.pop("norm.weight").to(device=self.device, dtype=torch.bfloat16).contiguous()
@@ -660,6 +878,7 @@ def load_deepseek_v41_sm120_weights(self: Any) -> None:
 
         w13_p, w13_s, w2_p, w2_s = exp_buffers.pop(lid)
         if lid < host_layers:
+            assert mapped_view is not None
             w13_p = mapped_view(w13_p)
             w2_p = mapped_view(w2_p)
         moe_w = prepare_b12x_mxfp4_moe_weights(

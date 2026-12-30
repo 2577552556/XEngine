@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections import deque
 from datetime import timedelta
+import gc
 import json
 import logging
 import os
@@ -111,6 +112,7 @@ from xengine_worker.models._deepseek_v41_sm120_weights import (
     _Sm120LaunchedStep as _Sm120LaunchedStep,
     _Sm120LayerWeights as _Sm120LayerWeights,
     load_deepseek_v41_sm120_weights,
+    release_exact_pinned_allocs,
 )
 from xengine_worker.multimodal import (
     DeepSeekV41VisionConfig,
@@ -3134,3 +3136,17 @@ class DeepSeekV41Sm120StepRunner:
                 logging.getLogger(__name__).debug(
                     "dist.destroy_process_group() failed during close()", exc_info=True
                 )
+        exact_allocs = getattr(self, "_exact_pinned_allocs", None)
+        if exact_allocs:
+            if not abort and torch.cuda.is_available():
+                try:
+                    torch.cuda.synchronize(self.device)
+                except Exception:
+                    pass
+            self.layers = []
+            self.mapped_pairs = []
+            self.staged_weights = []
+            if hasattr(self, "embed_weight"):
+                self.embed_weight = None
+            gc.collect()
+            release_exact_pinned_allocs(exact_allocs)

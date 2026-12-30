@@ -233,3 +233,51 @@ def test_select_prefill_graph_padding_guard() -> None:
     assert select_prefill_graph(tiers, seq_len=8192, num_tokens=4096) == (4096, "m8_4096")
     assert select_prefill_graph(tiers, seq_len=65536, num_tokens=4096) == (0, None)
     assert select_prefill_graph(tiers, seq_len=131073, num_tokens=16) == (0, None)
+
+
+def test_plan_long_decode_and_verify_tiers_500k() -> None:
+    tiers = plan_long_decode_tiers(
+        decode_graph_max_seq_len=4096,
+        base_long_max_seq_len=512000,
+        max_model_len=512000,
+        decode_buckets=(1, 2, 4, 8),
+        explicit_graph_max_len=True,
+    )
+    assert tiers == (
+        (32768, (1, 2, 4, 8)),
+        (65536, (1, 2, 4, 8)),
+        (131072, (1, 2, 4, 8)),
+        (262144, (1, 2, 4)),
+        (512000, (1, 2)),
+    )
+    auto_tiers = plan_long_decode_tiers(
+        decode_graph_max_seq_len=4096,
+        base_long_max_seq_len=32768,
+        max_model_len=524288,
+        decode_buckets=ALL_128_BUCKETS,
+        explicit_graph_max_len=False,
+    )
+    assert auto_tiers == (
+        (32768, ALL_128_BUCKETS),
+        (65536, (1, 2, 4, 8, 16)),
+        (131072, (1, 2, 4, 8)),
+        (262144, (1, 2, 4)),
+        (524288, (1, 2)),
+    )
+    verify_tiers = plan_long_verify_tiers(auto_tiers, (1, 2, 4, 8))
+    assert verify_tiers == (
+        (32768, (1, 2, 4, 8)),
+        (65536, (1, 2, 4)),
+        (131072, (1, 2)),
+        (262144, (1, 2)),
+        (524288, (1, 2)),
+    )
+    prefill_tiers = plan_prefill_graph_tiers(
+        max_step_tokens=2048,
+        all_keys_bound=512,
+        decode_graph_max_seq_len=4096,
+        long_decode_tiers=tiers,
+        dspark_enabled=True,
+    )
+    assert [tl for tl, _ in prefill_tiers] == [4096, 8192, 16384, 32768, 65536, 131072, 262144, 512000]
+    assert prefill_tiers[-1][1] == (16, 64, 256)

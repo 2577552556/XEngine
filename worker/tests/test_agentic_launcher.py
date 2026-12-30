@@ -154,3 +154,42 @@ def test_ascend_dockerfile_defaults_task_queue_enable_1():
     dockerfile = (Path(__file__).resolve().parents[2] / "deploy/docker/Dockerfile.ascend").read_text()
     assert "ARG TASK_QUEUE_ENABLE=1" in dockerfile
     assert "/usr/local/Ascend/cann-*" in dockerfile
+
+
+def test_5090_500k_profile_and_long_context_gateway_timeouts(monkeypatch):
+    from xengine_worker.env_config import WorkerRuntimeConfig
+
+    monkeypatch.setenv("PROFILE", "deepseek-v41-5090-500k")
+    monkeypatch.delenv("MAX_MODEL_LEN", raising=False)
+    monkeypatch.delenv("NEBULA_REQUEST_TIMEOUT_SECS", raising=False)
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    with pytest.raises(SystemExit, match="8 GPUs"):
+        LAUNCHER["commands"]("a" * 64, "ds41")
+
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    monkeypatch.setenv("MAX_MODEL_LEN", "65536")
+    with pytest.raises(SystemExit, match="524288"):
+        LAUNCHER["commands"]("a" * 64, "ds41")
+
+    monkeypatch.delenv("MAX_MODEL_LEN", raising=False)
+    (args, env), (_, gw_env) = LAUNCHER["commands"]("a" * 64, "ds41")
+    cfg = WorkerRuntimeConfig.from_env(env)
+    assert args[args.index("--max-model-len") + 1] == "512000"
+    assert cfg.dsv41_host_expert_layers == 18
+    assert cfg.dsv41_host_embedding
+    assert cfg.dsv41_sm120_graph_max_len == 512000
+    assert args[args.index("--step-timeout-secs") + 1] == "600"
+    assert args[args.index("--ready-timeout-secs") + 1] == "2400"
+    assert gw_env["NEBULA_REQUEST_TIMEOUT_SECS"] == "1800"
+    assert gw_env["NEBULA_PROXY_FIRST_BYTE_TIMEOUT_MS"] == "1800000"
+    assert gw_env["NEBULA_PROXY_FIRST_BYTE_TOTAL_BUDGET_MS"] == "1800000"
+    assert gw_env["NEBULA_PROXY_STREAM_IDLE_TIMEOUT_MS"] == "600000"
+    assert gw_env["NEBULA_GATEWAY_MAX_REQUEST_BODY_BYTES"] == "67108864"
+    assert gw_env["NEBULA_ROUTER_MAX_REQUEST_BODY_BYTES"] == "67108864"
+
+    # Generic default profile at 500K (e.g. RTX 6000D) also gets 500K-safe Nebula timeouts.
+    monkeypatch.setenv("PROFILE", "default")
+    monkeypatch.setenv("MAX_MODEL_LEN", "512000")
+    _, (_, gw_default_500k) = LAUNCHER["commands"]("a" * 64, "ds41")
+    assert gw_default_500k["NEBULA_REQUEST_TIMEOUT_SECS"] == "1800"
+    assert gw_default_500k["NEBULA_PROXY_FIRST_BYTE_TIMEOUT_MS"] == "1800000"
