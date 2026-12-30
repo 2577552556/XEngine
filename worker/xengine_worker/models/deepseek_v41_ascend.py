@@ -31,6 +31,7 @@ import torch.nn.functional as F
 from xengine_worker.ascend_config import (
     build_mega_moe_active_mask_slice,
     is_mxfp8_triton_aligned,
+    w4a8_route_chunk_limit,
     wrap_guarded_mega_moe,
 )
 from xengine_worker.env_config import WorkerRuntimeConfig
@@ -5402,12 +5403,16 @@ class DeepSeekV41AscendStepRunner:
                             (8 * 1024 * 1024) // (self.world_size * self.hidden_size * 2),
                             (8 * 1024 * 1024) // (self.world_size * (self.hidden_size + 64)),
                         )
-                        if self._cube_w4a8_enabled and self.local_num_experts == 48:
-                            # Single-pass 48 local experts (top-6, world_size=8, 8 tok/slot):
-                            # M<=12 => T_all<=96 => worst-case slots <= 96*6/8 + 42 = 114 <= 128.
+                        if self._cube_w4a8_enabled:
                             max_m_p2p = min(
                                 max_m_p2p,
-                                12 if cube_ext.mix_w4a8_max_e_loc >= 48 else 16,
+                                w4a8_route_chunk_limit(
+                                    world_size=self.world_size,
+                                    local_experts=self.local_num_experts,
+                                    max_e_loc=cube_ext.mix_w4a8_max_e_loc,
+                                    top_k=lw.top_k,
+                                    max_slots=self._cube_moe_max_slots,
+                                ),
                             )
                         for m0 in range(0, m_chunk, max_m_p2p):
                             m1 = min(m_chunk, m0 + max_m_p2p)

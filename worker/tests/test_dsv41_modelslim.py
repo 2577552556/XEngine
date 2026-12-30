@@ -100,24 +100,8 @@ def test_cube_w4a8_rounds_before_signed_nibble_split() -> None:
         )
 
 
-@pytest.mark.parametrize(
-    ("field", "value", "error"),
-    [
-        ("_cube_ep_comm", None, "requires P2P"),
-        ("_p2p_enabled", False, "requires P2P"),
-        ("_p2p_peer_ptrs", None, "requires P2P"),
-        ("_p2p_epoch", None, "requires P2P"),
-        ("tp_size", 4, "TP8/EP8/DP1"),
-        ("dp_size", 2, "TP8/EP8/DP1"),
-        ("moe_ep_size", 4, "TP8/EP8/DP1"),
-        ("n_routed_experts", 385, "384 experts"),
-        ("local_num_experts", 32, "TP8/EP8/DP1"),
-        ("num_experts_per_tok", 8, "top-6"),
-        ("hidden_size", 4096, "hidden size"),
-        ("moe_inter_size", 2560, "intermediate size"),
-    ],
-)
-def test_modelslim_rejects_unsupported_config(tmp_path, field, value, error) -> None:
+@pytest.fixture
+def modelslim_loader(tmp_path):
     from types import SimpleNamespace
 
     pytest.importorskip("torch")
@@ -144,9 +128,43 @@ def test_modelslim_rejects_unsupported_config(tmp_path, field, value, error) -> 
         ascend_cfg=SimpleNamespace(enable_engram_cpu_offload=True),
         _mega_moe_enabled=False,
     )
-    setattr(comm if field.startswith("_p2p_") else runner, field, value)
+    return runner, idx, load_deepseek_v41_ascend_safetensors_weights
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("_cube_ep_comm", None, "requires P2P"),
+        ("_p2p_enabled", False, "requires P2P"),
+        ("_p2p_peer_ptrs", None, "requires P2P"),
+        ("_p2p_epoch", None, "requires P2P"),
+        ("tp_size", 4, "TP8/EP8/DP1"),
+        ("dp_size", 2, "TP8/EP8/DP1"),
+        ("moe_ep_size", 4, "TP8/EP8/DP1"),
+        ("n_routed_experts", 385, "384 experts"),
+        ("local_num_experts", 32, "TP8/EP8/DP1"),
+        ("num_experts_per_tok", 8, "top-6"),
+        ("hidden_size", 4096, "hidden size"),
+        ("moe_inter_size", 2560, "intermediate size"),
+    ],
+)
+def test_modelslim_rejects_unsupported_config(modelslim_loader, field, value, error) -> None:
+    runner, idx, load = modelslim_loader
+    setattr(runner._cube_ep_comm if field.startswith("_p2p_") else runner, field, value)
     with pytest.raises(ValueError, match=error):
-        load_deepseek_v41_ascend_safetensors_weights(runner, idx)
+        load(runner, idx)
+
+
+@pytest.mark.parametrize("offload", [True, False])
+def test_modelslim_dp2_requires_hbm_engram(modelslim_loader, offload):
+    runner, idx, load = modelslim_loader
+    runner.world_size = runner.moe_ep_size = 16
+    runner.dp_size = 2
+    runner.local_num_experts = 24
+    runner.ascend_cfg.enable_engram_cpu_offload = offload
+    runner._cube_ep_comm = None
+    with pytest.raises(ValueError, match="HBM Engram" if offload else "requires P2P"):
+        load(runner, idx)
 
 
 @pytest.mark.parametrize("device", ["cpu", "npu"])
@@ -237,10 +255,14 @@ def test_cpu_engram_pre_staging_uniform_and_ragged_graph_safe() -> None:
     def fake_lookup(tok, lb, seq_ids, rel_pos, *args, out, pad_map=None, **kwargs):
         calls.append((int(tok.shape[0]), int(lb.shape[0])))
         vals = (
-            tok.to(torch.float32).unsqueeze(1) * 16.0
-            + seq_ids.to(torch.float32).unsqueeze(1) * 4.0
-            + rel_pos.to(torch.float32).unsqueeze(1)
-        ).expand(-1, out.shape[1]).to(torch.bfloat16)
+            (
+                tok.to(torch.float32).unsqueeze(1) * 16.0
+                + seq_ids.to(torch.float32).unsqueeze(1) * 4.0
+                + rel_pos.to(torch.float32).unsqueeze(1)
+            )
+            .expand(-1, out.shape[1])
+            .to(torch.bfloat16)
+        )
         out.zero_()
         if pad_map is not None:
             out.index_copy_(0, pad_map, vals)
@@ -336,9 +358,7 @@ def test_cpu_engram_fast_path_exact_parity_c_and_numpy() -> None:
     vocab_start = 100
     vocab_end = vocab_start + local_vocab
     tmap = torch.randint(-1, 64, (256,), dtype=torch.int64, generator=gen)
-    mult = torch.tensor(
-        [1315423911, 2654435761, 2246822519, 3266489917], dtype=torch.int64
-    )
+    mult = torch.tensor([1315423911, 2654435761, 2246822519, 3266489917], dtype=torch.int64)
     primes = torch.full((24,), 89, dtype=torch.int64)
     offsets = torch.arange(24, dtype=torch.int64) * 100
     weight_u8 = torch.randint(0, 256, (local_vocab, 256), dtype=torch.uint8, generator=gen)
@@ -370,6 +390,32 @@ def test_cpu_engram_fast_path_exact_parity_c_and_numpy() -> None:
             code_is_int8=code_is_int8,
         )
         ref_bf16 = ref_f32.to(torch.bfloat16)
+
+        for mapping in (None, pad_map):
+            storage = torch.full((8, 6144, 2), 7.0, dtype=torch.float32)
+            view = storage[:, :, 0]
+            ops.engram_lookup_dequant_npu(
+                tok,
+                lb,
+                sids,
+                rpos,
+                tmap,
+                mult,
+                primes,
+                offsets,
+                weight_u8,
+                scale_u8,
+                vocab_start_idx=vocab_start,
+                vocab_end_idx=vocab_end,
+                pad_compressed_id=3,
+                out=view,
+                code_is_int8=code_is_int8,
+                pad_map=mapping,
+            )
+            expected = torch.zeros_like(view)
+            expected[torch.arange(6) if mapping is None else mapping] = ref_f32
+            assert torch.equal(view, expected)
+            assert torch.all(storage[:, :, 1] == 7)
 
         # 1. C fast path (contiguous padded out_rows=8 and ragged pad_map)
         out_c = torch.full((8, 6144), 7.0, dtype=torch.bfloat16)
@@ -457,9 +503,23 @@ def test_cube_w4a8_single_pass_e48_route_invariants() -> None:
     stage1e = kernel.split("// Stage 1e: route_scatter", 1)[1].split("// Stage 1f:", 1)[0]
     assert "AscendC::HardEvent::MTE3_MTE2" in stage1e
     assert "AscendC::HardEvent::S_MTE2" in stage1e
-    # Tight worst-case slot bound for M=12, world_size=8, top_k=6, E_loc=48, 8 tok/slot:
-    # sum(ceil(c_e/8)) <= (T_all * top_k)/8 + E_loc * 7/8 = 72 + 42 = 114 <= 128.
-    assert (12 * 8 * 6) // 8 + (48 * 7) // 8 <= 128
 
 
+@pytest.mark.parametrize(
+    "world,experts,capability,expected",
+    [(8, 48, 64, 12), (8, 48, 32, 16), (16, 24, 64, 8), (16, 24, 32, 8)],
+)
+def test_w4a8_route_capacity(world, experts, capability, expected):
+    from xengine_worker.ascend_config import w4a8_route_chunk_limit
 
+    limit = w4a8_route_chunk_limit(
+        world_size=world, local_experts=experts, max_e_loc=capability, top_k=6, max_slots=128
+    )
+    assert limit == expected
+    per_pass = experts if experts <= capability else experts // 2
+    assert limit * world * 6 + per_pass * 7 <= 128 * 8
+    if world == 16:
+        assert 6 * ((16 * world + 7) // 8) > 128
+        for start in range(0, 51, limit):
+            tokens = min(limit, 51 - start) * world
+            assert 6 * ((tokens + 7) // 8) <= 128

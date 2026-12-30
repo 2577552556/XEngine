@@ -375,6 +375,7 @@ def load_deepseek_v41_ascend_safetensors_weights(self: Any, idx_path: Path) -> N
             and self.tp_size == 8
             and self.moe_ep_size == 16
             and self.local_num_experts == 24
+            and not self.ascend_cfg.enable_engram_cpu_offload
         )
         if not (
             self._cube_w4a8_enabled
@@ -383,7 +384,7 @@ def load_deepseek_v41_ascend_safetensors_weights(self: Any, idx_path: Path) -> N
         ):
             raise ValueError(
                 "ModelSlim V4.1 requires TP8/EP8/DP1 (with Engram CPU offload) or "
-                "16-die DP2/TP8/EP16 Cube W4A8"
+                "16-die DP2/TP8/EP16 Cube W4A8 (with HBM Engram)"
             )
         if (
             self.n_routed_experts != 384

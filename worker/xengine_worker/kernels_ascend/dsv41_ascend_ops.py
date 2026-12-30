@@ -5895,7 +5895,13 @@ def engram_lookup_dequant_npu(
     w_b = code_bf16.index_select(0, w_u8.reshape(-1).to(torch.int64)).view(rows, 24, 8, 32)
     s_b = ue8m0_bf16.index_select(0, s_u8.reshape(-1).to(torch.int64)).view(rows, 24, 8, 1)
     mask_b = in_range.to(torch.bfloat16).view(rows, 24, 1, 1)
-    out.copy_((w_b * s_b * mask_b).reshape(rows, 6144))
+    values = (w_b * s_b * mask_b).reshape(rows, 6144)
+    if pad_map is None:
+        out[:rows].copy_(values)
+        out[rows:].zero_()
+    else:
+        out.zero_()
+        out.index_copy_(0, pad_map.to(device=out.device, dtype=torch.long), values.to(out))
     return out
 
 
